@@ -1,6 +1,6 @@
 //! The images of CDR, FreeHand, Affinity, SVG and EPS drawings and of Word files whose inks can't be
-//! kept: the color settings that turn them into RGB when the file opens, and when it is read into another
-//! document.
+//! kept, and the inks of a PDF's soft mask that become grays: the color settings that convert them when
+//! the file opens, and when it is read into another document.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -332,6 +332,46 @@ fn only_a_drawing_read_into_the_front_document_takes_its_cmyk_profile() {
         });
         assert_eq!(colors(&placed), BTreeSet::from([SHOWN]), "{name}");
     }
+}
+
+/// A PDF of a red square through a luminosity mask of a square filled with cyan ink, whose transfer
+/// function squares its values.
+fn masked_pdf() -> Vec<u8> {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    let art = "1 0 0 0 k 0 0 50 100 re f";
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>";
+    let group = format!("<< {form} /Length {} >>\nstream\n{art}\nendstream", art.len());
+    let mask = format!("/Type /Mask /S /Luminosity /TR << /FunctionType 2 /Domain [0 1] /N 2 >> /G {} 0 R", first_extra(1));
+    let resources = format!("/ExtGState << /GS0 << /SMask << {mask} >> >> >>");
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, "/GS0 gs 1 0 0 rg 0 0 100 100 re f") };
+    pdf_with(&[page], &[&group], None)
+}
+
+/// The inks of a PDF's soft mask that become grays go through the working CMYK space when the file opens,
+/// whatever document is in front, and are read again once that space changed. Those of one read into the
+/// front document take its profile.
+#[test]
+fn a_pdf_s_mask_opens_with_the_grays_of_the_working_cmyk_space() {
+    let file = masked_pdf();
+    let gray = |doc: &vectorcraft_doc::Document| {
+        let mut art = None;
+        doc.walk(|n| art = art.take().or_else(|| n.extras().mask.as_ref().map(|m| Arc::clone(&m.art))));
+        let mut rgb = None;
+        vectorcraft_doc::swatches::node_colors(&art.expect("a mask"), &mut |c, _| rgb = rgb.or(Some(c.to_rgb()[0])));
+        rgb.expect("a gray in the mask")
+    };
+    let mut alone = read("art.pdf", &file, under(cms::GENERIC_CMYK));
+    let first = gray(alone.document());
+    assert_eq!(gray(read("art.pdf", &file, uncalibrated_in_front()).document()), first);
+    let placed = cms::with_active(uncalibrated_in_front(), || load::load_with("art.pdf", &file, &LoadOptions::default()).unwrap().doc);
+    let shown = gray(&placed);
+    assert!((shown - first).abs() > 0.02, "{shown} and {first}");
+    cms::with_active(under(cms::DEVICE_CMYK), || {
+        assert!(alone.read_left());
+        alone.finish_read().unwrap();
+        assert!(!alone.read_left());
+    });
+    assert_eq!(gray(alone.document()), shown);
 }
 
 /// File › Place takes the images of an SVG, Word or EPS file whose inks can't be kept into a document

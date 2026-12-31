@@ -43,6 +43,14 @@ impl Embedded {
         }
     }
 
+    /// Whether [`Self::glyph`] draws glyph `gid` ([`type42::Font::drawn`]).
+    pub fn drawn(&self, gid: u32) -> bool {
+        match self {
+            Self::TrueType(f) => f.drawn(gid),
+            Self::Type1(_) => true,
+        }
+    }
+
     /// Glyph `gid`'s advance width, in ems.
     pub fn advance(&self, gid: u32) -> f64 {
         match self {

@@ -2,19 +2,24 @@
 //! art retained underneath. Recipes select topology regions; source edits re-evaluate them in
 //! the same undo transaction. Rendering and exporters only see ordinary groups and paths.
 use super::pathops::Beside;
+use super::textwrap_results::{warn_dropped, with_dropped};
 use super::{
-    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, has_doc, id_param, number_or, object_param, point_param, switch_or,
+    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, has_doc, id_param, number_or, object_param, point_param,
+    recorded_switch_or, switch_or,
 };
 use craft_geom::{FillRule, PathData, Point, Rect, Shape as _};
 use craft_pathops as po;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 use vectorcraft_doc::hit::{AncestorClips, HitOptions};
+use vectorcraft_doc::path_outline::control_points;
 use vectorcraft_doc::shaper::{EdgeEdit, FILL_PREFIX, FaceEdit, FaceSelector, SOURCES, STROKE_PREFIX, ShaperSpec};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, changed_nodes};
 use vectorcraft_tools::builder::{self as b, BuilderMap};
 
+mod drawn;
 mod masks;
+use drawn::{Drawn, Undrawn};
 use masks::{Gesture, MasksAround};
 
 const MAX_SOURCES: usize = 64;
@@ -47,7 +52,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release Shaper Group",
             ["Object", "Shaper"],
             None,
-            "{id? (default: selection)} restore the original paths, which take the text wrap options of the group when it has some → {ids}",
+            "{id? (default: selection; a group that is hidden, locked or on a locked artboard is refused)} restore the original paths, which take the text wrap options of the group when it has some → {ids}",
             has_doc,
             release
         ),
@@ -56,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Shaper Group",
             ["Object", "Shaper"],
             None,
-            "{id? (default: selection)} keep the visible result as ordinary paths → {id}",
+            "{id? (default: selection; a group that is hidden, locked or on a locked artboard is refused)} keep the visible result as ordinary paths → {id}",
             has_doc,
             expand
         ),
@@ -65,7 +70,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove from Shaper Group",
             [],
             None,
-            "{source: id, group?: id (default: the Shaper Group that holds `source`)} take one original shape out of its Shaper Group: it becomes a path just above the group, keeps its look, takes the text wrap options of the group when it has some and is selected, and Construction mode ends; the group's result is computed again from the shapes left, and a group left with none is removed. Removing a group that serves as a clipping path also releases the clipping mask. In Construction mode, a Selection-tool move that ends with an original shape wholly outside the bounds the group's original shapes had does the same in the move's undo step (object.transform's `releaseOutside`) → {id}",
+            "{source: id, group?: id (default: the Shaper Group that holds `source`)} take one original shape out of its Shaper Group: it becomes a path just above the group, keeps its look, takes the text wrap options of the group when it has some and is selected, and Construction mode ends; the group's result is computed again from the shapes left, and a group left with none is removed. Removing a group that serves as a clipping path also releases the clipping mask. In Construction mode, a Selection-tool move that ends with an original shape wholly outside the bounds the group's original shapes had does the same in the move's undo step (object.transform's `releaseOutside`) → {id, warning? (objects lost text wrap options because wrapping text around them would take too much work)}",
             has_doc,
             release_source
         ),
@@ -84,11 +89,14 @@ fn finite(p: Point) -> bool {
     p.x.is_finite() && p.y.is_finite() && p.x.abs() <= 1e9 && p.y.abs() <= 1e9
 }
 
-/// Closes open subpaths whose fill encloses an area.
+/// Closes open subpaths whose fill encloses an area, each with a straight line as the fill does.
 fn close_filled_subpaths(n: &Node, path: &mut PathData) {
-    if !n.appearance.fill_paint().is_none() {
-        for sub in path.subpaths.iter_mut().filter(|s| !s.closed) {
-            sub.closed = po::encloses_area(sub);
+    if n.appearance.fill_paint().is_none() {
+        return;
+    }
+    for sub in path.subpaths.iter_mut().filter(|s| !s.closed) {
+        if po::encloses_area(sub) {
+            *sub = sub.closed_for_fill();
         }
     }
 }
@@ -96,15 +104,18 @@ fn close_filled_subpaths(n: &Node, path: &mut PathData) {
 /// Counts the source's segments against Shaper's budget and checks its coordinates.
 fn source_fits(path: &PathData, count: &mut usize) -> bool {
     *count = count.saturating_add(path.subpaths.iter().map(|s| s.segment_count()).sum::<usize>());
-    *count <= 4096 && path.subpaths.iter().flat_map(|s| &s.anchors).all(|a| finite(a.p) && finite(a.h_in) && finite(a.h_out))
+    *count <= 4096 && path.subpaths.iter().flat_map(control_points).all(finite)
 }
 
-fn map_of(src: &[Arc<Node>]) -> Result<BuilderMap> {
+/// The planar map of the source shapes `src`, and the pieces of the lines that only close the fills of
+/// open paths. Those lines bound faces, but they are not among the map's edges, which are drawn.
+fn map_of(src: &[Arc<Node>]) -> Result<(BuilderMap, Vec<Undrawn>)> {
     if src.is_empty() || src.len() > MAX_SOURCES {
         return Err(bad("shaper.scribble", "Shaper needs 1–64 source paths"));
     }
     let mut count = 0usize;
     let mut shapes = vec![];
+    let mut drawn = Drawn::default();
     for (i, n) in src.iter().enumerate() {
         // test-lint: allow uncut-outline the planar map uses whole source paths
         let (mut path, rule) = b::node_outline(n).ok_or_else(|| bad("shaper.scribble", "use paths or compound paths"))?;
@@ -113,9 +124,10 @@ fn map_of(src: &[Arc<Node>]) -> Result<BuilderMap> {
         }
         if !n.visible {
             path = PathData::default();
-        } else {
-            close_filled_subpaths(n, &mut path);
         }
+        let outline = path.clone();
+        close_filled_subpaths(n, &mut path);
+        drawn.push(outline, &path);
         shapes.push(po::Shape::new(path, rule, i as u64));
     }
     let arrangement = po::shape_builder(&shapes, true);
@@ -133,11 +145,12 @@ fn map_of(src: &[Arc<Node>]) -> Result<BuilderMap> {
             Some((r, path, bounds))
         })
         .collect();
-    let map = BuilderMap { shapes, regions, edges: bounded(arrangement.edges), lines: bounded(arrangement.lines), ..Default::default() };
+    let (edges, undrawn) = drawn.divide(&arrangement.edges, &arrangement.lines);
+    let map = BuilderMap { shapes, regions, edges: bounded(edges), lines: bounded(arrangement.lines), ..Default::default() };
     if map.regions.is_empty() && map.lines.is_empty() && map.edges.is_empty() {
         return Err(bad("shaper.scribble", "these paths are too degenerate for Shaper"));
     }
-    Ok(map)
+    Ok((map, undrawn))
 }
 
 fn relative(src: &[Arc<Node>], i: usize, p: Point) -> Point {
@@ -219,15 +232,25 @@ fn push_edge(spec: &mut ShaperSpec, src: &[Arc<Node>], piece: &po::Shape, edit: 
     spec.edges.retain(|e| e.source != edit.source || e.sides != edit.sides || !on_piece(e.anchor));
     spec.edges.push(edit);
 }
-fn selected_edge(map: &BuilderMap, src: &[Arc<Node>], edit: &EdgeEdit) -> Option<usize> {
+/// The indices of the pieces `edit` applies to: the one nearest its anchor. Files can hold an edit made
+/// on an edge with a part that only closes a fill. It applies to the parts of that edge where its source
+/// is drawn, if any.
+fn selected_edges(map: &BuilderMap, undrawn: &[Undrawn], src: &[Arc<Node>], edit: &EdgeEdit) -> Vec<usize> {
     let point = absolute(src, edit.source, edit.anchor);
-    pieces(map)
+    let drawn = pieces(map);
+    let nearest = drawn
         .iter()
+        .copied()
+        .chain(undrawn.iter().map(|u| &u.piece))
         .enumerate()
         .filter(|(_, p)| p.key == edit.source as u64 && side_sources(map, p) == edit.sides)
         .filter_map(|(i, p)| p.path.nearest(point).map(|(_, _, _, _, distance)| (i, distance)))
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|p| p.0)
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    match nearest {
+        Some((i, _)) if i < drawn.len() => vec![i],
+        Some((i, _)) => undrawn.get(i - drawn.len()).map_or_else(Vec::new, |u| u.rest.clone()),
+        None => vec![],
+    }
 }
 /// The index of the edit each face shows: the last one that applies to it.
 fn shown_edits(map: &BuilderMap, src: &[Arc<Node>], spec: &ShaperSpec) -> BTreeMap<usize, usize> {
@@ -242,9 +265,10 @@ fn face_edits<'a>(map: &BuilderMap, src: &[Arc<Node>], spec: &'a ShaperSpec) -> 
 fn fill_source(src: &[Arc<Node>], r: &po::Region) -> Option<usize> {
     r.sources.iter().rev().copied().find(|i| src.get(*i).is_some_and(|s| s.visible && !s.appearance.fill_paint().is_none()))
 }
-/// Regions separated only by covered strokes are one visible face. A visible line
-/// through a circle still separates two faces, even though their fills have the same source.
-fn visible_components(map: &BuilderMap, src: &[Arc<Node>], edits: &BTreeMap<usize, &FaceEdit>) -> Vec<usize> {
+/// Regions separated only by covered strokes are one visible face. The closing line of an open path
+/// also joins regions with the same fill owner and style. A visible line through a circle still
+/// separates two faces, even though their fills have the same source.
+fn visible_components(map: &BuilderMap, undrawn: &[Undrawn], src: &[Arc<Node>], edits: &BTreeMap<usize, &FaceEdit>) -> Vec<usize> {
     fn root(parents: &[usize], mut i: usize) -> usize {
         for _ in 0..parents.len() {
             let Some(&next) = parents.get(i) else { return i };
@@ -262,15 +286,25 @@ fn visible_components(map: &BuilderMap, src: &[Arc<Node>], edits: &BTreeMap<usiz
         }
         edit.and_then(|e| e.paint_source).or_else(|| map.regions.get(i).and_then(|r| fill_source(src, &r.0)))
     };
+    let fill = |i: usize, source: usize| {
+        edits.get(&i).and_then(|e| e.paint.as_ref()).or_else(|| src.get(source).map(|n| &*n.appearance)).cloned().map(fill_style)
+    };
     let mut parents: Vec<usize> = (0..map.regions.len()).collect();
-    for piece in pieces(map) {
+    let closings = undrawn.iter().filter(|u| !u.covers_stroke).map(|u| (&u.piece, false));
+    for (piece, drawn) in pieces(map).into_iter().map(|p| (p, true)).chain(closings) {
         let [Some(a), Some(b)] = map.sides(piece) else { continue };
         let (Some(left), Some(right)) = (owner(a), owner(b)) else { continue };
         let merge = |i| edits.get(&i).and_then(|e| e.merge);
         let merged = merge(a).is_some() && merge(a) == merge(b);
-        let covered = left as u64 > piece.key && right as u64 > piece.key;
-        let unstroked = src.get(piece.key as usize).is_none_or(|n| !n.visible || n.appearance.stroke_paint().is_none());
-        if (left == right || merged) && (merged || covered || unstroked) {
+        let joined = merged
+            || if drawn {
+                let covered = left as u64 > piece.key && right as u64 > piece.key;
+                let unstroked = src.get(piece.key as usize).is_none_or(|n| !n.visible || n.appearance.stroke_paint().is_none());
+                left == right && (covered || unstroked)
+            } else {
+                left == right && fill(a, left) == fill(b, right)
+            };
+        if joined {
             let (a, b) = (root(&parents, a), root(&parents, b));
             if let Some(parent) = parents.get_mut(a) {
                 *parent = b;
@@ -388,7 +422,7 @@ fn join_strokes(nodes: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
     out
 }
 
-fn generated(d: &mut Document, src: &[Arc<Node>], spec: &ShaperSpec, map: &BuilderMap) -> Result<Vec<Arc<Node>>> {
+fn generated(d: &mut Document, src: &[Arc<Node>], spec: &ShaperSpec, map: &BuilderMap, undrawn: &[Undrawn]) -> Result<Vec<Arc<Node>>> {
     if spec.faces.len() + spec.edges.len() > MAX_EDITS {
         return Err(bad("shaper.scribble", "too many Shaper edits"));
     }
@@ -419,7 +453,8 @@ fn generated(d: &mut Document, src: &[Arc<Node>], spec: &ShaperSpec, map: &Build
         n.name = Some(format!("{FILL_PREFIX}{i}"));
         out.push(Arc::new(n));
     }
-    let edge_edits: BTreeMap<usize, &EdgeEdit> = spec.edges.iter().filter_map(|e| selected_edge(map, src, e).map(|i| (i, e))).collect();
+    let edge_edits: BTreeMap<usize, &EdgeEdit> =
+        spec.edges.iter().flat_map(|e| selected_edges(map, undrawn, src, e).into_iter().map(move |i| (i, e))).collect();
     let mut strokes = vec![];
     for (i, piece) in pieces(map).into_iter().enumerate() {
         let sides = map.sides(piece);
@@ -498,7 +533,7 @@ pub(crate) fn refresh(before: &Document, d: &mut Document) -> Result<bool> {
             rebuilt_any = true;
             continue;
         }
-        let map = map_of(&src)?;
+        let (map, undrawn) = map_of(&src)?;
         let mut spec = current.extras().shaper.as_deref().cloned().unwrap_or_default();
         let previous = sources(old);
         if previous.iter().map(|s| s.id).ne(src.iter().map(|s| s.id)) {
@@ -540,7 +575,7 @@ pub(crate) fn refresh(before: &Document, d: &mut Document) -> Result<bool> {
                     let shown = shown_edits(&map, &src, &spec);
                     let existing = edits_at(&spec, &shown);
                     let merge = existing.get(&i).and_then(|e| e.merge);
-                    let components = visible_components(&map, &src, &existing);
+                    let components = visible_components(&map, &undrawn, &src, &existing);
                     let related: Vec<usize> = if let Some(m) = merge {
                         existing.iter().filter(|(_, e)| e.merge == Some(m)).map(|(i, _)| *i).collect()
                     } else {
@@ -571,7 +606,7 @@ pub(crate) fn refresh(before: &Document, d: &mut Document) -> Result<bool> {
         let mut children = current.children().and_then(|c| c.first()).cloned().into_iter().collect::<Vec<_>>();
         let old_ids: BTreeMap<&str, NodeId> =
             current.children().into_iter().flatten().skip(1).filter_map(|n| n.name.as_deref().map(|name| (name, n.id))).collect();
-        for mut n in generated(d, &src, &spec, &map)? {
+        for mut n in generated(d, &src, &spec, &map, &undrawn)? {
             if let Some(id) = n.name.as_deref().and_then(|name| old_ids.get(name)) {
                 Arc::make_mut(&mut n).id = *id;
             }
@@ -603,11 +638,21 @@ fn source_owner(doc: &Document, id: NodeId) -> Option<NodeId> {
     doc.parent_of(source).filter(|g| doc.node(*g).and_then(source_group).is_some_and(|s| s.id == source))
 }
 
-/// Fails when one of `rows` is a Shaper Group's sources group, the row that holds its original shapes: without it
+/// Whether `id` is a Shaper Group's sources group, the row that holds its original shapes.
+pub(super) fn is_source_group(doc: &Document, id: NodeId) -> bool {
+    doc.parent_of(id).and_then(|g| doc.node(g)).and_then(source_group).is_some_and(|s| s.id == id)
+}
+
+/// The lowest index that art can take in `parent`: above the sources group of a Shaper Group, which is found
+/// by its place at the bottom ([`source_group`]).
+pub(super) fn lowest_index(doc: &Document, parent: Option<NodeId>) -> usize {
+    usize::from(parent.and_then(|p| doc.node(p)).and_then(source_group).is_some())
+}
+
+/// Fails when one of `rows` is a Shaper Group's sources group ([`is_source_group`]): without it
 /// the group has nothing to draw and is removed ([`refresh`]), and the shapes moved out are transparent.
 pub(super) fn keep_source_groups(doc: &Document, rows: &[NodeId]) -> Result<()> {
-    let holds_originals = |id: &NodeId| doc.parent_of(*id).and_then(|g| doc.node(g)).and_then(source_group).is_some_and(|s| s.id == *id);
-    if rows.iter().any(holds_originals) {
+    if rows.iter().any(|id| is_source_group(doc, *id)) {
         return Err(EngineError::Other("a Shaper Group's sources group stays in the group: move the shapes in it instead".into()));
     }
     Ok(())
@@ -768,11 +813,11 @@ fn scribble(s: &mut Session, p: &Value) -> Result<Value> {
         }
         owners.resize(src.len(), *id);
     }
-    let map = map_of(&src)?;
+    let (map, undrawn) = map_of(&src)?;
     let shown = MasksAround::new(&s.doc()?.doc, opt).of_sources(&owners);
     let edits = face_edits(&map, &src, &spec);
     let filled = |i: usize| edits.get(&i).is_none_or(|e| !e.erase) && map.regions.get(i).and_then(|r| fill_source(&src, &r.0)).is_some();
-    let components = visible_components(&map, &src, &edits);
+    let components = visible_components(&map, &undrawn, &src, &edits);
     // Every face the scribble crosses, however narrow.
     let faces: std::collections::BTreeSet<usize> =
         shown.regions_along(&map, &pts)?.into_iter().filter(|i| filled(*i)).filter_map(|i| components.get(i).copied()).collect();
@@ -821,7 +866,7 @@ fn scribble(s: &mut Session, p: &Value) -> Result<Value> {
         source.name = Some(SOURCES.into());
         source.opacity = 0.0;
         let mut children = vec![Arc::new(source)];
-        children.extend(generated(d, &src, &spec, &map)?);
+        children.extend(generated(d, &src, &spec, &map, &undrawn)?);
         let id = d.alloc_id();
         let mut group = Node::group(id, children);
         group.name = Some("Shaper Group".into());
@@ -947,7 +992,7 @@ fn source_at(node: &Node, point: Point, masks: &AncestorClips, shown: bool) -> R
 fn select(s: &mut Session, p: &Value) -> Result<Value> {
     let point = point_param(p, "point").filter(|p| finite(*p)).ok_or_else(|| bad("shaper.select", "missing point"))?;
     let st = s.doc()?;
-    let source = switch_or(p, "source", false, "shaper.select")?;
+    let source = recorded_switch_or(p, "source", false, "shaper.select")?;
     let tolerance = number_or(p, "tolerance", 3.0, "shaper.select")?;
     if !tolerance.is_finite() || !(0.0..=1000.0).contains(&tolerance) {
         return Err(bad("shaper.select", "invalid tolerance"));
@@ -1004,6 +1049,7 @@ fn target(s: &Session, p: &Value, cmd: &str) -> Result<NodeId> {
         .or_else(|| s.active().and_then(|d| d.selection.objects.first().copied()))
         .ok_or_else(|| bad(cmd, "select a Shaper group"))?;
     s.doc()?.doc.node(id).filter(|n| n.extras().shaper.is_some()).ok_or_else(|| bad(cmd, "select a Shaper group"))?;
+    super::edit::check_named_editable(s, p, &[id], cmd)?;
     Ok(id)
 }
 fn release(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1069,6 +1115,7 @@ fn take_out(s: &mut Session, shapes: &[(NodeId, NodeId)], only: bool) -> Result<
         let mut order = shapes.to_vec();
         order.sort_by_key(|(_, source)| std::cmp::Reverse(d.position(*source).map_or(0, |p| p.1)));
         let taken: Vec<NodeId> = order.iter().map(|(_, source)| *source).collect();
+        let before = d.clone();
         d.keep_template_sources(&taken, |d| -> Result<()> {
             for (group, source) in order {
                 let wrap = d.node(group).and_then(|g| g.text_wrap_to_give(d.node(source)));
@@ -1076,7 +1123,7 @@ fn take_out(s: &mut Session, shapes: &[(NodeId, NodeId)], only: bool) -> Result<
                 let (parent, index, _) = d.position(group).ok_or(EngineError::NoNode(group))?;
                 d.insert(parent, index + 1, Arc::unwrap_or_clone(node))?;
             }
-            Ok(())
+            super::intertwine::fit_freed_wraps(&before, d, taken.iter().copied())
         })?;
         if only {
             sel.set(shapes.iter().map(|(_, source)| *source));
@@ -1105,8 +1152,10 @@ fn release_source(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => Some(id_param(p, "group").ok_or_else(|| bad(C, "group must be the id of a Shaper Group"))?),
     };
     let group = group.filter(|g| held == Some(*g)).ok_or_else(|| bad(C, "the shape is not an editable original shape of that Shaper Group"))?;
-    take_out(s, &[(group, source)], true)?;
-    Ok(json!({"id": source.0}))
+    let ((), wrap_dropped) = with_dropped(|| take_out(s, &[(group, source)], true))?;
+    let mut reply = json!({"id": source.0});
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// What `object.transform`'s `releaseOutside` checks once the move is made: each of `ids` that is
@@ -1133,8 +1182,8 @@ pub(crate) fn wholly_outside(b: Rect, bounds: Rect) -> bool {
 pub(crate) enum Released {
     /// No shape lies outside.
     None,
-    /// The shapes outside were taken out of their groups.
-    Taken,
+    /// The shapes outside were taken out of their groups. `wrap_dropped`: objects lost text wrap options.
+    Taken { wrap_dropped: bool },
     /// The shapes outside stayed in their groups, for this reason.
     Refused(EngineError),
 }
@@ -1156,12 +1205,29 @@ pub(crate) fn release_outside(s: &mut Session, moved: &[(NodeId, NodeId, Rect)])
     }
     // Shapes the group can't be computed from without the ones taken out keep it as it is, and so
     // does a group that is the last source of a Template Repeater: the edit is rolled back, and the
-    // move stays a plain move.
-    if let Err(e) = take_out(s, &outside, false) {
-        return Ok(Released::Refused(e));
-    }
+    // move stays a plain move, with no text wrap options lost.
+    let wrap_dropped = match with_dropped(|| take_out(s, &outside, false)) {
+        Ok(((), dropped)) => dropped,
+        Err(e) => return Ok(Released::Refused(e)),
+    };
     if let Some(it) = &mut s.doc_mut()?.interaction {
         it.label = "Remove from Shaper Group".into();
     }
-    Ok(Released::Taken)
+    Ok(Released::Taken { wrap_dropped })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::SubPath;
+
+    #[test]
+    fn source_limits_check_only_the_drawn_coordinates() {
+        let mut open = SubPath::polyline(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)].map(Point::from), false);
+        open.anchors[0].h_in = Point::new(-2e9, 0.0);
+        open.anchors[2].h_out = Point::new(2e9, 0.0);
+        assert!(source_fits(&PathData::single(open.clone()), &mut 0));
+        open.closed = true;
+        assert!(!source_fits(&PathData::single(open), &mut 0));
+    }
 }

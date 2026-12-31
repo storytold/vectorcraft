@@ -29,6 +29,7 @@ use vectorcraft_doc::{NodeId, Selection};
 use super::form;
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use super::preview::LivePreview; // PLAN: assumed path of wg.A20's `LivePreview`
+use super::set_rules::set_choice;
 use super::tool_options::ToolRows;
 use crate::VectorcraftApp;
 use crate::canvas::general_lengths;
@@ -48,7 +49,8 @@ const PREVIEW_LABEL: &str = "Blend Options";
 const MAKE_LABEL: &str = "Make Blend";
 
 /// Spacing modes: (value, label).
-pub(crate) const SPACING: [(&str, &str); 3] = [("smooth", "Smooth Color"), ("steps", "Specified Steps"), ("distance", "Specified Distance")];
+pub(crate) const SPACING: [(&str, &str); 3] =
+    [("smooth", tl_later!("Smooth Color")), ("steps", tl_later!("Specified Steps")), ("distance", tl_later!("Specified Distance"))];
 
 pub(crate) struct Open {
     opening: Arc<()>,
@@ -247,8 +249,14 @@ pub(crate) fn rows(app: &vectorcraft_ui_dialogs::VectorcraftApp) -> ToolRows {
     ToolRows::new(option_params(general_lengths(app)), option_fields(saved.spacing, saved.orientation), save_defaults)
 }
 
+/// The options new blends start with, by the keys of [`rows`]. The Control bar shows them.
+pub(crate) fn defaults(app: &VectorcraftApp) -> Value {
+    let ToolRows { params, fields, .. } = rows(app);
+    Value::Object(form::json_of(&params, &fields))
+}
+
 /// Sets the options new blends start with to the `changed` ones of [`rows`]. No blend changes.
-fn save_defaults(app: &mut vectorcraft_ui_dialogs::VectorcraftApp, _: &str, changed: Map<String, Value>) -> Result<(), String> {
+pub(crate) fn save_defaults(app: &mut vectorcraft_ui_dialogs::VectorcraftApp, _: &str, changed: Map<String, Value>) -> Result<(), String> {
     let ToolRows { params: option_params, mut fields, .. } = rows(app);
     for (key, value) in form::fields_of(&option_params, &changed).iter() {
         fields.set(key, value.clone());
@@ -371,7 +379,8 @@ fn option_params(lengths: LengthUnits) -> Vec<Param> {
             .enabled_when("spacing", "steps")
             .visible_when_in("spacing", ["smooth", "steps"]),
         Param::number("distance", tl!("Distance"), 10.0, 1.0, 3).length(lengths).bounds(Some(0.001), None).visible_when("spacing", "distance"),
-        Param::custom("orientation", tl!("Orientation:"), orientation_row),
+        Param::custom("orientation", tl!("Orientation:"), orientation_row)
+            .on_set(|fields, key, value| set_choice(fields, key, &value, ["page", "path"])),
     ]
 }
 
@@ -524,6 +533,8 @@ mod tests {
         set(&app, "spacing", json!("steps"));
         set(&app, "steps", json!(3));
         set(&app, "orientation", json!("path"));
+        let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "orientation", "value": "curve"}));
+        assert_eq!((&reply["ok"], fields(&app).text("orientation")), (&json!(false), Some("path")), "{reply}");
         frame(&mut app);
         assert_eq!(spec(&app, id).spacing, BlendSpacing::Steps(3), "previewed");
         cancel(&mut app);

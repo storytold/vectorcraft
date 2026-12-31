@@ -2,7 +2,6 @@
 
 use super::targets::SnapArt;
 use super::{Arc, HashSet, Node, NodeId, NodeKind, ParamCurve, ParamCurveNearest, PathSeg, Point, Rect, Shape, Vec2};
-use craft_geom::kurbo::ParamCurveExtrema;
 use craft_geom::{BezPath, FillRule, PathData, PathEl};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AppearanceItem, LineCap, StrokeAlign, StrokeLayer};
@@ -56,7 +55,7 @@ fn candidate_order(a: (f64, usize), b: (f64, usize)) -> std::cmp::Ordering {
 
 impl CandidateTree {
     fn build(candidates: &mut [Candidate], start: usize) -> Option<Self> {
-        let reach = candidates.iter().map(|c| c.reach).reduce(Rect::union)?;
+        let reach = candidates.iter().map(|c| c.reach).reduce(|a, b| a.union(b))?;
         let first = candidates.iter().map(|c| c.order).min()?;
         let entries = if candidates.len() <= 8 {
             CandidateEntries::Leaf(start..start + candidates.len())
@@ -115,7 +114,7 @@ impl StrokeIndex {
 }
 
 #[derive(Default)]
-struct StrokeOutlines {
+pub(super) struct StrokeOutlines {
     segments: Vec<(Rect, PathSeg)>,
     #[cfg(test)]
     visits: usize,
@@ -176,13 +175,13 @@ impl StrokeTargets {
                         continue;
                     }
                     let Some(bounds) = path.bounds().filter(|bounds| art.keeps(*bounds)) else { continue };
-                    // Keep the broad bound for shapes beyond the simple line case.
+                    // Cull offscreen art before measuring the painted bounds of nearby paths.
                     let reach = 2.0 * stroke.width * stroke.miter_limit.max(2.0) * if stroke.profile.is_some() { 16.0 } else { 1.0 };
                     let reach = bounds.inflate(reach, reach);
                     if visible.is_some_and(|area| !overlaps(area, reach)) {
                         continue;
                     }
-                    let reach = straight_stroke_reach(path, stroke, bounds).unwrap_or(reach);
+                    let reach = painted_reach(path, stroke, bounds);
                     if visible.is_none_or(|area| overlaps(area, reach)) {
                         candidates.push(Candidate { node: Arc::clone(node), reach, order: candidates.len() });
                     }
@@ -219,7 +218,12 @@ impl StrokeTargets {
         self.outlines_near(point, tol).nearest_on_segment(point, tol).map(|(p, _)| p)
     }
 
+    #[cfg(test)]
     pub(super) fn move_contact(&self, held: Point, r: Rect, tol: f64) -> Option<(Vec2, Point, PathSeg)> {
+        self.move_outlines(held, r, tol).move_contact(held, r, tol)
+    }
+
+    pub(super) fn move_outlines(&self, held: Point, r: Rect, tol: f64) -> StrokeOutlines {
         // The grabbed point and the perimeter can make contact. The interior of the moved
         // bounds is not a contact, even when a candidate's own bounds overlap it.
         let contact_bounds = [
@@ -230,7 +234,7 @@ impl StrokeTargets {
             Rect::new(r.x0, r.y1, r.x1, r.y1),
         ];
         let distance_sq = |reach| contact_bounds.iter().map(|&side| rect_distance_sq(reach, side)).fold(f64::INFINITY, f64::min);
-        self.outlines(tol, distance_sq).move_contact(held, r, tol)
+        self.outlines(tol, distance_sq)
     }
 }
 
@@ -241,33 +245,19 @@ fn stroke_of(node: &Node) -> Option<&StrokeLayer> {
     }
 }
 
-/// A conservative painted bound for one plain line, which has no joins or alignment clips.
-/// Round caps use a control hull so gathering targets does not expand the stroke.
-fn straight_stroke_reach(path: &PathData, stroke: &StrokeLayer, bounds: Rect) -> Option<Rect> {
-    if stroke.profile.is_none()
-        && let [subpath] = path.subpaths.as_slice()
-        && !subpath.closed
-        && subpath.anchors.len() == 2
+/// Rank by painted reach before charging any outline work. For a plain round cap
+/// keep the cubic control hull too, since the two strokers approximate it differently.
+fn painted_reach(path: &PathData, stroke: &StrokeLayer, bounds: Rect) -> Rect {
+    let line = path.to_bezpath();
+    let mut painted = stroke.bounds_on(&line, bounds);
+    if stroke.cap == LineCap::Round
+        && stroke.profile.is_none()
+        && let [PathEl::MoveTo(_), PathEl::LineTo(_)] = line.elements()
     {
-        let line = path.to_bezpath();
-        if let [PathEl::MoveTo(start), PathEl::LineTo(end)] = line.elements()
-            && start.distance(*end) > OUTLINE_TOL
-            && bounded(&line)
-        {
-            let painted = if stroke.cap == LineCap::Round {
-                // Both strokers use semicircular caps split into cubics of at most a quadrant.
-                // Their tangent controls are at most 4/3 * tan(pi/8) radii from the endpoints.
-                // Each control is therefore within sqrt(1 + (4/3 * tan(pi/8))^2) < 1.15 radii
-                // of its cap center. The convex hull also bounds the whole cubic.
-                let reach = 1.15 * (stroke.width * 0.5);
-                bounds.inflate(reach, reach)
-            } else {
-                stroke.bounds_on(&line, bounds)
-            };
-            return Some(painted.inflate(OUTLINE_TOL, OUTLINE_TOL));
-        }
+        let reach = 1.15 * (stroke.width * 0.5);
+        painted = painted.union(bounds.inflate(reach, reach));
     }
-    None
+    painted.inflate(OUTLINE_TOL, OUTLINE_TOL)
 }
 
 fn rect_distance_sq(a: Rect, b: Rect) -> f64 {
@@ -302,11 +292,15 @@ impl StrokeOutlines {
     }
 
     fn nearest_on_segment(&self, point: Point, tolerance: f64) -> Option<(Point, PathSeg)> {
+        self.nearest_matching(point, tolerance, |_, _| true)
+    }
+
+    fn nearest_matching(&self, point: Point, tolerance: f64, accept: impl Fn(Point, PathSeg) -> bool) -> Option<(Point, PathSeg)> {
         self.segments
             .iter()
             .filter(|(bounds, _)| bounds.inflate(tolerance, tolerance).contains(point))
             .map(|(_, seg)| (seg, seg.nearest(point, 1e-6)))
-            .filter(|(_, n)| n.distance_sq <= tolerance * tolerance)
+            .filter(|(seg, n)| n.distance_sq <= tolerance * tolerance && accept(seg.eval(n.t), **seg))
             .min_by(|a, b| a.1.distance_sq.total_cmp(&b.1.distance_sq))
             .map(|(seg, n)| (seg.eval(n.t), *seg))
     }
@@ -314,6 +308,16 @@ impl StrokeOutlines {
     /// Points on the dragged box and the grabbed point can touch the painted contour. Also check
     /// contour ends and axis extrema against the box's sides, including contacts between sample points.
     pub(super) fn move_contact(&self, held: Point, r: Rect, tol: f64) -> Option<(Vec2, Point, PathSeg)> {
+        self.contact_where(held, r, tol, |_, _, _| true)
+    }
+
+    pub(super) fn contact_where(
+        &self,
+        held: Point,
+        r: Rect,
+        tol: f64,
+        accept: impl Fn(Vec2, Point, PathSeg) -> bool,
+    ) -> Option<(Vec2, Point, PathSeg)> {
         let c = r.center();
         let points = [
             held,
@@ -326,17 +330,19 @@ impl StrokeOutlines {
             Point::new(r.x0, c.y),
             Point::new(r.x1, c.y),
         ];
-        let points = points.into_iter().filter_map(|p| self.nearest_on_segment(p, tol).map(|(q, seg)| (q - p, q, seg)));
+        // An already occupied edge can be nearest at every sample. Reject it before ranking.
+        let points = points.into_iter().filter_map(|p| self.nearest_matching(p, tol, |q, seg| accept(q - p, q, seg)).map(|(q, seg)| (q - p, q, seg)));
         let bounds = r.inflate(tol, tol);
         let sides = self.segments.iter().filter(|(reach, _)| overlaps(*reach, bounds)).flat_map(|(_, seg)| {
-            let extrema = seg.extrema().into_iter().map(move |t| seg.eval(t));
+            let extrema = craft_geom::kurbo::ParamCurveExtrema::extrema(seg).into_iter().map(move |t| seg.eval(t));
             [seg.start(), seg.end()].into_iter().chain(extrema).flat_map(move |q| {
                 let x = q.x.clamp(r.x0, r.x1);
                 let y = q.y.clamp(r.y0, r.y1);
                 [Point::new(x, r.y0), Point::new(x, r.y1), Point::new(r.x0, y), Point::new(r.x1, y)].map(|p| (q - p, q, *seg))
             })
         });
-        points.chain(sides).filter(|(d, ..)| d.hypot2() <= tol * tol).min_by(|a, b| a.0.hypot2().total_cmp(&b.0.hypot2()))
+        let sides = sides.filter(|&(d, q, seg)| d.hypot2() <= tol * tol && accept(d, q, seg));
+        points.chain(sides).min_by(|a, b| a.0.hypot2().total_cmp(&b.0.hypot2()))
     }
 }
 
@@ -525,6 +531,25 @@ mod tests {
     }
 
     #[test]
+    fn an_occupied_edge_cannot_hide_the_free_axis_at_every_sample() {
+        use craft_geom::kurbo::Line;
+
+        let mut outlines = StrokeOutlines::default();
+        for x in [105.0, 115.0, 125.0] {
+            let edge = PathSeg::Line(Line::new((x, 60.0), (x, 180.0)));
+            outlines.segments.push((edge.bounding_box(), edge));
+        }
+        // The ends lie outside the box, so only a sample projected onto this line will find it.
+        let top = PathSeg::Line(Line::new((60.0, 105.0), (180.0, 105.0)));
+        outlines.segments.push((top.bounding_box(), top));
+        let r = Rect::new(105.0, 105.6, 125.0, 125.6);
+        assert!(outlines.move_contact(r.center(), r, 4.0).unwrap().0.hypot() < 1e-6);
+        let horizontal = |_: Vec2, _: Point, seg: PathSeg| seg.bounding_box().height() < 1e-6;
+        let (shift, _, _) = outlines.contact_where(r.center(), r, 4.0, horizontal).unwrap();
+        assert!((shift - Vec2::new(0.0, -0.6)).hypot() < 1e-6, "{shift:?}");
+    }
+
+    #[test]
     fn a_box_side_can_contact_a_curved_outline_between_the_sample_points() {
         let curve = PathSeg::Cubic(craft_geom::kurbo::CubicBez::new((0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (0.0, 60.0)));
         let outlines = StrokeOutlines { segments: vec![(curve.bounding_box(), curve)], ..Default::default() };
@@ -578,6 +603,24 @@ mod tests {
         let ordinary = PointSnap::moving_without_stroke_edges(&cx, || Targets::for_anchor_drag(cx.snap_art(), &selection));
         let (_, guides) = ordinary.snap(&shown, probe);
         assert!(!has_stroke_label(&guides));
+    }
+
+    #[test]
+    fn distant_curves_are_skipped_before_outline_expansion() {
+        let mut doc = Document::new(600.0, 400.0);
+        let layer = doc.layers[0].id;
+        let mut appearance = Appearance::default_art();
+        appearance.stroke_mut().unwrap().width = 10.0;
+        for i in 0..17 {
+            let id = doc.alloc_id();
+            let x = if i == 0 { 100.0 } else { 150.0 + i as f64 };
+            let path = craft_geom::shapes::ellipse(Rect::new(x, 119.0, x + 30.0, 155.0));
+            doc.insert(Some(layer), i, Node::path(id, path, appearance.clone())).unwrap();
+        }
+        let targets = StrokeTargets::gather((&doc).into(), &[], None);
+        let queried = targets.outlines_near(Point::new(95.4, 137.0), 1.0);
+        assert_eq!(queried.visits, 1);
+        assert_eq!(queried.expansions, 1);
     }
 
     #[test]
@@ -712,7 +755,7 @@ mod tests {
         let stroke = appearance.stroke_mut().unwrap();
         stroke.cap = LineCap::Round;
         stroke.width = 80.0;
-        let reach = straight_stroke_reach(&path, stroke, path.bounds().unwrap()).unwrap();
+        let reach = painted_reach(&path, stroke, path.bounds().unwrap());
         let line = path.to_bezpath();
         for trim in [false, true] {
             let outline = with_trim_inner_lobes(trim, || line_outline(&line, stroke, stroke.width, OUTLINE_TOL));

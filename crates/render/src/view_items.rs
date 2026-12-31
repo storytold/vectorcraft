@@ -8,7 +8,7 @@ use std::cell::Cell;
 use vectorcraft_doc::Node;
 
 /// The kinds of view items that a frame leaves out.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ViewItems {
     pub(crate) templates: bool,
     pub(crate) guides: bool,

@@ -8,13 +8,14 @@ use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, 
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft::ui::value_drag::SliderScale;
 use serde_json::{Map, Value, json};
+use vectorcraft_doc::repeater::HexLayout;
 use vectorcraft_doc::{NodeId, NodeKind, RepeatKind};
 
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 use crate::form::{fields_of, json_of, label};
 use crate::host::{HeldOptions, PreviewsOn, open_held_with, preview_canvas};
-use crate::panels::repeater::{FLIPS, RESIZE_COUNT, hex_grids};
+use crate::panels::repeater::{FLIPS, MATCH_SHAPE, RESIZE_COUNT, hex_grids};
 use crate::preview::LivePreview;
 
 pub(super) const OPEN: &str = "ui.repeaterAdjustment";
@@ -54,7 +55,7 @@ pub(super) fn open(app: &mut VectorcraftApp, drawing: (u64, u64), node: NodeId, 
         if !app.session().active().is_some_and(|doc| (doc.uid, doc.reverts) == drawing) {
             return Err(tl!("Return to the original drawing to apply the adjustment.").to_owned());
         }
-        let params = apply.params(node, &result.fields, has_hex(app, node));
+        let params = apply.params(node, &result.fields, kept_hex(app, node));
         let live = std::mem::take(&mut *apply.live.lock().unwrap_or_else(PoisonError::into_inner));
         live.commit(app, COMMAND, params).map(|_| ())
     };
@@ -70,7 +71,11 @@ pub(super) fn open(app: &mut VectorcraftApp, drawing: (u64, u64), node: NodeId, 
 /// The dialog's rows for the Repeater options `values`, with distances in `lengths`. The options only the Grid layout
 /// reads come first, and only for a Grid.
 fn fields(values: &Map<String, Value>, lengths: LengthUnits) -> Vec<Param> {
-    let mut fields = if values.get("geometry").and_then(Value::as_str) == Some("grid") { grid_fields(values, lengths) } else { vec![] };
+    let grid = values.get("geometry").and_then(Value::as_str) == Some("grid");
+    let mut fields = if grid { grid_fields(values, lengths) } else { vec![] };
+    // A hex grid that matches its shape sets the angle, so the Rotation row is hidden with it on.
+    let own_angle = || hex_grids().into_iter().map(|(id, _)| id).filter(|id| *id != MATCH_SHAPE);
+    let turn = |row: Param| if grid && row.key == "angle" { row.visible_when_in("hexGrid", own_angle()) } else { row };
     let modes = || vec![("none".to_owned(), tl!("None").into()), ("backdropContent".to_owned(), tl!("Backdrop Content").into())];
     fields.extend([("scaling", tl!("Scaling")), ("colorizer", tl!("Colorizer"))].into_iter().filter_map(|(key, label)| {
         let mode = values.get(key)?.as_str()?;
@@ -86,7 +91,7 @@ fn fields(values: &Map<String, Value>, lengths: LengthUnits) -> Vec<Param> {
             ("toneRotation", tl!("Rotation by Tone"), -360.0, 360.0, UnitKind::Degrees),
         ]
         .into_iter()
-        .filter_map(|(key, label, lo, hi, unit)| slider(values, key, label, lo, hi, unit)),
+        .filter_map(|(key, label, lo, hi, unit)| slider(values, key, label, lo, hi, unit).map(turn)),
     );
     fields
 }
@@ -173,10 +178,10 @@ impl HexEdits {
         HEX.map(|key| values.get(key).cloned())
     }
 
-    /// Records the rows' values in `values`, with `hex_kept` true while the Repeater has a hex grid without the preview.
-    fn update(&mut self, values: &Map<String, Value>, hex_kept: bool) {
+    /// Records the rows' values in `values` and tracks edits while the Repeater has no hex grid without the preview.
+    fn update(&mut self, values: &Map<String, Value>, hex_kept: Option<HexLayout>) {
         let now = Self::of(values);
-        self.since_off = !hex_kept && (self.since_off || now != self.seen);
+        self.since_off = hex_kept.is_none() && (self.since_off || now != self.seen);
         self.seen = now;
     }
 }
@@ -186,11 +191,12 @@ fn hex_on(values: &Map<String, Value>) -> bool {
     values.get("hexGrid").is_some_and(|hex| hex != "none")
 }
 
-/// Whether the Repeater `node` has a hex grid in the document the preview starts from.
-fn has_hex(app: &VectorcraftApp, node: NodeId) -> bool {
+/// The hex grid layout of the Repeater `node` in the document the preview starts from.
+fn kept_hex(app: &VectorcraftApp, node: NodeId) -> Option<HexLayout> {
     let doc = app.session().active().map(|state| state.interaction.as_ref().map_or(&state.doc, |interaction| &interaction.doc));
-    let Some(NodeKind::Repeat(spec)) = doc.and_then(|doc| doc.node(node)).map(|node| &node.kind) else { return false };
-    matches!(&spec.kind, RepeatKind::Repeater(grid) if grid.hex.is_some())
+    let NodeKind::Repeat(spec) = &doc?.node(node)?.kind else { return None };
+    let RepeatKind::Repeater(grid) = &spec.kind else { return None };
+    grid.hex.map(|hex| hex.layout)
 }
 
 impl Preview {
@@ -198,12 +204,19 @@ impl Preview {
     /// opening value stays out, so an edit a command makes to it while the dialog is open is kept. The values of the
     /// rows that the Hex Grid choice hides stay out too. An extent goes in as it was typed, and with a hex grid on also
     /// at its opening value, since the preview can change the cell's size. When the Repeater has no hex grid without the
-    /// preview (`hex_kept` is false), the Hex Grid choice and the Gap both go in if either differs from its opening
+    /// preview (`hex_kept` is None), the Hex Grid choice and the Gap both go in if either differs from its opening
     /// value or was edited since the hex grid went off, also back to that value.
-    fn params(&self, node: NodeId, fields: &DialogFields, hex_kept: bool) -> Value {
+    fn params(&self, node: NodeId, fields: &DialogFields, hex_kept: Option<HexLayout>) -> Value {
         let mut params = json_of(&[], fields);
         let hex = hex_on(&params);
-        let hidden: &[&str] = if hex { &["spaceX", "spaceY", "shiftX", "shiftY", "fixedTileCount"] } else { &["hexGap"] };
+        let matched = params.get("hexGrid").is_some_and(|hex| hex == MATCH_SHAPE);
+        let hidden: &[&str] = if matched {
+            &["spaceX", "spaceY", "shiftX", "shiftY", "fixedTileCount", "angle"]
+        } else if hex {
+            &["spaceX", "spaceY", "shiftX", "shiftY", "fixedTileCount"]
+        } else {
+            &["hexGap"]
+        };
         let mut extents = self.extents.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Extents::of(&params);
         if hex && now != extents.seen {
@@ -221,12 +234,16 @@ impl Preview {
         }
         let mut hex_edits = self.hex_edits.lock().unwrap_or_else(PoisonError::into_inner);
         hex_edits.update(&params, hex_kept);
-        let starts_hex = hex && !hex_kept && (hex_edits.since_off || hex_edits.seen != HexEdits::of(&self.opened));
+        let starts_hex = hex && hex_kept.is_none() && (hex_edits.since_off || hex_edits.seen != HexEdits::of(&self.opened));
         params.retain(|key, value| {
             let key = key.as_str();
             let sent = self.opened.get(key) != Some(value) || (hex && EXTENTS.contains(&key)) || (starts_hex && HEX.contains(&key));
             sent && !hidden.contains(&key)
         });
+        // Ask for the current match when fitting the cell again so the command refuses a shape that is no longer a hexagon.
+        if matched && hex_kept == Some(HexLayout::MatchShape) && ["hexGap", "extentW", "extentH"].iter().any(|key| params.contains_key(*key)) {
+            params.entry("hexGrid".to_owned()).or_insert_with(|| json!(MATCH_SHAPE));
+        }
         params.insert("ids".to_owned(), json!([node.0]));
         Value::Object(params)
     }
@@ -269,7 +286,7 @@ impl Preview {
 }
 
 pub(super) fn pump(app: &mut VectorcraftApp, node: NodeId, preview: Preview) {
-    let hex_kept = has_hex(app, node);
+    let hex_kept = kept_hex(app, node);
     let settings = app.dialogs().and_then(|host| {
         host.with(|host| {
             host.get_by_id::<HostedParamDialog>(dialog_id(KEY))

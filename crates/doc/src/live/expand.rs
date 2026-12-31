@@ -7,7 +7,7 @@ use craft_geom::Homography;
 
 use super::envelope::{EnvelopeOptions, PreserveShape, expand_envelope};
 use super::mesh::{GradientMesh, MeshPiece};
-use super::warp::{map_bent, map_nonlinear, mapped_anchors};
+use super::warp::{map_bent, map_nonlinear, mapped_anchors, nonlinear_anchors};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, Color, FillLayer, ImageObject, Node, NodeId, NodeKind, Paint, PathData, Point, Rect, SubPath, Vec2,
 };
@@ -285,6 +285,26 @@ pub fn affine_near(f: &dyn Fn(Point) -> Point, p: Point, eps: f64) -> Affine {
     Affine::translate(o.to_vec2()) * lin * Affine::translate(-p.to_vec2())
 }
 
+/// The affine map that a gradient placed at `p` in art with the box `art` follows through the projection
+/// `h`: the derivative of `h` at `p`. At or past the horizon, where `h` has no place for `p`, it is the
+/// derivative at the center of `art`, or at the corner of `art` farthest in front of the horizon when
+/// that center is past the horizon too. When all of `art` is past the horizon, the map is the
+/// identity and the gradient stays where it is. `art` is called only when `h` has no place for `p`.
+pub fn affine_in_front(h: &Homography, p: Point, art: impl FnOnce() -> Option<Rect>) -> Affine {
+    let in_art = || {
+        let b = art()?;
+        h.affine_at(b.center()).or_else(|| {
+            let corners = [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(Point::from);
+            // How far in front of the horizon a point is: `h` divides its place by this.
+            let [g, k, l] = h.0[2];
+            let depth = |q: Point| g * q.x + k * q.y + l;
+            let maps = corners.into_iter().filter_map(|q| Some((depth(q), h.affine_at(q)?)));
+            maps.max_by(|(a, _), (b, _)| a.total_cmp(b)).map(|(_, map)| map)
+        })
+    };
+    h.affine_at(p).or_else(in_art).unwrap_or(Affine::IDENTITY)
+}
+
 /// How deep hooks may nest art inside art (symbols in symbols, envelopes in envelopes) before
 /// the rest is left as it is: a file can make a symbol contain itself.
 pub const MAX_HOOK_DEPTH: u32 = 16;
@@ -297,6 +317,12 @@ pub(super) struct Plane {
     map: Homography,
     /// Longest piece a segment of the flat art is cut into before mapping.
     piece: f64,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// How many paths planes have cut and mapped on this thread ([`Plane::move_shape`]).
+    static CUT_ON_PLANE: Cell<usize> = const { Cell::new(0) };
 }
 
 impl Plane {
@@ -336,7 +362,9 @@ impl Plane {
         let mut out = n.clone();
         if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
             out.pin_gradients();
-            out.appearance.warp_gradients(&|p| self.map.affine_at(p).unwrap_or(Affine::IDENTITY));
+            // Measured at most once, for all the points past the horizon.
+            let bounds = std::cell::LazyCell::new(|| n.geometric_bounds());
+            out.appearance.warp_gradients(&|p| affine_in_front(&self.map, p, || *bounds));
             out.appearance.refit_gradients_of(&n.appearance);
         }
         self.move_shape(&mut out);
@@ -347,6 +375,8 @@ impl Plane {
     fn move_shape(&self, n: &mut Node) {
         match &mut n.kind {
             NodeKind::Path { path, live, .. } => {
+                #[cfg(test)]
+                CUT_ON_PLANE.set(CUT_ON_PLANE.get() + 1);
                 *path = map_nonlinear(path, self.piece, |p| self.at(p));
                 *live = None;
             }
@@ -375,13 +405,44 @@ impl Plane {
     /// that is made of ([`crate::NodeExtras::clip_pieces`]), drawn on the plane, so that geometry
     /// effects reshape its region and its paint alike, and the art it clips still flat ([`Self::mark`]).
     fn with_drawn_clip(&self, n: &Node) -> Node {
+        let clip = n.clipping_path_index();
         let mut out = n.clone();
         for (index, c) in out.children_mut().into_iter().flatten().enumerate() {
             let c = Arc::make_mut(c);
-            let drawn = matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || c.extras().clip_pieces;
-            if index == 0 && drawn { self.draw_pieces(c) } else { self.mark(c) }
+            if clip == Some(index) && Self::draws_clip(c) { self.draw_pieces(c) } else { self.mark(c) }
         }
         out
+    }
+
+    /// Does [`Self::with_drawn_clip`] draw `clip`, the clipping path of its group, instead of marking it?
+    fn draws_clip(clip: &Node) -> bool {
+        matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || clip.extras().clip_pieces
+    }
+
+    /// What `n`, a path or compound path, takes from a budget that counts anchors once
+    /// [`Self::move_shape`] has cut it: its objects and the anchors of its paths. 0 for other objects,
+    /// which have no path to cut.
+    fn shape_cost(&self, n: &Node) -> usize {
+        match &n.kind {
+            NodeKind::Path { path, .. } => nonlinear_anchors(path, self.piece).saturating_add(1),
+            NodeKind::Compound { children, .. } => children.iter().map(|c| self.shape_cost(c)).fold(1, usize::saturating_add),
+            _ => 0,
+        }
+    }
+
+    /// [`Self::shape_cost`] of the paths that [`Self::draw_pieces`] makes of `n`, with the groups that
+    /// hold them.
+    fn piece_cost(&self, n: &Node) -> usize {
+        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            return self.shape_cost(n);
+        }
+        n.children().map_or(0, |members| members.iter().map(|c| self.piece_cost(c)).fold(1, usize::saturating_add))
+    }
+
+    /// [`Self::piece_cost`] of the clipping path that [`Self::with_drawn_clip`] makes for `n`, with the
+    /// clip group itself. 0 when it draws none.
+    fn clip_cost(&self, n: &Node) -> usize {
+        n.clipping_path().filter(|c| Self::draws_clip(c)).map_or(0, |c| self.piece_cost(c).saturating_add(1))
     }
 }
 
@@ -584,6 +645,20 @@ impl Warper<'_> {
         if Generating::charge_unplaced(copies) { map_node(separated, self) } else { None }
     }
 
+    /// Map clip group `n` with the paint of its clipping path as separate art, that path drawn on
+    /// [`Self::plane`] first. The inner `None` is a refusal, and the outer one means that
+    /// [`Hooks::separate_clip_paint`] keeps the group as it is: all of it is then still flat, and the
+    /// effects of the group run before the plane draws it.
+    fn map_clip_paint(&self, n: &Node) -> Option<Option<Node>> {
+        if !self.has_plane_room(|plane| plane.clip_cost(n), self.prepaid_left()) {
+            return Some(None);
+        }
+        let drawn = self.plane.map(|plane| (plane.with_drawn_clip(n), self.on_page()));
+        let (n, w) = drawn.as_ref().map_or((n, self), |(n, w)| (n, w));
+        let separated = w.hooks.separate_clip_paint.and_then(|h| h(n))?;
+        Some(w.map_separated(n, &separated))
+    }
+
     /// Reserve `count` of the placement budget, from the prepaid reservations first.
     fn reserve(&self, count: usize) -> bool {
         let prepaid = self.prepaid.map_or(0, |prepaid| {
@@ -592,6 +667,24 @@ impl Warper<'_> {
             used
         });
         prepaid == count || PlacementBudget::reserve(count - prepaid)
+    }
+
+    /// Is there room for the `cost`, objects and anchors, of the paths that [`Self::plane`] is about to
+    /// make, in a placement budget that counts anchors? `reserved` is already paid for. The budget
+    /// refuses paths that do not fit before they are made, and takes nothing here: mapping the paths
+    /// reserves them.
+    fn has_plane_room(&self, cost: impl FnOnce(&Plane) -> usize, reserved: usize) -> bool {
+        let Some(plane) = self.plane.as_ref().filter(|_| placement_counts_anchors()) else { return true };
+        let fits = cost(plane) <= PlacementBudget::left().saturating_add(reserved);
+        if !fits {
+            PlacementBudget::refuse();
+        }
+        fits
+    }
+
+    /// What is left of [`Self::prepaid`].
+    fn prepaid_left(&self) -> usize {
+        self.prepaid.map_or(0, Cell::get)
     }
 }
 
@@ -608,6 +701,9 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     to.knockout_shape = from.knockout_shape;
     to.extras_mut().mask = from.extras().mask.clone();
     to.extras_mut().design_mask_link = from.extras().design_mask_link;
+    if from.extras().clip_type_paint {
+        to.extras_mut().clip_type_paint = true;
+    }
     if from.extras().graph_design_art {
         to.extras_mut().graph_design_art = true;
     }
@@ -672,7 +768,7 @@ fn paints_as(piece: &Node, items: &[AppearanceItem]) -> bool {
 /// those pieces and combine the faces of each.
 pub fn dress_pieces(from: &Node, to: &mut Node) {
     to.take_effects_on_pieces(from);
-    if from.runs_pathfinder() && to.appearance.effects.len() < from.appearance.effects.len() {
+    if from.runs_pathfinder(None) && to.appearance.effects.len() < from.appearance.effects.len() {
         let combining: Vec<crate::Effect> = from.appearance.effects.iter().filter(|e| !e.goes_on_art()).cloned().collect();
         combine_item_faces(to, &combining);
     }
@@ -685,7 +781,7 @@ fn combine_item_faces(n: &mut Node, effects: &[crate::Effect]) {
         return;
     }
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-        if n.runs_pathfinder() {
+        if n.runs_pathfinder(None) {
             n.appearance.effects.extend_from_slice(effects);
         }
         return;
@@ -872,6 +968,9 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         if w.options.distort_appearance
             && let Some(bake) = w.hooks.piece_group_effects
         {
+            if !w.has_plane_room(|plane| plane.piece_cost(&pieces), before - PlacementBudget::left()) {
+                return None;
+            }
             plane.draw_pieces(&mut pieces);
             // The solid that a 3D effect builds comes between the geometry effects around it. Without
             // one, they all reshape the flat pieces.
@@ -885,6 +984,9 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     }
     // An object is drawn on its plane first, so that its strokes, effects and pattern tiles bake, and
     // the envelope bends it, as the page shows it.
+    if !w.has_plane_room(|plane| plane.shape_cost(n), w.prepaid_left()) {
+        return None;
+    }
     // The plane takes the triangle that clips an image piece along with the image.
     let drawn = w.plane.and_then(|plane| {
         let shown = w.shown.and_then(|corners| plane.triangle(corners));
@@ -922,12 +1024,10 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         return w.map_separated(n, &separated);
     }
     // A bent stroke outline or pattern tile in the clipping path itself would change its region.
-    if w.clip_paint_bends(n) {
-        let drawn = w.plane.map(|plane| (plane.with_drawn_clip(n), w.on_page()));
-        let (n, w) = drawn.as_ref().map_or((n, w), |(n, w)| (n, w));
-        if let Some(separated) = w.hooks.separate_clip_paint.and_then(|h| h(n)) {
-            return w.map_separated(n, &separated);
-        }
+    if w.clip_paint_bends(n)
+        && let Some(mapped) = w.map_clip_paint(n)
+    {
+        return mapped;
     }
     let deeper = w.deeper();
     // Distort Appearance: strokes and geometry effects bend with the art. Those of a tile were
@@ -961,6 +1061,9 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         });
         if let Some(mut o) = bake(flat.as_ref().unwrap_or(n)) {
             o.appearance.effects.append(&mut after);
+            if n.extras().clip_type_paint {
+                o.extras_mut().clip_type_paint = true;
+            }
             if is_live(n) {
                 o.stand_in_for(n);
             }
@@ -1268,12 +1371,13 @@ pub fn mesh_warp_image(n: &Node, im: &ImageObject, f: &dyn Fn(Point) -> Point, c
 }
 
 /// The corners of the triangle that clips `n`, a piece that [`mesh_warp_image`] cut from an image.
-/// `None` for other objects, for a piece masked by its triangle, and for one whose clipping path is
-/// not a triangle of straight sides.
+/// The triangle can be below or above the image. `None` for other objects, for a piece masked by its
+/// triangle, for one whose clipping path is not a triangle of straight sides, for one that clips more
+/// than the image, and for one whose image is distorted itself ([`crate::NodeExtras::image_quad`]).
 pub fn warp_piece_corners(n: &Node) -> Option<[Point; 3]> {
-    let NodeKind::Group { children, clip: true } = &n.kind else { return None };
-    let [clip, image] = children.as_slice() else { return None };
-    if n.warp_piece_image().is_none() || image.extras().image_quad.is_some() {
+    let clip = n.clipping_path()?;
+    let image = n.warp_piece_image()?;
+    if n.children()?.len() != 2 || image.extras().image_quad.is_some() {
         return None;
     }
     let [triangle] = clip.path_data()?.subpaths.as_slice() else { return None };
@@ -1282,6 +1386,83 @@ pub fn warp_piece_corners(n: &Node) -> Option<[Point; 3]> {
     let straight = [a, b, c].iter().all(|x| x.h_in == x.p && x.h_out == x.p);
     (triangle.closed && straight).then_some([a.p, b.p, c.p])
 }
+
+/// Triangle `outline` on the page as fractions of the width and height of image `im`, which `xf` places
+/// ([`crate::NodeExtras::warp_outline`]). `None` for another shape and for an image without an area.
+fn outline_in_image(im: &ImageObject, xf: Affine, outline: &[Point]) -> Option<[[f32; 2]; 3]> {
+    let [a, b, c] = *outline else { return None };
+    let inverse = xf.inverse();
+    let corners = [a, b, c].map(|p| {
+        let p = inverse * p;
+        [(p.x / f64::from(im.width)) as f32, (p.y / f64::from(im.height)) as f32]
+    });
+    corners.as_flattened().iter().all(|v| v.is_finite()).then_some(corners)
+}
+
+/// Returns the stored cut triangle in document space using the current placement of `im`.
+/// The current clip may differ from this triangle. Returns `None` if the stored cut is missing or
+/// its mapped points are nonfinite.
+pub fn cut_outline(piece: &Node, im: &ImageObject) -> Option<[Point; 3]> {
+    let e = piece.extras();
+    let corners = e.warp_outline.filter(|_| e.warp_piece)?;
+    let placed = corners.map(|[x, y]| im.xf * Point::new(f64::from(x) * f64::from(im.width), f64::from(y) * f64::from(im.height)));
+    placed.iter().all(|p| p.is_finite()).then_some(placed)
+}
+
+/// Whether triangle `clipped` is the outline that [`mesh_warp_image`] gives a piece of a cell inside
+/// image `im`. The image covers the cell, and the outline can extend past it. The outline of a piece
+/// of a distorted image's mesh is matched by [`grown_cell_overlap`].
+pub fn is_warp_cell(im: &ImageObject, clipped: [Point; 3]) -> bool {
+    /// How far past the image, in pixels, rounding can put a corner.
+    const OFF: f64 = 1e-6;
+    let inside = |v: f64, size: u32| (-OFF..=f64::from(size) + OFF).contains(&v);
+    piece_pixels(im, clipped).is_some_and(|cell| cell.iter().all(|p| inside(p.x, im.width) && inside(p.y, im.height)))
+}
+
+/// The least overlap, on the page, that makes triangle `clipped` out of a cell triangle inside image
+/// `im`, as [`crate::image_quad::distorted_art`] grows the cells of its mesh about their incenters.
+/// `None` when no cell inside the image has its incenter where `clipped` has it. The pieces of
+/// one mesh all give the same overlap, also after they were scaled in proportion. A piece whose image
+/// was shrunk about the incenter gives a larger one.
+pub fn grown_cell_overlap(im: &ImageObject, clipped: [Point; 3]) -> Option<f64> {
+    /// How far, in cells, rounding can move a point.
+    const OFF: f64 = 1e-4;
+    let inverse = im.xf.inverse();
+    let at = clipped.map(|p| {
+        let p = inverse * p;
+        Point::new(p.x / f64::from(im.width), p.y / f64::from(im.height))
+    });
+    let sides = [0, 1, 2].map(|i: usize| clipped[(i + 1) % 3].distance(clipped[(i + 2) % 3]));
+    let perimeter: f64 = sides.iter().sum();
+    let incenter = |t: [Point; 3]| t.iter().zip(sides).fold(Vec2::ZERO, |sum, (p, side)| sum + p.to_vec2() * (side / perimeter));
+    [[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)], [(0.0, 0.0), (1.0, 1.0), (0.0, 1.0)]].into_iter().find_map(|corners| {
+        let corners = corners.map(Point::from);
+        let edge = corners[1] - corners[0];
+        let size = (at[1] - at[0]).dot(edge) / edge.hypot2();
+        let off = [1, 2].map(|i: usize| ((at[i] - at[0]) - (corners[i] - corners[0]) * size).hypot());
+        if !(size.is_finite() && size > 0.0 && off.iter().all(|o| *o <= OFF * size)) {
+            return None;
+        }
+        let (center, own) = (incenter(at), incenter(corners));
+        let fewest = ((1.0 - OFF) / size).ceil() as usize;
+        let cells = (fewest.max(1)..=crate::image_quad::MAX_CELLS).find(|cells| {
+            let k = *cells as f64;
+            let place = center * k - own;
+            let cell = Vec2::new(place.x.round(), place.y.round());
+            (place - cell).hypot() <= OFF && (0.0..k).contains(&cell.x) && (0.0..k).contains(&cell.y)
+        })?;
+        // The part of the outline's size that the growth added, and the outline's incircle and farthest corner.
+        let added = (1.0 - 1.0 / (size * cells as f64)).max(0.0);
+        let radius = (clipped[1] - clipped[0]).cross(clipped[2] - clipped[0]).abs() / perimeter;
+        let center = incenter(clipped);
+        let far = clipped.iter().map(|p| (p.to_vec2() - center).hypot()).fold(0.0, f64::max);
+        Some(added * radius.max(far / MAX_CORNER_REACH))
+    })
+}
+
+/// How far the triangle of an image piece can reach past a corner of its cell, as a multiple of how
+/// far it reaches past the sides.
+pub const MAX_CORNER_REACH: f64 = 8.0;
 
 /// Move piece `n` of an image that [`mesh_warp_image`] cut into cells ([`warp_piece_corners`])
 /// through point map `f`, as that function places a piece: the image takes the affine map from the
@@ -1294,24 +1475,32 @@ pub fn warp_piece_corners(n: &Node) -> Option<[Point; 3]> {
 /// piece without an area and one that `f` takes out of the finite plane stay as they are.
 pub fn move_warp_piece(n: &mut Node, f: &dyn Fn(Point) -> Point) {
     let Some(clipped) = warp_piece_corners(n) else { return };
-    let Some([clip, image]) = n.children_mut().map(Vec::as_mut_slice) else { return };
+    // An opened document has the clipping path above the image.
+    let clip_above = n.clipping_path_index() == Some(1);
+    let Some([below, above]) = n.children_mut().map(Vec::as_mut_slice) else { return };
+    let (clip, image) = if clip_above { (above, below) } else { (below, above) };
     let NodeKind::Image(im) = &image.kind else { return };
-    let (triangle, xf) = match piece_pixels(im, clipped) {
+    let (triangle, xf, cell) = match piece_pixels(im, clipped) {
         Some(pixels) => {
             let to = pixels.map(|p| f(im.xf * p));
-            (overlapped_triangle(to), affine_between(pixels, to))
+            (overlapped_triangle(to), affine_between(pixels, to), true)
         }
         None => {
             let to = clipped.map(f);
-            (to, affine_between(clipped, to).map(|m| m * im.xf))
+            (to, affine_between(clipped, to).map(|m| m * im.xf), false)
         }
     };
     let Some(xf) = xf.filter(|xf| xf.is_finite() && triangle.iter().all(|p| p.is_finite())) else { return };
+    // A piece of a cell reaches past it by another part of its size than before.
+    let outline = cell.then(|| outline_in_image(im, xf, &triangle));
     if let NodeKind::Path { path, .. } = &mut Arc::make_mut(clip).kind {
         *path = PathData::single(SubPath::polyline(&triangle, true));
     }
     if let NodeKind::Image(im) = &mut Arc::make_mut(image).kind {
         im.xf = xf;
+    }
+    if let Some(outline) = outline {
+        n.extras_mut().warp_outline = outline;
     }
 }
 
@@ -1482,6 +1671,7 @@ pub(crate) fn warp_image_pieces(
                     Some(g) => grown_triangle(dt, g),
                     None => overlapped_triangle(dt).to_vec(),
                 };
+                let outline = outline_in_image(im, xf, &tri);
                 let shape = PathData::single(SubPath::polyline(&tri, true));
                 let mut image = Node::new(n.id, NodeKind::Image(Box::new(ImageObject { xf, ..im.clone() })));
                 image.extras_mut().pixelated = pixelated;
@@ -1497,6 +1687,7 @@ pub(crate) fn warp_image_pieces(
                     let white = Node::path(n.id, shape, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
                     let mut piece = image.with_mask(Some(Box::new(crate::OpacityMask::new(white, true))));
                     piece.extras_mut().warp_piece = true;
+                    piece.extras_mut().warp_outline = outline;
                     pieces.push(Arc::new(piece));
                     continue;
                 }
@@ -1506,6 +1697,7 @@ pub(crate) fn warp_image_pieces(
                 }
                 let mut piece = Node::new(n.id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(image)], clip: true });
                 piece.extras_mut().warp_piece = true;
+                piece.extras_mut().warp_outline = outline;
                 pieces.push(Arc::new(piece));
             }
         }
@@ -1515,7 +1707,7 @@ pub(crate) fn warp_image_pieces(
 }
 
 /// Triangle `t` with each side moved `g` outward: `t` scaled about its incenter. A corner moves
-/// at most 8 `g`, so a very thin triangle's sides move less than `g`.
+/// at most [`MAX_CORNER_REACH`] times `g`, so a very thin triangle's sides move less than `g`.
 fn grown_triangle(t: [Point; 3], g: f64) -> Vec<Point> {
     let side = |i: usize| t[(i + 1) % 3].distance(t[(i + 2) % 3]);
     let (a, b, c) = (side(0), side(1), side(2));
@@ -1527,7 +1719,7 @@ fn grown_triangle(t: [Point; 3], g: f64) -> Vec<Point> {
     let center = Point::new((a * t[0].x + b * t[1].x + c * t[2].x) / perimeter, (a * t[0].y + b * t[1].y + c * t[2].y) / perimeter);
     let r = 2.0 * area / perimeter;
     let far = t.iter().map(|p| p.distance(center)).fold(0.0, f64::max);
-    let grow = (g / r).min(8.0 * g / far.max(1e-12));
+    let grow = (g / r).min(MAX_CORNER_REACH * g / far.max(1e-12));
     t.iter().map(|p| center + (*p - center) * (1.0 + grow)).collect()
 }
 
@@ -1662,11 +1854,20 @@ pub fn mesh_quad_nodes(m: &GradientMesh, n: usize) -> Vec<Node> {
     mesh_piece_nodes(m, m.pieces(n))
 }
 
-/// Turn the mesh pieces into filled paths and carry over their source inks.
+/// Turn all the pieces of a mesh into filled paths and carry over their source inks and mesh.
 pub fn mesh_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>) -> Vec<Node> {
+    let mut cutting = crate::appearance::Cutting::new(m);
+    let art = cut_piece_nodes(m, pieces, &mut cutting);
+    cutting.finish();
+    art
+}
+
+/// [`mesh_piece_nodes`] for some of the pieces, those that `cutting` has not seen.
+fn cut_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>, cutting: &mut crate::appearance::Cutting) -> Vec<Node> {
     let mut patch = None;
     let mut sources = None;
     let mut corner_inks = None;
+    let mut has_linked_ink = false;
     pieces
         .into_iter()
         .map(|q| {
@@ -1674,15 +1875,12 @@ pub fn mesh_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>) -> Vec<Node> {
             if patch != Some(q.patch) {
                 let (r, c) = q.patch;
                 let corners = [m.idx(r, c), m.idx(r, c + 1), m.idx(r + 1, c), m.idx(r + 1, c + 1)];
-                sources = crate::symbol_overrides::source_inks(|| {
-                    corners
-                        .into_iter()
-                        .map(|i| {
-                            let p = &m.points[i];
-                            (p.color, p.swatch.clone().filter(|_| p.tint > 0.0))
-                        })
-                        .collect()
-                });
+                sources = crate::symbol_overrides::source_inks(|| corners.into_iter().flat_map(|i| m.points[i].inks()).collect());
+                has_linked_ink = sources.is_some()
+                    && corners.into_iter().any(|i| {
+                        let point = &m.points[i];
+                        point.swatch.is_some() && point.tint > 0.0
+                    });
                 corner_inks = crate::appearance::kept_corners(|| {
                     corners.map(|i| {
                         let p = &m.points[i];
@@ -1691,15 +1889,13 @@ pub fn mesh_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>) -> Vec<Node> {
                 });
                 patch = Some(q.patch);
             }
-            let lost = sources
-                .as_ref()
-                .filter(|s| matches!(q.paint, Paint::Solid { swatch: None, .. }) && s.iter().any(|(_, name)| name.is_some()))
-                .cloned();
+            let lost = sources.as_ref().filter(|_| has_linked_ink && matches!(q.paint, Paint::Solid { swatch: None, .. })).cloned();
             let mesh_inks = corner_inks.as_ref().and_then(|corners| crate::MeshInks::new(&q.paint, corners, q.uv)).map(Arc::new);
+            let mesh_source = cutting.piece(&q.paint, q.opacity);
             let mut ap = Appearance::default();
             let mut fl = FillLayer::new(q.paint);
             fl.source_inks = sources.clone();
-            fl.mesh_inks = mesh_inks;
+            (fl.mesh_inks, fl.mesh_source) = (mesh_inks, mesh_source);
             fl.opacity = q.opacity;
             ap.items.push(AppearanceItem::Fill(fl));
             let mut node = Node::path(NodeId(0), PathData::single(SubPath::polyline(&q.pts, true)), ap);
@@ -1758,7 +1954,9 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
             const SUBDIVISION: usize = 8;
             if let Some(reserve) = hooks.reserve {
                 let mut art = Vec::new();
-                let complete = m.try_piece_patches(SUBDIVISION, reserve, |pieces| art.extend(mesh_piece_nodes(m, pieces)));
+                let mut cutting = crate::appearance::Cutting::new(m);
+                let complete = m.try_piece_patches(SUBDIVISION, reserve, |pieces| art.extend(cut_piece_nodes(m, pieces, &mut cutting)));
+                cutting.finish();
                 return if complete { art } else { vec![] };
             }
             mesh_quad_nodes(m, SUBDIVISION)
@@ -1927,7 +2125,10 @@ pub fn expanded_repeat_group_drawing(n: &Node, doc: &crate::Document, drawn: Vec
 pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
     let limit = *left;
     let _budget = PlacementBudget::enter(limit, false);
+    let copies_refused = COPY_WORK_LEFT.get().is_some_and(|work| work.refused);
     let (art, used) = build();
+    // A copy that is refused in this work refuses this limit, and not the one around it.
+    COPY_WORK_LEFT.set(COPY_WORK_LEFT.get().map(|work| CopyWork { refused: copies_refused, ..work }));
     let reserved = limit - PlacementBudget::left();
     if PlacementBudget::refused() {
         *left -= reserved;
@@ -1949,6 +2150,8 @@ struct CopyWork {
     path: usize,
     /// The subpaths that all copies may still have.
     left: usize,
+    /// Whether a copy exceeds either limit.
+    refused: bool,
 }
 
 std::thread_local! {
@@ -1978,7 +2181,7 @@ impl Drop for RestoreCopyWork {
 /// a path with its copies has more subpaths than `left`, also when a later effect or the outline of a
 /// stroke would join them, and when all copies have more than [`COPY_WORK`] times as many.
 pub fn with_placement_work_limiting_copies<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
-    let _outer = RestoreCopyWork::replacing(Some(CopyWork { path: *left, left: left.saturating_mul(COPY_WORK) }));
+    let _outer = RestoreCopyWork::replacing(Some(CopyWork { path: *left, left: left.saturating_mul(COPY_WORK), refused: false }));
     with_placement_work(left, build)
 }
 
@@ -2022,6 +2225,27 @@ pub fn with_inner_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T
     }
     *left -= spent;
     made
+}
+
+/// What `build` makes while it may reserve at most `room` objects ([`reserve_placement_work`]), or `None`
+/// once it asks for more. What it reserves also comes out of a placement limit that is already running,
+/// which still takes art after an object room refusal. A copy limit refusal also refuses the running
+/// placement limit. A running limit that has refused art, has no more than `room` left, or counts
+/// anchors or work ([`counts_work`]) applies alone. In that case this returns `Some(build())`.
+pub fn within_placement_room<T>(room: usize, build: impl FnOnce() -> T) -> Option<T> {
+    let limit = match PLACEMENT_BUDGET.get() {
+        Some(outer) if outer.refused || outer.anchors || outer.work || outer.left <= room => return Some(build()),
+        _ => PlacementWork { left: room, refused: false, anchors: false, work: false },
+    };
+    let budget = PlacementBudget::replace(Some(limit));
+    let made = build();
+    let (spent, refused) = (room.saturating_sub(PlacementBudget::left()), PlacementBudget::refused());
+    drop(budget);
+    PlacementBudget::reserve(spent);
+    if running_copy_work().is_some_and(|work| work.refused) {
+        PlacementBudget::refuse();
+    }
+    (!refused).then_some(made)
 }
 
 /// What `build` makes. Inside a placement limit, the objects that `count` finds in it are charged
@@ -2119,7 +2343,7 @@ pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
 /// extras. `charge` takes the objects it makes; `None` when it refuses them. The blend then stays
 /// live and is charged when it is drawn, so the limits running here get back what they took for it,
 /// unless the placement limit has refused art.
-pub(crate) fn blend_as_group(n: &Node, charge: &dyn Fn(usize) -> bool) -> Option<Node> {
+pub fn blend_as_group(n: &Node, charge: &dyn Fn(usize) -> bool) -> Option<Node> {
     let (repeaters, placement) = (RepeaterCharges::now(), PLACEMENT_BUDGET.get());
     let art = expand_live_hooks(n, Hooks { reserve: Some(charge), ..Default::default() });
     if art.is_empty() {
@@ -2967,9 +3191,11 @@ impl TileWork {
 /// Run `attempt`, whose result is dropped when it is `Err`: the placement work, the generated objects,
 /// the work of distorted Repeaters ([`with_distorted_repeater_work`]) and the room for copies
 /// ([`super::with_copy_room`]) it used, and the refusals it met, are then taken back, so another
-/// evaluation has what it had.
+/// evaluation has what it had. The copies made in paths ([`reserve_copy_work`]) stay counted: that room is
+/// for the work of making them. Only their refusal is taken back.
 pub fn undoing_failed_work<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     let before = (PLACEMENT_BUDGET.get(), GENERATED_LEFT.get(), GENERATION_REFUSALS.get(), REPEATER_WORK.get(), LEFT_OUT.get());
+    let copy_refused = COPY_WORK_LEFT.get().is_some_and(|work| work.refused);
     let copies = super::copies::CopyRoom::now();
     let out = attempt();
     if out.is_err() {
@@ -2979,6 +3205,7 @@ pub fn undoing_failed_work<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Resu
         GENERATION_REFUSALS.set(before.2);
         REPEATER_WORK.set(before.3);
         LEFT_OUT.set(before.4);
+        COPY_WORK_LEFT.set(COPY_WORK_LEFT.get().map(|work| CopyWork { refused: copy_refused, ..work }));
         copies.put_back();
     }
     out
@@ -3009,12 +3236,18 @@ pub fn fits_generation(count: usize) -> bool {
     fits
 }
 
+/// Has the placement limit or the [`with_distorted_repeater_work`] running here refused some art, so that
+/// what is evaluated next can be incomplete ([`without_second_charge`])?
+pub(crate) fn budget_refused() -> bool {
+    PlacementBudget::refused() || REPEATER_WORK.get().is_some_and(|work| work.refused)
+}
+
 /// Run `f`, which evaluates again art that this placement, the live evaluation around it and the
 /// running [`with_distorted_repeater_work`] were already charged for, without charging them a second
 /// time. `refusals`: [`generation_refusals`] before the first evaluation. When a budget refused some
 /// of the art, that evaluation does not bound this one, and `f` runs on what the budgets have left.
 pub fn without_second_charge<T>(refusals: u64, f: impl FnOnce() -> T) -> T {
-    if PlacementBudget::refused() || generation_refusals() != refusals || REPEATER_WORK.get().is_some_and(|work| work.refused) {
+    if budget_refused() || generation_refusals() != refusals {
         return f();
     }
     let _repeaters = RestoreRepeaterWork(REPEATER_WORK.replace(None));
@@ -3040,18 +3273,23 @@ pub fn work_left() -> Option<usize> {
 
 /// Reserve `subpaths` for one more copy that an effect makes of a path in the path itself, when the
 /// placement limit running here limits the work ([`counts_work`]) or the copies
-/// ([`with_placement_work_limiting_copies`]).
+/// ([`with_placement_work_limiting_copies`]). A copy limit refusal also refuses the placement limit
+/// around a smaller object room.
 pub fn reserve_copy_work(subpaths: usize) -> bool {
     if counts_work() {
         return PlacementBudget::reserve(subpaths);
     }
     let Some(work) = running_copy_work() else { return true };
-    let left = work.left.checked_sub(subpaths).filter(|_| !PlacementBudget::refused());
-    match left {
-        Some(left) => COPY_WORK_LEFT.set(Some(CopyWork { left, ..work })),
-        None => PlacementBudget::refuse(),
+    if PlacementBudget::refused() {
+        return false;
     }
-    left.is_some()
+    let Some(left) = work.left.checked_sub(subpaths) else {
+        COPY_WORK_LEFT.set(Some(CopyWork { refused: true, ..work }));
+        PlacementBudget::refuse();
+        return false;
+    };
+    COPY_WORK_LEFT.set(Some(CopyWork { left, ..work }));
+    true
 }
 
 /// The limit on copies in paths of the placement limit running here.
@@ -3060,13 +3298,13 @@ fn running_copy_work() -> Option<CopyWork> {
 }
 
 /// May an effect make copies in a path until it has `subpaths` in all? More than a
-/// [`with_placement_work_limiting_copies`] allows refuses the art.
+/// [`with_placement_work_limiting_copies`] allows makes the placement limit refuse the art, including
+/// the limit around a smaller object room.
 pub fn fits_copied_path(subpaths: usize) -> bool {
-    let fits = running_copy_work().is_none_or(|work| subpaths <= work.path);
-    if !fits {
-        PlacementBudget::refuse();
-    }
-    fits
+    let Some(work) = running_copy_work().filter(|work| subpaths > work.path) else { return true };
+    COPY_WORK_LEFT.set(Some(CopyWork { refused: true, ..work }));
+    PlacementBudget::refuse();
+    false
 }
 
 /// Does the placement limit running here have room for `count` more objects, when it limits the work
@@ -3189,7 +3427,7 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// ([`crate::blend::steps_outset`]). The paint of a group or layer adds to that of the type, compound
 /// shapes, clip groups and live objects in it, which it goes round, and not to that of paths, images
 /// and symbol instances ([`Node::visual_of_measured_members`]). Unpainted Repeater boundary subtrees
-/// are excluded.
+/// and the strokes that a clip group cuts off ([`painted_past_clip`]) are excluded.
 pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
     outset_of(nodes, symbols, Some(false), 0.0, Reshaping::Keeps)
 }
@@ -3224,6 +3462,7 @@ fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: 
         let (art, turns) = match &c.kind {
             NodeKind::Repeat(r) => (r.repeated(), r.turns_copies()),
             NodeKind::Blend { children, spec } => (children.as_slice(), spec.turns_steps()),
+            _ if cuts_off_members(c) => (painted_past_clip(c), false),
             _ => (c.children().map_or(&[][..], |children| children.as_slice()), false),
         };
         let art_turned = turned.map(|turned| turned || turns);
@@ -3249,6 +3488,19 @@ fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: 
     o
 }
 
+/// Returns true when a group or layer clips its members to the clipping path. Pathfinder effects that
+/// replace the members bypass the clip. Trap keeps the clip in place.
+pub(crate) fn cuts_off_members(n: &Node) -> bool {
+    n.clips() && !crate::open_fills::replaces_members(n)
+}
+
+/// The member of clip group or clipping layer `n` whose strokes can paint past the clip: its clipping
+/// path when that paints ([`Node::strokes_past_clip`]), as [`Node::visual_bounds`] measures `n`. The
+/// clip cuts off the strokes of the other members.
+pub(crate) fn painted_past_clip(n: &Node) -> &[Arc<Node>] {
+    n.clipping_path().filter(|clip| clip.strokes_past_clip()).map_or(&[], std::slice::from_ref)
+}
+
 /// How far the characters, the type path and the inline graphics of type `n` reach, or the art that
 /// symbol instance `n` shows, as [`outset_of`] counts them. 0 for any other object.
 fn content_outset(n: &Node, symbols: Option<&crate::SymbolBoxes>, turned: Option<bool>, around: Reshaping) -> f64 {
@@ -3267,7 +3519,9 @@ fn content_outset(n: &Node, symbols: Option<&crate::SymbolBoxes>, turned: Option
             } else {
                 0.0
             };
-            t.char_paint_outset().max(plane).max(path).max(inline)
+            // The copies of a grid lie as their source does. Other live objects can turn the letters.
+            let chars = if turned == Some(false) { t.char_paint_outset() } else { t.char_paint_outset_turned() };
+            chars.max(plane).max(path).max(inline)
         }
         (NodeKind::SymbolInstance { symbol, xf }, Some(s)) => {
             let Some(art) = s.art(symbol) else { return 0.0 };
@@ -3285,20 +3539,23 @@ fn content_outset(n: &Node, symbols: Option<&crate::SymbolBoxes>, turned: Option
 }
 
 /// How much more room than its keys a blend's steps need for the brushed art of the symbol instances in
-/// them: that art can turn more sharply at a step than at either key.
+/// them: that art can turn more sharply at a step than at either key. The instances that a clip group cuts
+/// off ([`painted_past_clip`]) take none.
 pub(crate) fn blend_step_room(keys: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
-    let mut steps: f64 = 0.0;
-    if let Some(s) = symbols.filter(|s| s.leaves_brush_room()) {
-        for key in keys {
-            key.walk_art(&mut |n| {
-                if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
-                    let pad = |around| s.scaled_brush_pad(n, symbol, *xf, || around);
-                    steps = steps.max(pad(Reshaping::Makes) - pad(Reshaping::Keeps));
-                }
-            });
-        }
+    fn room(n: &Node, s: &crate::SymbolBoxes) -> f64 {
+        let art = match &n.kind {
+            NodeKind::SymbolInstance { symbol, xf } => {
+                let pad = |around| s.scaled_brush_pad(n, symbol, *xf, || around);
+                return (pad(Reshaping::Makes) - pad(Reshaping::Keeps)).max(0.0);
+            }
+            NodeKind::Repeat(r) => r.repeated(),
+            _ if cuts_off_members(n) => painted_past_clip(n),
+            _ => n.children().map_or(&[][..], |children| children.as_slice()),
+        };
+        art.iter().map(|c| room(c, s)).fold(0.0, f64::max)
     }
-    steps
+    let Some(s) = symbols.filter(|s| s.leaves_brush_room()) else { return 0.0 };
+    keys.iter().map(|key| room(key, s)).fold(0.0, f64::max)
 }
 
 /// The farthest the character fills and strokes in symbol art `art` can paint past their glyphs in
@@ -3314,6 +3571,7 @@ pub(crate) fn max_char_reach(art: &Node, symbols: &crate::SymbolBoxes) -> f64 {
             own.char_reach.max(shown) * symbols.placed_stretch(symbol, *xf)
         }),
         NodeKind::Repeat(r) => r.reach_of_copies(symbols, |n| max_char_reach(n, symbols)),
+        _ if cuts_off_members(art) => painted_past_clip(art).iter().map(|n| max_char_reach(n, symbols)).fold(0.0, f64::max),
         _ => art.children().into_iter().flatten().map(|n| max_char_reach(n, symbols)).fold(0.0, f64::max),
     }
 }
@@ -3436,6 +3694,66 @@ mod placement_tests {
     }
 
     #[test]
+    fn a_placement_room_comes_out_of_the_limit_around_it() {
+        // The room, the allowance around it, what the work reserves, whether the room takes it, and what
+        // the allowance has left, or `None` once it refuses the art.
+        let cases =
+            [(5, 10, 3, true, Some(7)), (5, 10, 6, false, Some(10)), (10, 5, 4, true, Some(1)), (10, 5, 6, true, None), (5, 5, 6, true, None)];
+        for (room, outer, work, fits, outer_left) in cases {
+            let mut around = outer;
+            let whole = with_placement_work(&mut around, || (within_placement_room(room, || reserve_placement_work(|| work)).is_some(), 0));
+            let what = format!("{work} objects in a room of {room} inside {outer}");
+            assert_eq!(whole, outer_left.map(|_| (fits, 0)), "{what}");
+            assert_eq!(whole.map(|_| around), outer_left, "{what}: the allowance");
+        }
+    }
+
+    #[test]
+    fn a_copy_refusal_in_a_placement_room_refuses_the_limit_around_it() {
+        type Check = (fn(usize) -> bool, usize);
+        let mut left = 10;
+        let checks: [Check; 2] = [(reserve_copy_work, 10 * COPY_WORK + 1), (fits_copied_path, 11)];
+        for (check, subpaths) in checks {
+            let whole = with_placement_work_limiting_copies(&mut left, || {
+                assert!(within_placement_room(5, || assert!(!check(subpaths))).is_none());
+                ((), 0)
+            });
+            assert!(whole.is_none());
+        }
+        let whole = with_placement_work_limiting_copies(&mut left, || {
+            let room = within_placement_room(5, || {
+                assert!(!reserve_placement_work(|| 6));
+                assert!(!reserve_copy_work(10 * COPY_WORK + 1));
+            });
+            assert!(room.is_none());
+            ((), 0)
+        });
+        assert!(whole.is_some());
+        // An inner limit refuses a copy on its own, before a room that makes no copies and inside one.
+        let refused_alone = || with_placement_work(&mut 5, || (fits_copied_path(11), 0)).is_none();
+        let whole = with_placement_work_limiting_copies(&mut left, || {
+            let before = refused_alone();
+            let after = within_placement_room(5, || reserve_placement_work(|| 1));
+            ((before, after, within_placement_room(4, refused_alone)), 0)
+        });
+        assert_eq!(whole, Some(((true, Some(true), Some(true)), 0)));
+    }
+
+    #[test]
+    fn a_placement_room_limits_work_without_a_limit_around_it() {
+        assert_eq!([3, 4].map(|work| within_placement_room(3, || reserve_placement_work(|| work))), [Some(true), None]);
+        assert!(reserve_placement_work(|| 100), "the room ends with the work");
+    }
+
+    /// Work that takes copies in a path as objects is limited by its own limit, not by the room.
+    #[test]
+    fn a_limit_on_the_work_applies_without_a_placement_room() {
+        let mut left = 10;
+        let made = with_inner_placement_work(&mut left, || (within_placement_room(3, || reserve_copy_work(4)), 0));
+        assert_eq!((made, left), (Some((Some(true), 0)), 6));
+    }
+
+    #[test]
     fn unreserved_work_is_charged_once() {
         let mut left = 10;
         let made = with_placement_work(&mut left, || (charging_unreserved(|| reserve_placement_work(|| 3), |_| 5), 0));
@@ -3506,6 +3824,31 @@ mod placement_tests {
         assert_eq!(with_placement_work(&mut left, || (fits_copied_path(11), 0)), Some((true, 0)), "another limit");
     }
 
+    /// A discarded attempt whose path had too many copies does not refuse the art made in its place. The
+    /// copies it made stay counted.
+    #[test]
+    fn a_discarded_attempt_takes_back_the_refusal_of_its_copies() {
+        for discarded in [false, true] {
+            let mut left = 10;
+            let whole = with_placement_work_limiting_copies(&mut left, || {
+                let room = within_placement_room(5, || {
+                    if discarded {
+                        assert_eq!(undoing_failed_work(|| if fits_copied_path(11) { Ok(()) } else { Err(()) }), Err(()));
+                    }
+                    reserve_placement_work(|| 4)
+                });
+                (room, 0)
+            });
+            assert_eq!(whole.map(|(room, _)| room), Some(Some(true)), "discarded: {discarded}");
+        }
+        let mut left = 10;
+        let whole = with_placement_work_limiting_copies(&mut left, || {
+            let failed = undoing_failed_work(|| if reserve_copy_work(38) { Err::<(), ()>(()) } else { Ok(()) });
+            ((failed, reserve_copy_work(2), reserve_copy_work(1)), 0)
+        });
+        assert!(whole.is_none(), "41 copies are more than four times ten");
+    }
+
     #[test]
     fn asking_for_work_room_takes_nothing_and_refuses_nothing() {
         let mut left = 10;
@@ -3568,6 +3911,37 @@ mod placement_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_place_past_the_horizon_takes_the_map_of_the_art_in_front_of_it() {
+        // A point is in front of the horizon where w = 0.19 - x / 100 + y / 100 is above 0.
+        let h = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.01, 0.01, 0.19]]);
+        let at = |x: f64, y: f64| h.affine_at(Point::new(x, y)).expect("in front of the horizon");
+        let past = Point::new(150.0, 10.0);
+        let place = |p, art| affine_in_front(&h, p, || art);
+        assert_eq!(place(Point::new(10.0, 10.0), None), at(10.0, 10.0), "its own derivative in front");
+        assert_eq!(place(past, Some(Rect::new(0.0, 40.0, 20.0, 60.0))), at(10.0, 50.0), "the center of the art");
+        // The center (55, 35) is past the horizon. (10, 10) has w = 0.19 and (10, 60) has w = 0.69.
+        assert_eq!(place(past, Some(Rect::new(10.0, 10.0, 100.0, 60.0))), at(10.0, 60.0), "the corner farthest in front");
+        assert_eq!(place(past, Some(Rect::new(100.0, 10.0, 120.0, 20.0))), Affine::IDENTITY, "all of the art is past the horizon");
+        assert_eq!(place(past, None), Affine::IDENTITY);
+    }
+
+    #[test]
+    fn a_gradient_placed_past_the_horizon_of_a_plane_goes_with_its_path() {
+        // The horizon is at x = 100, and the map is (x, y) / (1 - x / 100).
+        let map = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.01, 0.0, 1.0]]);
+        let mut paint = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::new(vectorcraft_color::GradientKind::Radial, vec![]));
+        paint.geom = Some(vectorcraft_color::GradientGeom { start: Point::new(150.0, 10.0), end: Point::new(160.0, 10.0), aspect: 1.0, focal: None });
+        let art = craft_geom::shapes::rectangle(Rect::new(40.0, 0.0, 60.0, 20.0));
+        let n = Node::path(NodeId(1), art, Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0));
+        let drawn = Plane::of(map, &n, None).draw(&n).expect("a path is drawn on the plane");
+        let Paint::Gradient(g) = drawn.appearance.fill_paint() else { panic!("a gradient") };
+        // At the center (50, 10) the map gives (100, 20), and x grows by 4 and y by 0.4 for each point
+        // to the right.
+        let start = g.geom.expect("placed").start;
+        assert!(start.distance(Point::new(500.0, 60.0)) < 1e-9, "{start:?}");
+    }
 
     fn mesh_fixture() -> Node {
         let color = |_, col, _| (if col == 2 { Color::WHITE } else { Color::BLACK }, 1.0);
@@ -4591,9 +4965,216 @@ mod tests {
                 assert!(off < 1e-6, "{what}: {xf:?}, not {want_xf:?}");
             }
         }
+        // An opened document has the triangle above its image, marked.
+        let mut opened = piece();
+        let members = opened.children_mut().unwrap();
+        Arc::make_mut(&mut members[0]).set_clipping_path(true);
+        members.reverse();
+        assert_eq!(warp_piece_corners(&opened), Some(triangle));
+        let mut with_more = opened.clone();
+        let image = with_more.children().unwrap()[0].clone();
+        with_more.children_mut().unwrap().insert(0, image);
+        assert_eq!(warp_piece_corners(&with_more), None, "a piece that clips two images");
+        let mut distorted = opened.clone();
+        let image = Arc::make_mut(&mut distorted.children_mut().unwrap()[0]);
+        image.set_image_corners([(0.0, 0.0), (100.0, 10.0), (90.0, 100.0), (0.0, 80.0)].map(Point::from)).unwrap();
+        assert_eq!(warp_piece_corners(&distorted), None, "a piece whose image is distorted");
+        assert_eq!(pieces(on_plane(opened.clone(), map)), pieces(on_plane(piece(), map)), "the triangle above the image");
+        let [mut above, mut below] = [opened, piece()];
+        for n in [&mut above, &mut below] {
+            move_warp_piece(n, &|p| p + Vec2::new(5.0, 7.0));
+        }
+        let moved = |n: &Node| (warp_piece_corners(n).unwrap(), n.warp_piece_image().unwrap().clone());
+        assert_eq!(moved(&above), moved(&below));
+        assert_ne!(moved(&above), moved(&piece()));
         // Drawn at x / (1 + x / 100), the triangle's corner at 43 is at 30, where the flat image has other cells.
         let distorted = pieces(on_plane(piece(), Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.01, 0.0, 1.0]])));
         assert_eq!(distorted.len(), 18, "the same cells of an image that the plane distorts");
+    }
+
+    /// The anchors that the plane of [`on_a_plane`] gives [`square`], more than it has when flat.
+    fn square_on_plane() -> usize {
+        let (flat, plane) = (square(1), on_a_plane(Hooks::default(), None).plane.unwrap());
+        let anchors = plane.draw(&flat).unwrap().own_anchors();
+        assert!(anchors > flat.own_anchors() + 11, "the plane cuts the square's sides");
+        anchors
+    }
+
+    fn square(id: u64) -> Node {
+        Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art())
+    }
+
+    /// A warper that leaves the page as it is, for flat art as large as [`square`] on a plane in
+    /// perspective.
+    fn on_a_plane<'a>(hooks: Hooks<'a>, prepaid: Option<&'a Cell<usize>>) -> Warper<'a> {
+        let map = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+        Warper {
+            f: &|p| p,
+            piece: f64::INFINITY,
+            eps: 0.5,
+            cells: 4,
+            shown: None,
+            hooks,
+            options: EnvelopeOptions { distort_appearance: true, ..Default::default() },
+            depth: 0,
+            type_outlines: false,
+            prepaid,
+            hidden: false,
+            scope: MaskScope::default(),
+            tiles: Tiles::None,
+            knocks_out: false,
+            plane: Some(Plane::of(map, &square(1), None)),
+            mask_plane: None,
+            member_mask_plane: None,
+            baked: false,
+            stands_for_instance: false,
+        }
+    }
+
+    /// A budget that counts anchors refuses a path, or the contours of a compound path, whose objects
+    /// and anchors on its plane do not all fit, before it takes anything for the object.
+    #[test]
+    fn a_path_on_a_plane_is_refused_before_it_is_cut() {
+        let compound =
+            Node::new(NodeId(4), NodeKind::Compound { children: vec![Arc::new(square(2)), Arc::new(square(3))], rule: Default::default() });
+        let one = square_on_plane();
+        for (what, n, objects, anchors) in [("path", square(1), 1, one), ("compound path", compound, 3, 2 * one)] {
+            let map = |room: usize, prepaid: usize| {
+                let _budget = PlacementBudget::enter(room, true);
+                let prepaid = Cell::new(prepaid);
+                let warper = on_a_plane(Hooks::default(), Some(&prepaid));
+                CUT_ON_PLANE.set(0);
+                let mapped = map_node(&n, &warper);
+                (mapped.map(|n| placement_size(&n)), PlacementBudget::left(), CUT_ON_PLANE.get())
+            };
+            let (size, paths) = (objects + anchors, anchors / one);
+            assert_eq!(map(size, 0), (Some(size), 0, paths), "{what}");
+            assert_eq!(map(0, size), (Some(size), 0, paths), "{what} paid for by what made it");
+            assert_eq!(map(size - 10, 10), (Some(size), 0, paths), "{what} paid for in part");
+            assert_eq!(map(anchors, 0), (None, anchors, 0), "{what} with room for its anchors alone");
+            assert_eq!(map(0, anchors), (None, 0, 0), "{what} whose anchors alone are paid for");
+            assert_eq!(map(size - 1, 0), (None, size - 1, 0), "{what} past the room");
+            assert_eq!(map(size - 11, 10), (None, size - 11, 0), "{what} past the room and what is paid for");
+        }
+    }
+
+    /// The pieces of an object's fills and strokes, and the clipping path whose stroke bends, are cut
+    /// and drawn on their plane only when a budget that counts anchors has room for them. The hooks
+    /// that take them once they are drawn are not asked otherwise. The art under a marked clipping path
+    /// does not count toward that path.
+    #[test]
+    fn pieces_and_clipping_paths_are_refused_before_a_plane_cuts_them() {
+        let asked = Cell::new(0);
+        let drawn = |_: &Node| -> Option<Node> {
+            asked.set(asked.get() + 1);
+            None
+        };
+        // What makes the pieces has paid for them as they are when flat.
+        let pieces = |_: &Node| {
+            let made = Node::group(NodeId(5), vec![Arc::new(square(6)), Arc::new(square(7))]);
+            PlacementBudget::reserve(placement_size(&made)).then_some(made)
+        };
+        let baked = |_: &Node| -> Option<Node> { None };
+        let of_items = Hooks { item_pieces: Some(&pieces), piece_group_effects: Some(&drawn), ..Default::default() };
+        let of_clip = Hooks { appearance: Some(&baked), separate_clip_paint: Some(&drawn), ..Default::default() };
+        let clipped = Node::new(NodeId(8), NodeKind::Group { children: vec![Arc::new(square(2)), Arc::new(square(3))], clip: true });
+        // A group whose marked clipping path is above art with more anchors.
+        let dense =
+            Node::new(NodeId(4), NodeKind::Compound { children: (10..20).map(|id| Arc::new(square(id))).collect(), rule: Default::default() });
+        let mut clip = square(3);
+        clip.set_clipping_path(true);
+        let marked = Node::new(NodeId(8), NodeKind::Group { children: vec![Arc::new(dense), Arc::new(clip)], clip: true });
+        // One whose clipping path is made of pieces.
+        let mut clip = Node::group(NodeId(9), vec![Arc::new(square(6)), Arc::new(square(7))]);
+        clip.extras_mut().clip_pieces = true;
+        let in_pieces = Node::new(NodeId(8), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square(3))], clip: true });
+        let one = square_on_plane();
+        // The paths with the groups that hold them, and the anchors of the paths.
+        let cases = [
+            ("pieces", square(1), of_items, 3 + 2 * one),
+            ("clip", clipped, of_clip, 2 + one),
+            ("marked clip", marked.clone(), of_clip, 2 + one),
+            ("clip of pieces", in_pieces, of_clip, 4 + 2 * one),
+        ];
+        for (what, n, hooks, cost) in cases {
+            let asks = |room: usize, counts_anchors: bool| {
+                let _budget = PlacementBudget::enter(room, counts_anchors);
+                let warper = on_a_plane(hooks, None);
+                asked.set(0);
+                CUT_ON_PLANE.set(0);
+                let mapped = map_node(&n, &warper);
+                (asked.get(), mapped.is_none() && PlacementBudget::refused())
+            };
+            assert_eq!(asks(usize::MAX, true), (1, false), "{what}");
+            assert_eq!(asks(cost, true).0, 1, "{what} that just fit");
+            assert_eq!(asks(cost - 1, true), (0, true), "{what} past the room");
+            assert_eq!(CUT_ON_PLANE.get(), 0, "{what} past the room are not cut");
+            assert_eq!(asks(cost - 1, false), (1, false), "{what} in a budget of objects alone");
+        }
+        // The separate art that the hook gives is mapped as it is on the page, without the plane again.
+        let unpainted = |n: &Node| {
+            let mut n = n.clone();
+            Arc::make_mut(&mut n.children_mut()?[1]).appearance = Appearance::default().into();
+            Some(n)
+        };
+        let separating = Hooks { separate_clip_paint: Some(&unpainted), ..of_clip };
+        let mapped = map_node(&marked, &on_a_plane(separating, None)).unwrap();
+        let clip: &Node = mapped.clipping_path().unwrap();
+        assert!(clip.appearance.items.is_empty(), "the hook's art");
+        let on_page = on_a_plane(Hooks::default(), None).plane.unwrap().draw(&square(3)).unwrap();
+        let [got, want] = [clip, &on_page].map(|n| n.geometric_bounds().unwrap());
+        assert!((got.x1 - want.x1).abs() < 1e-6 && (got.y1 - want.y1).abs() < 1e-6, "{got:?}, not {want:?}");
+        // Neither the room nor what is paid for holds the clip group and its clipping path alone.
+        for (prepaid, want) in [(10, 1), (9, 0)] {
+            let _budget = PlacementBudget::enter(2 + one - 10, true);
+            asked.set(0);
+            map_node(&marked, &on_a_plane(of_clip, Some(&Cell::new(prepaid))));
+            assert_eq!(asked.get(), want, "{prepaid} objects and anchors paid for");
+        }
+        let art = on_a_plane(Hooks::default(), None).plane.unwrap().with_drawn_clip(&marked);
+        let anchors_and_mark = |c: &Arc<Node>| {
+            let mut anchors = 0;
+            c.walk(&mut |n| anchors += n.own_anchors());
+            (anchors, c.extras().flat_of.is_some())
+        };
+        let drawn = art.children().unwrap().iter().map(anchors_and_mark).collect::<Vec<_>>();
+        let flat = 10 * square(2).own_anchors();
+        assert_eq!(drawn, [(flat, true), (one, false)], "the marked path is drawn, and the art under it stays flat");
+    }
+
+    /// The effects of a clip group whose clipping path keeps its paint run on the flat group, before the
+    /// plane draws its members, as for a group whose clipping path paints nothing.
+    #[test]
+    fn a_clip_group_that_keeps_its_clip_paint_is_baked_flat() {
+        let mut group = Node::new(NodeId(8), NodeKind::Group { children: vec![Arc::new(square(2)), Arc::new(square(3))], clip: true });
+        let params = serde_json::json!({"moveH": 10.0});
+        group.appearance.effects.push(crate::Effect { id: "distort.transform".into(), params, visible: true });
+        let [asked, baked] = [const { Cell::new(0) }; 2];
+        let kept = |_: &Node| -> Option<Node> {
+            asked.set(asked.get() + 1);
+            None
+        };
+        let flat = square(2).own_anchors();
+        let bake = |n: &Node| -> Option<Node> {
+            if matches!(n.kind, NodeKind::Group { .. }) {
+                baked.set(baked.get() + 1);
+                assert!(n.extras().flat_of.is_some(), "the group is marked as flat");
+                let members = n.children().unwrap().iter().map(|c| (c.own_anchors(), c.extras().flat_of.is_some())).collect::<Vec<_>>();
+                assert_eq!(members, [(flat, false), (flat, false)], "neither member is drawn or marked");
+            }
+            None
+        };
+        let hooks = Hooks { appearance: Some(&bake), separate_clip_paint: Some(&kept), ..Default::default() };
+        let mapped = map_node(&group, &on_a_plane(hooks, None)).unwrap();
+        assert_eq!((asked.get(), baked.get()), (1, 1));
+        let on_page = on_a_plane(Hooks::default(), None).plane.unwrap().draw(&square(2)).unwrap();
+        let want = on_page.geometric_bounds().unwrap();
+        let members = mapped.children().unwrap();
+        assert_eq!(members.len(), 2);
+        for c in members {
+            let got = c.geometric_bounds().unwrap();
+            assert!((got.x1 - want.x1).abs() < 1e-6 && (got.y1 - want.y1).abs() < 1e-6, "{got:?}, not {want:?}");
+        }
     }
 
     #[test]

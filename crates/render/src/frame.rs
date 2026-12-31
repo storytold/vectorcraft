@@ -142,6 +142,27 @@ pub(crate) type ArtInTypeGrid = (usize, [u64; 4], [i64; 2]);
 /// Rasterize effect of their own.
 pub(crate) type MemberGrids = std::collections::HashMap<ArtInTypeGrid, (Affine, AntiAlias)>;
 
+/// Each view and edge smoothing that draws the letters of a placed Rasterize image, and the places it
+/// draws them in ([`crate::Renderer::placed_type_grids`]).
+pub(crate) type PlacedGrids = Vec<((Affine, AntiAlias), Vec<Affine>)>;
+
+/// Type (kept alive), the type that its Rasterize image is made of, and the places that Transform effects
+/// put the image in.
+pub(crate) type PlacedType = (Arc<Node>, Arc<Node>, PlacedGrids);
+
+/// What draws the type of the members of a group on pixels of its own.
+#[derive(Default)]
+pub(crate) struct FoundGrids<'a, 'f> {
+    /// The frame that draws the group, to find `placed` in. `None` leaves those out.
+    pub(crate) frame: Option<&'a Frame<'f>>,
+    /// The edge smoothing of the pixels that the members being looked at are drawn on, when it is known.
+    pub(crate) anti_alias: Option<AntiAlias>,
+    pub(crate) grids: MemberGrids,
+    /// The members whose Rasterize image Transform effects place, by address. Their grids are in
+    /// `grids` too, under the type that the image is made of.
+    pub(crate) placed: HashMap<usize, PlacedType>,
+}
+
 /// The [`ArtInView`] of `n` drawn through `view`.
 pub(crate) fn art_in_view(n: &Arc<Node>, view: Affine) -> ArtInView {
     (Arc::as_ptr(n) as usize, view.as_coeffs().map(f64::to_bits))
@@ -149,8 +170,15 @@ pub(crate) fn art_in_view(n: &Arc<Node>, view: Affine) -> ArtInView {
 
 /// The [`ArtInTypeGrid`] of `n` drawn through `view`.
 pub(crate) fn art_in_type_grid(n: &Arc<Node>, view: Affine) -> ArtInTypeGrid {
+    let (linear, phase) = type_grid(view);
+    (Arc::as_ptr(n) as usize, linear.map(f64::to_bits), phase)
+}
+
+/// The linear coefficients of `view`, and its [`type_phase`]: views with equal ones put type on the
+/// same whole pixels.
+pub(crate) fn type_grid(view: Affine) -> ([f64; 4], [i64; 2]) {
     let [a, b, c, d, _, _] = view.as_coeffs();
-    (Arc::as_ptr(n) as usize, [a, b, c, d].map(f64::to_bits), type_phase(view))
+    ([a, b, c, d], type_phase(view))
 }
 
 /// Where `view` puts the document's origin between whole pixels, in steps of 2^-30 pixels.
@@ -208,8 +236,8 @@ impl InlineSizes {
 pub(crate) type ClipPaintEntry = (Arc<Node>, Option<Arc<Node>>, Option<Arc<Node>>, Option<Arc<Node>>);
 
 /// A layer (kept alive) whose evaluated art was measured, the painted boxes of each piece in that art,
-/// and the brush art the measure made.
-pub(crate) type PiecesEntry = (Arc<Node>, Arc<[Vec<Rect>]>, crate::fx::LiveBrushes);
+/// and what the measure took from the counts of brush art.
+pub(crate) type PiecesEntry = (Arc<Node>, Arc<[Vec<Rect>]>, (crate::fx::LiveBrushes, Option<crate::encode::BrushesTaken>));
 
 /// An object with effects (kept alive), the art drawn for it ([`Renderer::fx_art`]), and, when that
 /// art can be made from evaluated live objects (`fx::evaluates_live`) or from type, symbol art or
@@ -245,9 +273,39 @@ pub(crate) struct PlacedEntry {
     /// placed by the transform alone ([`Renderer::placed_art`]). An entry is used only by the
     /// function that made it.
     pub(crate) slice: Option<PlacedSlice>,
-    /// The stain of the instance before the visible plates changed it, which brushed strokes in the
-    /// art keep: two stains can look the same on a plate.
-    pub(crate) plate_stain: Option<Paint>,
+    /// The paints that stain the art ([`StainPaints::of`]), which a full stain gives it with their
+    /// swatches.
+    pub(crate) stains: StainPaints<Paint>,
+}
+
+/// The paints that a symbol instance stains its art with. Stains of one color can link to different
+/// swatches, and two stains can look the same on a plate.
+#[derive(Clone, PartialEq)]
+pub(crate) struct StainPaints<P> {
+    /// The instance's fill.
+    own: Option<P>,
+    /// Its fill before the visible plates changed it, which brushed strokes in the art keep.
+    before_plates: Option<P>,
+}
+
+impl<'a> StainPaints<&'a Paint> {
+    /// The paints that `inst` stains its art with, none for art without an instance.
+    pub(crate) fn of(inst: Option<&'a Node>) -> Self {
+        Self {
+            own: inst.and_then(|i| vectorcraft_brush::stain(i).and(i.appearance.fill())).map(|fill| &fill.paint),
+            before_plates: inst.and_then(|i| i.extras().plate_stain.as_deref()),
+        }
+    }
+
+    pub(crate) fn cloned(&self) -> StainPaints<Paint> {
+        StainPaints { own: self.own.cloned(), before_plates: self.before_plates.cloned() }
+    }
+}
+
+impl StainPaints<Paint> {
+    pub(crate) fn as_ref(&self) -> StainPaints<&Paint> {
+        StainPaints { own: self.own.as_ref(), before_plates: self.before_plates.as_ref() }
+    }
 }
 
 /// What symbol art kept by [`Renderer::sliced_art`] was placed with.
@@ -542,6 +600,14 @@ impl Frame<'_> {
     /// The size of this frame's own pixels in document units, which raster effects measure in.
     pub(crate) fn own_px(&self) -> f64 {
         self.px * self.coarser
+    }
+
+    /// This frame for art that is drawn through `map`, which does not flatten it.
+    pub(crate) fn placed_by(&self, map: Affine) -> Self {
+        // A pixel's size in document units through the view and the map, measured as a frame
+        // measures it from its view.
+        let px = self.px / map.determinant().abs().sqrt();
+        Self { view: self.view * map, visible: map.inverse().transform_rect_bbox(self.visible), px, output: self.output * map, ..*self }
     }
 
     pub(crate) fn source_symbol(&self, name: &str) -> Option<&vectorcraft_doc::Symbol> {

@@ -119,6 +119,12 @@ fn pixel_step(f: &Frame) -> Option<(usize, f64)> {
     Some(((step + 256.0) as usize, (-step / 4.0).exp2()))
 }
 
+/// The furthest that [`Renderer::widened_piece`] makes a piece of a mesh-warped image reach past its
+/// triangle in frame `f`, in points.
+pub(crate) fn warp_run_spread(f: &Frame) -> f64 {
+    pixel_step(f).map_or(0.0, |(_, pixel)| SPREAD * pixel)
+}
+
 /// Is piece `c` of a mesh-warped image nothing but its image painted into its triangle, by a clip
 /// group or by a white opacity mask, at full opacity in Normal mode?
 pub(crate) fn painted_straight(c: &Node) -> bool {
@@ -258,9 +264,9 @@ impl LiveCache {
         self.warp_edges.clear();
     }
 
-    /// End of frame `stamp` (see [`FrameCache::sweep`]).
+    /// End of frame `stamp` (see [`FrameCache::sweep`] and [`FrameCache::sweep_late`]).
     pub(crate) fn sweep(&mut self, stamp: u64) {
-        self.expanded.sweep(stamp);
+        self.expanded.sweep_late(stamp);
         self.meshes.sweep(stamp);
         self.walks.sweep(stamp);
         self.distorted.sweep(stamp);
@@ -765,6 +771,12 @@ impl Renderer {
             self.live.expanded.insert(key, (a.clone(), v.clone(), resources, fallback), bytes, self.stamp);
         }
         v
+    }
+
+    /// What [`Self::live_expanded`] last made of `a`, when it is still kept. Nothing is evaluated.
+    pub(crate) fn kept_copies(&mut self, a: &Arc<Node>) -> Option<Expanded> {
+        let (node, copies, ..) = self.live.expanded.get(&(Arc::as_ptr(a) as usize), self.stamp)?;
+        Arc::ptr_eq(node, a).then(|| copies.clone())
     }
 
     /// Whether frame `f` of Separations Preview draws `a` in its own colors and separates the art

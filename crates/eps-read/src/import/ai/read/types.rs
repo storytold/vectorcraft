@@ -430,8 +430,19 @@ pub(super) struct AddedParts {
     pub(super) one_story: bool,
     /// Is the container's opacity mask kept for them ([`Reader::parts_take_mask`])?
     pub(super) masked: bool,
-    /// Are they clipping paths alone, with no fills read apart? The last path then takes the container's opacity mask.
+    /// Are they clipping paths alone, with no fills read apart? The last path then takes the container's opacity mask, until
+    /// the compound path around several ends ([`Reader::paths_masks`]).
     pub(super) only_paths: bool,
+}
+
+/// The opacity masks of groups in a compound path that hold several clipping paths alone, for the last of those paths
+/// ([`Reader::paths_masks`]).
+#[derive(Debug)]
+pub(super) struct PathsMasks {
+    /// The path's own opacity mask, which those of the groups took the place of on it.
+    pub(super) own: Option<Box<vectorcraft_doc::OpacityMask>>,
+    /// The masks from the innermost group out, each with the number of its paths.
+    pub(super) masks: Vec<(usize, vectorcraft_doc::OpacityMask)>,
 }
 
 #[derive(Debug)]
@@ -480,6 +491,8 @@ pub(super) struct Frame {
     pub(super) compound_members: bool,
     /// Unread kinds belonging to this top-level object.
     pub(super) unread: Vec<String>,
+    /// [`Reader::type_in_layer`] when it opened.
+    pub(super) type_in_layer: bool,
     /// [`Reader::skipped`] when it opened.
     pub(super) skipped: usize,
     /// [`Reader::left_out`] when it opened.
@@ -868,13 +881,44 @@ pub(super) struct BrushArtColors {
 
 impl BrushArtColors {
     /// Keep at most `limit` names, using the first definition in color operator and image ink,
-    /// mesh corner, then gradient stop order.
+    /// mesh corner, then gradient stop order. A name that is both a spot ink's and a process color's
+    /// keeps the first definition of each kind, and counts twice. The first use at a 0% tint is kept
+    /// too ([`FirstColors`]).
     pub(super) fn keep_first(&mut self, limit: usize) {
-        let mut seen = std::collections::HashSet::new();
-        let mut keep = |n: &Named| seen.len() < limit && seen.insert(n.name.clone());
-        self.spots.retain(|n| keep(n));
-        self.mesh_spots.retain(|n| keep(n));
-        self.stop_spots.retain(|n| keep(n));
+        let mut first = FirstColors::new(limit);
+        self.spots.retain(|n| first.keep(n));
+        self.mesh_spots.retain(|n| first.keep(n));
+        self.stop_spots.retain(|n| first.keep(n));
+    }
+}
+
+/// Picks the first definition of each name and kind out of the named colors of brush art, up to a number
+/// of them. The first use of a kept one at a 0% tint is picked too, without counting: the warning about
+/// such links needs it (`Reader::file_swatches`).
+#[derive(Debug)]
+pub(super) struct FirstColors {
+    limit: usize,
+    /// The names and kinds kept, each with whether a use at a 0% tint was.
+    kept: HashMap<(String, bool), bool>,
+}
+
+impl FirstColors {
+    pub(super) fn new(limit: usize) -> Self {
+        Self { limit, kept: HashMap::new() }
+    }
+
+    /// Whether `n`, the next color in order, is kept.
+    pub(super) fn keep(&mut self, n: &Named) -> bool {
+        let zero = n.tint <= 0.0;
+        let key = (n.name.clone(), n.spot);
+        if let Some(had) = self.kept.get_mut(&key) {
+            return zero && !std::mem::replace(had, true);
+        }
+        let room = self.kept.len() < self.limit;
+        if room {
+            self.kept.insert(key, zero);
+        }
+        room
     }
 }
 
@@ -928,6 +972,8 @@ pub(super) struct Place {
     /// The file's bytes, when the data includes them between `%%BeginDocument:` and
     /// `%%EndDocument` (at most [`MAX_PLACED_DOCUMENT`]).
     pub(super) document: Option<Vec<u8>>,
+    /// The data includes the file's bytes, also when they are too many for `document`.
+    pub(super) included: bool,
     /// The data names the file for its page to include (`%%IncludeFile:`).
     pub(super) named: bool,
     /// It is a raster file (`%%FileType: 1`), whose matrix takes its rows from a space with y down.
@@ -936,8 +982,8 @@ pub(super) struct Place {
     pub(super) ticked: bool,
     /// It began on a `%_` line, in a hidden object or on a layer that doesn't show.
     pub(super) hidden: bool,
-    /// What it holds can't be read: operands of another shape, a second `` ` ``, or a document
-    /// included in it that doesn't end.
+    /// What it holds can't be read: operands of another shape, a second `` ` ``, a second nonempty
+    /// included document body, or an included document that doesn't end.
     pub(super) broken: bool,
 }
 
@@ -996,14 +1042,14 @@ pub struct PlacedPage {
     pub size: (f64, f64),
 }
 
-/// An included EPS whose linked preview becomes a placed document after variable binding.
+/// An included EPS whose linked preview becomes a placed document once it is settled where placed files go.
 #[derive(Debug)]
 pub struct PlacedEps {
     /// The linked image.
     pub id: NodeId,
-    /// The document that replaces the image unless an image variable binds it.
+    /// The document that replaces the image.
     pub placed: vectorcraft_doc::PlacedDocument,
-    /// The EPS bytes stored under the placed document's key only when it replaces the image.
+    /// The EPS bytes stored under the placed document's key when it replaces the image.
     pub blob: vectorcraft_doc::ImageBlob,
 }
 
@@ -1017,6 +1063,10 @@ pub(super) const EPS_MIME: &str = "application/postscript";
 /// What the open result says of placed files: they show the preview the file keeps of them.
 pub const LINKED_PREVIEWS: &str =
     "linked pictures show the low-resolution preview saved in the file until their files are found: relink them in the Links panel";
+
+/// What the open result says of placed files whose bytes the data includes and that come in as linked
+/// previews or placeholders without them. The note stays when the linked files are found.
+pub const PLACED_COPIES_LEFT_OUT: &str = "copies of placed files saved in the file are left out: only links to those files are kept";
 
 /// What the open result says of placed files the file's page has the pixels of: they show those.
 pub const LINKED_PAGE_PICTURES: &str =
@@ -1098,6 +1148,11 @@ pub(crate) const TYPE_STYLE_UNREAD: &str = "type whose appearance couldn't be ke
 /// the effects that aren't read, or without the style where more of it isn't.
 pub(crate) const APPEARANCE_LEFT_OUT: &str =
     "effects, fills or strokes that VectorCraft can't read and the file has no drawing of were left out of their objects";
+
+/// The note for definitions of symbols, patterns and brush art left out because the file has more of them
+/// ([`MAX_SYMBOLS`], [`MAX_PATTERNS`], [`crate::import::ai::brush::MAX_BRUSH_ART`]) or more objects
+/// ([`NodeRoom`]) than are read.
+pub(crate) const DEFINITIONS_LEFT_OUT: &str = "symbols, patterns and brush art past VectorCraft's limits were left out";
 
 /// The note for an instance of a dynamic symbol with a change of its own that isn't read
 /// ([`super::dynamic`]).

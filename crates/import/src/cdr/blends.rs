@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_cdr::model::{self as cd, BlendColors, BlendSteps, Geometry, Object};
-use kurbo::{Affine, Point};
+use kurbo::{Affine, CubicBez, ParamCurve, Point};
 use vectorcraft_doc::blend::{Spine, blend_layout_line, blend_steps};
 use vectorcraft_doc::geom::{PathData, SubPath};
 use vectorcraft_doc::live::{BlendEase, BlendEaseType, BlendSpacing, BlendSpec};
@@ -211,10 +211,14 @@ impl Builder {
             let (_, segment, t, projected, _) = spine.nearest(center)?;
             let line = spine.subpaths.first_mut()?;
             let next = (segment + 1) % line.anchors.len();
-            let at = if t < NEAR_ANCHOR && projected.distance(line.anchors[segment].p) <= NEAR_ANCHOR_PT {
-                segment
-            } else if t > 1.0 - NEAR_ANCHOR && projected.distance(line.anchors[next].p) <= NEAR_ANCHOR_PT {
-                next
+            let curve = line.segment(segment);
+            let near = [(segment, 0.0..t), (next, t..1.0)]
+                .into_iter()
+                .map(|(at, piece)| (at, piece, line.anchors[at].p))
+                .filter(|(_, piece, anchor)| stays_near(curve.subsegment(piece.clone()), *anchor))
+                .min_by(|a, b| a.2.distance(projected).total_cmp(&b.2.distance(projected)));
+            let at = if let Some((at, ..)) = near {
+                at
             } else {
                 let at = line.insert_anchor(segment, t);
                 for before in anchors.iter_mut().filter(|a| **a >= at) {
@@ -262,11 +266,15 @@ fn flatten_cost(spine: &SubPath) -> usize {
         .fold(1, usize::saturating_add)
 }
 
-/// How near the end of a segment, in its parameter, a point counts as the anchor there.
-const NEAR_ANCHOR: f64 = 1e-6;
-
-/// How close a projected point must be to reuse an endpoint, in points.
+/// How far, in points, the piece of a path between a point and an anchor may go from the anchor for the
+/// point to count as the anchor.
 const NEAR_ANCHOR_PT: f64 = 1e-3;
+
+/// Whether all of `piece` is within [`NEAR_ANCHOR_PT`] of `anchor`. The parameter does not tell: on a line
+/// without handles it is about the square root of the share of the length.
+fn stays_near(piece: CubicBez, anchor: Point) -> bool {
+    [piece.p0, piece.p1, piece.p2, piece.p3].iter().all(|p| p.distance(anchor) <= NEAR_ANCHOR_PT)
+}
 
 /// How far off the path of a blend, in points, a key object's center may lie without a warning. The
 /// document moves the anchor for the object to that center and bends the path with it.
@@ -636,10 +644,14 @@ mod tests {
         assert_eq!(spec.key_anchors.len(), 2);
     }
 
-    /// A blend keeps its keys and steps without a spine when its keys meet the same path point or its budget is spent.
+    /// A blend keeps its keys and steps without a spine when its keys meet the same path point, also but for a tenth of
+    /// what counts as the same, or its budget is spent.
     #[test]
     fn an_unusable_path_leaves_a_live_straight_blend() {
-        for (front, budget) in [((190.0, 15.0), MAX_COPIES), ((200.0, 5.0), 0)] {
+        let beside = NEAR_ANCHOR_PT / 10.0;
+        for (front, budget) in
+            [((190.0, 15.0), MAX_COPIES), ((190.0, 15.0 + beside), MAX_COPIES), ((190.0, 15.0 - beside), MAX_COPIES), ((200.0, 5.0), 0)]
+        {
             let read = craft_cdr::read_with_blends(&path_blend_file(front), Limits::default()).unwrap();
             let mut b = Builder::new();
             b.blend_copies_left = budget;
@@ -690,6 +702,21 @@ mod tests {
         for (key, &at) in keys.iter().zip(&spec.key_anchors) {
             assert!(anchors[at as usize].p.distance(key.geometric_bounds().unwrap().center()) < NEAR_ANCHOR_PT);
         }
+    }
+
+    /// On an edge so short that both of its anchors are near, each key takes the anchor nearer to it.
+    #[test]
+    fn keys_at_both_ends_of_a_tiny_edge_take_their_own_anchors() {
+        let v = V(1600);
+        let edge = NEAR_ANCHOR_PT * 0.6;
+        let points = v.points(&[(0.0, 0.0, 0), (edge, 0.0, 0x40), (100.0, 0.0, 0x40), (100.0, 100.0, 0x40)]);
+        let path = synth::numbered(synth::object(v, 3, &[(30, points)], None), 5);
+        let objects = vec![square_centered(v, 1, 10.0, edge, 0.0), blend(v, 7, BlendSettings::even(4)), square_centered(v, 2, 30.0, 0.0, 0.0), path];
+        let (doc, _) = import(&file(1600, &[[0x20, 7, 1, 2, 5]], objects)).unwrap();
+        let [_, blended] = art(&doc) else { panic!("{:?}", art(&doc)) };
+        let (_, spec) = parts(blended);
+        assert_eq!(spec.spine.as_ref().map(|s| s.subpaths[0].anchors.len()), Some(4));
+        assert_eq!(spec.key_anchors, [0, 1]);
     }
 
     /// A path on one pair splits a chain with equal step counts and the shared key shows in only one blend.

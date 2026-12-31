@@ -56,14 +56,18 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, PatternDef};
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::{color_value, stored_color_value};
 
-use super::brush_options::{clamped, controls_row, mode_key, set_choice, set_number, set_varied};
+use super::brush_options::{clamped, controls_row, mode_key, set_number, set_varied};
 use super::color_context::OwnerProfiles;
+use super::set_rules::set_choice;
 use crate::VectorcraftApp;
-use crate::panels::color_key;
+use crate::panels::picture_key;
 
 /// Scatter values: (field, suffix), in [`Scatter::RANGES`] order.
 const SCATTER: [(&str, UnitKind); 4] =
     [("size", UnitKind::Percent), ("spacing", UnitKind::Percent), ("scatter", UnitKind::Percent), ("rotation", UnitKind::Degrees)];
+
+/// Where the guides of an art brush may be, in percent of the art's length.
+const GUIDE_RANGE: (f64, f64) = (0.0, 100.0);
 
 /// Art brush directions, in the order of their arrows (→ ← ↓ ↑).
 const DIRECTIONS: [Direction; 4] = [Direction::LeftToRight, Direction::RightToLeft, Direction::TopToBottom, Direction::BottomToTop];
@@ -428,10 +432,9 @@ pub(super) fn params(f: &DialogFields) -> Value {
         "art" => {
             let scale = match text(f, "scaleMode").as_str() {
                 "proportional" => ArtScale::Proportional,
-                "betweenGuides" => ArtScale::BetweenGuides {
-                    start: clamped(f, "guideStart", (0.0, 100.0)) / 100.0,
-                    end: clamped(f, "guideEnd", (0.0, 100.0)) / 100.0,
-                },
+                "betweenGuides" => {
+                    ArtScale::BetweenGuides { start: clamped(f, "guideStart", GUIDE_RANGE) / 100.0, end: clamped(f, "guideEnd", GUIDE_RANGE) / 100.0 }
+                }
                 _ => ArtScale::Stretch,
             };
             let mode = art_width_mode(f);
@@ -572,10 +575,10 @@ impl ArtSource {
         Self { doc: st.doc.clone(), version: (st.uid, st.revision) }
     }
 
-    /// What the pictures of art depend on besides the art: the document version, the stroke trimming and the color
-    /// settings they are drawn with.
-    fn picture_revision(&self) -> Revision {
-        Revision::of(&(self.version, vectorcraft_render::effects::stroke::trim_key(), color_key()))
+    /// What the pictures of art depend on besides the art: the document version, the stroke trimming, the color settings
+    /// and the installed plug-ins.
+    pub(super) fn picture_revision(&self) -> Revision {
+        Revision::of(&(self.version, vectorcraft_render::effects::stroke::trim_key(), picture_key()))
     }
 }
 
@@ -596,8 +599,24 @@ fn number_cell(ui: &mut Ui, f: &mut DialogFields, key: &str, label: &'static str
     typed.edit.response.clone()
 }
 
-/// A whole-number row kept within `range` while typed. A custom row: a value set by command outside the range is
-/// kept and clamped on OK ([`params`]), not refused.
+/// The values that number field `key` of a Scatter, Art or Pattern brush takes; `None` for a field that is no number.
+pub(super) fn number_range(key: &str) -> Option<(f64, f64)> {
+    match key {
+        "hueJitter" => Some(Scatter::HUE_JITTER_RANGE),
+        "saturationJitter" => Some(Scatter::SATURATION_JITTER_RANGE),
+        "brightnessJitter" => Some(Scatter::BRIGHTNESS_JITTER_RANGE),
+        "guideStart" | "guideEnd" => Some(GUIDE_RANGE),
+        "width" | "widthMax" => Some(ArtBrush::WIDTH_RANGE),
+        "scale" | "scaleMax" => Some(PatternBrush::SCALE_RANGE),
+        _ => {
+            let value = key.strip_suffix("Min").or_else(|| key.strip_suffix("Max"))?;
+            SCATTER.iter().zip(Scatter::RANGES).find(|((field, _), _)| *field == value).map(|(_, range)| range)
+        }
+    }
+}
+
+/// A whole-number row kept within `range` while typed. A value set from outside it past the range is refused
+/// ([`number_range`]).
 fn clamped_number(key: &'static str, label: &'static str, range: (f64, f64), unit: UnitKind) -> Param {
     Param::custom(key, label, move |ui, f, _| number_cell(ui, f, key, label, range, unit, true)).on_set(set_number)
 }
@@ -611,7 +630,7 @@ fn id_select(ui: &mut Ui, f: &mut DialogFields, key: &str, label: &'static str, 
 
 /// The entries of the variations `offered`.
 fn variation_entries(offered: &[Variation]) -> Vec<Entry<String>> {
-    offered.iter().map(|m| Entry::new(m.id().to_string(), m.label())).collect()
+    offered.iter().map(|m| Entry::new(m.id().to_string(), tl!(m.label()))).collect()
 }
 
 /// A scatter value's row: Min, Max (live while the value varies) and how it varies.
@@ -672,7 +691,7 @@ fn art_rows(object: bool) -> Vec<Param> {
         ];
         rows.push(Param::new("scaleMode", tl!("Brush Scale Options"), ParamKind::radio(scales, Some("stretch".into()))));
         for (key, label) in [("guideStart", tl!("Start")), ("guideEnd", tl!("End"))] {
-            rows.push(clamped_number(key, label, (0.0, 100.0), UnitKind::Percent).enabled_when("scaleMode", "betweenGuides"));
+            rows.push(clamped_number(key, label, GUIDE_RANGE, UnitKind::Percent).enabled_when("scaleMode", "betweenGuides"));
         }
         rows.push(direction_row());
     }

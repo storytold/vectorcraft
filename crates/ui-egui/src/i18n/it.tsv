@@ -811,6 +811,12 @@ font-technology	Variable	Variabili
 	Edit Path	Modifica tracciato
 	Mask	Maschera
 	Crop Marks	Segni di ritaglio
+page-box	Art	Grafica
+page-box	Bleed	Abbondanza
+page-box	Bounding Box	Riquadro di delimitazione
+page-box	Crop	Ritaglio
+page-box	Media	Supporto
+page-box	Trim	Rifilo
 	Crop To	Ritaglia in base a
 	Crystallize Tool	Strumento Cristallizza
 	CSS Properties	Proprietà CSS
@@ -9768,7 +9774,7 @@ breakText	Glyphs	Glifi
 @msg	give a pattern name or select an object painted with a pattern	indica il nome di un motivo o seleziona un oggetto dipinto con un motivo
 @msg	give at least one of clip, invert, disabled, linked	indica almeno uno tra clip, invert, disabled, linked
 @msg	give color, none, swatch or gradient	indica color, none, swatch o gradient
-@msg	give color, none, swatch, gradient or opacity	indica color, none, swatch, gradient o opacity
+@msg	give color, none, swatch, gradient, pattern or opacity	indica color, none, swatch, gradient, pattern o opacity
 @msg	give dataBase64	indica dataBase64
 @msg	give either at (a click) or area (a path drawn around the overlaps)	indica at (un clic) o area (un tracciato disegnato attorno alle sovrapposizioni)
 @msg	give formats or a preset, not both	indica formats o un predefinito, non entrambi

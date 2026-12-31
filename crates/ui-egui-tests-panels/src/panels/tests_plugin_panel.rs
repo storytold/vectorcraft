@@ -593,7 +593,7 @@ fn a_draft_is_not_sent_to_a_plug_in_installed_in_its_place() {
     assert!(!panel.shows("Got draft"), "the draft typed for the replaced installation was sent");
 }
 
-/// `window.panel` shows a plug-in panel only for an installed panel plug-in, and neither it nor
+/// The panel commands open a plug-in panel only for an installed panel plug-in, and neither `window.panel` nor
 /// `window.pluginPanel` shows one in Presentation Mode; `window.panel.close` still closes the
 /// panel of a plug-in that is gone.
 #[test]
@@ -602,9 +602,16 @@ fn a_plug_in_panel_shows_only_for_a_panel_plug_in_outside_presentation_mode() {
     let filter = wat::parse_str(tpl::returning(&tpl::manifest("test.ui.filter", "filter", "{}"), r#"{"objects":[]}"#)).unwrap();
     app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&filter)})).unwrap();
     for (panel, why) in [("plugin:test.ui.filter", "not a panel"), ("plugin:test.ui.missing", "no plug-in")] {
-        let e = app.run("window.panel", json!({"panel": panel})).unwrap_err();
-        assert!(e.contains(why), "{panel}: {e}");
-        assert!(!open(&app, panel), "{panel}");
+        let action = json!({"Open": {"panel": panel, "anchor": null}});
+        for (command, params) in [
+            ("window.panel", json!({"panel": panel})),
+            ("window.panel.float", json!({"panel": panel})),
+            ("window.panel.layout", json!({"action": action})),
+        ] {
+            let e = app.run(command, params).unwrap_err();
+            assert!(e.contains(why), "{command} {panel}: {e}");
+            assert!(!open(&app, panel), "{command} {panel}");
+        }
     }
 
     let id = "test.ui.presenting";

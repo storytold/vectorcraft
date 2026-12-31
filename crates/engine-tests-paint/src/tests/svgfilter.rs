@@ -676,6 +676,43 @@ fn filters_survive_a_native_round_trip() {
     assert_eq!(back.node(a).unwrap().appearance.effects, doc.node(a).unwrap().appearance.effects);
 }
 
+/// A filter with a picture whose data URL is longer than 64 KB is applied, copied, pasted under a free name
+/// and saved like a short one.
+#[test]
+fn a_filter_with_a_long_picture_is_kept_everywhere() {
+    let mut png = vec![];
+    image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    // Bytes after the end of a PNG file, which readers skip.
+    png.resize(vectorcraft_doc::SvgFilter::MAX_XML, 0);
+    let image = format!(r#"<feImage href="data:image/png;base64,{}"/>"#, vectorcraft_format::base64_encode(&png));
+    let photo = |dx: u32| format!(r#"<filter id="Photo">{image}<feOffset dx="{dx}"/></filter>"#);
+    let mut s = session();
+    let a = rect(&mut s, 10.0);
+    run(&mut s, "svgFilter.define", json!({"xml": photo(1)}));
+    run(&mut s, "svgFilter.apply", json!({"name": "Photo", "ids": [a.0]}));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "edit.pasteInPlace", json!({}));
+    let other = photo(2);
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">{other}<rect width="30" height="30" filter="url(#Photo)"/></svg>"#
+    );
+    run(&mut s, "clipboard.importSvg", json!({"svg": svg}));
+    run(&mut s, "edit.pasteInPlace", json!({}));
+    let renamed = other.replacen("Photo", "Photo 2", 1);
+    let doc = s.doc().unwrap().doc.clone();
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&doc, false)).unwrap();
+    assert_eq!(back.svg_filters, doc.svg_filters);
+    s.doc_mut().unwrap().doc = std::sync::Arc::new(back);
+    let held = filter_effects(&s);
+    let expected = [("Photo", photo(1)), ("Photo", photo(1)), ("Photo 2", renamed)].map(|(name, xml)| (name.to_string(), xml));
+    assert_eq!(
+        held.iter().map(|(name, xml)| (name, xml.len())).collect::<Vec<_>>(),
+        expected.iter().map(|(name, xml)| (name, xml.len())).collect::<Vec<_>>()
+    );
+    assert!(held == expected, "the filters are the same");
+}
+
 const RED: &str = r##"<filter id="Red"><feFlood flood-color="#ff0000"/><feComposite in2="SourceGraphic" operator="in"/></filter>"##;
 
 /// A blue square with no stroke, 100 pt at (50, 50) in a 200 pt document.

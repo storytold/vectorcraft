@@ -38,6 +38,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use craft::i18n::{CatalogSource, Han, I18n, fmt_plain};
 use vectorcraft_engine::cmd::library::TEXT_ITEM_LOSSES;
+use vectorcraft_eps::{UNKNOWN_OPERATORS, UNKNOWN_PART, UNREAD_KINDS};
 
 pub use craft::i18n::Lang;
 
@@ -655,6 +656,7 @@ fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
     }
     // The hook sees only values that are not between quotes; a quoted value stays as written.
     catalog.message_with(lang, s, &|m, key, value| match key {
+        key if key != "n" && lists_unread_kinds(m.english) => unread_kinds(catalog, lang, value, m.captures.iter().any(|(name, _)| *name == "n")),
         "kinds" => left_out_kinds(lang, s, m.captures),
         "lost" if TEXT_ITEM_LOSS_WARNINGS.contains(&m.english) => text_item_losses(catalog, lang, value),
         "first" if crate::sysclip::PASTED_WITH_LOSSES.contains(&m.english) => Some(note_in(catalog, lang, value)),
@@ -793,6 +795,13 @@ fn script_file_message(lang: Lang, text: &str) -> Option<String> {
 /// `variable-kind` row.
 const LEFT_OUT_KINDS: [&str; 4] = ["Visibility", "Linked File", "Graph Data", "Unknown"];
 
+/// The catalog context of [`LEFT_OUT_KINDS`].
+const VARIABLE_KIND_CONTEXT: &str = "variable-kind";
+
+/// The catalog contexts of the patterns that join the entries of [`localized_list`]: two entries, the
+/// middle ones of a longer list, and its last one.
+const VARIABLE_LIST_CONTEXTS: [&str; 3] = ["variable-list-two", "variable-list-middle", "variable-list-end"];
+
 /// The list of kinds in `lang` when `s` is the warning about an SVG's variables that aren't text
 /// and `caps` are its captures. Each entry is a kind of [`LEFT_OUT_KINDS`] or a `trait` the file
 /// names, in backticks with each backtick in it doubled, followed by its count in parentheses; the
@@ -824,7 +833,7 @@ fn left_out_kinds(lang: Lang, s: &str, caps: &[(&str, &str)]) -> Option<String> 
             rest.split_at(close + 2)
         } else {
             let kind = *LEFT_OUT_KINDS.iter().find(|k| rest.starts_with(**k))?;
-            (catalog.get(lang, "variable-kind", kind).unwrap_or(kind), &rest[kind.len()..])
+            (catalog.get(lang, VARIABLE_KIND_CONTEXT, kind).unwrap_or(kind), &rest[kind.len()..])
         };
         let (count, after) = after.strip_prefix(" (")?.split_once(')')?;
         if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
@@ -861,19 +870,104 @@ fn text_item_losses(catalog: &I18n, lang: Lang, value: &str) -> Option<String> {
     localized_list(catalog, lang, &entries?, "{0} and {1}")
 }
 
+/// The catalog context of [`UNREAD_KINDS`], [`UNKNOWN_OPERATORS`] and [`UNKNOWN_PART`].
+const UNREAD_KIND_CONTEXT: &str = "unread-kind";
+
+/// Whether the message template `english` lists kinds of art that the reader of `.ai` and EPS files leaves out or stops
+/// at: its error (`unread_error` in `crates/eps-read/src/import/ai.rs`), or a note on left-out art
+/// (`crates/eps-read/src/import/native/slots.rs`).
+fn lists_unread_kinds(english: &str) -> bool {
+    (english.starts_with("it has {") && english.ends_with("}, which VectorCraft doesn't read from it yet"))
+        || english.starts_with("hidden layers have art this can't read ({")
+        || english.starts_with("art VectorCraft can't read from the file yet is left out ({")
+}
+
+/// Translates a list of [`UNREAD_KINDS`] and operators in backticks, whose entries are separated by `, ` and, before the
+/// last one, ` and `. A kind is shown by its `unread-kind` row, operators and the names of unknown parts stay as written; the entries are joined with
+/// the `variable-list-*` rows. `shortened` says that a count of further kinds follows the list, so all its entries join as
+/// those in the middle of a list do. `None` for a list with any other entry.
+fn unread_kinds(catalog: &I18n, lang: Lang, list: &str, shortened: bool) -> Option<String> {
+    let mut entries = Vec::new();
+    let mut end = "{0}, {1}";
+    let mut rest = list;
+    loop {
+        let (entry, after) = unread_kind(catalog, lang, rest)?;
+        entries.push(entry);
+        rest = if after.is_empty() {
+            break;
+        } else if let Some(last) = after.strip_prefix(" and ") {
+            end = "{0} and {1}";
+            last
+        } else {
+            after.strip_prefix(", ")?
+        };
+    }
+    if shortened {
+        let row = catalog.get(lang, "variable-list-middle", "{0}, {1}").unwrap_or("{0}, {1}");
+        return entries.into_iter().reduce(|list, entry| fmt_plain(row, &[("0", &list), ("1", &entry)]));
+    }
+    localized_list(catalog, lang, &entries, end)
+}
+
+/// The entry at the start of `list` in `lang`, and the text after it ([`unread_kinds`]).
+fn unread_kind<'a>(catalog: &I18n, lang: Lang, list: &'a str) -> Option<(String, &'a str)> {
+    let row = |name: &'static str| catalog.get(lang, UNREAD_KIND_CONTEXT, name).unwrap_or(name);
+    if let Some(operator) = list.strip_prefix('`') {
+        let (entry, after) = list.split_at(unread_kind_end(operator, "`")? + 1);
+        return Some((entry.to_string(), after));
+    }
+    for (entry, name) in [(UNKNOWN_OPERATORS, "ops"), (UNKNOWN_PART, "type")] {
+        let (before, close) = entry.split_once(&format!("{{{name}}}"))?;
+        if let Some(value) = list.strip_prefix(before) {
+            let end = unread_kind_end(value, "`)")?;
+            return Some((fmt_plain(row(entry), &[(name, &value[..end - close.len()])]), &value[end..]));
+        }
+    }
+    UNREAD_KINDS.iter().find_map(|kind| {
+        let after = list.strip_prefix(kind)?;
+        unread_kind_boundary(after).then(|| (row(kind).to_string(), after))
+    })
+}
+
+/// Where the entry that `value` starts with ends: after the first `close` at an [`unread_kind_boundary`]. The name of an
+/// operator can hold a backtick.
+fn unread_kind_end(value: &str, close: &str) -> Option<usize> {
+    value.match_indices(close).map(|(start, mark)| start + mark.len()).find(|&end| unread_kind_boundary(&value[end..]))
+}
+
+/// Whether an entry of [`unread_kinds`]'s list can end before `after`.
+fn unread_kind_boundary(after: &str) -> bool {
+    after.is_empty() || after.starts_with(", ") || after.starts_with(" and ")
+}
+
+/// The catalog context of the page box names in a Crop To menu. The plain rows of "Crop", "Trim" and
+/// "Art" name the Pathfinder operations and artwork.
+const PAGE_BOX_CONTEXT: &str = "page-box";
+
+/// The name of a PDF page box in the current language: its `page-box` row, or English without one.
+pub(crate) fn page_box_name(page_box: vectorcraft_pdf::CropTo) -> &'static str {
+    page_box_name_in(i18n(), current(), page_box)
+}
+
+fn page_box_name_in(catalog: &I18n, lang: Lang, page_box: vectorcraft_pdf::CropTo) -> &str {
+    let name = page_box.label();
+    catalog.get(lang, PAGE_BOX_CONTEXT, name).unwrap_or(name)
+}
+
 /// `entries`, already in `lang`, joined with the catalog's list rows. A missing row joins with a comma, and
 /// before the last entry with `end`.
 fn localized_list(catalog: &I18n, lang: Lang, entries: &[String], end: &str) -> Option<String> {
     let join = |context: &str, fallback: &str, a: &str, b: &str| {
         fmt_plain(catalog.get(lang, context, "{0}, {1}").unwrap_or(fallback), &[("0", a), ("1", b)])
     };
+    let [two_context, middle_context, end_context] = VARIABLE_LIST_CONTEXTS;
     match entries {
         [] => None,
         [one] => Some(one.clone()),
-        [a, b] => Some(join("variable-list-two", end, a, b)),
+        [a, b] => Some(join(two_context, end, a, b)),
         [first, middle @ .., last] => {
-            let head = middle.iter().fold(first.clone(), |acc, w| join("variable-list-middle", "{0}, {1}", &acc, w));
-            Some(join("variable-list-end", end, &head, last))
+            let head = middle.iter().fold(first.clone(), |acc, w| join(middle_context, "{0}, {1}", &acc, w));
+            Some(join(end_context, end, &head, last))
         }
     }
 }
@@ -885,6 +979,15 @@ const LIQUIFY_TOOLS: [&str; 7] = ["Warp", "Twirl", "Pucker", "Bloat", "Scallop",
 /// The kinds of object that warning lists (the engine's `not_liquified` in
 /// `crates/engine/src/cmd/distortcmds.rs`), each translated by its `liquify-kind` row.
 const LIQUIFY_KINDS: [&str; 9] = ["graphs", "type", "symbols", "images", "meshes", "envelopes", "repeats", "placed documents", "blends"];
+
+/// The catalog context of [`LIQUIFY_KINDS`].
+const LIQUIFY_KIND_CONTEXT: &str = "liquify-kind";
+
+/// The catalog context of [`LIQUIFY_TOOLS`].
+const LIQUIFY_TOOL_CONTEXT: &str = "liquify-tool";
+
+/// The catalog contexts for joining the list of object kinds.
+const LIQUIFY_LIST_CONTEXTS: [&str; 3] = ["liquify-list-two", "liquify-list-middle", "liquify-list-end"];
 
 /// The tool and the list of kinds in `lang` when `s` is Liquify's warning about the objects under
 /// the brush that it left as they were and `caps` are its captures. The kinds keep their order and
@@ -905,22 +1008,23 @@ fn liquify_skip_values(lang: Lang, s: &str, caps: &[(&str, &str)]) -> Option<(St
     let catalog = i18n();
     let words = kinds
         .split(", ")
-        .map(|k| LIQUIFY_KINDS.contains(&k).then(|| catalog.get(lang, "liquify-kind", k).unwrap_or(k)))
+        .map(|k| LIQUIFY_KINDS.contains(&k).then(|| catalog.get(lang, LIQUIFY_KIND_CONTEXT, k).unwrap_or(k)))
         .collect::<Option<Vec<&str>>>()?;
     let join = |context: &str, a: &str, b: &str| {
         let pattern = "{0}, {1}";
         fmt_plain(catalog.get(lang, context, pattern).unwrap_or(pattern), &[("0", a), ("1", b)])
     };
+    let [two_context, middle_context, end_context] = LIQUIFY_LIST_CONTEXTS;
     let list = match words.as_slice() {
         [] => return None,
         [one] => (*one).to_string(),
-        [a, b] => join("liquify-list-two", a, b),
+        [a, b] => join(two_context, a, b),
         [first, middle @ .., last] => {
-            let head = middle.iter().fold((*first).to_string(), |acc, w| join("liquify-list-middle", &acc, w));
-            join("liquify-list-end", &head, last)
+            let head = middle.iter().fold((*first).to_string(), |acc, w| join(middle_context, &acc, w));
+            join(end_context, &head, last)
         }
     };
-    Some((catalog.get(lang, "liquify-tool", tool).unwrap_or(tool).to_string(), list))
+    Some((catalog.get(lang, LIQUIFY_TOOL_CONTEXT, tool).unwrap_or(tool).to_string(), list))
 }
 
 type LastMessage = Mutex<Option<(Lang, Vec<String>, String)>>;

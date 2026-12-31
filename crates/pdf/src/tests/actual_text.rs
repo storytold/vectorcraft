@@ -476,6 +476,20 @@ fn actual_text_is_divided_after_an_empty_repeated_page_clip() {
     assert_eq!(lines(&open_artboard_clip_span(&content)), ["A", "B"]);
 }
 
+/// The inner artboard clip is empty too when the span drew a letter before it and has a space alone in it,
+/// also a space of a Type 3 font that paints a box.
+#[test]
+fn actual_text_is_divided_after_a_repeated_page_clip_with_a_space_alone() {
+    for font in ["F1", "T3"] {
+        let content = format!(
+            "/Span << /ActualText (ABC) >> BDC q {ROUND_UPPER} BT /F1 20 Tf 10 80 Td (A) Tj ET Q \
+             q {OPEN_PAGE_CLIP} q {OPEN_PAGE_CLIP} BT /{font} 20 Tf 10 40 Td ( ) Tj ET Q \
+             BT /F1 20 Tf 15.56 40 Td (B) Tj ET Q BT /F1 20 Tf 28.9 40 Td (C) Tj ET EMC"
+        );
+        assert_eq!(lines(&open_artboard_clip_span(&content)), ["A", "B", "C"], "a space in {font}");
+    }
+}
+
 /// When the inner artboard clip contains a visible letter, the letters on either side
 /// of the outer clip's end share a line of replacement text.
 #[test]
@@ -494,16 +508,21 @@ const OPEN_PAGE_CLIP: &str = "0 0 m 100 0 l 100 100 l 0 100 l W n";
 /// opens. A blend mode set between them doesn't: it is in effect only when something is drawn in it.
 const ROUND_UPPER: &str = "0 70 m 100 70 l 100 98 l 0 99 l h W n";
 
-/// Opens a 100 pt `.ai` page that draws `content`, with Helvetica as `/F1` and a blend mode `/M`. The
-/// page states its trim box, as one written from an artboard does: only text on a page without one is
-/// the notice of a file saved without its PDF part.
+/// Opens a 100 pt `.ai` page that draws `content`, with Helvetica as `/F1`, a Type 3 font `/T3` whose space
+/// paints a box and a blend mode `/M`. The page states its trim box, as one written from an artboard does:
+/// only text on a page without one is the notice of a file saved without its PDF part.
 fn open_artboard_clip_span(content: &str) -> ImportReport {
+    use vectorcraft_testkit::pdf::{first_extra, pdf_with};
+    let t3 = first_extra(1);
+    let type3 = super::textstroke::type3_font(t3, ' ', 600.0, "0 0 600 700 re f");
     let page = PdfPage {
-        resources: "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /ExtGState << /M << /BM /Multiply >> >>".into(),
+        resources: format!(
+            "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /T3 {t3} 0 R >> /ExtGState << /M << /BM /Multiply >> >>"
+        ),
         entries: "/TrimBox [0 0 100 100] /PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>".into(),
         ..PdfPage::new(100.0, 100.0, content)
     };
-    import_with_report(&vectorcraft_testkit::pdf::pdf(&[page], None), &ImportOptions::default()).unwrap()
+    import_with_report(&pdf_with(&[page], &type3.each_ref().map(String::as_str), None), &ImportOptions::default()).unwrap()
 }
 
 /// Each stroked type object gets replacement text when a matching page clip splits the second baseline.
@@ -673,11 +692,19 @@ fn actual_text_with_no_sensible_division_goes_to_the_first_line() {
 }
 
 /// A span of more glyphs than are kept for its end is divided over those kept only: its ActualText
-/// goes whole to their one line, not to the line after them too.
+/// goes whole to their one line, not to the line after them too. A warning says that the line after them is
+/// left out, if there is one.
 #[test]
 fn actual_text_over_more_glyphs_than_are_kept_comes_in_once() {
-    let content = format!("/Span << /ActualText (one two) >> BDC {} 0 -100 Td (y) Tj EMC", "(x) Tj 0 0 Td ".repeat(17_000));
-    assert_eq!(lines(&open(&content)), ["one two"]);
+    for (glyphs, after, want, told) in
+        [(17_000, "0 -100 Td (y) Tj", &["one two"][..], 1), (17_000, "", &["one two"][..], 0), (2, "0 -100 Td (y) Tj", &["one ", "two"][..], 0)]
+    {
+        let content = format!("/Span << /ActualText (one two) >> BDC {} {after} EMC", "(x) Tj 0 0 Td ".repeat(glyphs));
+        let report = open(&content);
+        assert_eq!(lines(&report), want, "{glyphs} glyphs, then {after:?}");
+        let warnings = report.warnings.iter().filter(|w| w.as_str() == crate::import::SPAN_TEXT_ON_FIRST_LINES).count();
+        assert_eq!(warnings, told, "{glyphs} glyphs, then {after:?}: {:?}", report.warnings);
+    }
 }
 
 /// So is a span whose few glyphs each stand for a very long text: past the bytes kept for its end, its
@@ -878,17 +905,16 @@ fn actual_text_vertical_column_keeps_replacement_once() {
     let report = import_with_report(&custom_pdf(content, font, "", &extra), &ImportOptions::default()).unwrap();
     let columns: Vec<_> = texts(&report).iter().map(|text| (text.plain_text(), text.vertical)).collect();
     assert_eq!(columns, [("one ".to_string(), true), ("two".to_string(), true)]);
-    // A see-through stroke over an opaque fill is the column's own, at its opacity.
+    // A see-through stroke that replaces an opaque fill is a column of its own over the filled one.
     let content = "/G gs 1 0 0 rg 0 0 1 RG 2 Tr /Span << /ActualText (AB) >> BDC <00010002> Tj EMC";
     let bytes = custom_pdf(content, font, "/ExtGState << /G << /ca 1 /CA 0.5 >> >>", &extra);
     let mut columns = vec![];
     import_with_report(&bytes, &ImportOptions::default()).unwrap().document.walk(|n| {
         if let NodeKind::Text(text) = &n.kind {
-            let strokes: Vec<f32> = n.appearance.items.iter().map(|item| item.opacity()).collect();
-            columns.push((text.plain_text(), text.vertical, n.opacity, text.first_style().has_stroke(), strokes));
+            columns.push((text.plain_text(), text.vertical, n.opacity, text.first_style().has_stroke()));
         }
     });
-    assert_eq!(columns, [("AB".to_string(), true, 1.0, false, vec![128.0 / 255.0])]);
+    assert_eq!(columns, [("AB".to_string(), true, 1.0, false), ("AB".to_string(), true, 128.0 / 255.0, true)]);
     // One over a glyph of the column alone is a column of that glyph's text, where the column draws the
     // glyph: how far down that is depends on the advances of the font that stands in for the file's.
     let drawn_at = |text: &TextObject, character: char| {
@@ -973,14 +999,37 @@ fn kept_pdf(content: &str) -> Vec<u8> {
 
 /// [`kept_pdf`], with these `resources` beside the font and `extra` objects from object 8 on.
 fn kept_pdf_with(content: &str, resources: &str, extra: &[Vec<u8>]) -> Vec<u8> {
+    let [font, descriptor, program] = kept_font();
+    let mut objects = vec![descriptor, program];
+    objects.extend_from_slice(extra);
+    custom_pdf(content, &font, resources, &objects)
+}
+
+/// The font of [`kept_pdf`], its descriptor (object 6) and its font program (object 7).
+fn kept_font() -> [Vec<u8>; 3] {
     let widths = (32u8..=126).map(|c| kept_glyph(char::from(c)).1.to_string()).collect::<Vec<_>>().join(" ");
     let font = format!(
         "<< /Type /Font /Subtype /TrueType /BaseFont /SourceSerif9-Regular /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R /FirstChar 32 /LastChar 126 /Widths [{widths}] >>"
     );
     let descriptor = b"<< /Type /FontDescriptor /FontName /SourceSerif9-Regular /Flags 32 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 1000 /Descent -300 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>".to_vec();
-    let mut objects = vec![descriptor, stream("", &crate::tests::live_text::uninstalled_serif())];
-    objects.extend_from_slice(extra);
-    custom_pdf(content, font.as_bytes(), resources, &objects)
+    [font.into_bytes(), descriptor, stream("", &crate::tests::live_text::uninstalled_serif())]
+}
+
+/// A font that only a graphics state selects opens as type as one in the page's resources does: the type of
+/// a Type 3 font with a ToUnicode map, and type in a font kept with the document.
+#[test]
+fn a_font_that_only_a_graphics_state_selects_opens_as_type() {
+    let states = "/ExtGState << /G << /Font [8 0 R 20] >> >>";
+    let type3 = super::text_placement::type3_with_to_unicode(8, 1000.0).into_iter().map(String::into_bytes).collect::<Vec<_>>();
+    let [font, descriptor, program] = kept_font();
+    let helvetica = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    let kept = custom_pdf("/G gs (ab) Tj", helvetica, states, &[descriptor, program, font]);
+    for (bytes, in_file_font) in [(kept_pdf_with("/G gs (ab) Tj", states, &type3), false), (kept, true)] {
+        let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(lines(&report), ["ab"], "{:?}", report.warnings);
+        assert_eq!(texts(&report)[0].file_fonts.is_some(), in_file_font, "{:?}", report.warnings);
+        assert_no_outline(&report);
+    }
 }
 
 /// Strokes over the glyphs of a span, apart from their fills, draw the replacement text again: in a
@@ -1494,6 +1543,23 @@ fn a_line_in_an_installed_font_leaves_the_other_lines_of_a_span_type_in_a_kept_f
         assert_eq!(got, want, "{content}: {:?}", report.warnings);
         assert!(!report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{content}: {:?}", report.warnings);
         assert_no_outline(&report);
+    }
+}
+
+/// An invisible glyph on a line of its own holds its part of the ActualText as type, so a later line of the
+/// span in a font kept with the document stays type in that font. The invisible glyph is in an installed font
+/// or in the kept one, after a line in a Type 3 font.
+#[test]
+fn an_invisible_line_leaves_a_later_line_of_a_span_type_in_a_kept_font() {
+    let mut fonts = super::text_placement::type3_with_to_unicode(8, 1000.0).into_iter().map(String::into_bytes).collect::<Vec<_>>();
+    fonts.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
+    let states = "/ExtGState << /G << /Font [8 0 R 20] >> /I << /Font [14 0 R 20] >> >>";
+    for unseen in ["/I gs", "/F 20 Tf"] {
+        let content = format!("/Span << /ActualText (abc) >> BDC /G gs (a) Tj 3 Tr {unseen} 0 -100 Td (b) Tj 0 Tr 0 -100 Td /F 20 Tf (c) Tj EMC");
+        let report = import_with_report(&kept_pdf_with(&content, states, &fonts), &ImportOptions::default()).unwrap();
+        let last: Vec<bool> = texts(&report).iter().filter(|text| text.plain_text() == "c").map(|text| text.file_fonts.is_some()).collect();
+        assert_eq!(last, [true], "{content}: {:?}, {:?}", lines(&report), report.warnings);
+        assert!(!report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{content}: {:?}", report.warnings);
     }
 }
 

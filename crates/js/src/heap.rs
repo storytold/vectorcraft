@@ -134,6 +134,9 @@ impl<T> PropMap<T> {
 pub(crate) const WRITABLE: u8 = 1;
 pub(crate) const ENUMERABLE: u8 = 2;
 pub(crate) const CONFIGURABLE: u8 = 4;
+/// A `const` statement made the property read-only ([`crate::Options::var_constants`]), and may
+/// give it a new value.
+pub(crate) const CONSTANT: u8 = 8;
 /// Writable, enumerable and configurable: a property made by assignment.
 pub(crate) const OPEN: u8 = WRITABLE | ENUMERABLE | CONFIGURABLE;
 /// Writable and configurable but not enumerable: the built-in methods.
@@ -201,6 +204,23 @@ pub(crate) enum Func {
     Data { f: DataFn, name: Rc<str>, read: crate::host::ArgRead },
     Eval { f: DataFn, end: Rc<dyn Fn()>, strict_writes: Rc<dyn Fn() -> Option<bool>>, name: Rc<str>, site: bool },
     Bound { target: ObjId, this: Value, args: Rc<[Value]> },
+}
+
+impl Func {
+    /// The estimated bytes of the engine's and the function's name that a function imported from
+    /// another engine holds, 0 for any other function. A script can import a function any number of
+    /// times; the names of the other host functions are the host's own.
+    fn imported_bytes(&self) -> usize {
+        match self {
+            Self::Data { read: crate::host::ArgRead::Exported { engine, name }, .. } => imported_bytes(engine, name),
+            _ => 0,
+        }
+    }
+}
+
+/// The estimated bytes of the names that an imported function `name` of `engine` holds.
+pub(crate) fn imported_bytes(engine: &str, name: &str) -> usize {
+    IMPORTED_BYTES.saturating_add(engine.len()).saturating_add(name.len())
 }
 
 /// A sloppy mode `arguments` object's link to its function's parameters (section 10.6): index
@@ -779,6 +799,8 @@ pub(crate) const OBJECT_BYTES: usize = 96;
 pub(crate) const ENV_BYTES: usize = 64;
 /// The estimated bytes of a rope node.
 pub(crate) const ROPE_BYTES: usize = 48;
+/// The estimated bytes of what a function imported from another engine holds, without its names.
+const IMPORTED_BYTES: usize = 64;
 /// The estimated bytes of each argument a bound function holds.
 pub(crate) const BOUND_ARG_BYTES: usize = 24;
 /// The estimated bytes of each entry an `arguments` object holds in its map of argument names.
@@ -841,7 +863,8 @@ impl Heap {
     }
 
     pub(crate) fn alloc_object(&mut self, object: Object) -> ObjId {
-        let bytes = OBJECT_BYTES + PROP_BYTES * object.props.len();
+        let imported = if let Class::Function(f) = &object.class { f.imported_bytes() } else { 0 };
+        let bytes = OBJECT_BYTES + PROP_BYTES * object.props.len() + imported;
         ObjId(self.alloc(Cell::Object(Box::new(object)), bytes))
     }
 
@@ -1194,6 +1217,7 @@ fn trace_object(o: &Object, work: &mut Vec<u32>, strings: &mut StringSizes) -> u
             }
             extra = BOUND_ARG_BYTES * args.len();
         }
+        Class::Function(f) => extra = f.imported_bytes(),
         Class::Arguments(map) => {
             work.push(map.env.0);
             extra = ARG_NAME_BYTES * map.names.len();
@@ -1240,7 +1264,7 @@ fn trace_object(o: &Object, work: &mut Vec<u32>, strings: &mut StringSizes) -> u
                 work.push(saved.env.0);
                 work.push(saved.var_env.0);
                 work.extend(saved.callee.iter().map(|o| o.0));
-                work.extend(saved.marks.iter().map(|&(id, _, _)| id.0));
+                work.extend(saved.marks.iter().filter_map(|&(id, _, _)| id.map(|o| o.0)));
                 mark_value(&saved.this, work, strings);
                 mark_value(&saved.completion, work, strings);
                 for v in &saved.stack {

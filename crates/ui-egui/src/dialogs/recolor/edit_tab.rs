@@ -627,3 +627,13 @@ pub(crate) fn with_theme_pick(app: &mut VectorcraftApp, run: impl FnOnce(&mut Ve
     });
     true
 }
+
+#[cfg(test)]
+pub(crate) fn set_theme_picker(app: &mut VectorcraftApp, on: bool) -> bool {
+    let Some(dialogs) = app.dialogs() else { return false };
+    dialogs.with(|host| {
+        let Some(d) = host.get_mut::<RecolorDialog>() else { return false };
+        d.fields.fields.insert(THEME_PICKER.into(), serde_json::json!(on));
+        true
+    })
+}

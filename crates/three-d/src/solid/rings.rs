@@ -1,5 +1,6 @@
 use super::{FillRule, MAX_SOLID_FACES, ParamCurve, PathData, Point, Rect};
 use crate::work::{POINT, charge, charge_union, spend_geometry_work};
+use craft_geom::SubPath;
 
 /// Outline points Extrude & Bevel and Inflate sample at most, and contours they take at most.
 pub(super) const MAX_SOLID_POINTS: usize = 65536;
@@ -26,6 +27,13 @@ const TOO_COMPLEX_SHAPE: &str = "The shape is too complex for a 3D effect";
 /// [`crate::MAX_OBJECT_FACES`].
 pub const TOO_COMPLEX_SURFACE: &str = "The 3D surface is too complex; simplify the shape";
 
+fn segment_points(sp: &SubPath) -> impl Iterator<Item = Point> + '_ {
+    (0..sp.segment_count()).flat_map(move |i| {
+        let c = sp.segment(i);
+        [c.p0, c.p1, c.p2, c.p3]
+    })
+}
+
 /// An error when `path`'s subpaths of two anchors or more take more than `limit` segments together,
 /// or hold a point that is not finite or lies past 100 million points, as [`sample`] refuses them.
 pub(super) fn check_outline(path: &PathData, limit: usize) -> Result<(), String> {
@@ -34,7 +42,7 @@ pub(super) fn check_outline(path: &PathData, limit: usize) -> Result<(), String>
         return Err(TOO_COMPLEX_SHAPE.into());
     }
     let valid = |p: Point| p.x.is_finite() && p.y.is_finite() && p.x.abs() <= 1e8 && p.y.abs() <= 1e8;
-    if drawn().flat_map(|sp| sp.anchors.iter()).any(|a| ![a.p, a.h_in, a.h_out].into_iter().all(valid)) {
+    if !drawn().flat_map(segment_points).all(valid) {
         return Err("The shape contains invalid coordinates".into());
     }
     Ok(())
@@ -71,7 +79,7 @@ pub(super) fn curve_pieces(path: &PathData, size: f64, per_edge: usize, fixed: u
             continue;
         }
         charge(sp.anchors.len().saturating_mul(POINT))?;
-        if sp.anchors.iter().any(|a| [a.p, a.h_in, a.h_out].iter().any(|q| !q.x.is_finite() || !q.y.is_finite())) {
+        if !segment_points(sp).all(Point::is_finite) {
             return Err("The shape contains invalid coordinates".into());
         }
         let count = if sp.closed { sp.anchors.len() } else { sp.anchors.len() - 1 };
@@ -143,10 +151,9 @@ pub(super) fn meets(sampled: &[Vec<Point>], closed: &PathData) -> bool {
 }
 
 /// `path` as the boolean should take it: each open subpath closed by a straight line, as [`sample`]
-/// and the renderer's fill close it (the boolean would close it along the end anchors' handles).
-/// Borrowed when nothing needs changing: every subpath closed, a single anchor (which the boolean
-/// skips), or open with no handle on the closing side of either end anchor (which the boolean
-/// already closes straight).
+/// and the renderer's fill close it. Borrowed when nothing needs changing: every subpath closed, a
+/// single anchor (which the boolean skips), or open with no handle on the closing side of either end
+/// anchor.
 pub(super) fn closed_straight(path: &PathData) -> std::borrow::Cow<'_, PathData> {
     // The closing segment (last anchor to first) as the boolean will draw it once closed; the
     // length test comes first, so a subpath of fewer than two anchors never reaches the index.
@@ -154,17 +161,7 @@ pub(super) fn closed_straight(path: &PathData) -> std::borrow::Cow<'_, PathData>
     if path.subpaths.iter().all(straight) {
         return std::borrow::Cow::Borrowed(path);
     }
-    let mut path = path.clone();
-    for sp in path.subpaths.iter_mut().filter(|sp| !sp.closed) {
-        if let Some(last) = sp.anchors.last_mut() {
-            last.h_out = last.p;
-        }
-        if let Some(first) = sp.anchors.first_mut() {
-            first.h_in = first.p;
-        }
-        sp.closed = true;
-    }
-    std::borrow::Cow::Owned(path)
+    std::borrow::Cow::Owned(PathData::new(path.subpaths.iter().map(craft_geom::SubPath::closed_for_fill).collect()))
 }
 
 /// The boolean's rings turned so the filled side is on each one's left. Its holes already run

@@ -70,6 +70,79 @@ fn gradient_strokes_are_kept_from_version_16_on() {
     assert!(!stroked(&back) && warnings.iter().any(|w| w == writer::STROKES), "{warnings:?}");
 }
 
+/// An aligned stroke keeps its width profile or corner-aligned dashes from version 15 on, or its
+/// gradient on type from version 16 on. Older versions keep the artwork as filled outlines and warn.
+#[test]
+fn aligned_strokes_with_newer_settings_stay_live_from_their_version_on() {
+    use vectorcraft_doc::StrokeAlign;
+    type Make = fn(StrokeAlign) -> Document;
+    fn beside_a_centered_one(stroke: StrokeLayer) -> Document {
+        let centered = AppearanceItem::Stroke(StrokeLayer::new(solid(Color::BLACK), 1.0));
+        one_object(shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 60.0)), vec![AppearanceItem::Stroke(stroke), centered])
+    }
+    let cases: [(&str, AiVersion, &str, Make); _] = [
+        ("a width profile", AiVersion::V15, writer::STROKES, |align| {
+            let profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 0.5), (0.5, 0.25, 0.75), (1.0, 0.0, 1.0)] });
+            beside_a_centered_one(StrokeLayer { align, profile, ..StrokeLayer::new(solid(Color::BLACK), 6.0) })
+        }),
+        ("dashes aligned to corners", AiVersion::V15, writer::STROKES, |align| {
+            beside_a_centered_one(StrokeLayer { align, ..corner_dashes(3.0, &[6.0, 4.0]) })
+        }),
+        ("a gradient on type", AiVersion::V16, writer::TYPE, |align| {
+            let mut doc = one_swatch_document(200.0, 100.0);
+            let mut n = label(&mut doc, 20.0, 60.0, "Sides");
+            let stroke = StrokeLayer { align, ..StrokeLayer::new(gradient_paint(sunset(), None, None), 2.0) };
+            n.appearance.items = vec![AppearanceItem::Stroke(stroke)];
+            put(&mut doc, n);
+            doc
+        }),
+    ];
+    for (what, first, warning, make) in cases {
+        for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+            let doc = make(align);
+            let appearance = &doc.layers[0].children().unwrap()[0].appearance;
+            let gradient = matches!(appearance.stroke_paint(), Paint::Gradient(_));
+            for version in [AiVersion::V14, AiVersion::V15, AiVersion::V16] {
+                let live = version == first || version == AiVersion::V16;
+                let (_, back, warnings) = written_as(&doc, version);
+                let what = format!("{what}, {align:?}, {version:?}: {warnings:?}");
+                assert_eq!(any(&back.layers, &|n| stroke_sides(n).contains(&align)), live, "{what}");
+                if !live {
+                    assert!(any(&back.layers, &|n| n.appearance.has_visible_fill()), "{what}: missing filled artwork");
+                } else if gradient {
+                    let aligned_gradient = |item: &AppearanceItem| matches!(item, AppearanceItem::Stroke(s) if s.align == align && matches!(s.paint, Paint::Gradient(_)));
+                    assert!(any(&back.layers, &|n| n.appearance.items.iter().any(aligned_gradient)), "{what}: missing aligned gradient stroke");
+                } else {
+                    assert!(any(&back.layers, &|n| writer::same_appearance(&n.appearance, appearance)), "{what}: appearance changed");
+                }
+                assert_eq!(warnings.iter().any(|w| w == warning), !live, "{what}");
+            }
+        }
+    }
+}
+
+/// An unlinked panel style with an inside stroke and a width profile is kept from version 15 on.
+#[test]
+fn an_unlinked_graphic_style_keeps_an_inside_stroke_with_a_profile_from_version_15_on() {
+    use vectorcraft_doc::StrokeAlign;
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 0.5), (0.5, 0.25, 0.75), (1.0, 0.0, 1.0)] });
+    let inside = StrokeLayer { align: StrokeAlign::Inside, profile, ..StrokeLayer::new(solid(SKY), 4.0) };
+    let ap = Appearance { items: vec![AppearanceItem::Stroke(inside)], ..Appearance::default() };
+    let mut style = vectorcraft_doc::GraphicStyle::new("Profiled Inside Stroke", ap.clone());
+    style.id = 7;
+    doc.graphic_styles.push(style);
+
+    let (_, back, warnings) = written_as(&doc, AiVersion::V14);
+    assert!(back.graphic_style("Profiled Inside Stroke").is_none());
+    assert!(warnings.iter().any(|w| w == writer::PANEL_STYLES), "{warnings:?}");
+
+    let (_, back, warnings) = written_as(&doc, AiVersion::V15);
+    let style = back.graphic_style("Profiled Inside Stroke").expect("the panel's style");
+    assert!(writer::same_appearance(&style.appearance, &ap), "{:?}", style.appearance);
+    assert!(!warnings.iter().any(|w| w == writer::PANEL_STYLES), "{warnings:?}");
+}
+
 /// An instance of a dynamic symbol that changes the fill of a part with a gradient stroke stays live
 /// in version 16. Version 15 writes the stroke as its filled outline, and the instance as its art.
 #[test]

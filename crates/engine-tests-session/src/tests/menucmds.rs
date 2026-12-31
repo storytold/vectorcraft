@@ -1967,6 +1967,63 @@ fn crop_image_tool_options_refuse_values_they_cannot_use() {
     assert!(s.tool_options().get("ppi").is_none());
 }
 
+/// A crop box set for the selected image stays that image's: another image selected next reports none and Apply leaves
+/// it whole, and the first image has its box again when it is selected again.
+#[test]
+fn a_crop_box_set_for_one_image_is_not_used_for_the_next() {
+    use vectorcraft_tools::{Mods, ToolKey};
+    let (mut s, a, _) = busy_image_at_two_points_a_pixel();
+    s.execute("edit.duplicate", &json!({"dx": 300, "dy": 0})).unwrap();
+    let b = selected(&s)[0];
+    assert_ne!(a, b);
+    let whole = (bounds(&s, a), bounds(&s, b));
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.select_tool("cropImage", ViewInfo::default()).unwrap();
+    let set = json!([20.0, 10.0, 60.0, 40.0]);
+    let options = s.set_tool_option_cmd(&json!({"key": "rect", "value": set})).unwrap();
+    assert_eq!(options["rect"], set, "{options}");
+    assert!(options.get("rectImage").is_none(), "{options}");
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    assert!(s.tool_options().get("rect").is_none());
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    assert_eq!(s.tool_options()["rect"], set);
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    s.tool_key(ToolKey::Enter, Mods::default(), ViewInfo::default()).unwrap();
+    assert_eq!((bounds(&s, a), bounds(&s, b)), whole);
+    // Set with no image selected, the box is that of the image selected next, by a command or a kept preview, and no
+    // other's. Set straight on the tool with an image selected, it is that image's.
+    for how in ["command", "preview", "canceled", "direct"] {
+        s.execute("select.none", &json!({})).unwrap();
+        s.select_tool("cropImage", ViewInfo::default()).unwrap();
+        let select_a = json!({"ids": [a.0]});
+        if how == "direct" {
+            s.execute("select.set", &select_a).unwrap();
+        }
+        s.set_tool_option("rect", &set);
+        match how {
+            "command" => drop(s.execute("select.set", &select_a).unwrap()),
+            "preview" | "canceled" => {
+                s.begin_interaction("Select").unwrap();
+                s.preview("select.set", &select_a).unwrap();
+                let ended = if how == "preview" { s.commit_interaction() } else { s.cancel_interaction() };
+                ended.unwrap();
+            }
+            _ => {}
+        }
+        assert_eq!(s.tool_options()["rect"], set, "{how}");
+        s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+        // A canceled selection of the first image leaves the box for the second.
+        assert_eq!(s.tool_options().get("rect").is_some(), how == "canceled", "{how}");
+    }
+    // A null clears the box for good.
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.set_tool_option_cmd(&json!({"key": "rect", "value": set})).unwrap();
+    s.set_tool_option_cmd(&json!({"key": "rect", "value": null})).unwrap();
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    assert!(s.tool_options().get("rect").is_none());
+}
+
 /// Crop Image refuses a `rect` that is not an array, such as text, and the image stays as it was; a
 /// null `rect` crops to the artboard as a missing one does.
 #[test]
@@ -5299,6 +5356,26 @@ fn release_guides_turns_ruler_guides_into_paths() {
         assert!(matches!(s.execute("view.guides.release", &p), Err(EngineError::Other(m)) if m == "guides are locked"), "{p}");
     }
     assert_eq!(guides(&s).len(), 1);
+}
+
+/// Release Guides releases every guide in isolation mode too, and selects only the paths in the isolated group.
+#[test]
+fn release_guides_selects_only_the_paths_in_the_isolated_group() {
+    let mut s = session();
+    let (outside, a, b) = (guide_path(&mut s, 0.0), guide_path(&mut s, 50.0), rect(&mut s, 100.0, 0.0, 10.0, 10.0));
+    sel(&mut s, &[a, b]);
+    let g = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(s.execute("view.guides.release", &json!({})).unwrap()["count"], 2);
+    let is_guide = |s: &Session, id: NodeId| matches!(node(s, id).kind, NodeKind::Path { guide: true, .. });
+    assert_eq!((is_guide(&s, outside), is_guide(&s, a)), (false, false));
+    assert_eq!((s.doc().unwrap().isolation, selected(&s)), (Some(g), vec![a]));
+    // A ruler guide becomes a path on its layer, outside the group.
+    assert_eq!(s.execute("view.guides.release", &json!({"index": 0})).unwrap()["count"], 1);
+    assert!(guides(&s).is_empty());
+    assert_eq!((s.doc().unwrap().isolation, selected(&s)), (Some(g), vec![]));
 }
 
 /// Release Guides leaves an angled artboard guide that touches only a corner of its artboard as a ruler guide: it has

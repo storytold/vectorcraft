@@ -374,6 +374,38 @@ fn an_effect_image_and_the_mask_it_can_need_count_as_images() {
     }
 }
 
+/// The image of a Rasterize effect draws a group that is in no layer of the document with the knockout
+/// that the group itself has, also when the page is a knockout group.
+#[test]
+fn a_rasterize_image_takes_no_knockout_from_the_page() {
+    use vectorcraft_doc::{ColorMode, Knockout};
+
+    let half = |d: &mut Document, x: f64, color: Color| {
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 40.0, 40.0));
+        let mut n = Node::path(d.alloc_id(), path, Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        n.opacity = 0.5;
+        Arc::new(n)
+    };
+    for (knockout, shows_through) in [(Knockout::Neutral, true), (Knockout::On, false)] {
+        let mut d = Document::new(200.0, 200.0);
+        d.color_mode = ColorMode::Rgb;
+        d.raster_effects_ppi = 72.0;
+        d.page_knockout = true;
+        let red = half(&mut d, 0.0, Color::rgb(1.0, 0.0, 0.0));
+        let blue = half(&mut d, 20.0, Color::rgb(0.0, 0.0, 1.0));
+        let mut group = Node::group(d.alloc_id(), vec![red, blue]);
+        group.knockout = knockout;
+        group.appearance.effects = vec![Effect { id: "rasterize".into(), params: json!({}), visible: true }];
+        let image = raster_image(&mut d, &group, false, true).unwrap();
+        let NodeKind::Image(im) = &image.kind else { panic!("{knockout:?}: {}", image.kind_label()) };
+        let (w, h, pixels) = d.image_blob(im).unwrap().rgba().unwrap();
+        // The blue square over the red one, and alone.
+        let red_at = |x: u32| pixels[((h / 2 * w + x) * 4) as usize];
+        assert_eq!([w / 2, w * 5 / 6].map(|x| red_at(x) > 40), [shows_through, false], "{knockout:?}");
+        assert!(d.page_knockout, "{knockout:?}: the page keeps its setting");
+    }
+}
+
 /// An object with an opacity mask keeps it when its effect image, which has a mask of its own,
 /// takes the object's place.
 #[test]
@@ -395,4 +427,87 @@ fn a_masked_object_keeps_its_mask_beside_the_effect_images() {
     assert!(red(80, 100) < 80, "the half inside the mask shows: {}", red(80, 100));
     assert_eq!(red(120, 100), 255, "the half outside the mask is hidden");
     assert!(red(51, 100) > 128, "the feathered edge fades: {}", red(51, 100));
+}
+
+/// An opaque overprinting fill of a magenta pattern leaves the cyan below it on the Cyan plate also when
+/// the page has see-through art elsewhere on the same background, which PostScript separations flatten.
+/// One that doesn't overprint knocks out.
+#[test]
+fn an_overprinting_pattern_beside_see_through_art_keeps_the_ink_below_on_separations() {
+    for (overprint, expected) in [(true, 255), (false, 0)] {
+        let (mut s, below) = square("cmyk", Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        s.edit("Pattern", |d, _| {
+            let rectangle = |x: f64, y: f64, side: f64, paint: Paint| {
+                let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, y, x + side, y + side));
+                Node::path(NodeId(0), path, Appearance::basic(paint, Paint::None, 0.0))
+            };
+            let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+            d.patterns.push(PatternDef::new("Magenta", vec![Arc::new(rectangle(0.0, 0.0, 20.0, magenta))]));
+            let mut art = rectangle(55.0, 55.0, 40.0, Paint::Pattern { pattern: "Magenta".into(), xf: craft_geom::Affine::IDENTITY });
+            *art.appearance.items[0].overprint_mut() = overprint;
+            let mut faded = rectangle(110.0, 110.0, 30.0, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+            faded.opacity = 0.5;
+            assert!(d.node(below).is_some());
+            for mut n in [art, faded] {
+                n.id = d.alloc_id();
+                d.insert(d.default_layer(), usize::MAX, n)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        // Paper of the page's size, so that the plate's pixels are the page's.
+        s.execute("print.setup", &json!({"settings": {"media": "custom", "width": 200, "height": 200}})).unwrap();
+        for format in ["pdf", "postscript"] {
+            let cyan = plate(&mut s, format, &json!({}), &PROCESS, "Cyan");
+            assert_eq!(cyan.len(), 200 * 200);
+            let (pattern, faded) = (cyan[75 * 200 + 75], cyan[125 * 200 + 125]);
+            assert!(pattern.abs_diff(expected) <= 2, "{format}, overprint {overprint}: {pattern}, not {expected}");
+            assert!(faded.abs_diff(128) <= 2, "{format}: the see-through art is flattened: {faded}");
+        }
+    }
+}
+
+/// In a tile of an overprinting pattern, a magenta brushed stroke covers the cyan square below it on the
+/// Cyan plate, also when see-through art on the page has the plate flattened.
+#[test]
+fn a_brushed_stroke_in_an_overprinting_pattern_covers_its_tile_on_separations() {
+    for see_through in [false, true] {
+        let (mut s, _) = square("cmyk", Color::cmyk(0.0, 0.0, 1.0, 0.0));
+        s.edit("Pattern", |d, _| {
+            let rectangle = |x: f64, side: f64, paint: Paint| {
+                let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, x, x + side, x + side));
+                Node::path(NodeId(0), path, Appearance::basic(paint, Paint::None, 0.0))
+            };
+            let mut nib = vectorcraft_brush::find(d, "3 pt. Round").unwrap();
+            nib.name = "Nib".into();
+            let vectorcraft_brush::BrushKind::Calligraphic(shape) = &mut nib.kind else { panic!("a calligraphic nib") };
+            shape.size = 10.0;
+            vectorcraft_brush::store(d, &[nib]);
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), 1.0);
+            look.stroke_mut().unwrap().brush = Some("Nib".into());
+            let line = Node::path(NodeId(0), craft_geom::shapes::line((5.0, 20.0).into(), (35.0, 20.0).into()), look);
+            let cyan = rectangle(10.0, 20.0, Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+            let tile = craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0);
+            d.patterns.push(PatternDef { tile, ..PatternDef::new("Brushed", vec![Arc::new(cyan), Arc::new(line)]) });
+            let mut art = rectangle(20.0, 160.0, Paint::Pattern { pattern: "Brushed".into(), xf: craft_geom::Affine::IDENTITY });
+            *art.appearance.items[0].overprint_mut() = true;
+            let mut faded = rectangle(140.0, 50.0, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+            faded.opacity = 0.5;
+            for mut n in std::iter::once(art).chain(see_through.then_some(faded)) {
+                n.id = d.alloc_id();
+                d.insert(d.default_layer(), usize::MAX, n)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        // Paper of the page's size, so that the plate's pixels are the page's.
+        s.execute("print.setup", &json!({"settings": {"media": "custom", "width": 200, "height": 200}})).unwrap();
+        for format in ["pdf", "postscript"] {
+            let cyan = plate(&mut s, format, &json!({}), &PROCESS, "Cyan");
+            // In the tile that starts at (80, 40): the stroke, and the cyan square beside it.
+            let (stroke, beside) = (cyan[60 * 200 + 100], cyan[68 * 200 + 100]);
+            assert!(stroke <= 2, "{format}, see-through art: {see_through}: {stroke} under the stroke");
+            assert!(beside >= 253, "{format}, see-through art: {see_through}: {beside} beside it");
+        }
+    }
 }

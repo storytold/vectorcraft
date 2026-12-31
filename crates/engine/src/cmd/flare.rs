@@ -8,34 +8,56 @@ use serde_json::{Value, json};
 use vectorcraft_doc::flare::{DEFAULT_SEED, FlareSpec, json_close, part_node, parts};
 use vectorcraft_doc::{Document, Node, NodeId};
 
-use super::create::{bbox_turn, constrained_turn};
+use super::create::{bbox_turn, constrained_turn, count_or};
 use super::oncanvas::drawing_into;
-use super::{EngineError, Result, Session, bad, check_numbers, f64_or, f64_req, given_objects, number_or};
+use super::{
+    EngineError, Result, Session, bad, check_numbers, f64_or, f64_req, given_objects, in_range, number_at_least, number_in, number_or,
+    reading_saved_step,
+};
 
 const C: &str = "shape.editFlare";
 
+/// The values a setting of [`SETTINGS`] takes.
+#[derive(Clone, Copy)]
+enum Limit {
+    /// Every number.
+    Any,
+    /// This number or more.
+    AtLeast(f64),
+    /// From the first number to the second.
+    Range(f64, f64),
+}
+
 /// `shape.flare`'s settings besides the center, the rings' end point, the counts and the seed:
-/// (key, default).
-const SETTINGS: [(&str, f64); 9] = [
-    ("diameter", 100.0),
-    ("opacity", 50.0),
-    ("brightness", 30.0),
-    ("growth", 20.0),
-    ("fuzziness", 50.0),
-    ("longest", 300.0),
-    ("rayFuzziness", 100.0),
-    ("rotation", 0.0),
-    ("largest", 50.0),
+/// (key, default, the values it takes).
+const SETTINGS: [(&str, f64, Limit); 9] = [
+    ("diameter", 100.0, Limit::AtLeast(1.0)),
+    ("opacity", 50.0, Limit::Range(0.0, 100.0)),
+    ("brightness", 30.0, Limit::Range(0.0, 100.0)),
+    ("growth", 20.0, Limit::Range(0.0, 1000.0)),
+    ("fuzziness", 50.0, Limit::Range(0.0, 100.0)),
+    ("longest", 300.0, Limit::Range(0.0, 1000.0)),
+    ("rayFuzziness", 100.0, Limit::Range(0.0, 100.0)),
+    ("rotation", 0.0, Limit::Any),
+    ("largest", 50.0, Limit::Range(0.0, 1000.0)),
 ];
 
-/// The whole number of 0 or more `p` gives for `key`, or `default`.
-fn count_or(p: &Value, key: &str, default: u64, cmd: &str) -> Result<u64> {
-    let n = number_or(p, key, default as f64, cmd)?;
-    if n.is_finite() && n >= 0.0 && n.fract() == 0.0 {
-        Ok(n as u64)
-    } else {
-        Err(bad(cmd, format!("`{key}` must be a whole number of at least 0, not {n}")))
+/// Reads a flare setting or uses its default. A live call rejects values outside its range.
+/// A saved step uses the nearest limit.
+fn setting(p: &Value, key: &str, default: f64, limit: Limit, cmd: &str) -> Result<f64> {
+    match limit {
+        Limit::Any => number_or(p, key, default, cmd),
+        Limit::AtLeast(lo) => number_at_least(p, key, default, lo, cmd),
+        Limit::Range(lo, hi) => number_in(p, key, default, (lo, hi), cmd),
     }
+}
+
+/// The most rays and the most rings a flare has.
+const MAX_PARTS: f64 = 50.0;
+
+/// The count of rays or rings `p` gives for `key`, as [`count_or`] reads it: from 0 to [`MAX_PARTS`].
+fn part_count(p: &Value, key: &str, default: u64, cmd: &str) -> Result<u64> {
+    in_range(count_or(p, key, default as f64, cmd)?, key, (0.0, MAX_PARTS), cmd).map(|n| n as u64)
 }
 
 /// `end`, the rings' end point, or an error naming `x2` or `y2` when that coordinate is not a
@@ -47,14 +69,12 @@ fn finite_end(end: Point, cmd: &str) -> Result<Point> {
     }
 }
 
-/// `shape.flare`'s params `p` with every setting given: the defaults filled in, the counts at most
-/// 50 and the rings' end point as `x2`, `y2` (from `pathLength` and `direction` when `p` gives no
+/// `shape.flare`'s params `p` with every setting given: the defaults filled in, the counts
+/// checked and the rings' end point as `x2`, `y2` (from `pathLength` and `direction` when `p` gives no
 /// end point), with `ringSeed` when `p` gives one.
 fn settings_of(p: &Value, cmd: &str) -> Result<Value> {
     let c = Point::new(f64_req(p, "cx", cmd)?, f64_req(p, "cy", cmd)?);
-    let mut numbers: Vec<&str> = SETTINGS.iter().map(|(key, _)| *key).collect();
-    numbers.extend(["x2", "y2", "direction", "pathLength", "seed", "ringSeed"]);
-    check_numbers(p, &numbers, cmd)?;
+    check_numbers(p, &["x2", "y2", "direction", "pathLength", "seed", "ringSeed"], cmd)?;
     let seed_of = |key: &str| match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v.as_u64().map(Some).ok_or_else(|| bad(cmd, format!("`{key}` must be a whole number of at least 0, not {v}"))),
@@ -65,8 +85,8 @@ fn settings_of(p: &Value, cmd: &str) -> Result<Value> {
         Some(r) if r >= 1 << 53 => return Err(bad(cmd, format!("`ringSeed` must be below 2^53, not {r}"))),
         r => r,
     };
-    let rays = count_or(p, "rays", 15, cmd)?.min(50);
-    let rings = count_or(p, "rings", 10, cmd)?.min(50);
+    let rays = part_count(p, "rays", 15, cmd)?;
+    let rings = part_count(p, "rings", 10, cmd)?;
     // The end point is given whole or not at all: a lone `x2` or `y2` is refused.
     let end = match (p.get("x2").and_then(Value::as_f64), p.get("y2").and_then(Value::as_f64)) {
         (Some(x), Some(y)) => Point::new(x, y),
@@ -80,8 +100,8 @@ fn settings_of(p: &Value, cmd: &str) -> Result<Value> {
     if let Some(r) = ring_seed {
         v["ringSeed"] = json!(r);
     }
-    for (key, default) in SETTINGS {
-        v[key] = json!(f64_or(p, key, default));
+    for (key, default, limit) in SETTINGS {
+        v[key] = json!(setting(p, key, default, limit, cmd)?);
     }
     Ok(v)
 }
@@ -149,8 +169,10 @@ pub(super) fn flare(s: &mut Session, p: &Value) -> Result<Value> {
 pub fn flare_settings(d: &Document, id: NodeId) -> Option<FlareSpec> {
     let n = d.node(id)?;
     let spec = n.extras().flare.as_deref()?;
-    // Settings a file holds are read as `shape.flare` reads them.
-    let spec = FlareSpec { params: settings_of(&spec.params, "shape.flare").ok()?, transform: spec.transform };
+    // Settings a file holds are read as `shape.flare` reads those of a saved step: one past its limit counts as the
+    // limit, which is what the flare is drawn with.
+    let params = reading_saved_step(true, || settings_of(&spec.params, "shape.flare")).ok()?;
+    let spec = FlareSpec { params, transform: spec.transform };
     spec.draws(n).then_some(spec)
 }
 
@@ -210,14 +232,14 @@ fn edited(old: &Value, p: &Value, xf: Affine) -> Result<Value> {
     };
     v["x2"] = json!(end.x);
     v["y2"] = json!(end.y);
-    for (key, _) in SETTINGS {
+    for (key, _, limit) in SETTINGS {
         if p.get(key).is_some_and(|x| !x.is_null()) {
-            v[key] = json!(number_or(p, key, 0.0, C)?);
+            v[key] = json!(setting(p, key, 0.0, limit, C)?);
         }
     }
     for key in ["rays", "rings"] {
         if p.get(key).is_some_and(|x| !x.is_null()) {
-            v[key] = json!(count_or(p, key, 0, C)?.min(50));
+            v[key] = json!(part_count(p, key, 0, C)?);
         }
     }
     settings_of(&v, C)
@@ -226,7 +248,7 @@ fn edited(old: &Value, p: &Value, xf: Affine) -> Result<Value> {
 /// `shape.editFlare`: draw the flares again with the settings `p` changes, each in its place and
 /// transformed as it has been since it was drawn, as one undo step.
 pub(super) fn edit_flare(s: &mut Session, p: &Value) -> Result<Value> {
-    let mut numbers: Vec<&str> = SETTINGS.iter().map(|(key, _)| *key).collect();
+    let mut numbers: Vec<&str> = SETTINGS.iter().map(|(key, ..)| *key).collect();
     numbers.extend(["cx", "cy", "x2", "y2", "pathLength", "direction", "rays", "rings"]);
     check_numbers(p, &numbers, C)?;
     let flares = flares_to_edit(s, p)?;

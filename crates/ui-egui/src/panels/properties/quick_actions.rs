@@ -587,13 +587,13 @@ fn action_icon(id: &str, tools: crate::icons::ToolIcons) -> Option<&'static str>
     }
     let icon = match id {
         "object.clippingMask.make" | "object.maskImage" => "dc-clipping-mask",
-        "object.isolate" => "frame",
+        "object.isolate" => "dc-isolate",
         "object.expandShape" => "dc-expand-shape",
         "livePaint.merge" => "dc-live-paint-merge",
         "ui.blendOptions" => "dc-blend",
         "object.repeat.options" => "dc-repeater",
         "ui.recolorDialog" => "dc-recolor-artwork",
-        "ui.retype" => "text-cursor-input",
+        "ui.retype" => "dc-retype",
         "ui.findAndReplace" => "search",
         "type.createOutlines" => "dc-outline-stroke",
         crate::panels::concept_vector::OPEN => "dc-concept-to-vector",

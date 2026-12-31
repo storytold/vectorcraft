@@ -769,6 +769,25 @@ pub(crate) struct IsolationFrame {
     no_inks: Option<f64>,
 }
 
+impl crate::CanvasCache {
+    /// Drops what the renderers on this thread keep, and the frames of documents that are not in `open`, by uid. The frame
+    /// shown of an open document stays.
+    pub(crate) fn release_closed(&mut self, open: &[u64]) {
+        self.renderer.release();
+        if let Some(patches) = &mut self.patch_renderer {
+            patches.renderer = None;
+        }
+        let closed = |key: &CacheKey| open.iter().all(|uid| *uid as usize != key.doc);
+        self.fill.take_if(|fill| closed(&fill.key));
+        self.isolation_frame.take_if(|frame| closed(&frame.key));
+        self.still.take_if(|(key, _)| closed(key));
+        // A frame asked for again has no key that names its document.
+        if self.key.as_ref().is_none_or(closed) {
+            (self.key, self.shown, self.texture, self.plugin_overlays) = (None, None, None, None);
+        }
+    }
+}
+
 impl IsolationFrame {
     /// The frame `canvas` shows; None while it shows none.
     fn of(canvas: &crate::CanvasCache) -> Option<Self> {
@@ -2107,7 +2126,7 @@ fn artwork_backdrop(app: &VectorcraftApp, st: &vectorcraft_engine::DocState) -> 
             // In Overprint Preview the canvas around the artboards is white paper.
             everywhere: vectorcraft_render::proof::overprint_preview_on().then_some([255; 3]),
             artboards: st.doc.artboards.iter().map(|ab| (ab.rect, rgb(artboard_paper(ab, paper)))).collect(),
-            grid: shows_transparency_grid(st).then(|| {
+            grid: shows_transparency_grid(st, app.session.prefs.transparency_grid_by_default).then(|| {
                 let (size, colors) = app.session.prefs.transparency_grid_appearance(setup);
                 (colors.map(|c| rgb(crate::panels::c32(&c))), size.cell())
             }),

@@ -330,8 +330,11 @@ pub(super) fn refresh(app: &mut VectorcraftApp) {
     app.three_d.library.installed = Some(entries.iter().filter_map(|e| Some((e["id"].as_str()?.into(), e["name"].as_str()?.into()))).collect());
 }
 
+/// Show the material library for the active document.
 pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let Some(st) = app.session.active() else { return };
+    let Some(st) = app.session.active() else {
+        return crate::panels::empty_state(ui, "dc-cube", tl!("No document"), tl!("Open a document to use its materials."));
+    };
     let drawing = (st.uid, st.reverts);
     let doc = st.doc.clone();
     let selected = !st.selection.objects.is_empty();
@@ -388,7 +391,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             super::finish(app);
             run(app, "material.apply", json!({"name": &preset.name, "builtIn": builtin}));
         }
-        let can_clear = app.session.active().is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).and_then(super::find).is_some()));
+        let can_clear = super::can_clear_material_shown(app);
         if clicked(&Button::new(tl!("Clear Material")).enabled(can_clear).show(ui)) {
             super::finish(app);
             run(app, "material.clear", json!({}));

@@ -773,6 +773,12 @@ font-technology	Variable	可變
 	Edit Path	編輯路徑
 	Mask	遮色片
 	Crop Marks	裁切標記
+page-box	Art	圖稿
+page-box	Bleed	出血
+page-box	Bounding Box	邊界框
+page-box	Crop	裁切
+page-box	Media	媒體框
+page-box	Trim	成品尺寸
 	Crop To	裁切至
 	Crystallize Tool	結晶化工具
 	CSS Properties	CSS 屬性
@@ -9951,7 +9957,7 @@ breakText	Glyphs	字符
 @msg	give a pattern name or select an object painted with a pattern	請提供圖樣名稱，或選取以圖樣上色的物件
 @msg	give at least one of clip, invert, disabled, linked	clip、invert、disabled、linked 請至少提供一個
 @msg	give color, none, swatch or gradient	請提供 color、none、swatch 或 gradient
-@msg	give color, none, swatch, gradient or opacity	請提供 color、none、swatch、gradient 或 opacity
+@msg	give color, none, swatch, gradient, pattern or opacity	請提供 color、none、swatch、gradient、pattern 或 opacity
 @msg	give dataBase64	請提供 dataBase64
 @msg	give either at (a click) or area (a path drawn around the overlaps)	請提供 at (一次點按) 或 area (圍繞重疊處繪製的路徑) 其中之一
 @msg	give formats or a preset, not both	請提供 formats 或預設集，不要兩者都提供

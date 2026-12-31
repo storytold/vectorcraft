@@ -28,7 +28,7 @@ impl ColumnArt {
     /// A copy of `art` with the design's frame fitted to `cell`, as [`fit_design`] fits it. Fresh ids.
     pub(super) fn fit(&self, d: &mut Document, art: &Node, cell: Rect) -> Option<Arc<Node>> {
         let art = super::placed(art.clone(), fit_affine(self.frame?, cell));
-        Some(Arc::new(d.reid(&art)))
+        Some(Arc::new(d.reid_drawn(art)))
     }
 }
 
@@ -170,7 +170,7 @@ fn fill_in_place(n: &mut Node, v: f64) {
 }
 
 /// `art` without the paths made into guides, at any depth.
-fn without_guides(art: &Node) -> Node {
+pub(super) fn without_guides(art: &Node) -> Node {
     let mut n = art.clone();
     if let Some(ch) = n.children_mut() {
         let old = std::mem::take(ch);
@@ -239,6 +239,19 @@ impl Allowance {
     }
 }
 
+/// The box that a cut copy `art` of a design is clipped to, but for the side it is cut at: that of the copy and of each
+/// object in it that isn't a group or layer, as the brush art past a brushed stroke counts only in its own object's box.
+/// `None` for art that draws nothing.
+pub(super) fn painted_box(d: &Document, art: &Node) -> Option<Rect> {
+    let mut b = vectorcraft_render::painted_bounds(d, art);
+    art.walk(&mut |n| {
+        if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+            b = craft_geom::union_opt(b, vectorcraft_render::painted_bounds(d, n));
+        }
+    });
+    b.or_else(|| art.geometric_bounds())
+}
+
 /// Column or bar `rect` of value `value` drawn with column design `c` (Object › Graph › Column), as a group of fresh art,
 /// its copies spent from `left`. `far_low`: the value end of the column is at the rect's lower coordinate (the top of a
 /// column above zero, the left end of a bar below zero), so repeating copies stack from the other end. `per_unit`: plot
@@ -266,7 +279,7 @@ pub(super) fn column_art(
     // by `a` and clipped to what it paints, cut at `at` (an x when `along_x`, else a y) with the side below `at` kept when
     // `keep_low` (two objects more).
     let copy = |d: &mut Document, a: Affine| {
-        let mut art = d.reid(&super::placed(c.art.clone(), a));
+        let mut art = d.reid_drawn(super::placed(c.art.clone(), a));
         if c.in_place {
             fill_in_place(&mut art, value);
         }
@@ -275,16 +288,8 @@ pub(super) fn column_art(
     let fit = |d: &mut Document, cell: Rect, left: &mut Allowance| left.take(cost).then(|| Arc::new(copy(d, fit_affine(frame, cell))));
     let clipped = |d: &mut Document, a: Affine, (along_x, keep_low, at): (bool, bool, f64), left: &mut Allowance| {
         let art = left.take(cost + 2).then(|| copy(d, a))?;
-        // The box of the copy and of each object in it that isn't a group or layer, as the brush art past a brushed
-        // stroke counts only in its own object's box.
-        let mut b = vectorcraft_render::painted_bounds(d, &art);
-        art.walk(&mut |n| {
-            if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
-                b = craft_geom::union_opt(b, vectorcraft_render::painted_bounds(d, n));
-            }
-        });
         // A copy that draws nothing (a design of totals alone) needs no clip.
-        let Some(b) = b.or_else(|| art.geometric_bounds()) else { return Some(Arc::new(art)) };
+        let Some(b) = painted_box(d, &art) else { return Some(Arc::new(art)) };
         let keep = match (along_x, keep_low) {
             (true, true) => Rect::new(b.x0, b.y0, at.max(b.x0), b.y1),
             (true, false) => Rect::new(at.min(b.x1), b.y0, b.x1, b.y1),

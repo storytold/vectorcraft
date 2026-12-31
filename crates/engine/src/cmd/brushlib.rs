@@ -23,9 +23,9 @@ use super::brushsym::{apply_brush, brush_stroke, brush_targets, roots};
 use super::clipboard::Clipboard;
 use super::clipboard::resources::{Imported, SwatchChoices};
 use super::patterncmds::add_pattern;
-use super::swatchlib::names_param;
+use super::swatchlib::recorded_names;
 use super::swatchlib::{FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, shown_id, shown_library_id, stem};
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param};
+use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, recorded_switch_or, str_param};
 
 /// The extension of saved brush libraries: native documents.
 pub const BRUSHES_EXT: &str = vectorcraft_format::EXTENSION;
@@ -107,7 +107,8 @@ impl BrushLibrary {
     }
 
     /// Document `src`'s brushes `names` (empty: all of them, in panel order) as a library named
-    /// `name`: the brushes and every resource their art uses.
+    /// `name`: the brushes and every resource their art uses. An error when the library would copy the
+    /// opacity masks shared in the art of those resources into too many objects.
     pub fn from_document(src: &Document, names: &[String], name: String) -> std::result::Result<Self, String> {
         let all = brush::library(src);
         // Names looked up in sets: scanning the lists for each brush made a library of N brushes
@@ -119,6 +120,7 @@ impl BrushLibrary {
         let wanted: HashSet<&str> = names.iter().map(String::as_str).collect();
         let picked = all.iter().filter(|b| names.is_empty() || wanted.contains(b.name.as_str()));
         let clip = Clipboard::gather(src, picked.map(|b| stroke(&b.name)).collect());
+        clip.check_document_masks().map_err(|e| e.to_string())?;
         let mut doc = clip.to_document();
         for l in &mut doc.layers {
             if let Some(ch) = Arc::make_mut(l).children_mut() {
@@ -1340,8 +1342,8 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "brush.addFromLibrary";
     let (info, lib) = library_param(s, p, C)?;
-    let mut names = names_param(p, C)?;
-    names.extend(super::text_param(p, "name", C)?.map(str::to_string));
+    let mut names = recorded_names(p, C)?;
+    names.extend(super::recorded_text(p, "name", C)?.map(str::to_string));
     if let Some(n) = names.iter().find(|n| lib.brush(n).is_none()) {
         return Err(bad(C, format!("no brush `{n}` in `{}`", lib.name)));
     }
@@ -1349,7 +1351,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // Each once, in the order asked for.
     let mut seen = HashSet::new();
     picked.retain(|n| seen.insert(n.clone()));
-    let apply = bool_or(p, "apply", false);
+    let apply = recorded_switch_or(p, "apply", false, C)?;
     if apply && picked.is_empty() {
         return Err(bad(C, format!("`{}` has no brushes to apply", lib.name)));
     }
@@ -1402,7 +1404,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "brush.saveLibrary";
     let st = s.doc()?;
     let name = super::trimmed_param(p, "name", C)?.map_or_else(|| stem(&st.title()).to_string(), str::to_string);
-    let lib = BrushLibrary::from_document(&st.doc, &names_param(p, C)?, name).map_err(|e| bad(C, e))?;
+    let lib = BrushLibrary::from_document(&st.doc, &recorded_names(p, C)?, name).map_err(|e| bad(C, e))?;
     if lib.is_empty() {
         return Err(bad(C, "the document has no brushes to save"));
     }

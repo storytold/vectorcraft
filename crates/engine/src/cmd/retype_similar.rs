@@ -95,13 +95,14 @@ impl SimilarSearch {
 
     /// The shapes compared, and whether shapes past the limits were left out. Without members, the
     /// shapes in an image's other ink count where the fonts of `db` show that they are letters, as in
-    /// the scan ([`super::fonts::rank_pieces`]).
+    /// the scan ([`super::fonts::rank_pieces`]), and a shape across the edge of the area counts whole when a
+    /// letter read from it is centered in the area.
     pub(super) fn pieces(&self, db: &FontDb) -> Result<(Vec<Piece>, bool)> {
         let (pieces, mut truncated, _) = super::retype_pieces_in(&self.content, &self.roots, Some(image::DEFAULT_THRESHOLD), self.area)?;
         let read;
         let members = if !self.members.is_empty() {
             &self.members
-        } else if pieces.iter().any(|pc| pc.other.is_some()) {
+        } else if pieces.iter().any(|pc| pc.other.is_some() || !super::inks::is_centered_in(pc, self.area)) {
             let ranked = super::fonts::rank_pieces(db, &self.content, (pieces.clone(), truncated), None, false, None, self.area)?;
             truncated = ranked.limited;
             // A shape centered in the area counts whole when none of the letters it reads as does.

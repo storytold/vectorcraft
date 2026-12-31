@@ -37,6 +37,7 @@ use craft_geom::{Affine, Point};
 use egui::{Context, Ui};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Selection;
+use vectorcraft_effects::pixel::TEXTURE_IMAGE;
 use vectorcraft_effects::{EffectInfo, PIXEL_EFFECTS, PixelSpace};
 
 use super::effect;
@@ -224,6 +225,16 @@ fn commit(app: &mut VectorcraftApp, answer: &GalleryAnswer) -> Result<(), String
     }
     let ready = open
         .check_source(app)
+        .and_then(|()| {
+            answer.batch["commands"].as_array().into_iter().flatten().try_for_each(|command| {
+                let params = &command["params"];
+                effect::check_loaded_texture(
+                    params["effect"].as_str().unwrap_or_default(),
+                    params["params"]["texture"].as_str(),
+                    params["params"][TEXTURE_IMAGE].as_str(),
+                )
+            })
+        })
         .and_then(|()| if open.ready_to_edit(app)? { Ok(()) } else { Err(tl!("Finish the current edit before applying the effects").into()) });
     if let Err(why) = ready {
         app.effect_dialogs.gallery = Some(open);
@@ -727,7 +738,14 @@ impl StackDialog for EffectGalleryDialog {
         match self.session.field_change(&self.catalog, self.selected, field, &value)? {
             Some(SessionField::Change(mut change)) => {
                 if let EffectChange::Replace { effects, .. } = &mut change {
-                    effects.iter_mut().for_each(|effect| self.type_colors(effect));
+                    for effect in effects {
+                        if let Some(FieldValue::Json(source @ Value::Object(_))) = effect.fields.get(TEXTURE_IMAGE) {
+                            let stored =
+                                vectorcraft_engine::cmd::read_texture_image(source, "ui.dialog.set").map_err(|e| format!("`{field}`: {e}"))?;
+                            effect.fields.set(TEXTURE_IMAGE, stored);
+                        }
+                        self.type_colors(effect);
+                    }
                 }
                 self.apply(change);
                 self.held.clear_refusal();
@@ -1142,6 +1160,53 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
             .unwrap();
         bytes
+    }
+
+    #[test]
+    fn gallery_ok_refuses_a_loaded_texture_without_an_image() {
+        let (mut app, ctx, node) = drawing();
+        set(&app, &ctx, "preview", json!(false));
+        set(&app, &ctx, "effects", json!([{"filter": "distort.glass", "visible": true, "params": {"texture": "loaded"}}]));
+        hold_ok(&app, &ctx);
+        frame(&mut app, &ctx);
+
+        let held = app.dialogs().unwrap().with(|h| h.held_state(id()));
+        assert!(matches!(held, Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("Load a texture image")));
+        assert!(app.effect_dialogs.gallery.is_some());
+        assert!(effects(&app, node).is_empty());
+    }
+
+    #[test]
+    fn gallery_layers_decode_texture_sources_when_set() {
+        use vectorcraft_effects::pixel::texture;
+
+        let (mut app, ctx, node) = drawing();
+        let layers = |source: Value| json!([{"filter": "distort.glass", "visible": true, "params": {"texture": "loaded", "textureImage": source}}]);
+        let dialogs = app.dialogs().unwrap();
+        let shown = || dialogs.with(|h| h.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap().json_fields().unwrap());
+        let png = texture_png(6);
+        let dir = vectorcraft_testkit::TempDir::new("gallery-texture-source");
+        let path = dir.join("texture.png");
+        std::fs::write(&path, &png).unwrap();
+        for source in [json!({"name": "texture.png", "dataBase64": vectorcraft_format::base64_encode(&png)}), json!({"path": path})] {
+            set(&app, &ctx, "effects", layers(source));
+            let shown = shown();
+            let stored = shown["effects"][0]["params"]["textureImage"].as_str().unwrap();
+            assert_eq!(texture(stored).map(|image| image.size()), Some((6, 4)));
+        }
+        let before = shown();
+        let stored = before["effects"][0]["params"]["textureImage"].as_str().unwrap();
+
+        let bad = layers(json!({"name": "texture.png", "dataBase64": "bm90IGFuIGltYWdl"}));
+        assert!(dialogs.with(|h| h.set_json_field(&ctx, id(), "effects", bad)).unwrap_err().contains("`effects`"));
+        assert_eq!(shown(), before);
+
+        frame(&mut app, &ctx);
+        assert_eq!(effects(&app, node)[0].params["textureImage"], stored, "the canvas previews the decoded texture");
+        hold_ok(&app, &ctx);
+        frame(&mut app, &ctx);
+        assert!(app.effect_dialogs.gallery.is_none());
+        assert_eq!(effects(&app, node)[0].params["textureImage"], stored);
     }
 
     #[test]

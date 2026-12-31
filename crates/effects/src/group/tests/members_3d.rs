@@ -92,6 +92,24 @@ fn a_members_effects_around_its_3d_effect_run_in_order_before_its_groups() {
     assert_scaled(&d, member, extruded, 0.25, "offset, extruded and scaled");
 }
 
+/// The Offset Path of a group reshapes the 3D art in the symbol of an instance without effects, and in a
+/// symbol nested in that, as it reshapes that art placed directly.
+#[test]
+fn a_groups_offset_reshapes_the_3d_art_in_the_symbols_of_plain_instances() {
+    let solid = square_with(1, vec![extrude()]);
+    let d = doc_with_symbols(vec![("s", solid.clone()), ("holder", Node::group(NodeId(21), vec![Arc::new(instance_of(7, "s"))]))]);
+    let direct = drawn_bounds(&drawn_group(&d, vec![solid.clone()], offset_10())).unwrap();
+    let source = own_box(&d, &solid);
+    assert!(direct.width() > source.width(), "the offset reaches the faces: {direct:?} from {source:?}");
+    for symbol in ["s", "holder"] {
+        let art = drawn_group(&d, vec![instance_of(6, symbol)], offset_10());
+        assert_eq!(three_d_left(&art), 0, "{symbol}: the 3D effect is drawn before the offset");
+        let drawn = drawn_bounds(&art).unwrap();
+        let apart = [drawn.x0 - direct.x0, drawn.y0 - direct.y0, drawn.x1 - direct.x1, drawn.y1 - direct.y1];
+        assert!(apart.iter().fold(0.0_f64, |most, d| most.max(d.abs())) < 1e-6, "{symbol}: {drawn:?}, directly {direct:?}");
+    }
+}
+
 /// A nested group's 3D effect, and those of the members of plain groups and of groups with effects of
 /// their own, are drawn before the effects around them.
 #[test]

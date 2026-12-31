@@ -1791,11 +1791,13 @@ fn directional_texture(effects: &[Effect], w: usize) -> Vec<u8> {
 
 /// As [`directional_texture`], on speckled art: strokes leave flat art as it is.
 fn directional_strokes(effects: &[Effect], w: usize) -> Vec<u8> {
-    let speckle = |x: usize, y: usize| {
-        let h = (x as u32).wrapping_mul(374_761_393).wrapping_add((y as u32).wrapping_mul(668_265_263));
-        ((h ^ (h >> 13)).wrapping_mul(1_274_126_177) >> 26) as u8
-    };
     painted_through(effects, image(w, w, |x, y| grey(110 + speckle(x, y))), w)
+}
+
+/// A random level (0..64) for pixel (`x`, `y`).
+fn speckle(x: usize, y: usize) -> u8 {
+    let h = (x as u32).wrapping_mul(374_761_393).wrapping_add((y as u32).wrapping_mul(668_265_263));
+    ((h ^ (h >> 13)).wrapping_mul(1_274_126_177) >> 26) as u8
 }
 
 fn painted_through(effects: &[Effect], mut art: Vec<u8>, w: usize) -> Vec<u8> {
@@ -1886,6 +1888,101 @@ fn a_transform_turns_and_reflects_the_patterns_before_it() {
     }
 }
 
+/// Art under strokes or fibers before a Transform effect looks as those do alone, turned a quarter
+/// counterclockwise or flipped left to right with the art. After the Transform effect the filter
+/// draws along its own axes. (Rough Pastels has no relief here: its surface keeps the page's axes.)
+#[test]
+fn a_transform_turns_and_reflects_the_strokes_before_it() {
+    let w = 64;
+    let turn = Effect { id: "distort.transform".into(), params: json!({"rotate": 90}), visible: true };
+    let flip = Effect { id: "distort.transform".into(), params: json!({"reflectX": true}), visible: true };
+    // Dark above a diagonal that rises to the right, light below it, speckled for the filters that
+    // need detail.
+    let art = |(x, y): (usize, usize), speckled: bool| {
+        let tone: u8 = if x + y < w { 40 } else { 180 };
+        grey(if speckled { tone + speckle(x, y) } else { tone })
+    };
+    // How many pixels away from the raster's sides differ visibly.
+    let differing = |a: &[u8], b: &[u8]| {
+        let inside = 8..w - 8;
+        let far = |x: usize, y: usize| (0..3).any(|c| at(a, w, x, y)[c].abs_diff(at(b, w, x, y)[c]) > 8);
+        inside.clone().map(|y| inside.clone().filter(|x| far(*x, y)).count()).sum::<usize>()
+    };
+    for (id, params, speckled) in [
+        ("artistic.coloredPencil", json!({}), true),
+        ("artistic.roughPastels", json!({"relief": 0}), true),
+        ("artistic.smudgeStick", json!({"strokeLength": 8}), true),
+        ("brushStrokes.darkStrokes", json!({}), true),
+        ("brushStrokes.inkOutlines", json!({"strokeLength": 20}), true),
+        ("brushStrokes.sumiE", json!({"strokeWidth": 12}), true),
+        ("sketch.chalkCharcoal", json!({}), true),
+        // The line along an edge that rises to the right.
+        ("sketch.charcoal", json!({}), false),
+        ("sketch.waterPaper", json!({}), true),
+    ] {
+        let paint = Effect { id: id.into(), params, visible: true };
+        let plain = painted_through(std::slice::from_ref(&paint), image(w, w, |x, y| art((x, y), speckled)), w);
+        for transform in [&turn, &flip] {
+            // The pixel of the art that the Transform effect takes to (x, y).
+            let from = |x: usize, y: usize| if transform == &turn { (w - 1 - y, x) } else { (w - 1 - x, y) };
+            let moved = image(w, w, |x, y| art(from(x, y), speckled));
+            let want = image(w, w, |x, y| {
+                let (x, y) = from(x, y);
+                at(&plain, w, x, y)
+            });
+            let before = painted_through(&[paint.clone(), transform.clone()], moved.clone(), w);
+            let after = painted_through(&[transform.clone(), paint.clone()], moved, w);
+            let (off, kept) = (differing(&before, &want), differing(&after, &want));
+            assert!(off * 4 < kept, "{id} {}: {off} pixels differ, and {kept} along the filter's own axes", transform.params);
+        }
+    }
+}
+
+/// An uneven scale changes the direction of the diagonals of Dark Strokes, Ink Outlines and Sumi-e, and
+/// leaves the strokes and fibers of the filters that only turn as they are. (This one keeps the area, and
+/// with it the filters' lengths.)
+#[test]
+fn an_uneven_scale_changes_the_direction_of_brush_diagonals_only() {
+    let w = 64;
+    let stretch = Effect { id: "distort.transform".into(), params: json!({"scaleH": 200, "scaleV": 50}), visible: true };
+    for (id, params, changes) in [
+        ("artistic.coloredPencil", json!({}), false),
+        ("artistic.roughPastels", json!({}), false),
+        ("artistic.smudgeStick", json!({"strokeLength": 8}), false),
+        ("brushStrokes.darkStrokes", json!({}), true),
+        ("brushStrokes.inkOutlines", json!({"strokeLength": 20}), true),
+        ("brushStrokes.sumiE", json!({"strokeWidth": 12}), true),
+        ("sketch.chalkCharcoal", json!({}), false),
+        ("sketch.charcoal", json!({}), false),
+        ("sketch.waterPaper", json!({}), false),
+    ] {
+        let paint = Effect { id: id.into(), params, visible: true };
+        let plain = directional_strokes(std::slice::from_ref(&paint), w);
+        let stretched = directional_strokes(&[paint, stretch.clone()], w);
+        assert_eq!(stretched != plain, changes, "{id}");
+    }
+}
+
+/// The threads of Rough Pastels' canvas run along the page's axes whatever turns its strokes. On flat
+/// art the strokes have one color, so the drawing shows only the threads.
+#[test]
+fn turned_rough_pastels_strokes_leave_the_surface_on_the_page_axes() {
+    let w = 64;
+    let drawn = |mut params: serde_json::Value, basis: Option<serde_json::Value>| {
+        if let Some(basis) = basis {
+            params["_textureBasis"] = basis;
+        }
+        directional_texture(&[Effect { id: "artistic.roughPastels".into(), params, visible: true }], w)
+    };
+    let canvas = json!({"texture": "canvas", "relief": 20, "lightDirection": "bottom"});
+    let plain = drawn(canvas.clone(), None);
+    // Light from below shows the threads that run across.
+    let (across, down) = axis_variation(&plain, w);
+    assert!(down > across, "{across} across, {down} down");
+    let turned = drawn(canvas, Some(json!([0, -1, 1, 0])));
+    assert!(turned == plain, "the surface turned with the strokes");
+}
+
 /// An uneven scale neither stretches nor skews a pattern, which follows only the turn or
 /// reflection, through several Transform effects too.
 #[test]
@@ -1917,6 +2014,282 @@ fn an_uneven_scale_only_turns_or_reflects_a_pattern() {
     let grain = Effect { id: "texture.grain".into(), params: json!({"grainType": "horizontal"}), visible: true };
     let stretch = Effect { id: "distort.transform".into(), params: json!({"scaleH": 400, "scaleV": 100}), visible: true };
     assert_eq!(directional_texture(&[grain.clone(), stretch], 64), directional_texture(&[grain], 64));
+}
+
+/// Art over `rect` drawn with anti-aliasing.
+fn soft(rect: Rect) -> Option<ArtBounds> {
+    Some(ArtBounds { rect, soft: true })
+}
+
+/// The picture ends at the bounds of the art, however many lines the empty border of the raster
+/// around them holds: a line taken out at an edge comes from the line inside, and the line past the
+/// edge stays empty.
+#[test]
+fn deinterlace_ends_at_the_bounds_of_the_art_at_every_pixel_size() {
+    let bounds = Rect::new(1.0, 1.0, 5.0, 7.0);
+    // What lines 1 to 6 (from 0 at the top of the page) hold afterwards.
+    for (eliminate, held) in [("even", [2, 2, 2, 4, 4, 6]), ("odd", [1, 1, 3, 3, 5, 5])] {
+        // A border of two pixels is two lines tall, or a quarter of one.
+        for px in [1.0, 0.125] {
+            let origin = 1.0 - 2.0 * px;
+            let (w, h) = ((bounds.width() / px) as usize + 4, (bounds.height() / px) as usize + 4);
+            let center = |x: usize, y: usize| Point::new(origin + (x as f64 + 0.5) * px, origin + (y as f64 + 0.5) * px);
+            let s = PixelSpace { to_doc: Affine::translate((origin, origin)) * Affine::scale(px), px, line: 1.0, ..space(w, h) };
+            let mut d = image(w, h, |x, y| {
+                let p = center(x, y);
+                if bounds.contains(p) { grey(40 * p.y as u8) } else { [0; 4] }
+            });
+            fx("video.deinterlace", json!({ "eliminate": eliminate })).apply_to(&mut d, (w, h), &s, soft(bounds));
+            for y in 0..h {
+                for x in 0..w {
+                    let p = center(x, y);
+                    let want = if bounds.contains(p) { grey(40 * held[p.y as usize - 1]) } else { [0; 4] };
+                    assert_eq!(at(&d, w, x, y), want, "{eliminate}, {px}: {p:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Where the art starts past the middle of a line that stays, the line taken out below it is a copy
+/// of the next one in all its rows, at every pixel size.
+#[test]
+fn deinterlace_copies_no_line_that_the_art_covers_less_than_half_of() {
+    // How far down line 0 the art starts, and the line that line 1 becomes a copy of.
+    for (top, copied) in [(0.8, 2), (0.3, 0)] {
+        let bounds = Rect::new(0.0, top, 4.0, 5.0);
+        for px in [1.0, 0.125] {
+            let (w, h) = ((4.0 / px) as usize, (5.0 / px) as usize);
+            let s = PixelSpace { to_doc: Affine::scale(px), px, line: 1.0, ..space(w, h) };
+            let line = |y: usize| ((y as f64 + 0.5) * px) as u8;
+            let mut d = image(w, h, |_, y| if (y as f64 + 0.5) * px > top { grey(40 * (line(y) + 1)) } else { [0; 4] });
+            fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &s, soft(bounds));
+            let rows: Vec<_> = (0..h).filter(|y| line(*y) == 1).map(|y| at(&d, w, w / 2, y)).collect();
+            assert_eq!(rows, vec![grey(40 * (copied + 1)); (1.0 / px) as usize], "from {top}, {px}");
+        }
+    }
+}
+
+/// Art over one whole line and part of the line above it, taken out and with nothing to copy, stays
+/// as it is at every pixel size.
+#[test]
+fn deinterlace_leaves_art_without_another_line() {
+    let bounds = Rect::new(0.0, 0.75, 4.0, 2.0);
+    for px in [0.25, 0.125] {
+        let (w, h) = ((4.0 / px) as usize, (3.0 / px) as usize);
+        let s = PixelSpace { to_doc: Affine::scale(px), px, line: 1.0, ..space(w, h) };
+        let src = image(w, h, |_, y| match (y as f64 + 0.5) * px {
+            y if y < bounds.y0 || y > bounds.y1 => [0; 4],
+            y if y < 1.0 => grey(40),
+            _ => grey(200),
+        });
+        let mut d = src.clone();
+        fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &s, soft(bounds));
+        assert_eq!(d, src, "{px}");
+    }
+}
+
+/// A line inside the art is opaque when it copies a line that the art covers in part.
+#[test]
+fn deinterlace_fills_a_whole_line_from_a_partly_covered_one() {
+    let (w, h) = (2, 5);
+    // The art covers 70 percent of line 0.
+    let bounds = Rect::new(0.0, 0.3, 2.0, 5.0);
+    let mut d = image(w, h, |_, y| if y == 0 { [84, 84, 84, 179] } else { grey(40 * y as u8) });
+    fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &space(w, h), soft(bounds));
+    for x in 0..w {
+        assert_eq!([0, 1, 2, 3].map(|y| at(&d, w, x, y)), [[84, 84, 84, 179], grey(120), grey(80), grey(80)], "column {x}");
+    }
+}
+
+/// Where the first row of pixels has its middle outside the art, which covers a twentieth of it, the line
+/// taken out below it is a copy of the next one.
+#[test]
+fn deinterlace_copies_no_row_with_its_middle_outside_the_art() {
+    let (w, h) = (2, 6);
+    // The middles of the rows lie at 0, 1, 2 and so on.
+    let s = PixelSpace { to_doc: Affine::translate((0.0, -0.5)), ..space(w, h) };
+    let bounds = Rect::new(0.0, 0.45, 2.0, 5.5);
+    let src = image(w, h, |_, y| if y == 0 { [6, 6, 6, 13] } else { grey(40 * y as u8) });
+    for create in ["duplication", "interpolation"] {
+        let mut d = src.clone();
+        fx("video.deinterlace", json!({"eliminate": "even", "create": create})).apply_to(&mut d, (w, h), &s, soft(bounds));
+        for x in 0..w {
+            assert_eq!([0, 1, 2].map(|y| at(&d, w, x, y)), [[6, 6, 6, 13], grey(80), grey(80)], "{create}, column {x}");
+        }
+    }
+}
+
+/// A line whose only source is a row that the art covers a twentieth of gets four times the coverage of
+/// that row at most.
+#[test]
+fn deinterlace_raises_a_faint_row_no_more_than_four_times() {
+    let (w, h) = (2, 4);
+    // The middles of the rows lie at 0, 1, 2 and 3. The art ends before the middle of line 2.
+    let s = PixelSpace { to_doc: Affine::translate((0.0, -0.5)), ..space(w, h) };
+    let bounds = Rect::new(0.0, 0.45, 2.0, 2.4);
+    let rows = [[6, 6, 6, 13], grey(40), grey(80), [0; 4]];
+    let mut d = image(w, h, |_, y| rows[y]);
+    fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &s, soft(bounds));
+    for x in 0..w {
+        assert_eq!([0, 1, 2, 3].map(|y| at(&d, w, x, y)), [rows[0], [24, 24, 24, 52], rows[2], rows[3]], "column {x}");
+    }
+}
+
+/// Art drawn without anti-aliasing paints a pixel in full or not at all, so a copy of a line that the
+/// edge cuts has the opacity of that line, and a line that the edge cuts takes that of the one it copies.
+#[test]
+fn deinterlace_keeps_the_opacity_of_art_with_hard_edges() {
+    let (w, h) = (2, 5);
+    let half = |tone: u8| [tone, tone, tone, 128];
+    let rows = |d: &[u8]| [0, 1, 2, 3].map(|y| at(d, w, 1, y));
+    let run = |top: f64, row: &dyn Fn(usize) -> [u8; 4]| {
+        let mut d = image(w, h, |_, y| row(y));
+        let bounds = ArtBounds { rect: Rect::new(0.0, top, 2.0, 5.0), soft: false };
+        fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &space(w, h), Some(bounds));
+        d
+    };
+    let first_kept = run(0.3, &|y| half(20 * (y as u8 + 1)));
+    assert_eq!(rows(&first_kept), [half(20), half(20), half(60), half(60)]);
+    let first_taken_out = run(1.3, &|y| match y {
+        0 => [0; 4],
+        1 => [10, 10, 10, 64],
+        y => half(20 * (y as u8 + 1)),
+    });
+    assert_eq!(rows(&first_taken_out), [[0; 4], half(60), half(60), half(60)]);
+}
+
+/// A soft pixel at the edge of the art with its center outside the bounds takes the color of the line
+/// inside, in its own column, and keeps its coverage.
+#[test]
+fn deinterlace_keeps_the_columns_of_soft_edges() {
+    // Two pixels wide: 40 on the left, 200 on the right. The art starts at 1.7.
+    let (w, h) = (2, 5);
+    let color = |x: usize| if x == 0 { 40 } else { 200 };
+    let mut d = image(w, h, |x, y| match y {
+        0 => [0; 4],
+        1 => [12, 12, 12, 77],
+        _ => grey(color(x)),
+    });
+    let bounds = Rect::new(0.0, 1.7, 2.0, 5.0);
+    fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &space(w, h), soft(bounds));
+    assert_eq!([at(&d, w, 0, 1), at(&d, w, 1, 1)], [[12, 12, 12, 77], [60, 60, 60, 77]]);
+}
+
+/// A pixel cut by the top edge takes its new color at partial coverage even when its center is
+/// inside the art. Fully covered rows stay opaque.
+#[test]
+fn deinterlace_caps_coverage_at_an_edge_inside_the_pixel() {
+    let (w, h) = (2, 5);
+    let bounds = Rect::new(0.0, 1.4, 2.0, 5.0);
+    let mut d = image(w, h, |_, y| match y {
+        0 => [0; 4],
+        1 => [24, 24, 24, 153],
+        y => grey(40 * y as u8),
+    });
+    fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &space(w, h), soft(bounds));
+    for x in 0..w {
+        assert_eq!([1, 2, 3, 4].map(|y| at(&d, w, x, y)), [[48, 48, 48, 153], grey(80), grey(80), grey(160)]);
+    }
+}
+
+/// A pixel cut by the top edge takes the neighboring line's premultiplied gray at partial
+/// coverage. Fully covered rows keep the art's opacity.
+#[test]
+fn deinterlace_keeps_translucent_art_at_a_partial_edge() {
+    let (w, h) = (2, 5);
+    let bounds = Rect::new(0.0, 1.7, 2.0, 5.0);
+    let mut d = image(w, h, |_, y| match y {
+        0 => [0; 4],
+        1 => [6, 6, 6, 38],
+        y => [32 * y as u8, 32 * y as u8, 32 * y as u8, 128],
+    });
+    fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &space(w, h), soft(bounds));
+    for x in 0..w {
+        assert_eq!(at(&d, w, x, 1), [19, 19, 19, 38]);
+        for y in 2..h {
+            assert_eq!(at(&d, w, x, y)[3], 128);
+        }
+    }
+}
+
+/// A narrow strip near the right edge of a wide pixel lets each removed row copy the row above.
+#[test]
+fn deinterlace_samples_a_strip_inside_wide_pixels() {
+    let (w, h) = (2, 6);
+    let s = PixelSpace { to_doc: Affine::scale_non_uniform(4.0, 1.0), px: 2.0, ..space(w, h) };
+    let bounds = Rect::new(3.25, 0.0, 3.75, 6.0);
+    let src = image(w, h, |x, y| match (x, y % 2) {
+        (0, 0) => {
+            let gray = 4 + y as u8;
+            [gray, gray, gray, 16]
+        }
+        (0, _) => [24, 24, 24, 32],
+        _ => [0; 4],
+    });
+    let mut d = src.clone();
+    fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &s, soft(bounds));
+    for y in (1..h).step_by(2) {
+        for x in 0..w {
+            assert_eq!(at(&d, w, x, y), at(&src, w, x, y - 1), "column {x}, row {y}");
+        }
+    }
+}
+
+/// Columns that the art covers in part, with their centers outside it, each copy their own colors.
+#[test]
+fn deinterlace_copies_each_column_of_a_subpixel_strip() {
+    let (w, h) = (2, 6);
+    let bounds = Rect::new(0.6, 0.0, 1.4, 6.0);
+    // The strip covers 40 percent of each column, with both pixel centers outside the art.
+    let src = image(w, h, |x, y| {
+        let gray = 10 + 40 * x as u8 + 8 * y as u8;
+        [gray, gray, gray, 102]
+    });
+    let mut d = src.clone();
+    fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &space(w, h), soft(bounds));
+    for y in 0..h {
+        for x in 0..w {
+            assert_eq!(at(&d, w, x, y), at(&src, w, x, y - y % 2), "column {x}, row {y}");
+        }
+    }
+}
+
+/// A soft column at the left edge of the art takes nothing from the opaque column beside it.
+#[test]
+fn deinterlace_copies_the_fractional_left_edge_in_its_own_column() {
+    let (w, h) = (4, 4);
+    let bounds = Rect::new(0.7, 0.0, 4.0, 4.0);
+    // The left edge has its own gray and covers 30 percent of its column.
+    let src = image(w, h, |x, y| {
+        if x == 0 {
+            let gray = 20 + 8 * y as u8;
+            [gray, gray, gray, 77]
+        } else {
+            grey(180)
+        }
+    });
+    let mut d = src.clone();
+    fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &space(w, h), soft(bounds));
+    for y in [1, 3] {
+        assert_eq!(at(&d, w, 0, y), at(&src, w, 0, y - 1), "row {y}");
+    }
+}
+
+/// A soft pixel at the edge of the art with its center outside the bounds takes the color of the line
+/// inside and keeps its coverage.
+#[test]
+fn deinterlace_keeps_the_coverage_of_soft_edges() {
+    let (w, h) = (3, 5);
+    // The art starts at 1.7, so it covers three tenths of the pixels of line 1.
+    let mut d = image(w, h, |_, y| match y {
+        0 => [0; 4],
+        1 => [12, 12, 12, 77],
+        y => grey(40 * y as u8),
+    });
+    let bounds = Rect::new(0.0, 1.7, 3.0, 5.0);
+    fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &space(w, h), soft(bounds));
+    assert_eq!([0, 1, 2, 3, 4].map(|y| at(&d, w, 1, y)), [[0; 4], [24, 24, 24, 77], grey(80), grey(80), grey(160)]);
 }
 
 /// De-Interlace's lines before a quarter turn lie on the document's raster grid wherever the
@@ -2598,15 +2971,16 @@ fn brush_strokes_params_take_defaults_and_stay_in_range() {
     assert_eq!(fx("brushStrokes.crosshatch", json!({})), crosshatch(9.0, 6.0, 1));
     assert_eq!(fx("brushStrokes.crosshatch", json!({"strokeLength": 51, "sharpness": -1, "strength": 2.6})), crosshatch(50.0, 0.0, 3));
     assert_eq!(fx("brushStrokes.crosshatch", json!({"strength": -7})), crosshatch(9.0, 6.0, 1));
-    assert_eq!(fx("brushStrokes.darkStrokes", json!({})), PixelFx::DarkStrokes { balance: 5.0, black: 6.0, white: 2.0 });
+    let basis = Affine::IDENTITY;
+    assert_eq!(fx("brushStrokes.darkStrokes", json!({})), PixelFx::DarkStrokes { balance: 5.0, black: 6.0, white: 2.0, basis });
     assert_eq!(
         fx("brushStrokes.darkStrokes", json!({"balance": 11, "blackIntensity": -1, "whiteIntensity": 1e9})),
-        PixelFx::DarkStrokes { balance: 10.0, black: 0.0, white: 10.0 }
+        PixelFx::DarkStrokes { balance: 10.0, black: 0.0, white: 10.0, basis }
     );
-    assert_eq!(fx("brushStrokes.inkOutlines", json!({})), PixelFx::InkOutlines { length: 4.0, dark: 20.0, light: 10.0 });
+    assert_eq!(fx("brushStrokes.inkOutlines", json!({})), PixelFx::InkOutlines { length: 4.0, dark: 20.0, light: 10.0, basis });
     assert_eq!(
         fx("brushStrokes.inkOutlines", json!({"strokeLength": 0, "darkIntensity": 51, "lightIntensity": -5})),
-        PixelFx::InkOutlines { length: 1.0, dark: 50.0, light: 0.0 }
+        PixelFx::InkOutlines { length: 1.0, dark: 50.0, light: 0.0, basis }
     );
     assert_eq!(fx("brushStrokes.spatter", json!({})), PixelFx::Spatter { radius: 10.0, smoothness: 5.0 });
     assert_eq!(fx("brushStrokes.spatter", json!({"sprayRadius": 26, "smoothness": 0})), PixelFx::Spatter { radius: 25.0, smoothness: 1.0 });
@@ -2619,10 +2993,10 @@ fn brush_strokes_params_take_defaults_and_stay_in_range() {
         PixelFx::SprayedStrokes { length: 0.0, radius: 25.0, direction: StrokeDirection::Vertical }
     );
     assert_eq!(fx("brushStrokes.sprayedStrokes", json!({"strokeDirection": "diagonal"})), fx("brushStrokes.sprayedStrokes", json!({})));
-    assert_eq!(fx("brushStrokes.sumiE", json!({})), PixelFx::SumiE { width: 10.0, pressure: 2.0, contrast: 16.0 });
+    assert_eq!(fx("brushStrokes.sumiE", json!({})), PixelFx::SumiE { width: 10.0, pressure: 2.0, contrast: 16.0, basis });
     assert_eq!(
         fx("brushStrokes.sumiE", json!({"strokeWidth": 2, "strokePressure": 16, "contrast": -1})),
-        PixelFx::SumiE { width: 3.0, pressure: 15.0, contrast: 0.0 }
+        PixelFx::SumiE { width: 3.0, pressure: 15.0, contrast: 0.0, basis }
     );
     brush_strokes_outsets();
 }
@@ -2880,10 +3254,11 @@ fn chalk_charcoal(p: serde_json::Value, src: &[u8], w: usize, h: usize, s: &Pixe
 
 #[test]
 fn chalk_charcoal_params_take_defaults_and_stay_in_range() {
-    assert_eq!(fx("sketch.chalkCharcoal", json!({})), PixelFx::ChalkCharcoal { chalk: 6.0, charcoal: 6.0, pressure: 1.0 });
+    let basis = Affine::IDENTITY;
+    assert_eq!(fx("sketch.chalkCharcoal", json!({})), PixelFx::ChalkCharcoal { chalk: 6.0, charcoal: 6.0, pressure: 1.0, basis });
     assert_eq!(
         fx("sketch.chalkCharcoal", json!({"chalkArea": 1e9, "charcoalArea": -2, "strokePressure": 99})),
-        PixelFx::ChalkCharcoal { chalk: 20.0, charcoal: 0.0, pressure: 5.0 }
+        PixelFx::ChalkCharcoal { chalk: 20.0, charcoal: 0.0, pressure: 5.0, basis }
     );
     let doc = crate::effect_info("sketch.chalkCharcoal").unwrap().params;
     assert!(doc.contains("chalkArea") && doc.contains("charcoalArea") && doc.contains("strokePressure"), "{doc}");
@@ -3006,10 +3381,11 @@ fn note_paper_params_take_defaults_and_stay_in_range() {
 
 #[test]
 fn water_paper_params_take_defaults_and_stay_in_range() {
-    assert_eq!(fx("sketch.waterPaper", json!({})), PixelFx::WaterPaper { fiber_length: 15.0, brightness: 60.0, contrast: 80.0 });
+    let basis = Affine::IDENTITY;
+    assert_eq!(fx("sketch.waterPaper", json!({})), PixelFx::WaterPaper { fiber_length: 15.0, brightness: 60.0, contrast: 80.0, basis });
     assert_eq!(
         fx("sketch.waterPaper", json!({"fiberLength": 1, "brightness": -5, "contrast": 200})),
-        PixelFx::WaterPaper { fiber_length: 3.0, brightness: 0.0, contrast: 100.0 }
+        PixelFx::WaterPaper { fiber_length: 3.0, brightness: 0.0, contrast: 100.0, basis }
     );
     let f = fx("sketch.waterPaper", json!({"fiberLength": 40}));
     assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), 0.0, "no color beyond the object");
@@ -3280,10 +3656,11 @@ fn ramp(w: usize, h: usize) -> Vec<u8> {
 
 #[test]
 fn artistic_params_take_defaults_and_stay_in_range() {
-    assert_eq!(fx("artistic.coloredPencil", json!({})), PixelFx::ColoredPencil { width: 4.0, pressure: 8.0, paper: 25.0 });
+    let basis = Affine::IDENTITY;
+    assert_eq!(fx("artistic.coloredPencil", json!({})), PixelFx::ColoredPencil { width: 4.0, pressure: 8.0, paper: 25.0, basis });
     assert_eq!(
         fx("artistic.coloredPencil", json!({"pencilWidth": 0, "strokePressure": 200, "paperBrightness": -5})),
-        PixelFx::ColoredPencil { width: 1.0, pressure: 15.0, paper: 0.0 }
+        PixelFx::ColoredPencil { width: 1.0, pressure: 15.0, paper: 0.0, basis }
     );
     assert_eq!(fx("artistic.coloredPencil", json!({})).reach(1.0), Some(drawn::colored_pencil_reach(4.0)));
     assert_eq!(fx("artistic.cutout", json!({})), PixelFx::Cutout { levels: 4.0, simplicity: 4.0, fidelity: 2.0 });
@@ -3333,14 +3710,32 @@ fn artistic_params_take_defaults_and_stay_in_range() {
     );
     assert_eq!(
         fx("artistic.roughPastels", json!({})),
-        PixelFx::RoughPastels { length: 6.0, detail: 4.0, texture: Texture::Canvas, scaling: 1.0, relief: 20.0, light: Light::Bottom, invert: false }
+        PixelFx::RoughPastels {
+            length: 6.0,
+            detail: 4.0,
+            texture: Texture::Canvas,
+            scaling: 1.0,
+            relief: 20.0,
+            light: Light::Bottom,
+            invert: false,
+            basis
+        }
     );
     assert_eq!(
         fx(
             "artistic.roughPastels",
             json!({"strokeLength": 0, "strokeDetail": 99, "texture": -3, "scaling": 10, "relief": 60, "lightDirection": "up", "invert": true})
         ),
-        PixelFx::RoughPastels { length: 0.0, detail: 20.0, texture: Texture::Canvas, scaling: 0.5, relief: 50.0, light: Light::Top, invert: true }
+        PixelFx::RoughPastels {
+            length: 0.0,
+            detail: 20.0,
+            texture: Texture::Canvas,
+            scaling: 0.5,
+            relief: 50.0,
+            light: Light::Top,
+            invert: true,
+            basis
+        }
     );
     assert_eq!(fx("artistic.fresco", json!({})), PixelFx::Fresco { brush_size: 2.0, brush_detail: 8.0, texture: 1.0 });
     assert_eq!(
@@ -3437,7 +3832,16 @@ fn artistic_filters_leave_invalid_coordinate_spaces_alone() {
             light: Light::Top,
             invert: false,
         },
-        PixelFx::RoughPastels { length: 6.0, detail: 10.0, texture: Texture::Canvas, scaling: 1.0, relief: 4.0, light: Light::Top, invert: false },
+        PixelFx::RoughPastels {
+            length: 6.0,
+            detail: 10.0,
+            texture: Texture::Canvas,
+            scaling: 1.0,
+            relief: 4.0,
+            light: Light::Top,
+            invert: false,
+            basis: Affine::IDENTITY,
+        },
     ];
     for f in &filters {
         assert_ne!(run(f, &space(w, h)), src, "{f:?} changes the art in a valid space");

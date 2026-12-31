@@ -4,7 +4,7 @@
 //! bounding-box scale (Shift proportional, Alt from center; Snap to Grid, Snap to Pixel, Smart
 //! Guides and Snap to Point snap what the handle moves; a Cmd/Ctrl pressed during a move or a scale
 //! suspends its snapping until it is let go, while one held since the press does not) and rotate
-//! (outside corners, Shift 45°; Alt down at the release rotates a copy and leaves the original, as
+//! (outside corners, Alt down at the release rotates a copy and leaves the original, as
 //! an Alt-drag move does),
 //! shear (outside a straight edge, Alt around the center),
 //! drag a live rectangle's or polygon's corner widget to round its corners (Alt-click cycles their kind,
@@ -17,6 +17,7 @@
 //! ([`crate::typewidget`]), click a Shaper Group's mode widget to switch between Face Selection and
 //! Construction mode ([`crate::shaperwidget`]), drag the 9-slice guides of the symbol being edited
 //! in symbol editing mode ([`crate::nineslice`]).
+//! Shift constrains rotation to the steps set by `rotationShiftStep`.
 //! The bounding box stands at the selection's own angle after a rotation, so its handles scale
 //! along the objects' axes. A handle drag resizes area type's frame (the type area) instead of
 //! scaling its type: the text reflows at its size.
@@ -53,7 +54,7 @@ use vectorcraft_doc::hit::{
 };
 use vectorcraft_doc::objects_on_path::is_objects_on_path;
 use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox, Scaling, Selection};
-use vectorcraft_effects::preview::{Measure, bounds_in_with, bounds_of_with, box_bounds_with, placed_image_areas};
+use vectorcraft_effects::preview::{BrushBoxes, Measure, bounds_of_with, box_bounds_with, placed_image_areas, shown_bounds_in_with};
 
 use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, scale_for_drag, slide_along};
 use crate::blendwidget::{self, BlendWidgetDrag};
@@ -414,11 +415,19 @@ enum Held {
     Exact,
 }
 
-/// The guides of a selection in line, without their labels, and those where its art meets other art.
+/// The guides of a selection in line, without their labels and the lines that `met` draws too, and
+/// `met`, those where its art meets other art.
 fn with_touch(mut lined_up: Vec<Overlay>, met: Vec<Overlay>) -> Vec<Overlay> {
-    lined_up.retain(|o| !matches!(o, Overlay::Label { .. }));
+    lined_up.retain(|o| !matches!(o, Overlay::Label { .. }) && !met.iter().any(|m| runs_along(o, m)));
     lined_up.extend(met);
     lined_up
+}
+
+/// Does the line `o` lie on the upright or level line `along`, between its ends?
+fn runs_along(o: &Overlay, along: &Overlay) -> bool {
+    let (Overlay::Line { a, b, .. }, Overlay::Line { a: c, b: d, .. }) = (o, along) else { return false };
+    let on = Rect::from_points(*c, *d).inflate(PIXEL_ALIGNED, PIXEL_ALIGNED);
+    (c.x == d.x || c.y == d.y) && on.contains(*a) && on.contains(*b)
 }
 
 /// Do Smart Guides snap moved art tangent to other paths? Snap to Tangent and Snap Moved Objects
@@ -459,10 +468,12 @@ impl MoveSnap {
     /// [`Self::new`] for the slices `ids` dragged by the Slice Selection tool, which snap by the box
     /// around their rectangles, an object slice's being its object's geometric bounds, where the
     /// object is stored: `object.slice.move` moves it there. Neither those slices nor the objects of
-    /// the object slices among them are targets. The tool makes no copies, so none are gathered.
+    /// the object slices among them, with the crop marks that move along, are targets. The tool makes
+    /// no copies, so none are gathered.
     pub(crate) fn of_slices(cx: &ToolContext, ids: &[NodeId]) -> Self {
         // What moves, for Spacing Guides. A user slice's id names no object.
-        let moving = Selection { objects: ids.to_vec(), ..Default::default() };
+        let moved: Vec<NodeId> = ids.iter().map(|id| cx.doc.slice_group(*id).unwrap_or(*id)).collect();
+        let moving = Selection { objects: moved.clone(), ..Default::default() };
         let cx = &ToolContext { selection: &moving, ..*cx };
         let guides = cx.smart_guides && !cx.grid_overrides_snap_targets();
         let objects: Vec<NodeId> = ids.iter().copied().filter(|id| cx.doc.slice(*id).is_none()).collect();
@@ -470,8 +481,8 @@ impl MoveSnap {
         let bounds = ids.iter().filter_map(|id| Some(cx.doc.slice(*id)?.rect)).chain(art).reduce(|a, b| a.union(b));
         Self {
             edges: bounds.filter(|_| guides),
-            targets: guides.then(|| ShownTargets::new(Targets::for_move(cx, ids).with_slices(cx, ids))),
-            points: if cx.grid_overrides_snap_targets() { None } else { Targets::snap_to_point(cx, ids).map(ShownTargets::new) },
+            targets: guides.then(|| ShownTargets::new(Targets::for_move(cx, &moved).with_slices(cx, ids))),
+            points: if cx.grid_overrides_snap_targets() { None } else { Targets::snap_to_point(cx, &moved).map(ShownTargets::new) },
             rulers: (guides && cx.snap_to_point).then(|| Targets::rulers(cx)),
             ..Self::grid_only(bounds, bounds.filter(|_| guides))
         }
@@ -584,8 +595,7 @@ impl MoveSnap {
         if let (Some(t), Some(b)) = (targets, self.edges) {
             // The point the selection was grabbed by, near another object's anchor, box corner or
             // centre, lands on it, rather than the bounds lining up a little beside it (#955).
-            if t.has_point_near(start + d, cx.snap_tol()) {
-                let (q, ov) = t.snap_point(start + d, cx.snap_tol());
+            if let Some((q, ov)) = t.snap_held_point(start + d, b + d, cx.snap_tol()) {
                 d = q - start;
                 guides = ov;
                 taken = [true; 2];
@@ -599,7 +609,7 @@ impl MoveSnap {
                 let landed = match self.grip {
                     Grip::Point => None,
                     Grip::Edge => t.snap_held_onto_path(held, b + d, cx.snap_tol(), rulers),
-                    Grip::Anchor => t.snap_onto_path(held, cx.snap_tol(), rulers),
+                    Grip::Anchor => t.snap_onto_path(held, b + d, cx.snap_tol(), rulers),
                 };
                 if let Some((q, ov)) = landed {
                     // A ruler guide does not pull it off the path.
@@ -663,7 +673,7 @@ impl MoveSnap {
             && axes == [true; 2]
             && let Some(met) = t.moved_art_touching(art, to, &mut search)
         {
-            return Some(match t.snap_moved_anchor(art, d, reach, &mut search) {
+            return Some(match t.snap_moved_anchor(art, d, b + d, reach, &mut search) {
                 Some((way, ov)) => (d + way, ov, true),
                 None => (to, with_touch(guides.to_vec(), met), false),
             });
@@ -687,7 +697,7 @@ impl MoveSnap {
             [false, true] => Vec2::new(1.0, 0.0),
             _ => return None,
         };
-        let contact = t.snap_moved_art_along(art, to, free, cx.snap_tol(), &mut search)?;
+        let contact = t.snap_moved_art_along(art, to, Some(b + to), free, cx.snap_tol(), &mut search)?;
         let exact = protects_anchor && contact.holds_anchor(t, cx.snap_tol(), rulers);
         let landed = to + contact.shift;
         // The guides reach to where the selection ends up, unless it would line up elsewhere from there.
@@ -748,7 +758,7 @@ impl MoveSnap {
             {
                 let move_by = d - unsnapped;
                 let ordinary = if coupled { OrdinaryMoveContact::Coupled(move_by) } else { OrdinaryMoveContact::Alignment { move_by, axes: taken } };
-                if let Some((shift, ov)) = t.snap_stroke_move(
+                if let Some((shift, ov, keep_guides)) = t.snap_stroke_move(
                     start + unsnapped,
                     b + unsnapped,
                     self.bounds.map(|bounds| bounds + unsnapped),
@@ -757,7 +767,10 @@ impl MoveSnap {
                     ordinary,
                 ) {
                     d = unsnapped + shift;
-                    guides = ov;
+                    if !keep_guides {
+                        guides.clear();
+                    }
+                    guides.extend(ov);
                     taken = [true; 2];
                 }
             }
@@ -821,7 +834,7 @@ impl MoveSnap {
         if let Some(t) = points {
             let from = start + d;
             let tol = cx.tol(cx.snap_tolerance);
-            let (q, ov, hit) = t.snap_point_along_hit(from, u, tol);
+            let (q, ov, hit) = t.snap_point_along_hit(from, None, u, tol);
             if hit {
                 if cx.snap_to_grid && !cx.snaps_to_pixel(PixelOp::Moving) {
                     return (q - start, ov);
@@ -832,7 +845,7 @@ impl MoveSnap {
         }
         if let (Some(t), Some(b)) = (targets, self.edges) {
             if t.has_point_near(start + d, cx.snap_tol()) {
-                let (q, ov) = t.snap_point_along(start + d, u, cx.snap_tol());
+                let (q, ov) = t.snap_point_along(start + d, Some(b + d), u, cx.snap_tol());
                 held_target = true;
                 d = q - start;
                 guides = ov;
@@ -844,7 +857,7 @@ impl MoveSnap {
             }
         }
         if let Some(t) = rulers {
-            let (q, ov, hit) = t.snap_point_along_hit(start + d, u, cx.snap_tol());
+            let (q, ov, hit) = t.snap_point_along_hit(start + d, None, u, cx.snap_tol());
             lined_up |= hit;
             if hit {
                 on_crossing = t.is_crossing(q, cx.snap_tol());
@@ -854,9 +867,7 @@ impl MoveSnap {
                     guides = ov;
                 }
                 held_target = true;
-            } else if guides.is_empty()
-                && let Some(b) = self.bounds
-            {
+            } else if !held_target && let Some(b) = self.bounds {
                 // Nothing else lined up: the bounds slide along the line onto a ruler guide, as
                 // they do without Shift (#4312).
                 let (adj, ov, hit) = t.slide_moved_along_to_rulers(start + d, b + d, u, cx.snap_tol(), (f64::NEG_INFINITY, f64::INFINITY));
@@ -874,7 +885,7 @@ impl MoveSnap {
                 let snapped = lined_up || d != unsnapped || held == Held::Exact;
                 let mut search = Search::new(cx.snap_tol(), landing);
                 let reach = search.reach(snapped.then(|| (d - unsnapped).hypot()));
-                if let Some(contact) = t.snap_moved_art_along(art, unsnapped, u, reach, &mut search) {
+                if let Some(contact) = t.snap_moved_art_along(art, unsnapped, self.edges.map(|e| e + unsnapped), u, reach, &mut search) {
                     held_target = true;
                     d = unsnapped + contact.shift;
                     guides = contact.guides;
@@ -902,8 +913,8 @@ impl MoveSnap {
 }
 
 /// The Smart Guides of a selection that Snap to Pixel has put on whole pixels: the label of the anchor,
-/// corner or center among `targets` that the point `at` it was grabbed by lies on. Without one, or
-/// with those labels off, the lines on whole pixels that its geometric bounds line up with among
+/// corner or center among `targets` that the point `at` it was grabbed by lies on, and the lines through
+/// it. Without one, or when neither shows, the lines on whole pixels that its geometric bounds line up with among
 /// `targets`, and those its `bounds`, or `at`, line up with among the ruler guides. A geometric edge
 /// between pixels lines up as well where the edge of `bounds` beside it (Use Preview Bounds) is on
 /// one. They move nothing.
@@ -912,11 +923,8 @@ fn pixel_guides(targets: Option<(&Targets, Rect)>, rulers: Option<&Targets>, bou
     if let Some((t, g)) = targets {
         let beside = |v: f64, sides: [(f64, f64); 2]| sides.iter().any(|(g, b)| (g - v).abs() <= PIXEL_ALIGNED && is_whole(*b));
         let t = t.on_pixels_or(|v| beside(v, [(g.x0, bounds.x0), (g.x1, bounds.x1)]), |v| beside(v, [(g.y0, bounds.y0), (g.y1, bounds.y1)]));
-        if t.has_point_near(at, PIXEL_ALIGNED) {
-            let label = t.snap_point(at, PIXEL_ALIGNED).1;
-            if !label.is_empty() {
-                return label;
-            }
+        if let Some((_, held)) = t.snap_held_point(at, g, PIXEL_ALIGNED).filter(|(_, held)| !held.is_empty()) {
+            return held;
         }
         (_, guides, taken) = t.snap_rects_axes(&[g], PIXEL_ALIGNED);
     }
@@ -1016,6 +1024,17 @@ pub(crate) fn outside_inputs() -> (u64, u64) {
         return held;
     }
     (vectorcraft_doc::hit::live_inputs(), vectorcraft_doc::placed_document::reads_state())
+}
+
+/// [`outside_inputs`] without which files the calling thread may read: what a tool keeps the art found
+/// for its hover by. The pointer events of automation and the canvas that shows the hover can have
+/// different access to files.
+pub(crate) fn hover_inputs() -> (u64, u64) {
+    #[cfg(test)]
+    if let Some(held) = crate::testutil::HELD_OUTSIDE_INPUTS.get() {
+        return held;
+    }
+    (vectorcraft_doc::hit::live_inputs(), vectorcraft_doc::placed_document::reads_revision())
 }
 
 /// The measurements for one key; a slot holds `None` until it is measured.
@@ -1366,12 +1385,13 @@ pub(crate) fn scaled_box_size(cx: &ToolContext, angle: f64, k: f64) -> Option<[f
         symbol_art_strokes: cx.scale_strokes && cx.scale_symbol_art_strokes,
         ..Scaling::default()
     };
+    let brushes = BrushBoxes::default();
     let size = measurement_ids(cx).iter().filter_map(|id| doc.node(*id)).fold(None, |acc, n| {
         let mut n = n.clone();
         n.transform(Affine::scale(k), scaling);
-        craft_geom::union_opt(acc, bounds_in_with(&symbols, &n, to_local, cx.bounds_measure()))
+        craft_geom::union_opt(acc, shown_bounds_in_with(&symbols, &brushes, &n, to_local, cx.bounds_measure()))
     })?;
-    (!symbols.bounds_work_limit_hit()).then(|| [size.width(), size.height()])
+    (!symbols.bounds_work_limit_hit() && !brushes.spent()).then(|| [size.width(), size.height()])
 }
 
 /// [`selection_box`] where the selection is stored, also for a key that a blend turns: the frame of
@@ -1382,8 +1402,9 @@ pub fn stored_selection_box(cx: &ToolContext) -> Option<OrientedBox> {
 
 /// The bounds a hit test can find the objects in that a click selects for the selected art
 /// ([`top_holder`]): their reach (a blend's spine included), their visual bounds as drawn
-/// (strokes and effects included, whatever Use Preview Bounds says) and their geometric bounds
-/// (where Outline view hits the paths), together, kept for each view mode.
+/// (strokes and effects included, whatever Use Preview Bounds says, and brushed strokes by their
+/// width, as a hit test finds them) and their geometric bounds (where Outline view hits the paths),
+/// together, kept for each view mode.
 fn painted_bounds(cx: &ToolContext) -> Option<Rect> {
     let outline = cx.selection_hit_options().outline;
     remembered(
@@ -1411,7 +1432,7 @@ fn painted_bounds(cx: &ToolContext) -> Option<Rect> {
                 tops.into_iter().map(|id| (id, drawn_transform(cx.doc, id))).partition(|(_, m)| *m == Affine::IDENTITY);
             let plain: Vec<_> = plain.into_iter().map(|(id, _)| id).collect();
             let reach = plain.iter().filter_map(|id| cx.doc.node(*id)).filter_map(|n| n.reach_bounds_with(&symbols));
-            let drawn = vectorcraft_effects::preview::bounds_of(cx.doc, &plain, true);
+            let drawn = vectorcraft_effects::preview::hit_bounds_of(cx.doc, &plain);
             let geometric = vectorcraft_effects::preview::bounds_of(cx.doc, &plain, false);
             let mapped = mapped.into_iter().filter_map(|(id, m)| {
                 let node = cx.doc.node(id)?;
@@ -1616,7 +1637,7 @@ pub(crate) fn inside(cx: &ToolContext, r: Rect, ids: Vec<NodeId>) -> Vec<NodeId>
     let within = |b: Rect| r.min_x() <= b.min_x() && b.max_x() <= r.max_x() && r.min_y() <= b.min_y() && b.max_y() <= r.max_y();
     // Locked or hidden guides, which the marquee leaves out, don't count toward the box of the object
     // that holds them (#8538).
-    let mut without_guides = (!cx.guides).then(|| ArtWithoutGuides::new(cx.doc));
+    let mut without_guides = (!cx.guides_pickable).then(|| ArtWithoutGuides::new(cx.doc));
     let mut measure = |id: NodeId| {
         let n = cx.doc.node(id)?;
         let art = without_guides.as_mut().and_then(|art| art.of(n));
@@ -2083,8 +2104,7 @@ fn raster_margin_walk(
         // The renderer's clip_of uses clip_outline (render/src/renderer/nodes.rs).
         // Clip the source before the outer stack can cast a shadow from hidden child effects.
         if n.clips() {
-            use craft_geom::kurbo::Shape;
-            let clip = n.clipping_path().and_then(|c| vectorcraft_effects::clip_outline(c)).map(|(path, _)| path.bounding_box());
+            let clip = n.clipping_path().and_then(|c| vectorcraft_effects::preview::clip_region_box(c));
             children = children.into_iter().filter_map(|b| clip.map(|clip| b.intersect(clip)).filter(|b| !b.is_zero_area())).collect();
         }
         for region in children {
@@ -2534,6 +2554,18 @@ impl Tool for SelectionTool {
         !matches!(self.state, State::Idle) || self.guide.busy()
     }
 
+    fn holds_loaded_text(&self) -> bool {
+        matches!(self.state, State::Loaded(text) if !text.pressed()) && !self.guide.busy()
+    }
+
+    /// Text loaded from a port drops when its source type is gone, locked or hidden.
+    fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
+        if matches!(self.state, State::Loaded(text) if !text.has_source(cx)) {
+            self.state = State::Idle;
+        }
+        vec![]
+    }
+
     fn keeps_cmd_press(&self, cx: &ToolContext, p: Point, mods: Mods) -> bool {
         pattern_link_press(cx, p, mods)
     }
@@ -2807,9 +2839,9 @@ impl Tool for SelectionTool {
                 let ticks = if suspended { TickSnap::NONE } else { TickSnap::rotation(cx) };
                 // A backquote drag turns only pattern tiles, which have no anchors to level.
                 let level = self.rotation_level.as_ref().filter(|_| !suspended && !ev.backquote);
-                let (a, deg) = rotate_for_drag_ticked(center, start, to, m.shift, ticks, level.and_then(|l| l.at(cx)));
+                let (a, deg) = rotate_for_drag_ticked(center, start, to, cx.shift_turn(m.shift), ticks, level.and_then(|l| l.at(cx)));
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
-                self.guides = rotation_ticks(cx, center, start, to);
+                self.guides = rotation_ticks(cx, center, start, to, cx.rotation_tick_step);
                 self.guides.extend(level.map(|l| l.overlays(cx, center, deg)).unwrap_or_default());
                 let edges = self.rotation_edges.as_mut().filter(|_| !ev.backquote).and_then(|edges| edges.overlays(cx, a, copy));
                 self.guides.extend(edges.into_iter().flatten());
@@ -2953,7 +2985,7 @@ impl Tool for SelectionTool {
                 if r.width() < Self::drag_threshold(cx) && r.height() < Self::drag_threshold(cx) {
                     return if toggle { vec![] } else { vec![Action::Exec("select.none".into(), json!({}))] };
                 }
-                let touched = marquee_in_view(cx.doc, r, cx.isolation, false, cx.outline, !cx.guides);
+                let touched = marquee_in_view(cx.doc, r, cx.isolation, false, cx.outline, !cx.guides_pickable);
                 let enclosed = marquee_enclosed(cx, enclosed, marquee_direction(cx, start, p, directional_inside));
                 let ids = if enclosed { inside(cx, r, touched) } else { touched };
                 let art = Action::Exec(if toggle { "select.toggle" } else { "select.set" }.into(), json!({ "ids": json_ids(&ids) }));
@@ -3572,7 +3604,7 @@ pub fn isolates(kind: &vectorcraft_doc::NodeKind) -> bool {
 /// (`view.guides.release {ids}`). It returns None without both keys, while guides are hidden or
 /// locked, or when no guide is at `p`.
 pub(crate) fn release_guide_at(cx: &ToolContext, p: Point, m: Mods) -> Option<Action> {
-    if !(m.cmd && m.shift && cx.guides) {
+    if !(m.cmd && m.shift && cx.guides_pickable) {
         return None;
     }
     if let Some(i) = crate::rulerguide::guide_at(cx, p) {

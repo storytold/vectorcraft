@@ -188,7 +188,7 @@ pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Optio
         ctx,
         "status-slot",
         (
-            (Navigation::of(app), app.session.prefs.constrain_angle),
+            (Navigation::of(app), app.session.prefs.constrain_angle, crate::theme::panel_rules(&app.session.prefs)),
             artboards,
             // The readouts show in their own rooms (`status_readouts`), so a new time or pointer position replays the
             // bar. Language and number format changes can resize their reserved rooms.
@@ -353,7 +353,9 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         mark(row.output.rect);
     };
     // PLAN: assumed VectorcraftApp::canvas_view() -> Option<CanvasView> (cv.S4) and the label msgid "Status Bar".
-    let bar = Bar::new(tl!("Status Bar"), BarKind::Status).background_press(BarBackgroundPress::Absorb).trailing(readouts).show(ui, |ui, _| {
+    let rules = crate::theme::panel_rules(&app.session.prefs);
+    let bar = Bar::new(tl!("Status Bar"), BarKind::Status).rules(rules).background_press(BarBackgroundPress::Absorb).trailing(readouts);
+    let bar = bar.show(ui, |ui, _| {
         let body_start = ui.cursor().min;
         nav.show_zoom("status-bar-zoom", false, &mut picks, ui);
         let rotation = Rotation { has_view: nav.has_view, turned: nav.turned, degrees: nav.degrees, lang, picked: Outbox::new(&mut picks) };
@@ -730,7 +732,7 @@ fn busy_labels(app: &VectorcraftApp) -> Vec<&str> {
         .chain(app.background.queued_labels())
         .chain(app.opening.pending.iter().map(|p| p.label.as_str()))
         .chain(app.opening.converting.iter().map(|c| c.label.as_str()))
-        .chain(app.placing.pending.iter().map(|p| p.busy_label()))
+        .chain(app.placing.busy().map(|p| p.busy_label()))
         .collect()
 }
 
@@ -1653,8 +1655,8 @@ mod tests {
         assert!((1..6).contains(&left_out), "some of the widths leave the timings out: {left_out}");
     }
 
-    /// The readouts stand where the bar drew them when they were drawn inside it: their tops on the top of the
-    /// trailing group's snapping toggles, in order between the Show button and those toggles.
+    /// The readouts stand where the bar draws what is inside it: their middles on the middle of the trailing group's
+    /// snapping toggles, in order between the Show button and those toggles.
     #[test]
     fn the_readouts_stand_where_the_bar_drew_them() {
         let mut panel = settled_status_bar();
@@ -1666,7 +1668,7 @@ mod tests {
         let mut left = show.right();
         for prefix in ["X: 7", "Y: 5", "render ", "ui ", "\u{2013} fps"] {
             let at = texts.iter().find(|(shown, _)| shown.starts_with(prefix)).map(|(_, at)| *at).unwrap_or_else(|| panic!("no {prefix}: {texts:?}"));
-            assert!((at.top() - guides.top()).abs() < 0.5, "{prefix} stands at {at:?}, its top on the toggles' top {guides:?}");
+            assert!((at.center().y - guides.center().y).abs() < 0.5, "{prefix} stands at {at:?}, its middle on the middle of {guides:?}");
             assert!(at.left() >= left, "{prefix} at {at:?} follows what stands before it");
             left = at.right();
         }
@@ -1782,6 +1784,68 @@ mod tests {
         assert_ne!(label, "Smart Guides", "the label is translated");
         assert_eq!(names.iter().filter(|name| *name == label).count(), 1, "the toggle: {names:?}");
         assert_eq!(names.iter().filter(|name| name.starts_with(&format!("{label} "))).count(), 1, "the menu's button: {names:?}");
+    }
+
+    /// Angle Tick Step in the Smart Guides menu is dimmed while Angle Ticks While Rotating is off. On, it opens a submenu
+    /// with the step in use checked, and a row of it sets the preference.
+    #[test]
+    fn the_smart_guides_menu_sets_the_angle_tick_step() {
+        use craft::behavior::Mixed;
+        let mut panel = settled_status_bar();
+        panel.room(egui::vec2(1600.0, 900.0));
+        panel.app().session.prefs.rotation_angle_ticks = false;
+        panel.frame();
+        panel.frame();
+        panel.click("Smart Guides Options");
+        assert!(!panel.menu_item_enabled("Angle Tick Step"));
+        assert!(panel.menu_item_enabled("Shift Step While Rotating"));
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+
+        panel.app().session.prefs.rotation_angle_ticks = true;
+        panel.frame();
+        panel.frame();
+        panel.click("Smart Guides Options");
+        panel.click_menu_item("Angle Tick Step");
+        panel.frame();
+        panel.frame();
+        assert_eq!(panel.toggled("5°"), Some(Mixed::Same(true)));
+        assert_eq!(panel.toggled("15°"), Some(Mixed::Same(false)));
+        panel.click_role("15°", Role::MENU_ITEM_CHECK_BOX);
+        assert_eq!(panel.app().session.prefs.rotation_tick_step, 15.0);
+        assert_eq!(panel.app().session.prefs.rotation_shift_step, 45.0, "Shift's step is its own");
+    }
+
+    /// Turning angle ticks off dims the open submenu, and Other Angle Tick Step opens the dialog when enabled.
+    #[test]
+    fn the_angle_tick_step_submenu_dims_and_opens_the_custom_dialog() {
+        let mut panel = settled_status_bar();
+        panel.room(egui::vec2(1600.0, 900.0));
+        panel.app().session.prefs.rotation_angle_ticks = true;
+        panel.frame();
+        panel.frame();
+        panel.click("Smart Guides Options");
+        panel.click_menu_item("Angle Tick Step");
+        panel.frame();
+        panel.frame();
+        panel.hover("15°");
+        assert!(panel.menu_item_enabled("15°"));
+        assert!(panel.menu_item_enabled("Other Angle Tick Step…"));
+        panel.app().session.prefs.rotation_angle_ticks = false;
+        panel.frame();
+        assert!(!panel.menu_item_enabled("15°"));
+        assert!(!panel.menu_item_enabled("Other Angle Tick Step…"));
+
+        // The submenu of a dimmed row closes, so it is opened again.
+        panel.frame();
+        panel.app().session.prefs.rotation_angle_ticks = true;
+        panel.frame();
+        panel.frame();
+        panel.click_menu_item("Angle Tick Step");
+        panel.frame();
+        panel.frame();
+        panel.click_menu_item("Other Angle Tick Step…");
+        let dialog = crate::tests::picks::open_dialogs(&panel.app()).pop().expect("the angle tick step dialog");
+        assert_eq!(dialog.key.as_deref(), Some(crate::menus::smart_guides::TICK_STEP));
     }
 
     /// Construction Guide Angles in the Smart Guides menu opens a submenu with the set in use checked, and a row of it sets

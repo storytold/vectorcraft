@@ -1944,16 +1944,10 @@ fn shown_opacity(app: &VectorcraftApp, tgt: &Target) -> (f32, bool) {
 pub(crate) fn apply_opacity(app: &mut VectorcraftApp, tgt: &Target, o: f32, phase: Live) {
     let o = o.clamp(0.0, 1.0);
     let applied = match tgt {
-        Target::Stop { paint: Paint::Gradient(g), index, .. } => {
-            let mut stops = g.gradient.stops.clone();
-            if let Some(s) = stops.get_mut(*index) {
-                s.opacity = o;
-            }
-            super::color::recolor_stop(app, *index, |app| super::gradient::try_set_stops(app, &stops, true, phase))
-        }
+        Target::Stop { paint: Paint::Gradient(_), index, .. } => super::gradient::set_stop_opacity(app, *index, o, phase),
         Target::Point { index, .. } => {
             let p = json!({"index": index, "opacity": o, "stroke": !app.session.fill_active});
-            super::try_live_run(app, "Opacity", "paint.freeform.setPoint", p, phase)
+            super::gradient::try_edit_point(app, "Opacity", p, phase)
         }
         _ => {
             let cmd = super::proxy_cmd(app, false);
@@ -2055,7 +2049,7 @@ pub(crate) fn apply_typed(app: &mut VectorcraftApp, tgt: &Target, c: Color, alph
             if let Some(a) = alpha {
                 p["opacity"] = json!(a);
             }
-            super::try_live_run(app, "Color", "paint.freeform.setPoint", p, Live::Released)
+            super::gradient::try_edit_point(app, "Color", p, Live::Released)
         }
         _ => {
             let cmd = super::proxy_cmd(app, false);
