@@ -1283,6 +1283,16 @@ fn hovered(app: &VectorcraftApp, still: bool) -> bool {
     hover(app, app.session.active().unwrap(), app.session.tool_id(), Point::new(150.0, 150.0), 1.0, still).is_some()
 }
 
+/// A press of Shared Points on a fill picks no object, so none is outlined under its pointer.
+#[test]
+fn shared_points_outline_no_object_under_the_pointer() {
+    let mut app = hover_scene();
+    for (tool, outlined) in [("directSelection", true), (vectorcraft_tools::shared::ID, false)] {
+        app.select_tool(tool);
+        assert_eq!(hovered(&app, true), outlined, "{tool}");
+    }
+}
+
 #[test]
 fn the_hover_outline_is_rebuilt_only_when_its_source_changes() {
     let cache = HoverOutlineCache::default();

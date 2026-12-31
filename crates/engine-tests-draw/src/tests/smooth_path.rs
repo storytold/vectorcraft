@@ -208,13 +208,19 @@ fn bad_params_are_refused_and_change_nothing() {
     let id = jagged_wave(&mut s);
     let before = path_of(&s, id);
     let steps = undo_len(&s);
-    for p in [json!({"level": "50"}), json!({"auto": true, "level": "max"}), json!({"auto": "yes"}), json!({"ids": "all"}), json!({"ids": [999_999]})]
-    {
+    for p in [
+        json!({"level": "50"}),
+        json!({"level": 250}),
+        json!({"auto": true, "level": "max"}),
+        json!({"auto": "yes"}),
+        json!({"ids": "all"}),
+        json!({"ids": [999_999]}),
+    ] {
         assert!(s.execute("object.path.smooth", &p).is_err(), "{p}");
     }
     assert_eq!((path_of(&s, id), undo_len(&s)), (before, steps));
-    // Levels past the ends count as the ends.
-    assert_eq!(s.execute("object.path.smooth", &json!({"level": 250})).unwrap()["level"], json!(100.0));
+    // A level in a saved step past the ends counts as the end.
+    assert_eq!(s.replay("object.path.smooth", &json!({"level": 250})).unwrap()["level"], json!(100.0));
 }
 
 /// A wave 360 pt long with an anchor every 9 pt pushed up to 6 pt off it, as a shaky hand draws.

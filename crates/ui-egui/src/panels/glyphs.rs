@@ -42,6 +42,7 @@ use craft_geom::{Affine, BezPath, PathEl};
 use egui::{Color32, ColorImage, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::{CharStyle, GlyphForm, NodeId, NodeKind};
+use vectorcraft_engine::cmd::type_selection::TYPE_SELECTION;
 use vectorcraft_text::{ContextAlternate, ContextAlternates, FeatureChange, FontDb, FontFace, FontMatch};
 
 use crate::VectorcraftApp;
@@ -310,7 +311,7 @@ fn inserted_font(app: &VectorcraftApp) -> (String, String) {
 }
 
 /// Insert `ch` in the font the panel shows. The character takes its other formatting from the
-/// surrounding text. The return value contains any font warning on success.
+/// surrounding text. The return value contains any font warnings on success.
 fn insert(app: &mut VectorcraftApp, ch: char) -> Option<Value> {
     if !can_insert(app) {
         app.status("Select text or click into text with the Type tool to insert glyphs");
@@ -321,7 +322,7 @@ fn insert(app: &mut VectorcraftApp, ch: char) -> Option<Value> {
     if app.session.tool_wants_text() {
         let view = app.view_info();
         app.session.set_tool_option("insertFont", &json!({"family": family, "style": style}));
-        let warning = vectorcraft_engine::Session::text_font_warning(&[vectorcraft_doc::TextRun::new(
+        let warnings = vectorcraft_engine::Session::text_font_warnings(&[vectorcraft_doc::TextRun::new(
             &text,
             CharStyle { font_family: family, font_style: style, ..Default::default() },
         )]);
@@ -331,12 +332,12 @@ fn insert(app: &mut VectorcraftApp, ch: char) -> Option<Value> {
             app.status(e.to_string());
         }
         app.sync_views();
-        result.ok().map(|_| match warning {
-            Some(warning) => {
-                app.status(warning.clone());
-                json!({"warning": warning})
+        result.ok().map(|_| {
+            if warnings.is_empty() {
+                return Value::Null;
             }
-            None => Value::Null,
+            app.show_warnings(&warnings);
+            json!({"warning": warnings.join("; "), "warningDetails": warnings})
         })
     } else {
         app.run("type.insert", json!({"text": text, "font": family, "style": style})).ok()
@@ -798,10 +799,12 @@ fn alternates_listing(app: &mut VectorcraftApp) -> Result<Listing, String> {
 }
 
 /// Draw the character at `bytes` of text `id` with `pick`, as one undo step ([`apply_alternate`]);
-/// typing in progress stays a step of its own. Whether it worked.
+/// typing in progress stays a step of its own. Whether it worked. When it is the character the Type
+/// tool selects ([`selected_target`]), an action that records it draws the one selected when it plays.
 fn replace_glyph(app: &mut VectorcraftApp, id: NodeId, bytes: (usize, usize), features: &[String], has_choice: bool, pick: Pick) -> bool {
     super::character::end_typing(app);
-    apply_alternate(app, id, bytes, features, has_choice, pick)
+    let selected = selected_target(app).is_some_and(|t| (t.id, t.byte) == (id, bytes.0));
+    apply_alternate(app, id, bytes, features, has_choice, pick, selected)
 }
 
 /// Do what a double-click on a variant says to the character at `bytes` of text `id`, whose style
@@ -811,9 +814,38 @@ fn replace_glyph(app: &mut VectorcraftApp, id: NodeId, bytes: (usize, usize), fe
 /// on all its characters ([`FeatureChange`]); a glyph no feature draws through
 /// `text.setGlyphAlternate`. The default glyph, or a variant the character already has, changes
 /// nothing. Whether the command ran or nothing needed to change; a failed command's error goes to
-/// the status.
-fn apply_alternate(app: &mut VectorcraftApp, id: NodeId, bytes: (usize, usize), features: &[String], has_choice: bool, pick: Pick) -> bool {
-    let Some((cmd, params)) = alternate_command(id, bytes, features, has_choice, pick) else { return true };
+/// the status. With `selected`, the character is the Type tool's selection ([`TYPE_SELECTION`]).
+fn apply_alternate(
+    app: &mut VectorcraftApp,
+    id: NodeId,
+    bytes: (usize, usize),
+    features: &[String],
+    has_choice: bool,
+    pick: Pick,
+    selected: bool,
+) -> bool {
+    let span = match &pick {
+        Pick::Change(change) if selected && (change.bytes.start < bytes.0 || change.bytes.end > bytes.1) => Some(change.bytes.clone()),
+        _ => None,
+    };
+    let Some((cmd, mut params)) = alternate_command(id, bytes, features, has_choice, pick) else { return true };
+    if selected {
+        params[TYPE_SELECTION] = json!(true);
+        if cmd == "text.setRangeStyle" {
+            // Plays at the picked character, whose glyph choice would hide the feature.
+            params["glyphAlternate"] = Value::Null;
+        }
+        if let Some(span) = span
+            && let Some(NodeKind::Text(text)) = app.session.active().and_then(|s| s.doc.node(id)).map(|node| &node.kind)
+        {
+            let plain = text.plain_text();
+            let before = plain.get(span.start.min(bytes.0)..bytes.0).map_or(0, |s| s.chars().count());
+            let after = plain.get(bytes.1..span.end.max(bytes.1)).map_or(0, |s| s.chars().count());
+            if before != 0 || after != 0 {
+                params["glyphSpan"] = json!([before, after]);
+            }
+        }
+    }
     match app.run(cmd, params) {
         Ok(_) => true,
         Err(e) => {
@@ -1234,7 +1266,7 @@ fn insert_alternate(app: &mut VectorcraftApp, face: &FontFace, c: char, gid: u32
     let one = story.is_empty() && selected_target(app).is_some_and(|t| t.ch == c && (a.min(b), a.max(b)) == (t.byte, t.byte + c.len_utf8()));
     if one {
         let Some(at) = app.session.active().map(|st| story_start(&st.doc, editing, &[]) + a.min(b)) else { return };
-        if draw_selected_with(app, face, c, picked) {
+        if draw_selected_with(app, face, c, picked, false) {
             // The glyph can change the character's width and flow it on to the next frame: the
             // selection follows it there.
             select_in_story(app, (editing, at), c, (0, c.len_utf8()));
@@ -1287,7 +1319,7 @@ fn put_alternate(app: &mut VectorcraftApp, face: &FontFace, c: char, picked: u32
         return;
     }
     let n = c.len_utf8();
-    if select_in_story(app, (id, at), c, (0, n)) && draw_selected_with(app, face, c, picked) {
+    if select_in_story(app, (id, at), c, (0, n)) && draw_selected_with(app, face, c, picked, true) {
         // The glyph can change the character's width and flow it on again: find it again.
         select_in_story(app, (id, at), c, (n, n));
     }
@@ -1380,15 +1412,23 @@ fn try_on_a_copy(
 /// Draw the Type tool's selected character, `c` (a range's first character, else the one before
 /// the caret), with glyph `picked` of `face`: through the OpenType feature that draws that glyph
 /// on it in its word when one does, else as a glyph choice ([`apply_alternate`]). Whether it
-/// worked; nothing changes when the character already has that glyph.
-fn draw_selected_with(app: &mut VectorcraftApp, face: &FontFace, c: char, picked: u32) -> bool {
+/// worked; nothing changes when the character already has that glyph. A character that the step
+/// before put in (`inserted`) stays named in a recorded action.
+fn draw_selected_with(app: &mut VectorcraftApp, face: &FontFace, c: char, picked: u32, inserted: bool) -> bool {
     let Some(t) = selected_target(app).filter(|t| t.ch == c) else { return false };
     let (id, byte, features, has_choice) = (t.id, t.byte, t.style.features.clone(), t.style.glyph_alternate.is_some());
     let pick = match app.session.active().and_then(|s| s.doc.node(id)).map(|node| &node.kind) {
         Some(NodeKind::Text(text)) => pick_for(text, byte, face, picked),
         _ => Some(Pick::Glyph(picked)),
     };
-    pick.is_none_or(|pick| replace_glyph(app, id, (byte, byte + c.len_utf8()), &features, has_choice, pick))
+    let bytes = (byte, byte + c.len_utf8());
+    pick.is_none_or(|pick| {
+        if inserted {
+            super::character::end_typing(app);
+            return apply_alternate(app, id, bytes, &features, has_choice, pick, false);
+        }
+        replace_glyph(app, id, bytes, &features, has_choice, pick)
+    })
 }
 
 /// How glyph `picked` of `face` goes on the character at `byte` of `text`: the OpenType feature

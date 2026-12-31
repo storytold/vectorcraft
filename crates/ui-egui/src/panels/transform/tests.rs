@@ -1146,8 +1146,8 @@ fn percentage_scaling_of_a_turned_selection_keeps_the_page_reference_point() {
 }
 
 /// The icon that draws the mirror line flip command `cmd` used on the page for the selected path:
-/// `flip-vertical-2` when it mirrored the path left to right, `flip-horizontal-2` top to bottom. The
-/// flip is undone afterwards.
+/// `dc-flip-left-right` when it mirrored the path left to right, `dc-flip-top-bottom` top to bottom. The flip is undone
+/// afterwards.
 fn mirror_icon(app: &mut VectorcraftApp, cmd: &str) -> IconId {
     let anchors = |app: &VectorcraftApp| -> Vec<Point> {
         let n = first_selected(app).unwrap();
@@ -1165,9 +1165,9 @@ fn mirror_icon(app: &mut VectorcraftApp, cmd: &str) -> IconId {
     );
     let same = |mirrored: Vec<Point>| mirrored.iter().all(|m| after.iter().any(|a| (*a - *m).hypot() < 1e-6));
     if same(before.iter().map(|p| Point::new(x2 - p.x, p.y)).collect()) {
-        IconId::new("flip-vertical-2")
+        IconId::new("dc-flip-left-right")
     } else if same(before.iter().map(|p| Point::new(p.x, y2 - p.y)).collect()) {
-        IconId::new("flip-horizontal-2")
+        IconId::new("dc-flip-top-bottom")
     } else {
         panic!("{cmd} mirrored {before:?} to {after:?}, neither left-right nor top-bottom")
     }

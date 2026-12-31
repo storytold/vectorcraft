@@ -87,6 +87,47 @@ fn the_focal_point_round_trips_through_params_and_the_native_format() {
     assert_eq!(g.geom, Some(want));
 }
 
+/// `focalOffset` places the focal point of a gradient without a vector on each object it fits, in
+/// fractions of the ellipse's radii, and a swatch made with it keeps the place.
+#[test]
+fn a_focal_offset_places_the_focal_point_on_each_object() {
+    let (mut s, a) = radial();
+    let r = s.execute("shape.rectangle", &json!({"x": 400, "y": 100, "width": 100, "height": 100})).unwrap();
+    let b = NodeId(r["id"].as_u64().unwrap());
+    let oval = json!({"kind": "radial", "aspect": 50, "focalOffset": [0.4, -0.2]});
+    s.execute("paint.setFill", &json!({"ids": [a.0, b.0], "gradient": oval})).unwrap();
+    for (id, focal) in [(a, Point::new(240.0, 190.0)), (b, Point::new(470.0, 145.0))] {
+        let g = geom(&s, id);
+        assert!(g.aspect == 0.5 && g.focal.is_some_and(|f| close(f, focal)), "{g:?}");
+    }
+    s.execute("swatch.new", &json!({"name": "Oval", "gradient": oval})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [b.0], "color": "#ff0000"})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [b.0], "swatch": "Oval"})).unwrap();
+    let g = geom(&s, b);
+    assert!(g.focal.is_some_and(|f| close(f, Point::new(470.0, 145.0))), "{g:?}");
+    // An offset past the edge: the focal point is pulled inside the ellipse in its direction.
+    let diagonal = 49.5 * std::f64::consts::FRAC_1_SQRT_2;
+    let far = Point::new(450.0 + diagonal, 150.0 + diagonal);
+    for (offset, focal) in [([3.0, 0.0], Point::new(499.5, 150.0)), ([1.7e308, 1.7e308], far)] {
+        s.execute("paint.setFill", &json!({"ids": [b.0], "gradient": {"kind": "radial", "focalOffset": offset}})).unwrap();
+        assert!(geom(&s, b).focal.is_some_and(|f| close(f, focal)), "{offset:?}: {:?}", geom(&s, b));
+    }
+
+    let (before, steps) = (geom(&s, b), undo_len(&s));
+    for bad in [
+        json!({"kind": "conic", "focalOffset": [0.4, 0]}),
+        json!({"focalOffset": [0.4, 0]}),
+        json!({"kind": "radial", "focalOffset": [0.4]}),
+        json!({"kind": "radial", "focalOffset": [0.4, "x"]}),
+        json!({"kind": "radial", "start": [0, 0], "end": [10, 0], "focalOffset": [0.4, 0]}),
+        json!({"kind": "radial", "focal": [10, 0], "focalOffset": [0.4, 0]}),
+    ] {
+        let e = s.execute("paint.setFill", &json!({"ids": [b.0], "gradient": bad})).unwrap_err().to_string();
+        assert!(e.contains("focalOffset"), "{e}");
+    }
+    assert_eq!((geom(&s, b), undo_len(&s)), (before, steps));
+}
+
 #[test]
 fn the_radial_annotator_drags_the_focal_dot_the_aspect_handle_and_the_ring() {
     let (mut s, id) = radial();

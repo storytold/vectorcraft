@@ -24,6 +24,10 @@ fn delete_selection_refusals_and_a_document_change() {
     }
     let art = run(&mut app, "layer.new", json!({}))["id"].as_u64().unwrap();
     run(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}));
+    run(&mut app, "artboard.setProps", json!({"index": 0, "locked": true}));
+    let e = app.run("ui.layerDelete", json!({ "ids": [art] })).unwrap_err();
+    assert!(e.contains("locked artboard") && !app.any_dialog_open(), "{e}");
+    run(&mut app, "artboard.setProps", json!({"index": 0, "locked": false}));
     app.run("ui.layerDelete", json!({ "ids": [art] })).unwrap();
     assert!(asked(&app).is_some());
     run(&mut app, "file.new", json!({"width": 100, "height": 100}));

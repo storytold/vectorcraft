@@ -758,7 +758,7 @@ pub(crate) struct Saved {
     gradient_mid: Option<(usize, super::gradient::StopOwner)>,
     freeform_point: Option<(usize, super::gradient::StopOwner)>,
     active_appearance_item: Option<super::appearance::ActiveItem>,
-    eyedropper_sample: Option<Arc<vectorcraft_doc::Node>>,
+    eyedropper_sample: Option<super::appearance::Sample>,
     last_solid: vectorcraft_color::Color,
     last_gradient: vectorcraft_color::GradientPaint,
     recent_colors: Vec<vectorcraft_color::Color>,

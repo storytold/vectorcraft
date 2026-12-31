@@ -537,6 +537,227 @@ fn crop_marks_around_copies_expand_as_the_canvas_draws_them() {
     }
 }
 
+/// The color adjustment of a group recolors what the group's Offset Path or Pathfinder effect makes of a
+/// symbol instance without effects of its own, and Expand Appearance keeps those colors. The instance shows
+/// a red square (20..40 across) and the group has another beside it (100..120 across). A green drop shadow
+/// listed with the effects keeps its color.
+#[test]
+fn a_groups_adjustment_recolors_reshaped_instances_when_expanded() {
+    let invert = ("adjust.curves", json!({"points": "0,255 255,0"}));
+    let shadow = ("stylize.dropShadow", json!({"x": 0, "y": 60, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
+    let copies = ("distort.transform", json!({"moveV": 100, "copies": 1}));
+    let (cyan, green) = ([0, 255, 255, 255], [0, 255, 0, 255]);
+    for effect in [("path.offsetPath", json!({"offset": 6})), ("pathfinder.trim", json!({}))] {
+        for effects in [
+            vec![invert.clone(), effect.clone()],
+            vec![effect.clone(), invert.clone(), shadow.clone()],
+            vec![effect.clone(), invert.clone(), shadow.clone(), copies.clone()],
+        ] {
+            let what = format!("{:?}", effects.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+            let mut s = session();
+            let squares = [20, 100].map(|x| {
+                let id = run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 20, "height": 20}))["id"].as_u64().unwrap();
+                run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+                run(&mut s, "paint.setStroke", json!({"none": true}));
+                id
+            });
+            let instance = run(&mut s, "symbol.new", json!({"name": "Mark", "ids": [squares[0]]}))["id"].as_u64().unwrap();
+            assert!(matches!(node(&s, NodeId(instance)).kind, NodeKind::SymbolInstance { .. }));
+            let group = run(&mut s, "object.group", json!({"ids": [instance, squares[1]]}))["id"].as_u64().unwrap();
+            for (id, params) in &effects {
+                run(&mut s, "effect.apply", json!({"effect": id, "params": params, "ids": [group], "item": null}));
+            }
+            let before = render(&s);
+            run(&mut s, "effect.expandAppearance", json!({"ids": [group]}));
+            let after = render(&s);
+            for (state, image) in [("drawn", &before), ("expanded", &after)] {
+                assert_eq!([30, 110].map(|x| image.pixel(x, 30)), [cyan; 2], "{what}, {state}: the squares");
+                if effects.len() > 2 {
+                    assert_eq!([30, 110].map(|x| image.pixel(x, 90)), [green; 2], "{what}, {state}: their shadows");
+                }
+            }
+            let diff = differing(&before, &after, 64);
+            assert_eq!(diff, 0, "{what}: {diff} pixels differ");
+            assert!(node(&s, NodeId(group)).appearance.effects.is_empty(), "{what}: no effects are left on the group");
+        }
+    }
+}
+
+/// Vector Bevel makes no facets of an image, so Expand Appearance recolors its pixels: a red image with
+/// inverted colors stays cyan and has no color adjustment left.
+#[test]
+fn an_adjusted_image_with_a_vector_bevel_is_recolored_when_expanded() {
+    let mut s = session();
+    let png = crate::tests_links::png(30, 30, [255, 0, 0]);
+    let data = vectorcraft_format::base64_encode(&png);
+    run(&mut s, "file.place", json!({"name": "red.png", "dataBase64": data, "at": [65, 35], "link": false}));
+    let id = s.doc().unwrap().selection.objects[0];
+    for (effect, params) in [("stylize.vectorBevel", json!({})), ("adjust.curves", json!({"points": "0,255 255,0"}))] {
+        run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [id.0], "item": null}));
+    }
+    assert_eq!(render(&s).pixel(65, 35), [0, 255, 255, 255], "drawn");
+    run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
+    assert_eq!(render(&s).pixel(65, 35), [0, 255, 255, 255], "expanded");
+    let left: Vec<String> = node(&s, id).appearance.effects.iter().map(|e| e.id.clone()).collect();
+    assert_eq!(left, ["stylize.vectorBevel"]);
+}
+
+/// Extrude draws no solids for an image. Expand Appearance inverts the pixels and applies the adjustment.
+#[test]
+fn an_adjusted_image_with_an_extrude_is_recolored_when_expanded() {
+    let mut s = session();
+    let png = crate::tests_links::png(30, 30, [255, 0, 0]);
+    let data = vectorcraft_format::base64_encode(&png);
+    run(&mut s, "file.place", json!({"name": "red.png", "dataBase64": data, "at": [65, 35], "link": false}));
+    let id = s.doc().unwrap().selection.objects[0];
+    // The fixture represents saved art that carries a 3D effect on an image.
+    s.edit("Add saved Extrude effect", |d, _| {
+        let effect = vectorcraft_render::effects::new_effect("threeD.extrude", &json!({"depth": 20})).unwrap();
+        d.node_mut(id).unwrap().appearance.effects.push(effect);
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "effect.apply", json!({"effect": "adjust.curves", "params": {"points": "0,255 255,0"}, "ids": [id.0], "item": null}));
+    assert_eq!(render(&s).pixel(65, 35), [0, 255, 255, 255], "drawn");
+    run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
+    assert_eq!(render(&s).pixel(65, 35), [0, 255, 255, 255], "expanded");
+    assert!(!node(&s, id).appearance.effects.iter().any(|e| e.id == "adjust.curves"));
+}
+
+/// A color adjustment recolors the shaded faces of a 3D effect or Vector Bevel on a path or a group, the art
+/// of a symbol instance in an envelope with Offset Path, and the flat art of an instance with a Vector Bevel,
+/// which makes no facets of it. Expand Appearance keeps the colors that are drawn.
+#[test]
+fn an_adjustment_of_shaded_and_reshaped_art_keeps_its_colors_when_expanded() {
+    let make_square = |s: &mut Session, x: f64| {
+        let id = run(s, "shape.rectangle", json!({"x": x, "y": 60, "width": 60, "height": 60}))["id"].as_u64().unwrap();
+        run(s, "paint.setFill", json!({"color": "#c04010"}));
+        run(s, "paint.setStroke", json!({"none": true}));
+        id
+    };
+    let path = |s: &mut Session| make_square(s, 60.0);
+    let gradient = |s: &mut Session| {
+        gradient_rect(
+            s,
+            Rect::new(60.0, 60.0, 120.0, 120.0),
+            json!({"kind": "linear", "stops": [{"offset": 0, "color": "#c04010"}, {"offset": 1, "color": "#803020"}]}),
+            false,
+        )
+        .0
+    };
+    let group = |s: &mut Session| {
+        let ids = [make_square(s, 30.0), make_square(s, 110.0)];
+        run(s, "object.group", json!({"ids": ids}))["id"].as_u64().unwrap()
+    };
+    let instance = |s: &mut Session| {
+        make_square(s, 60.0);
+        run(s, "symbol.new", json!({"name": "Mark"}))["id"].as_u64().unwrap()
+    };
+    let envelope = |s: &mut Session| {
+        instance(s);
+        run(s, "object.envelope.makeWithWarp", json!({"style": "arc", "bend": 20}))["id"].as_u64().unwrap()
+    };
+    let extrude = ("threeD.extrude", json!({"depth": 20}));
+    let rendered = ("threeD.extrude", json!({"depth": 20, "render": {"mode": "rendered", "quality": "low"}}));
+    let bevel = ("stylize.vectorBevel", json!({}));
+    let offset = ("path.offsetPath", json!({"offset": 6}));
+    type Make<'a> = &'a dyn Fn(&mut Session) -> u64;
+    let cases: [(&str, Make<'_>, _); _] = [
+        ("path", &path, &extrude),
+        ("gradient path", &gradient, &rendered),
+        ("path", &path, &bevel),
+        ("symbol instance", &instance, &bevel),
+        ("group", &group, &extrude),
+        ("group", &group, &bevel),
+        ("envelope", &envelope, &offset),
+    ];
+    for (kind, make, (effect, params)) in cases {
+        let what = format!("{effect} on {kind}");
+        let mut s = session();
+        let id = make(&mut s);
+        run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [id], "item": null}));
+        let unadjusted = render(&s);
+        run(&mut s, "effect.apply", json!({"effect": "adjust.curves", "params": {"points": "0,255 255,0"}, "ids": [id], "item": null}));
+        let before = render(&s);
+        assert!(differing(&unadjusted, &before, 8) > 1000, "{what}: the adjustment shows");
+        run(&mut s, "effect.expandAppearance", json!({"ids": [id]}));
+        let after = render(&s);
+        let diff = differing(&before, &after, 8);
+        assert!(diff < 200, "{what}: {diff} pixels differ");
+        assert!(node(&s, NodeId(id)).appearance.effects.is_empty(), "{what}: no effects are left on the object");
+    }
+}
+
+/// One member of a group, or a group in it, has a color adjustment and the group has only a Vector Bevel. One
+/// Expand Appearance recolors the facets of that member once and leaves no adjustment.
+#[test]
+fn members_with_an_adjustment_in_a_beveled_group_are_recolored_when_expanded() {
+    for nested in [false, true] {
+        let what = format!("the adjustment on a group in the group: {nested}");
+        let mut s = session();
+        let [adjusted, plain] = [30, 110].map(|x| {
+            let id = run(&mut s, "shape.rectangle", json!({"x": x, "y": 60, "width": 60, "height": 60}))["id"].as_u64().unwrap();
+            run(&mut s, "paint.setFill", json!({"color": "#c04010"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            id
+        });
+        let adjusted = if nested { run(&mut s, "object.group", json!({"ids": [adjusted]}))["id"].as_u64().unwrap() } else { adjusted };
+        run(&mut s, "effect.apply", json!({"effect": "adjust.curves", "params": {"points": "0,255 255,0"}, "ids": [adjusted], "item": null}));
+        let group = run(&mut s, "object.group", json!({"ids": [adjusted, plain]}))["id"].as_u64().unwrap();
+        run(&mut s, "effect.apply", json!({"effect": "stylize.vectorBevel", "params": {}, "ids": [group], "item": null}));
+        let before = render(&s);
+        run(&mut s, "effect.expandAppearance", json!({"ids": [group]}));
+        let diff = differing(&before, &render(&s), 8);
+        assert!(diff < 200, "{what}: {diff} pixels differ");
+        let mut left: Vec<String> = vec![];
+        node(&s, NodeId(group)).walk(&mut |n| left.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
+        assert_eq!(left, Vec::<String>::new(), "{what}");
+    }
+}
+
+/// A group with Transform and Invert Colors holds two red symbol instances. The first one (20..40 across)
+/// turns its Rasterize image and stays an instance on the canvas. The second one (100..120 across) has Offset
+/// Path. Both become cyan, and Expand Appearance keeps that color, also when the Transform effect makes
+/// copies that each have a shadow.
+#[test]
+fn a_placed_image_of_an_instance_takes_the_adjustment_beside_a_reshaped_one_when_expanded() {
+    let invert = ("adjust.curves", json!({"points": "0,255 255,0"}));
+    let shadow = ("stylize.dropShadow", json!({"x": 60, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
+    let moved = ("distort.transform", json!({"moveV": 100}));
+    let copied = ("distort.transform", json!({"moveV": 100, "copies": 1}));
+    let image = [("rasterize", json!({"useDocumentResolution": false, "resolution": 72})), ("distort.transform", json!({"rotate": 90}))];
+    let offset = [("path.offsetPath", json!({"offset": 6}))];
+    let cyan = [0, 255, 255, 255];
+    for (what, effects, rows) in
+        [("moved", vec![moved, invert.clone()], vec![130]), ("copies with shadows", vec![shadow, copied, invert], vec![30, 130])]
+    {
+        let mut s = session();
+        let instances = [(20, "Image", &image[..]), (100, "Paths", &offset[..])].map(|(x, name, own)| {
+            let square = run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 20, "height": 20}))["id"].as_u64().unwrap();
+            run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            let id = run(&mut s, "symbol.new", json!({"name": name, "ids": [square]}))["id"].as_u64().unwrap();
+            for (effect, params) in own {
+                run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [id], "item": null}));
+            }
+            id
+        });
+        let group = run(&mut s, "object.group", json!({ "ids": instances }))["id"].as_u64().unwrap();
+        for (effect, params) in &effects {
+            run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [group], "item": null}));
+        }
+        let before = render(&s);
+        run(&mut s, "effect.expandAppearance", json!({"ids": [group]}));
+        let after = render(&s);
+        for (state, image) in [("drawn", &before), ("expanded", &after)] {
+            for y in &rows {
+                assert_eq!([30, 110].map(|x| image.pixel(x, *y)), [cyan; 2], "{what}, {state}, at {y}");
+            }
+        }
+        assert!(node(&s, NodeId(group)).appearance.effects.is_empty(), "{what}: no effects are left on the group");
+    }
+}
+
 /// A group's shadow falls from its member's shadow too, and Expand Appearance keeps that part: the
 /// square (20..40) has its shadow 20 pt to its right, and the group's shadow is 15 pt below both.
 #[test]
@@ -1041,8 +1262,9 @@ fn a_types_shadow_beside_that_of_its_fill_expands_scaled_by_a_later_transform() 
         eprintln!("skipped: built without a font that draws the type");
         return;
     }
-    // The edges of the letters lie between whole pixels. Images finer than the canvas keep them sharp.
-    run(&mut s, "document.rasterEffectsSettings", json!({"resolution": 140}));
+    // The edges of the letters lie between whole pixels. Images that are finer than the canvas after the
+    // Transform effect doubles their size keep them sharp.
+    run(&mut s, "document.rasterEffectsSettings", json!({"resolution": 288}));
     let id = NodeId(run(&mut s, "text.create", json!({"x": 70, "y": 120, "text": "HI", "size": 60}))["id"].as_u64().unwrap());
     run(&mut s, "select.set", json!({"ids": [id.0]}));
     run(&mut s, "paint.setFill", json!({"none": true}));
@@ -1978,7 +2200,7 @@ fn a_turned_or_flat_diamond_expands_as_the_canvas_draws_it() {
 }
 
 /// A pattern fill whose tiles would hold more than 10,000,000 objects and points stays a pattern fill,
-/// however few objects the tiles are, and Expand reports that it has nothing to expand.
+/// however few objects the tiles are, and Expand reports why.
 #[test]
 fn a_pattern_fill_with_too_many_points_in_its_tiles_stays() {
     let mut s = session();
@@ -1990,7 +2212,7 @@ fn a_pattern_fill_with_too_many_points_in_its_tiles_stays() {
     d.patterns.iter_mut().find(|p| p.name == "Dots").unwrap().art = vec![std::sync::Arc::new(art)];
     let undo = s.doc().unwrap().history.undo.len();
     let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
-    assert_eq!(error.to_string(), crate::cmd::expand::NOTHING_TO_EXPAND);
+    assert_eq!(error.to_string(), crate::cmd::expand::TILES_OVER_LIMIT);
     assert!(matches!(node(&s, id).appearance.fill_paint(), Paint::Pattern { .. }));
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 }
@@ -2908,7 +3130,8 @@ fn a_turned_pattern_whose_tiles_have_effects_it_cannot_bake_stays_live() {
             Ok(())
         })
         .unwrap();
-        assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err(), "group {group}: nothing to expand");
+        let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+        assert_eq!(error.to_string(), crate::cmd::expand::TILE_ART_UNPLACED, "group {group}");
         assert!(matches!(node(&s, id).appearance.fill_paint(), Paint::Pattern { .. }));
     }
 }
@@ -3367,7 +3590,8 @@ fn copies_of_a_gradient_fill_expand_beside_the_placed_image_of_a_stroke() {
     assert_eq!(live_fills(&s), 0);
     let mut kept = vec![];
     selected(&s).walk(&mut |n| {
-        let strokes = n.appearance.items.iter().filter(|i| !i.is_fill());
+        // The pieces of the expanded fill have a stroke that paints nothing.
+        let strokes = n.appearance.items.iter().filter(|i| !i.is_fill() && vectorcraft_render::effects::paints(i));
         kept.extend(strokes.map(|i| i.effects().iter().map(|e| e.id.clone()).collect::<Vec<_>>()));
     });
     assert_eq!(kept, [["rasterize", "distort.transform"]]);
@@ -3661,33 +3885,68 @@ fn roughen_in_the_tile_art_of_a_scaled_pattern_keeps_its_detail() {
     assert!(mean_diff(&before, &after) < 1.0 && differing(&before, &after, 64) < 100, "every tile as on the canvas");
 }
 
+fn make_symbol_pattern(s: &mut Session) {
+    run(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}));
+    run(s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(s, "paint.setStroke", json!({"color": "#000000"}));
+    run(s, "stroke.set", json!({"weight": 1}));
+    let inst = run(s, "symbol.new", json!({"name": "Box"}))["id"].as_u64().unwrap();
+    run(s, "object.pattern.make", json!({"ids": [inst], "name": "Boxes", "width": 20, "height": 20, "edit": false}));
+    run(s, "select.set", json!({"ids": [inst]}));
+    run(s, "edit.clear", json!({}));
+}
+
 #[test]
 fn a_scaled_pattern_whose_tiles_hold_a_symbol_stays_live() {
     // The canvas draws the tile scaled, the symbol's 1 pt stroke included; a scaled instance keeps
     // its stroke weight. A pattern that only moves expands.
     for scaled in [false, true] {
         let mut s = session();
-        run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}));
-        run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
-        run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
-        run(&mut s, "stroke.set", json!({"weight": 1}));
-        let inst = run(&mut s, "symbol.new", json!({"name": "Box"}))["id"].as_u64().unwrap();
-        run(&mut s, "object.pattern.make", json!({"ids": [inst], "name": "Boxes", "width": 20, "height": 20, "edit": false}));
-        run(&mut s, "select.set", json!({"ids": [inst]}));
-        run(&mut s, "edit.clear", json!({}));
+        make_symbol_pattern(&mut s);
         let id = run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 160, "height": 160}))["id"].as_u64().unwrap();
         run(&mut s, "paint.setFill", json!({"swatch": "Boxes"}));
         run(&mut s, "paint.setStroke", json!({"none": true}));
         if scaled {
             run(&mut s, "pattern.transform", json!({"ids": [id], "matrix": [2, 0, 0, 2, 0, 0]}));
-            assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err(), "nothing to expand");
+            let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+            assert_eq!(error.to_string(), crate::cmd::expand::TILE_ART_UNPLACED);
             assert!(matches!(node(&s, NodeId(id)).appearance.fill_paint(), Paint::Pattern { .. }));
+            // At a tiny scale the pattern exceeds the tile limit. At zero scale it draws nothing.
+            for (scale, reason) in [(1e-20_f64, crate::cmd::expand::TILES_OVER_LIMIT), (0.0, crate::cmd::expand::NOTHING_TO_EXPAND)] {
+                run(&mut s, "pattern.transform", json!({"ids": [id], "matrix": [scale, 0, 0, scale, 0, 0]}));
+                let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+                assert_eq!(error.to_string(), reason);
+            }
             continue;
         }
         let before = render(&s);
         expand_to_tiles(&mut s);
         assert_eq!(differing(&before, &render(&s), 2), 0, "looks the same");
     }
+}
+
+#[test]
+fn expanding_symbol_pattern_fills_reports_both_reasons_fills_stay_live() {
+    use crate::cmd::expand::{TILE_ART_LEFT, TILES_LEFT};
+
+    let mut s = session();
+    make_symbol_pattern(&mut s);
+    let ids = [20, 70, 120].map(|x| {
+        let id = run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 40, "height": 40}))["id"].as_u64().unwrap();
+        run(&mut s, "paint.setFill", json!({"swatch": "Boxes"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        id
+    });
+    for (id, scale) in [(ids[0], 1e-20), (ids[1], 2.0)] {
+        run(&mut s, "pattern.transform", json!({"ids": [id], "matrix": [scale, 0, 0, scale, 0, 0]}));
+    }
+    run(&mut s, "select.set", json!({"ids": ids}));
+    let out = run(&mut s, "object.expand", json!({"object": false, "stroke": false}));
+    assert_eq!(out["warningDetails"], json!([TILES_LEFT, TILE_ART_LEFT]));
+    for id in &ids[..2] {
+        assert!(matches!(node(&s, NodeId(*id)).appearance.fill_paint(), Paint::Pattern { .. }));
+    }
+    assert!(s.doc().unwrap().selection.objects.iter().any(|id| node(&s, *id).clips()));
 }
 
 #[test]
@@ -3810,10 +4069,12 @@ fn a_pattern_fill_that_lays_no_tiles_stays_live() {
     let mut s = session();
     let id = pattern_rect(&mut s, Rect::new(20.0, 20.0, 180.0, 180.0), false);
     run(&mut s, "pattern.options", json!({"name": "Dots", "width": 0.1, "height": 0.1}));
-    // Fill alone: nothing to expand, and the live rectangle is left as it was.
-    assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err());
+    // Fill alone changes nothing, and the live rectangle is left as it was.
+    let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+    assert_eq!(error.to_string(), crate::cmd::expand::TILES_OVER_LIMIT);
     assert!(matches!(node(&s, id).kind, NodeKind::Path { live: Some(_), .. }));
-    run(&mut s, "object.expand", json!({}));
+    let out = run(&mut s, "object.expand", json!({}));
+    assert_eq!(out["warningDetails"], json!([crate::cmd::expand::TILES_LEFT]));
     let n = selected(&s);
     assert!(matches!(n.kind, NodeKind::Path { live: None, .. }), "Object still expands the rectangle");
     assert!(matches!(n.appearance.fill_paint(), Paint::Pattern { .. }), "the fill is kept");
@@ -3821,8 +4082,49 @@ fn a_pattern_fill_that_lays_no_tiles_stays_live() {
     let mut s = session();
     let id = pattern_rect(&mut s, Rect::new(20.0, 20.0, 180.0, 180.0), false);
     run(&mut s, "pattern.transform", json!({"ids": [id.0], "matrix": [1e-20, 0, 0, 1e-20, 0, 0]}));
-    assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err());
+    let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+    assert_eq!(error.to_string(), crate::cmd::expand::TILES_OVER_LIMIT);
     assert!(matches!(node(&s, id).appearance.fill_paint(), Paint::Pattern { .. }), "the fill is kept");
+}
+
+/// The tiles of a stretched pattern keep the corners of a live rectangle in it as the canvas draws them:
+/// stretched with the pattern.
+#[test]
+fn a_stretched_pattern_expands_with_stretched_corners() {
+    let mut s = session();
+    let id = pattern_rect(&mut s, Rect::new(20.0, 20.0, 140.0, 100.0), false);
+    let shape = vectorcraft_doc::LiveShape::Rectangle {
+        w: 10.0,
+        h: 8.0,
+        radii: [2.0; 4],
+        kinds: Default::default(),
+        radii_relative: false,
+        xf: Default::default(),
+    };
+    let red = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let mut card = Node::path(NodeId(0), shape.to_path(), red);
+    let NodeKind::Path { live, .. } = &mut card.kind else { panic!("not a path") };
+    *live = Some(Box::new(shape));
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.patterns.iter_mut().find(|p| p.name == "Dots").unwrap().art = vec![std::sync::Arc::new(card)];
+    run(&mut s, "pattern.transform", json!({"ids": [id.0], "matrix": [3, 0, 0, 1, 0, 0]}));
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "object.expand", json!({"object": false, "stroke": false}));
+    let g = selected(&s);
+    let (_, tiles) = clip_parts(&g);
+    let mut corners = vec![];
+    for tile in tiles {
+        tile.walk(&mut |n| {
+            if let Some(path) = n.path_data() {
+                assert!(n.live_shape().is_none(), "the shape would cut circular corners");
+                let anchors = &path.subpaths[0].anchors;
+                let corner = anchors[2].p - anchors[1].p;
+                corners.push((corner.x.abs(), corner.y.abs()));
+            }
+        });
+    }
+    assert!(!corners.is_empty(), "the tiles hold the rectangle");
+    assert!(corners.iter().all(|(w, h)| (w - 6.0).abs() < 1e-6 && (h - 2.0).abs() < 1e-6), "{corners:?}");
 }
 
 #[test]

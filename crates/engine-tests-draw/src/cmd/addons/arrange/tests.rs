@@ -986,11 +986,13 @@ fn match_sizes_a_scatter_brushed_line_that_cannot_take_the_exact_size() {
     s.prefs.use_preview_bounds = true;
     let dot = rect(&mut s, 0.0, 300.0, 10.0, 10.0);
     select(&mut s, &[dot]);
-    s.execute("brush.new", &json!({"type": "scatter", "name": "Dots", "params": {"spacing": [300, 300]}})).unwrap();
+    // Another name than those of the brushes of a new document.
+    let brush = s.execute("brush.new", &json!({"type": "scatter", "name": "Spaced squares", "params": {"spacing": [300, 300]}})).unwrap();
+    assert_eq!(brush["name"], "Spaced squares");
     let source = rect(&mut s, 0.0, 0.0, 34.0, 34.0);
     let target = NodeId(s.execute("path.create", &json!({"d": "M100 100 L250 250"})).unwrap()["id"].as_u64().unwrap());
     select(&mut s, &[target]);
-    s.execute("brush.apply", &json!({"name": "Dots"})).unwrap();
+    s.execute("brush.apply", &json!({"name": brush["name"]})).unwrap();
     select(&mut s, &[source, target]);
     s.execute("select.key", &json!({"id": source.0})).unwrap();
     s.execute("addon.arrange.match", &json!({"size": "both", "scaleStrokes": false})).unwrap();
@@ -1486,10 +1488,12 @@ fn group_rows_counts_the_shadows_in_brush_art() {
             s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": params, "ids": [dot.0]})).unwrap();
         }
         select(&mut s, &[dot]);
-        s.execute("brush.new", &json!({"type": "scatter", "name": "Dots"})).unwrap();
+        // Another name than those of the brushes of a new document.
+        let brush = s.execute("brush.new", &json!({"type": "scatter", "name": "Shaded squares"})).unwrap();
+        assert_eq!(brush["name"], "Shaded squares");
         let line = NodeId(s.execute("path.create", &json!({"d": "M100 100 L200 100"})).unwrap()["id"].as_u64().unwrap());
         select(&mut s, &[line]);
-        s.execute("brush.apply", &json!({"name": "Dots"})).unwrap();
+        s.execute("brush.apply", &json!({"name": "Shaded squares"})).unwrap();
         let square = rect(&mut s, 250.0, 140.0, 20.0, 20.0);
         select(&mut s, &[line, square]);
         let r = s.execute("addon.arrange.groupRows", &json!({"direction": "row"})).unwrap();

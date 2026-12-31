@@ -35,8 +35,8 @@
 //!   `gradient` stands for the default gradient, from white to black. The angle, origin and other
 //!   placement members of a `GradientColor` are not read or written, and a path, text or style that
 //!   draws the gradient already keeps it at the angle and place it has. A style given another
-//!   gradient fits it to each type object that uses the style, without the aspect ratio its swatch
-//!   was saved with, as a default color does.
+//!   gradient fits it to each type object that uses the style, with the aspect ratio and focal
+//!   point its swatch was saved with, as a default color does.
 
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::{insert_stop, move_stop, remove_stop};

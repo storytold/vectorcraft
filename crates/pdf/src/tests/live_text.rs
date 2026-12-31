@@ -206,7 +206,7 @@ fn cid_tables_ignore_fonts_that_are_not_cid_keyed_cff() {
         cff.extend_from_slice(&junk);
         let _ = crate::import::CidText::of(&cff);
     }
-    let sans = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/SourceSans3-Regular.ttf")).unwrap();
+    let sans = std::fs::read(vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf")).unwrap();
     assert!(crate::import::CidText::of(&sans).is_none(), "a TrueType font has no CID charset");
 }
 

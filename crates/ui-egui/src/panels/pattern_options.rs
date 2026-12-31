@@ -104,7 +104,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Notice::new(Tone::Neutral, tl!("Open a document to edit its patterns."))
             .layout(NoticeLayout::Centred)
             .title(tl!("No document"))
-            .icon(NoticeIcon::Custom(IconId::new("swatch-book").into()))
+            .icon(NoticeIcon::Custom(IconId::new("dc-pattern-panel").into()))
             .show(ui);
         return;
     }

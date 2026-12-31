@@ -68,7 +68,7 @@ fn a_refused_file_stops_a_save_whose_writer_does_not_check() {
         also: None,
     };
     let (mut refused, mut written) = (None, vec![]);
-    let make_read_only = |paths: &[&str]| {
+    let make_read_only = |paths: &[&str], _: &[usize]| {
         let last = paths.last().map(|p| p.to_string()).unwrap();
         std::fs::write(&last, b"").unwrap();
         let mut perms = std::fs::metadata(&last).unwrap().permissions();

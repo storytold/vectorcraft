@@ -1,0 +1,3 @@
+# Tool hovers follow the fonts, plug-ins and placed files
+
+What a tool keeps for its hover is found again after a font, a plug-in or a placed file changes, also without an edit of the document. This covers the regions of the Shape Builder and the Live Paint Bucket over art clipped by type, a group or a path with an effect, the regions of the Shape Builder over all art while an artboard is locked, the areas of Fill Area, the Smart Guides targets of the drawing tools and of a rotation, the ports of the connector tool, and the corners that the Dimension tool measures with Use Preview Bounds. The Shape Builder and the Live Paint Bucket highlight nothing from the old map until the pointer moves, and a Shape Builder drag keeps the map it started on. Other art keeps its map.

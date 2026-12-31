@@ -11,7 +11,8 @@
 //! A full-size composite or preview that the manifest names but the bundle does not hold, or that
 //! does not decode, is an error, as is a full-size composite of another size than the canvas. The
 //! image is sized by the document's resolution, so a preview places at the canvas's size (at
-//! 1 ppi when that would take less).
+//! 1 ppi when that would take less). The image of an RGB document carries the RGB ICC profile that the
+//! document names, unless its PNG says what its colors are in.
 
 use std::fmt;
 
@@ -21,7 +22,7 @@ use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use vectorcraft_doc::cancel;
 use vectorcraft_doc::source::{Chunks, Source, need_memory};
 
-use super::load::{MAX_RASTER_ALLOC, RasterImage, as_png, err, raster_image};
+use super::load::{MAX_RASTER_ALLOC, RasterImage, as_png, err, png_with_clip, raster_image};
 use super::ranges::Ranges;
 use super::{EngineError, Result};
 
@@ -118,7 +119,7 @@ fn read(bundle: &PcraftBundle<'_>, canvas: &Canvas, max_work: u64, manifest_memo
         if (img.width, img.height) != (w, h) {
             return Err(err(format!("the .pcraft document's full-size image is {} × {} pixels, not {w} × {h} as its canvas", img.width, img.height)));
         }
-        return Ok(img);
+        return tagged(img, &full.bytes, bundle, canvas);
     }
     let reason = match combine(bundle, canvas, max_work, manifest_memory)? {
         Ok(img) => return Ok(img),
@@ -132,7 +133,7 @@ fn read(bundle: &PcraftBundle<'_>, canvas: &Canvas, max_work: u64, manifest_memo
     // one) scaled by its size, and at least 1 ppi, the least a stored image's resolution reads as.
     let (x, y) = canvas.ppi().unwrap_or((72.0, 72.0));
     let ppi = ((x * f64::from(pw) / f64::from(w)).max(1.0), (y * f64::from(ph) / f64::from(h)).max(1.0));
-    let mut img = stored_png(&preview.bytes, Some(ppi), "preview")?;
+    let mut img = tagged(stored_png(&preview.bytes, Some(ppi), "preview")?, &preview.bytes, bundle, canvas)?;
     let reduced = (img.width, img.height) != (w, h);
     let (pw, ph) = (img.width, img.height);
     img.note = reduced.then(|| format!("only the {pw} × {ph} preview of this {w} × {h} pixel .pcraft document was read: {reason}"));
@@ -166,6 +167,35 @@ fn stored_png(png: &[u8], ppi: Option<(f64, f64)>, what: &str) -> Result<RasterI
         Some(r) => raster_image(&super::ppi::with_png_resolution(png, r)),
         None => raster_image(png),
     }
+}
+
+/// `img`, the full-size image or the preview of `bundle` read from its PNG `png`, written again with the
+/// RGB ICC profile its RGB document names, which the numbers of the document's flattened images are in.
+/// `img` comes back as it is when `png` says what its colors are in, when it holds grays, and when the
+/// profile or the pixels can't be read.
+fn tagged(img: RasterImage, png: &[u8], bundle: &PcraftBundle<'_>, canvas: &Canvas) -> Result<RasterImage> {
+    if canvas.mode != "Rgb" || canvas.icc_profile.is_none() || tells_its_colors(png) {
+        return Ok(img);
+    }
+    let icc = match bundle.icc_profile() {
+        Ok(icc) => icc.filter(|icc| vectorcraft_doc::cmyk::icc_color_space(icc) == Some(*b"RGB ")),
+        Err(craft_doc::Error::Cancelled) => return Err(EngineError::Cancelled),
+        Err(_) => None,
+    };
+    let Some(icc) = icc else { return Ok(img) };
+    let allowance = vectorcraft_doc::raster_allowance(&img.blob.bytes);
+    let pixels = vectorcraft_doc::decode::decode_within(&img.blob.bytes, allowance).ok().flatten();
+    let Some((pixels, _)) = pixels.filter(|(pixels, _)| pixels.color().has_color()) else { return Ok(img) };
+    let clip = img.clip.as_ref().map(|(path, _)| path.clone());
+    match as_png(pixels, Some(icc), img.ppi) {
+        Ok(written) => Ok(png_with_clip(written, clip)),
+        Err(_) => Ok(img),
+    }
+}
+
+/// Does PNG `png` say what space its colors are in, with an ICC profile or as a standard space?
+fn tells_its_colors(png: &[u8]) -> bool {
+    super::ppi::png_chunks(png).take_while(|(kind, _)| *kind != b"IDAT").any(|(kind, _)| kind == b"iCCP" || kind == b"sRGB" || kind == b"cICP")
 }
 
 /// The document members that size the image and decide whether its layers can be combined.

@@ -103,17 +103,40 @@ impl Default for Quotes {
 /// The text before a quote, read from its start with [`Quotes::read`]. The default is the start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QuoteContext {
-    /// The last two characters, the nearer one last.
-    pub chars: [Option<char>; 2],
+    /// The last characters, the nearest one last: enough for each of [`ELIDED`] and the character
+    /// before it.
+    pub chars: [Option<char>; 4],
     /// Does a quote here open?
     pub opens: bool,
+    /// Has an opening single quote of this paragraph no closing one yet?
+    pub in_single: bool,
+    /// Has an opening double quote inside that single quotation no closing one yet?
+    pub double_inside: bool,
 }
 
 impl Default for QuoteContext {
     fn default() -> Self {
-        Self { chars: [None; 2], opens: true }
+        Self { chars: [None; 4], opens: true, in_single: false, double_inside: false }
     }
 }
+
+impl QuoteContext {
+    /// The character right before the quote.
+    pub fn last(&self) -> Option<char> {
+        self.chars[3]
+    }
+
+    /// Add `c`, the next character of the text, to the last ones.
+    pub fn push(&mut self, c: char) {
+        let [_, a, b, d] = self.chars;
+        self.chars = [a, b, d, Some(c)];
+    }
+}
+
+/// Greek words of up to three letters that lose their last vowel before a word that starts with one
+/// (`απ’ όλα`), in lowercase. Each ends in an apostrophe that a space follows.
+const ELIDED: [&str; 22] =
+    ["ανθ", "αλλ", "αντ", "απ", "αφ", "γι", "δι", "επ", "εφ", "θ", "καθ", "κατ", "κι", "μ", "μεθ", "μετ", "ν", "παρ", "σ", "τ", "υπ", "υφ"];
 
 impl Quotes {
     pub const ENGLISH: Self = Self { double: ['“', '”'], single: ['‘', '’'] };
@@ -137,13 +160,25 @@ impl Quotes {
 
     /// Add `c`, the next character of the text, to `before`. A quote opens after whitespace, an
     /// opening bracket, a dash and another opening quote. A character that is both an opening and a
-    /// closing quote is an opening one where a quote opens.
+    /// closing quote is an opening one where a quote opens. One that both kinds of quotes use closes the
+    /// double quotation inside a single one first.
     pub fn read(&self, c: char, before: &mut QuoteContext) {
         let text_starts = c.is_whitespace() || matches!(c, '(' | '[' | '{' | '—' | '–');
         let opening = c == self.double[0] || c == self.single[0];
         let closing = c == self.double[1] || c == self.single[1];
+        if c == '\n' {
+            (before.in_single, before.double_inside) = (false, false);
+        } else if before.opens && before.in_single && c == self.double[0] {
+            before.double_inside = true;
+        } else if !before.opens && before.double_inside && c == self.double[1] {
+            before.double_inside = false;
+        } else if c == self.single[0] {
+            (before.in_single, before.double_inside) = (before.opens, false);
+        } else if c == self.single[1] {
+            (before.in_single, before.double_inside) = (false, false);
+        }
         before.opens = text_starts || (opening && (!closing || before.opens));
-        before.chars = [before.chars[1], Some(c)];
+        before.push(c);
     }
 
     /// The straight quote a typed curly quote stands for: `"` for `”` (U+201D) and nothing else.
@@ -158,16 +193,17 @@ impl Quotes {
 
     /// `text` with straight quotes (`"` and `'`) replaced by these quotes: opening or closing by
     /// context. A `'` between two Latin, Greek, Cyrillic or Armenian letters is an apostrophe, `’`;
-    /// one after the last letter of a word is a closing single quote. `before` is the text before
-    /// `text`, and is updated to the end of `text`, so text can be converted in pieces; `next` is
-    /// the character after `text`.
+    /// one after the last letter of a word is a closing single quote, except after a Greek word that
+    /// is written with one ([`Self::follows_elided`]). `before` is the text before `text`, and is
+    /// updated to the end of `text`, so text can be converted in pieces; `next` is the character
+    /// after `text`.
     pub fn apply(&self, text: &str, before: &mut QuoteContext, next: Option<char>) -> String {
         let mut out = String::with_capacity(text.len());
         let mut chars = text.chars().peekable();
         while let Some(c) = chars.next() {
             let r = match c {
                 '"' => self.double[usize::from(!before.opens)],
-                '\'' if !before.opens && self.is_apostrophe(before.chars[1], chars.peek().copied().or(next)) => '’',
+                '\'' if !before.opens && (self.follows_elided(before) || self.is_apostrophe(before.last(), chars.peek().copied().or(next))) => '’',
                 '\'' => self.single[usize::from(!before.opens)],
                 c => c,
             };
@@ -175,6 +211,24 @@ impl Quotes {
             self.read(r, before);
         }
         out
+    }
+
+    /// Does a `'` after `before` end one of the words [`ELIDED`], in any case? Not after a word that
+    /// an opening single quote stands right before, which the `'` closes, nor after a single letter
+    /// in a single quotation, which can be the name of a point or an angle. Single quotes that are
+    /// one and the same character keep it.
+    fn follows_elided(&self, before: &QuoteContext) -> bool {
+        // An accent of its own belongs to the word before it.
+        let in_word = |c: char| c.is_alphanumeric() || matches!(c, '\u{300}'..='\u{36f}');
+        let letters = before.chars.iter().rev().take_while(|c| c.is_some_and(in_word)).count();
+        let Some((around, word)) = before.chars.split_at_checked(before.chars.len() - letters) else { return false };
+        // A word that fills the context is longer than any of the list.
+        let Some(&prev) = around.last() else { return false };
+        if self.single[0] == self.single[1] || prev == Some(self.single[0]) || (before.in_single && letters == 1) {
+            return false;
+        }
+        let word = || word.iter().flatten().flat_map(|c| c.to_lowercase());
+        ELIDED.iter().any(|w| word().eq(w.chars()))
     }
 
     /// Is a `'` between `prev` and `next` an apostrophe: between two letters, whose accents may be
@@ -607,7 +661,7 @@ mod tests {
         let german = language_quotes("german").unwrap();
         let mut before = context(german, "(");
         assert_eq!(german.apply("\"a\"", &mut before, None), "„a“");
-        assert_eq!(before, QuoteContext { chars: [Some('a'), Some('“')], opens: false });
+        assert_eq!(before, QuoteContext { chars: ['(', '„', 'a', '“'].map(Some), opens: false, ..QuoteContext::default() });
         // Serbian closes high (”), with ’ on both sides of an inner quote; Croatian as German.
         for name in ["Serbian: Cyrillic", "Serbian: Latin"] {
             assert_eq!(quoted(language_quotes(name).unwrap(), "\"a 'b' c\""), "„a ’b’ c”", "{name}");
@@ -718,6 +772,58 @@ mod tests {
         // Straight single quotes stay straight.
         let straight = Quotes { double: ['«', '»'], single: ['\'', '\''] };
         assert_eq!(quoted(straight, "it's 'x'"), "it's 'x'");
+    }
+
+    /// A `'` after a Greek word that loses its last vowel is `’`, whole or typed one character at a
+    /// time. One after another word, and one that closes a quotation around such a word, closes.
+    #[test]
+    fn a_greek_word_that_loses_its_vowel_ends_in_an_apostrophe() {
+        let greek = language_quotes("Greek").unwrap();
+        for (text, expected) in [
+            ("απ' όλα", "απ’ όλα"),
+            ("ήρθε κι' αυτός", "ήρθε κι’ αυτός"),
+            ("Σ' αγαπώ", "Σ’ αγαπώ"),
+            ("ΑΛΛ' ΟΜΩΣ", "ΑΛΛ’ ΟΜΩΣ"),
+            ("\"απ' όλα\"", "«απ’ όλα»"),
+            ("'όλα απ' όλους'", "“όλα απ’ όλους”"),
+            // The end of a longer word, with an accent of its own too, or a quotation of the word.
+            ("'καπ'", "“καπ”"),
+            ("'όλα'", "“όλα”"),
+            ("'α\u{301}απ'", "“α\u{301}απ”"),
+            ("το 'απ' εδώ", "το “απ” εδώ"),
+            ("'2απ'", "“2απ”"),
+            // A letter that ends a quotation closes it, and the next one has its apostrophe.
+            ("'το σημείο Μ' σ' αυτό", "“το σημείο Μ” σ’ αυτό"),
+            ("'όλα\nσ' αυτό", "“όλα\nσ’ αυτό"),
+        ] {
+            assert_eq!(quoted(greek, text), expected, "{text}");
+            let typed = text.chars().fold(String::new(), |done, c| {
+                let next = greek.apply(&c.to_string(), &mut context(greek, &done), None);
+                done + &next
+            });
+            assert_eq!(typed, expected, "{text} typed");
+        }
+        // Straight single quotes stay straight.
+        assert_eq!(quoted(Quotes { single: ['\'', '\''], ..greek }, "απ' όλα"), "απ' όλα");
+    }
+
+    /// A double quotation inside a single one ends with a character that can also be a single quote. The
+    /// single quotation goes on after it, so a letter at its end is not a word that lost its vowel.
+    #[test]
+    fn a_double_quotation_inside_a_single_one_leaves_it_open() {
+        for (double, single, expected) in [
+            (['„', '“'], ['“', '”'], "“a „b“ σ”"),
+            (['„', '”'], ['“', '”'], "“a „b” σ”"),
+            (['«', '»'], ['«', '»'], "«a «b» σ»"),
+            (['»', '«'], ['«', '»'], "«a »b« σ»"),
+            (['«', '»'], ['“', '”'], "“a «b» σ”"),
+        ] {
+            assert_eq!(quoted(Quotes { double, single }, "'a \"b\" σ'"), expected);
+        }
+        // The single quotation ends with its line, and a word after it keeps its apostrophe.
+        let quotes = Quotes { double: ['„', '“'], single: ['“', '”'] };
+        assert_eq!(quoted(quotes, "'a \"b\nσ' αυτό"), "“a „b\nσ’ αυτό");
+        assert_eq!(quoted(quotes, "'a \"b\" c' σ' αυτό"), "“a „b“ c” σ’ αυτό");
     }
 
     /// Document Setup's quote menus offer the quotes of a language, also single quotes that other

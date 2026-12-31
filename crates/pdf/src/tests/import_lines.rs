@@ -669,7 +669,7 @@ fn lines_join_where_one_object_draws_what_they_did() {
         ("opaque lines apart", "", 12, 1),
         ("opaque lines drawn over each other", "", 6, 1),
         ("see-through lines apart", "/G0 gs", 12, 1),
-        // Each line shows through the other where they overlap; one object fades as a whole.
+        // The later line replaces the other where they overlap; one object paints both there.
         ("see-through lines drawn over each other", "/G0 gs", 6, 2),
         ("blended lines apart", "/G1 gs", 12, 1),
         ("blended lines drawn over each other", "/G1 gs", 6, 2),

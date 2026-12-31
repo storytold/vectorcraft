@@ -22,8 +22,12 @@ use serde_json::Value;
 use vectorcraft_color::{Paint, Swatch, SwatchGroup};
 
 use crate::live::{BlendSpec, EnvelopeKind};
+use crate::repeater::BackdropSample;
+use crate::repeater_template::RepeaterTemplate;
 use crate::text::{ParaStyle, TextObject, TextRun, TextStyleDef};
-use crate::{Appearance, AppearanceItem, Document, Effect, GraphicStyle, ImageObject, Node, NodeExtras, NodeKind, SavedSelection, Shared};
+use crate::{
+    Appearance, AppearanceItem, Document, Effect, GraphicStyle, ImageObject, Node, NodeExtras, NodeKind, RepeatKind, SavedSelection, Shared,
+};
 
 /// Bookkeeping and rounding a typical allocator adds to each allocation.
 const ALLOC: usize = 16;
@@ -518,6 +522,25 @@ fn effects_heap(effects: &Vec<Effect>) -> usize {
     vec_bytes(effects) + effects.iter().map(|e| e.id.capacity() + json_bytes(&e.params)).sum::<usize>()
 }
 
+/// The bytes that the lists in `kind` take: the areas of a Template with their names, the outlines and
+/// effects saved for a boundary, and the pixels sampled from it. The rest of a kind has a fixed size.
+/// Anchors and pixels count in full, with the room their lists have left, although a document can
+/// share them.
+pub(crate) fn repeat_kind_list_bytes(kind: &RepeatKind) -> usize {
+    let RepeatKind::Repeater(grid) = kind else { return 0 };
+    let anchors = |s: &SubPath| s.anchors.chunk_allocations().map(|(_, capacity)| capacity * size_of::<Anchor>()).sum::<usize>();
+    let path = |path: &PathData| path_bytes(path) + path.subpaths.iter().map(anchors).sum::<usize>();
+    let areas = grid.template.as_deref().map_or(&[][..], RepeaterTemplate::areas);
+    let template = size_of_val(areas) + areas.iter().map(|area| area.name.len()).sum::<usize>();
+    let region = grid.boundary_region.as_deref().map_or(0, |(region, _)| path(region));
+    let distortion = grid
+        .boundary_distortion
+        .as_deref()
+        .map_or(0, |distortion| distortion.outline.as_ref().map_or(0, |(outline, _)| path(outline)) + effects_heap(&distortion.effects));
+    let sample = grid.backdrop.sample.as_deref().map_or(0, BackdropSample::pixel_bytes);
+    template + region + distortion + sample
+}
+
 /// Approximate heap retained by one paint, without serializing it.
 pub fn paint_heap_bytes(p: &Paint) -> usize {
     match p {
@@ -577,7 +600,7 @@ fn json_bytes(v: &Value) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craft_geom::shapes;
+    use craft_geom::{FillRule, Point, Rect, shapes};
 
     fn doc_with_rects(n: usize) -> Document {
         let mut d = Document::new(1000.0, 1000.0);
@@ -588,6 +611,45 @@ mod tests {
             d.insert(Some(layer), usize::MAX, Node::path(id, r, Appearance::default_art())).unwrap();
         }
         d
+    }
+
+    #[test]
+    fn the_lists_of_a_repeater_count() {
+        use crate::repeater::{BoundaryDistortion, RepeaterGrid};
+        use crate::repeater_template::TemplateArea;
+        let bounds = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let plain = RepeatKind::Repeater(Box::new(RepeaterGrid::for_source(bounds)));
+        assert_eq!(repeat_kind_list_bytes(&plain), 0);
+        let points: Vec<Point> = (0..1000).map(|i| Point::new(f64::from(i), f64::from(i % 2))).collect();
+        let outline = PathData::single(SubPath::polyline(&points, false));
+        let bytes = |edit: &dyn Fn(&mut RepeaterGrid)| {
+            let mut kind = plain.clone();
+            let RepeatKind::Repeater(grid) = &mut kind else { panic!("a Repeater") };
+            edit(grid);
+            repeat_kind_list_bytes(&kind)
+        };
+        let distortion = |outline: Option<PathData>, effects: Vec<Effect>| {
+            Some(Box::new(BoundaryDistortion { outline: outline.map(|path| (path, FillRule::NonZero)), effects }))
+        };
+        let xml = Effect { id: "svg.filter".into(), params: serde_json::json!({"xml": "x".repeat(5000)}), visible: true };
+        let name = bytes(&|grid| {
+            grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "n".repeat(5000), bounds }]).map(Box::new);
+        });
+        let areas = bytes(&|grid| {
+            grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "n".into(), bounds }; 100]).map(Box::new);
+        });
+        let region = bytes(&|grid| grid.boundary_region = Some(Box::new((outline.clone(), FillRule::NonZero))));
+        let distorted = bytes(&|grid| grid.boundary_distortion = distortion(Some(outline.clone()), vec![]));
+        let effects = bytes(&|grid| grid.boundary_distortion = distortion(None, vec![xml.clone()]));
+        let mut pixels = Vec::with_capacity(3000);
+        pixels.resize(2500, [0; 3]);
+        let pixel_capacity = pixels.capacity();
+        let backdrop = BackdropSample::new(50, 50, Affine::IDENTITY, pixels).map(Arc::new);
+        let sample = bytes(&|grid| grid.backdrop.sample = backdrop.clone());
+        assert!(name >= 5000 && areas >= 100 * size_of::<TemplateArea>(), "{name} {areas}");
+        assert!(region >= 1000 * size_of::<Anchor>() && distorted >= 1000 * size_of::<Anchor>(), "{region} {distorted}");
+        assert!(effects >= 5000, "{effects}");
+        assert_eq!(sample, pixel_capacity * size_of::<[u8; 3]>());
     }
 
     #[test]

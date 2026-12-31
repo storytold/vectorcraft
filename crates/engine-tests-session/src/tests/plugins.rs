@@ -23,9 +23,7 @@ fn plug_in_host_capabilities_are_available_before_opening_a_document() {
     let caps = run(&mut s, "plugin.capabilities", json!({}));
     assert_eq!(caps["apiLevels"], json!({"min": 1, "max": vectorcraft_plugins::permissions::API_LEVEL}));
     assert_eq!(caps["wasmAbiVersion"], vectorcraft_plugins::ABI_VERSION);
-    for kind in ["filter", "tool"] {
-        assert!(caps["kinds"].as_array().unwrap().contains(&json!(kind)), "{kind}");
-    }
+    assert_eq!(caps["kinds"], json!(vectorcraft_plugins::Kind::ALL));
     assert!(caps["events"]["names"].as_array().unwrap().contains(&json!("selection.changed")));
     let imports = caps["wasmHostImports"]["functions"].as_array().unwrap();
     assert!(imports.iter().any(|entry| entry["name"] == "vc_progress" && entry["permission"] == "progress"));

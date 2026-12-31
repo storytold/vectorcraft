@@ -60,7 +60,7 @@ pub fn open(app: &mut VectorcraftApp, spot: bool, global: bool, group: Option<&s
             (colour_rows(gamut(app)), None)
         }
         Paint::None => return Err("pick a colour, gradient or pattern to save as a swatch".into()),
-        other => (vec![name_row()], Some(crate::panels::swatch_paint_params(other))),
+        other => (vec![name_row()], Some(crate::panels::stored_paint_params(other))),
     };
     rows.extend(library_rows(app, &mut fields));
     let ctx = app.ui_ctx.clone().ok_or(NO_WINDOW)?;

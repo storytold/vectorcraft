@@ -214,7 +214,9 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
             let mut count = 0;
             for id in &targets {
                 let paint = match &scheme {
-                    Scheme::Color => Paint::solid(Color::rgb(rng.range(0.0, 1.0), rng.range(0.0, 1.0), rng.range(0.0, 1.0)).in_model(model)),
+                    Scheme::Color => {
+                        Paint::solid(Color::rgb(rng.range(0.0, 1.0), rng.range(0.0, 1.0), rng.range(0.0, 1.0)).in_model_separated(model))
+                    }
                     Scheme::Tint(swatch, lo, hi) => swatch_solid(d, swatch, Some(rng.range(*lo, *hi))).map_err(|e| bad(C, e))?,
                     Scheme::Gray(lo, hi) => Paint::solid(Color::gray(rng.range(*lo, *hi))),
                 };

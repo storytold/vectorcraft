@@ -53,29 +53,31 @@ fn show(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "on": st.print_tiling }))
 }
 
-/// The pages of `doc`'s print settings in document space (what View → Show Print Tiling draws);
-/// an error when they can't print.
-pub fn pages(doc: &Document) -> Result<Vec<TilingPage>> {
-    pages_with(doc, &json!({}))
+/// The pages of the print settings of `doc`, a document of `s`, in document space (what View → Show
+/// Print Tiling draws); an error when they can't print.
+pub fn pages(s: &Session, doc: &Document) -> Result<Vec<TilingPage>> {
+    pages_with(s, doc, &json!({}))
 }
 
-/// The full placed-file reads held for the layers that print, without loading files or the PPD.
-pub fn held_reads(doc: &Document) -> Vec<u64> {
+/// The full placed-file reads held for the layers of `doc`, a document of `s`, that print, without
+/// loading files or the PPD.
+pub fn held_reads(s: &Session, doc: &Document) -> Vec<u64> {
     if doc.images.is_empty() {
         return Vec::new();
     }
-    let Ok(set) = settings("print.tiling", doc, &json!({})) else {
+    let Ok(set) = settings("print.tiling", s, doc, &json!({})) else {
         return Vec::new();
     };
-    let mut selected = doc.clone();
+    let mut selected = doc.without_edit_modes().into_owned();
     vectorcraft_pdf::keep_layers(&mut selected.layers, set.print_layers);
     vectorcraft_brush::scope_placed_brushes(&mut selected);
     selected.placed_swatches(PlacedFiles::Read).read
 }
 
-fn pages_with(doc: &Document, p: &Value) -> Result<Vec<TilingPage>> {
+fn pages_with(s: &Session, doc: &Document, p: &Value) -> Result<Vec<TilingPage>> {
     const C: &str = "print.tiling";
-    let (set, _) = super::print::laid_out(C, settings(C, doc, p)?)?;
+    let (set, _) = super::print::laid_out(C, settings(C, s, doc, p)?)?;
+    let doc = &*doc.without_edit_modes();
     let filled = doc.with_artboard_fills(0..doc.artboards.len());
     let pv = vectorcraft_pdf::preview(filled.as_ref().unwrap_or(doc), &set).map_err(|e| pdf_error(C, e))?;
     Ok(vectorcraft_pdf::tiling(&pv, &set))
@@ -83,8 +85,8 @@ fn pages_with(doc: &Document, p: &Value) -> Result<Vec<TilingPage>> {
 
 fn tiling(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = &s.doc()?.doc;
-    let origin = settings("print.tiling", doc, p)?.tile_origin;
-    Ok(json!({ "tileOrigin": origin, "pages": pages_with(doc, p)? }))
+    let origin = settings("print.tiling", s, doc, p)?.tile_origin;
+    Ok(json!({ "tileOrigin": origin, "pages": pages_with(s, doc, p)? }))
 }
 
 /// `[x, y]` at `key` of `p`.
@@ -102,13 +104,14 @@ fn region_holding(regions: &[(Option<usize>, Rect)], at: Point) -> Option<&(Opti
 
 fn set_origin(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = &s.doc()?.doc;
-    let current = settings(SET, doc, &json!({}))?;
+    let current = settings(SET, s, doc, &json!({}))?;
     let mut set = current.clone();
     set.tile_origin = if recorded_switch_or(p, "reset", false, SET)? {
         TileOrigin::default()
     } else {
         let at = point(p, "origin").filter(|q| q.x.is_finite() && q.y.is_finite());
         let at = at.ok_or_else(|| bad(SET, "give origin: [x, y], or reset: true"))?;
+        let doc = &*doc.without_edit_modes();
         let filled = doc.with_artboard_fills(0..doc.artboards.len());
         let regions = vectorcraft_pdf::print_regions(filled.as_ref().unwrap_or(doc), &set).map_err(|e| pdf_error(SET, e))?;
         let picked = match p.get("artboard").filter(|v| !v.is_null()) {

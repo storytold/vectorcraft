@@ -231,6 +231,31 @@ mod tests {
         assert_eq!(files.each_ref().map(|f| std::fs::read(f).unwrap()), before, "the files on disk are unchanged");
     }
 
+    /// An object that a random Transform effect moves in its file is moved as far where the batch places it.
+    #[test]
+    fn batch_placing_keeps_the_values_of_random_transforms() {
+        use vectorcraft_doc::random_transform::{flag, num, share};
+
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-random");
+        let mut in_file = 0.0;
+        write_document(&dir.join("a.vectorcraft"), |doc| {
+            let mut art = square_at(doc, 10.0);
+            let params = json!({"moveH": 40, "random": true});
+            art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            in_file = 40.0 * share(art.id.0, 2);
+            art
+        });
+        let mut s = target();
+        let r = place_batch(&mut s, &dir, json!({})).unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        let mut placed = vec![];
+        s.active().unwrap().doc.walk(|n| {
+            placed.extend(n.appearance.effects.iter().map(|e| (flag(&e.params, "random", false), num(&e.params, "moveH", 0.0))));
+        });
+        let [(random, moved)] = placed.as_slice() else { panic!("one effect: {placed:?}") };
+        assert!(!random && (moved - in_file).abs() < 1e-6, "{placed:?}, expected {in_file}");
+    }
+
     #[test]
     fn batch_placing_is_one_undo_step() {
         let dir = vectorcraft_testkit::TempDir::new("batch-place-undo");
@@ -2294,6 +2319,33 @@ mod tests {
     }
 
     #[test]
+    fn batch_data_set_rows_keep_selection_warnings() {
+        use vectorcraft_engine_test_support::links::{Folder, RED, place, png, session, write};
+
+        let dir = Folder::new("batch-data-set-warnings");
+        let (photo, broken) = (dir.file("photo.png"), dir.file("broken.eps"));
+        write(&photo, &png(40, 30, RED));
+        write(&broken, b"%!PS-Adobe-3.0 EPSF-3.0\n%%EndComments\nnosuchoperator\n%%EOF\n");
+        let mut s = session();
+        let id = place(&mut s, &photo);
+        s.execute("variable.define", &json!({"name": "Photo", "kind": "image"})).unwrap();
+        s.execute("variable.bind", &json!({"variable": "Photo", "ids": [id.0]})).unwrap();
+        s.execute("dataset.new", &json!({"name": "Alpha", "values": {"Photo": broken}})).unwrap();
+        s.execute("select.set", &json!({"ids": []})).unwrap();
+        let selected = s.execute("dataset.select", &json!({"name": "Alpha"})).unwrap();
+        assert_eq!(selected["warnings"].as_array().unwrap().len(), 1, "{selected}");
+
+        for (commands, failed) in [(json!([{"command": "object.unlockAll"}]), 0), (open_then_failing_align(), 1)] {
+            let r = s.execute("action.batch", &json!({"source": "datasets", "commands": commands, "stopOnError": false})).unwrap();
+            assert_eq!(r["count"], 1, "{r}");
+            assert_eq!(r["failed"], failed, "{r}");
+            let row = &r["processed"][0];
+            assert_eq!(row["dataset"], "Alpha", "{r}");
+            assert_eq!(row["warnings"], selected["warnings"], "{r}");
+        }
+    }
+
+    #[test]
     fn batch_data_sets_reserve_the_actual_numbered_export() {
         let dest = vectorcraft_testkit::TempDir::new("batch-data-set-numbered-export");
         let existing = dest.join("A-2-4.svg");
@@ -2462,6 +2514,27 @@ mod tests {
             assert_eq!(std::fs::read(existing).unwrap(), b"keep", "{command}");
             assert_eq!(file_names(&dest), [file("Alpha-2", 1), file("Alpha-2", 2), file("Alpha", 1)], "{command}");
         }
+    }
+
+    /// A step whose command does not write its `format` fails its data set and writes no file.
+    #[test]
+    fn batch_reports_an_export_step_with_a_format_its_command_does_not_write() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-refused-format");
+        let mut s = with_data_sets(&["Alpha"]);
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 60})).unwrap();
+        let r = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets", "datasetFileNaming": "dataSetName",
+                    "destinationFolder": dest.to_string_lossy(),
+                    "commands": [{"command": "document.exportEps", "params": {"format": "svg"}}]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["failed"], 1, "{r}");
+        assert!(r["processed"][0]["error"].as_str().unwrap().contains("`format` must be eps here, not `svg`"), "{r}");
+        assert_eq!(file_names(&dest), [""; 0], "{r}");
     }
 
     #[test]

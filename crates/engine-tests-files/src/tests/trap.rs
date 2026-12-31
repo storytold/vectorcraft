@@ -3,7 +3,7 @@
 use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{AppearanceItem, CharStyle, FillLayer, Node, NodeKind, TextObject};
+use vectorcraft_doc::{AppearanceItem, CharStyle, Effect, FillLayer, Node, NodeKind, TextObject, TextRun};
 
 use crate::*;
 
@@ -374,6 +374,76 @@ fn a_gradient_on_type_goes_on_where_the_type_shows_it() {
     want.pin(text.local_bounds());
     want.transform(text.xf);
     assert_eq!(t[0].appearance.fill_paint(), Paint::Gradient(Box::new(want)), "placed in the document, not in the type's own space");
+}
+
+/// The gradient of turned type in a group with a Transform effect goes on in a trap outside the group where
+/// the effect shows it.
+#[test]
+fn a_gradient_on_type_in_a_moved_group_goes_on_where_the_effect_shows_it() {
+    let (mut s, _, b) = abutting();
+    let ramp = light_ramp();
+    let style = CharStyle { fill: Paint::Gradient(Box::new(ramp.clone())), stroke: Paint::None, size: 24.0, ..Default::default() };
+    let mut text = TextObject::point(Point::new(65.0, 25.0), "H", style);
+    text.xf = Affine::rotate_about(0.4, Point::new(70.0, 20.0)) * text.xf;
+    let mut want = ramp;
+    want.pin(text.local_bounds());
+    want.transform(Affine::translate((5.0, 0.0)) * text.xf);
+    let g = s
+        .edit("type", |d, _| {
+            let mut g = Node::group(d.alloc_id(), vec![]);
+            let letters = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+            g.children_mut().unwrap().push(std::sync::Arc::new(letters));
+            let id = g.id;
+            g.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+            d.insert_beside(vec![(b, vec![g])], false)?;
+            Ok(id)
+        })
+        .unwrap();
+    s.execute("select.set", &json!({"ids": [b.0, g.0]})).unwrap();
+    let r = s.execute("object.pathfinder.trap", &json!({"thickness": 1, "tintReduction": 100})).unwrap();
+    let t = traps(&s, &r);
+    assert_eq!(t.len(), 1);
+    let Paint::Gradient(made) = t[0].appearance.fill_paint() else { panic!("a gradient") };
+    let (made, want) = (made.geom.unwrap(), want.geom.unwrap());
+    let off = made.start.distance(want.start).max(made.end.distance(want.end));
+    assert!(off < 0.01, "{made:?}, not {want:?}");
+}
+
+#[test]
+fn traps_from_combined_letters_in_a_moved_group_keep_their_own_fills() {
+    let (mut s, _, b) = abutting();
+    let style = CharStyle { fill: Paint::solid(YELLOW), stroke: Paint::None, size: 20.0, ..Default::default() };
+    let mut text = TextObject::point(Point::new(55.0, 30.0), "H", style.clone());
+    let mut ramp = light_ramp();
+    ramp.pin(Rect::new(0.0, -20.0, 30.0, 0.0));
+    text.runs.push(TextRun::new("H", CharStyle { fill: Paint::Gradient(Box::new(ramp.clone())), ..style }));
+    let mut want = ramp;
+    want.transform(Affine::translate((8.0, 0.0)) * text.xf);
+    let letters = s
+        .edit("type", |d, _| {
+            let mut letters = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+            letters.appearance.effects.push(Effect { id: "pathfinder.merge".into(), params: json!({}), visible: true });
+            letters.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 3}), visible: true });
+            let id = letters.id;
+            let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(letters)]);
+            group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+            d.insert_beside(vec![(b, vec![group])], false)?;
+            Ok(id)
+        })
+        .unwrap();
+    s.execute("select.set", &json!({"ids": [b.0, letters.0]})).unwrap();
+    let reply = s.execute("object.pathfinder.trap", &json!({"thickness": 1, "tintReduction": 100})).unwrap();
+    let fills: Vec<_> = traps(&s, &reply).iter().map(|n| n.appearance.fill_paint()).collect();
+    assert!(fills.contains(&Paint::solid(YELLOW)));
+    let placed = fills
+        .iter()
+        .find_map(|fill| match fill {
+            Paint::Gradient(g) => g.geom,
+            _ => None,
+        })
+        .expect("gradient of the second letter");
+    let want = want.geom.unwrap();
+    assert!(placed.start.distance(want.start).max(placed.end.distance(want.end)) < 0.01, "{placed:?}, expected {want:?}");
 }
 
 #[test]

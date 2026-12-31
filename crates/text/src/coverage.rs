@@ -102,13 +102,22 @@ fn ordered_parts(cluster: &str, rules: ShaperRules, has: impl Fn(char) -> bool, 
             }
         }
     }
+    // Only the shaper of Hebrew text moves a meteg.
+    let is_hebrew = parts.iter().any(|&c| is_hebrew_letter(c));
     for marks in parts.split_mut(|&c| mark_class(c) == 0) {
         if marks.len() <= MAX_ORDERED_MARKS {
             marks.sort_by_key(|&c| mark_class(c));
-            move_meteg(marks);
+            if is_hebrew {
+                move_meteg(marks);
+            }
         }
     }
     parts
+}
+
+/// Whether `c` is a letter of the Hebrew script, a ligature or a presentation form included.
+fn is_hebrew_letter(c: char) -> bool {
+    matches!(c, '\u{05D0}'..='\u{05EA}' | '\u{05EF}'..='\u{05F2}' | '\u{FB1D}' | '\u{FB1F}'..='\u{FB28}' | '\u{FB2A}'..='\u{FB4F}')
 }
 
 /// [`composed`], which records the parts of decomposed characters and each composed letter in `steps`.
@@ -355,6 +364,8 @@ mod tests {
             ("\u{9A1}\u{9BC}\u{9BF}", "\u{9DC}\u{9BF}", false),
             ("\u{9A2}\u{9BC}\u{9BF}", "\u{9DD}\u{9BF}", false),
             ("\u{B92}\u{BD7}\u{B82}", "\u{B94}\u{B82}", false),
+            // The shaper moves U+0331 before the hiriq after a Hebrew letter alone. Here it stays, and keeps U+0323 from the e.
+            ("eẹ\u{5B7}\u{5B4}\u{331}", "e\u{5B7}\u{5B4}\u{331}\u{323}", false),
         ] {
             assert_eq!(shapes(&font(characters, &[]), cluster), drawable, "the shaper, {cluster:?} in a font with {characters:?}");
             assert_eq!(drawn(characters, cluster).is_some(), drawable, "{cluster:?} in a font with {characters:?}");

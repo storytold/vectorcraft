@@ -1780,9 +1780,9 @@ fn detach_takes_the_chosen_object_off_the_path() {
     assert_eq!((sel.objects.iter().map(|i| i.0).collect::<Vec<_>>(), sel.on_path_member), (vec![first], None));
 }
 
-/// #3759: with area type selected, the Properties panel's Paragraph section shows Align Top, Align
-/// Center, Align Bottom and Justify Vertically; a click sets the alignment on every selected frame
-/// in one undo step. Point type shows none; frames with rows or columns and threaded frames turn
+/// #3759: with area type selected, the Properties panel's Paragraph section shows Align Text to Top,
+/// Center Text Vertically, Align Text to Bottom and Justify Text Vertically; a click sets the alignment on
+/// every selected frame in one undo step. Point type shows none; frames with rows or columns and threaded frames turn
 /// the buttons off, as the public documentation limits vertical alignment to them.
 #[test]
 fn vertical_alignment_buttons_align_the_selected_area_type() {
@@ -1805,7 +1805,7 @@ fn vertical_alignment_buttons_align_the_selected_area_type() {
     let mut panel = Panel::new(app, type_sections);
     assert!(panel.shows("Paragraph"));
     let undo = undo_depth(&panel.app());
-    panel.click("Align Center");
+    panel.click("Center Text Vertically");
     assert_eq!(
         {
             let app = panel.app();
@@ -1821,9 +1821,9 @@ fn vertical_alignment_buttons_align_the_selected_area_type() {
     panel.app().run("text.areaOptions", json!({"ids": [b], "columns": 2})).unwrap();
     panel.frame();
     assert_eq!(vertical_align::shown(&*panel.app()).map(|s| s.enabled), Some(false));
-    assert!(!panel.enabled("Align Center"));
+    assert!(!panel.enabled("Center Text Vertically"));
     let undo = undo_depth(&panel.app());
-    panel.click("Align Center");
+    panel.click("Center Text Vertically");
     assert_eq!(undo_depth(&panel.app()), undo, "turned off: no change");
     assert_eq!(align(&panel.app(), a), VerticalAlign::Center);
     // So does threading: a and c threaded, b left out of the selection.
@@ -1954,6 +1954,19 @@ fn the_graph_section_needs_one_graph_selected() {
     let other = series_groups(&panel.app(), b)[0];
     panel.app().run("select.set", json!({"ids": [groups[0], other]})).unwrap();
     assert_eq!(graph::shown(&*panel.app()), None, "series of two graphs");
+}
+
+#[test]
+fn liquify_intensity_accepts_zero_in_properties() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    let mut panel = Panel::new(app, show);
+    panel.focus("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("0");
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.0));
 }
 
 /// A canvas press sets the Tool Options value being typed, unless what the field edits has changed or its section is
@@ -2438,7 +2451,7 @@ fn a_clamped_liquify_intensity_reports_the_range() {
     panel.key(Key::Enter, Modifiers::NONE);
     let env = Env::of_root(panel.ctx());
     let percent = |value| env.units().text(UnitKind::Percent, value, 0..=0);
-    let expected = env.words::<TextWords>().range_integer.fill(&[("low", &percent(1.0)), ("high", &percent(100.0))]);
+    let expected = env.words::<TextWords>().range_integer.fill(&[("low", &percent(0.0)), ("high", &percent(100.0))]);
     assert_eq!(tool_option(&panel, "scallop", "intensity").as_f64(), Some(1.0));
     assert_eq!(panel.app().ui.status, expected);
 }
@@ -2855,7 +2868,7 @@ fn a_dimension_color_picked_in_the_section_goes_to_new_dimensions() {
         });
         let drawn = artwork(&panel);
         let mut expected = dimension_style(&panel);
-        panel.click("Line Color");
+        panel.click("Color, Dimension Lines");
         panel.frame();
         let (dialogs, ctx) = (panel.app().dialogs().unwrap(), panel.ctx().clone());
         let id = dialogs.with(|host| host.get::<ColorPickerDialog>().map(|picker| picker.id())).unwrap();
@@ -2932,7 +2945,7 @@ fn explicitly_typing_the_shown_liquify_percentage_replaces_the_saved_fraction() 
             panel.key(Key::Enter, Modifiers::NONE);
             assert_eq!(tool_option(&panel, "wrinkle", key).as_f64(), Some(0.304));
             type_over(&mut panel, field, "30");
-            // The field proposes the percentage it already shows when it commits, which follows a press on the canvas.
+            // A row with whole steps gives a typed percentage when its field commits, which follows a press on the canvas.
             if press {
                 commit_tool_draft(&mut panel.app());
             }

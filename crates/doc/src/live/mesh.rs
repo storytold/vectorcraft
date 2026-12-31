@@ -28,6 +28,10 @@ pub struct MeshPoint {
     /// Tint of the linked swatch (0..1; 1 without a link), as on a solid paint.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub tint: f32,
+    /// The inks mixed into the color ([`crate::symbol_overrides::with_source_inks`]). Export
+    /// diagnostics use them; documents do not save them.
+    #[serde(skip)]
+    pub source_inks: crate::PaintSources,
 }
 
 type CornerColor<'a> = (Color, Option<&'a str>, f32);
@@ -39,7 +43,7 @@ fn is_one(t: &f32) -> bool {
 impl MeshPoint {
     /// A point at `p` of `color`, not linked to a swatch.
     pub fn new(p: Point, color: Color, opacity: f32, handles: [Vec2; 4]) -> Self {
-        Self { p, color, opacity, handles, swatch: None, tint: 1.0 }
+        Self { p, color, opacity, handles, swatch: None, tint: 1.0, source_inks: None }
     }
     /// The point's colour and swatch link as a solid paint.
     pub fn paint(&self) -> Paint {
@@ -52,6 +56,14 @@ impl MeshPoint {
             self.color = *color;
             self.swatch = swatch.clone();
             self.tint = if swatch.is_some() { *tint } else { 1.0 };
+            self.source_inks = None;
+        }
+    }
+    /// The inks that the point shows, each with the swatch it prints above a tint of 0.
+    pub(crate) fn inks(&self) -> Vec<(Color, Option<String>)> {
+        match self.source_inks.as_deref() {
+            Some(inks) => inks.clone(),
+            None => vec![(self.color, self.swatch.clone().filter(|_| self.tint > 0.0))],
         }
     }
 }
@@ -2158,11 +2170,13 @@ pub fn nodes_bounds_alike<const N: usize>(lists: [&[Arc<Node>]; N], doc: &crate:
     measure(&doc.symbol_boxes())
 }
 
-/// Whether `n` holds an envelope around a symbol instance, also in the art of the symbols it shows.
-/// The symbols in `seen` have been checked. A symbol that is measured by a square
+/// Whether `n` holds an envelope that can draw past its surface: one around a symbol instance or with a
+/// box moved against its content ([`super::EnvelopeOptions::bounds_shift`]), also in the art of the
+/// symbols it shows. The symbols in `seen` have been checked. A symbol that is measured by a square
 /// ([`crate::SymbolBoxes::depth`]) has no art to bend.
 fn bends_symbols(n: &Node, symbols: &crate::SymbolBoxes, seen: &mut HashSet<String>) -> bool {
     match &n.kind {
+        NodeKind::Envelope { options, .. } if options.bounds_shift != [0.0; 4] => true,
         NodeKind::Envelope { content, .. } if content.iter().any(|c| crate::inline::holds_instances(c)) => true,
         NodeKind::SymbolInstance { symbol, .. } => {
             let art = if seen.insert(symbol.clone()) { symbols.depth(symbol).and(symbols.symbol_art(symbol)) } else { None };
@@ -2220,8 +2234,10 @@ pub(super) fn grid_eval(rows: usize, cols: usize, pts: &[Point], u: f64, v: f64)
     let (su, sv) = (u * cols as f64, v * rows as f64);
     let (ci, ri) = ((su.floor() as i64).clamp(0, cols as i64 - 1), (sv.floor() as i64).clamp(0, rows as i64 - 1));
     let (fu, fv) = (su - ci as f64, sv - ri as f64);
-    let [a, b, c, d] = grid_neighbors(rows, cols, pts, ri, ci).map(|[a, b, c, d]| catmull(a, b, c, d, fu));
-    catmull(a, b, c, d, fv).to_point()
+    // One patch runs straight from side to side. As a cubic it would lose digits far past its ends.
+    let along = |count: usize, [a, b, c, d]: [Vec2; 4], t: f64| if count == 1 { (1.0 - t) * b + t * c } else { catmull(a, b, c, d, t) };
+    let across = grid_neighbors(rows, cols, pts, ri, ci).map(|row| along(cols, row, fu));
+    along(rows, across, fv).to_point()
 }
 
 /// The Bézier net a warp of `kind` draws with over content bounds `src`: `None` for a mesh, a top

@@ -872,6 +872,25 @@ fn placed(d: &mut Document, layer: NodeId, key: &str, size: (u32, u32)) -> NodeI
     d.insert(Some(layer), usize::MAX, n).unwrap()
 }
 
+/// An image with an EXIF orientation is given with its pixels as stored, as the canvas draws it,
+/// also one that a quarter turn would give another size.
+#[test]
+fn an_image_with_an_orientation_is_given_as_stored() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+    let rgb: Vec<u8> = (0..16 * 8).flat_map(|i| if i % 16 < 8 { [0; 3] } else { [255; 3] }).collect();
+    let jpeg = craft_image_codecs::encode(&Image::from_u8(16, 8, ChannelLayout::Rgb, rgb).unwrap(), Format::Jpeg, &EncodeOptions::default()).unwrap();
+    for orientation in [2u8, 6] {
+        // An APP1 segment with a little-endian EXIF block of one entry, Orientation.
+        let exif = [b"Exif\0\0II".as_slice(), &[0x2a, 0, 8, 0, 0, 0, 1, 0], &[0x12, 1, 3, 0, 1, 0, 0, 0, orientation, 0, 0, 0], &[0; 4]].concat();
+        let file = [&jpeg[..2], &[0xff, 0xe1, 0, exif.len() as u8 + 2], &exif, &jpeg[2..]].concat();
+        let blob = ImageBlob::new("image/jpeg", file);
+        assert!(vectorcraft_doc::cmyk::exif_orientation(&blob.bytes).is_some());
+        let pixels = rgba_pixels(&blob, (16, 8), None, usize::MAX, &mut 0).unwrap_or_else(|| panic!("orientation {orientation}: pixels"));
+        assert_eq!(pixels.len(), 16 * 8 * 4);
+        assert!(pixels[0] < 60 && pixels[15 * 4] > 200, "orientation {orientation}: dark on the left");
+    }
+}
+
 /// The largest pixels one image may have fill exactly [`MAX_INPUT_PIXELS`] characters of base64
 /// (512 × 384); one pixel more doesn't fit.
 #[test]

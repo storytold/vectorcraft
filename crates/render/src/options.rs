@@ -345,6 +345,16 @@ impl RenderOptions {
         Some(source)
     }
 
+    /// The image transform and the image-space rectangle left of the divider in a Split view.
+    pub fn trace_split_source(&self, n: &Node) -> Option<(craft_geom::Affine, Rect)> {
+        if self.trace_view(n) != TraceView::Split {
+            return None;
+        }
+        let NodeKind::Image(im) = &self.trace_view_source(n)?.kind else { return None };
+        let left = Rect::new(0.0, 0.0, f64::from(im.width) * n.trace_split(), f64::from(im.height));
+        Some((im.xf, left))
+    }
+
     /// Whether Rasterize bands are planned as for a coverage draw.
     pub(crate) fn plans_coverage(&self) -> bool {
         self.coverage_opacity || self.coverage_bands

@@ -564,10 +564,12 @@ fn show_step_dialog(app: &mut VectorcraftApp) {
     let Some(playing) = app.ui.action_playing.as_ref() else { return };
     let Some(token) = playing.asking.as_ref().filter(|asking| asking.shown.is_none()).map(|asking| Arc::clone(&asking.token)) else { return };
     let Some(step) = playing.next_step().cloned() else { return };
+    let plays = playing.art.step_params(&app.session, &step.command, &step.params);
     let (confirmed, canceled) = (Arc::clone(&token), token);
     let opened = crate::dialogs::action_step::open(
         app,
         step,
+        plays.as_ref(),
         move |app, step| {
             // An automation request that answers a person's playback runs its step, and those after it, within its roots.
             if confirmed_by_control(app, &confirmed) {

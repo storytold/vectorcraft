@@ -42,8 +42,12 @@ impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         // Without vsync, a main-window frame starts no sooner than the minimum interval after the
         // last one. eframe runs this hook once per frame, shown or not, before egui reads the input.
-        // The frame's time moves on by the wait, and the hang report's frame time starts after it.
+        // The frame's time moves on by the wait, and the hang report's frame time starts after it. The
+        // time since the last frame, for the same report, ends before it.
         if raw.viewport_id == egui::ViewportId::ROOT {
+            if let Some(ms) = self.drawing.started(std::time::Instant::now()) {
+                BEACON.drew(ms);
+            }
             if let Some(wait) = super::presentation::frame_wait(self.min_frame, self.last_frame_began.map(|t| t.elapsed())) {
                 std::thread::sleep(wait);
                 raw.time = raw.time.map(|time| time + wait.as_secs_f64());
@@ -93,10 +97,7 @@ impl eframe::App for App {
         {
             vectorcraft_ui_egui::sysclip::clear_shortcut_offers(ctx);
             if let Some(error) = ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.cut_error"))) {
-                self.app.status(vectorcraft_ui_egui::i18n::fmt(
-                    vectorcraft_ui_egui::i18n::t("Couldn't cut to the clipboard: {error}"),
-                    &[("error", &error)],
-                ));
+                self.app.status(format!("Couldn't cut to the clipboard: {error}"));
             }
             if let Some(error) = ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error"))) {
                 self.app.status(format!("Couldn't paste from the clipboard: {error}"));
@@ -226,6 +227,7 @@ impl App {
             let work_ms = start.elapsed().as_secs_f32() * 1000.0;
             let previous_total_ms = frame.info().cpu_usage.map(|s| s * 1000.0);
             BEACON.frame(FrameTime { work_ms, previous_total_ms }, self.app.session.documents().len());
+            BEACON.read_accessibility(ctx);
         }
         // Hide on macOS hides the window at once, before the window reports losing focus.
         let main_shown = ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
@@ -239,6 +241,7 @@ impl App {
             Some(id) => ctx.viewport_for(id, |vp| hang_beacon::after_frame(input && !handed_off.contains(&id), true, &vp.commands)),
             None => hang_beacon::after_frame(input, false, &[]),
         };
+        self.drawing.ended(stage, shown, std::time::Instant::now());
         BEACON.enter(stage);
     }
 
@@ -355,10 +358,14 @@ fn end_before_teardown(frames: u64) {
 
 /// Report a loss of the window's graphics device to `loss`. The callback goes through `rs`, so
 /// egui-wgpu also knows of the loss and keeps the lost device's surfaces when the window closes,
-/// where releasing them panics in wgpu's Vulkan backend (gfx-rs/wgpu#9277, #6374).
+/// where releasing them panics in wgpu's Vulkan backend (gfx-rs/wgpu#9277, #6374). It marks the loss
+/// for the hang report itself, which may be written while the interface thread is stuck.
 #[cfg(feature = "wgpu")]
 pub(crate) fn watch_device_loss(rs: &eframe::egui_wgpu::RenderState, loss: GraphicsLoss, ctx: egui::Context) {
-    rs.set_device_lost_callback(move |reason, msg| loss.report(&ctx, format!("{reason:?}: {msg}")));
+    rs.set_device_lost_callback(move |reason, msg| {
+        BEACON.lose_graphics();
+        loss.report(&ctx, format!("{reason:?}: {msg}"));
+    });
 }
 
 #[cfg(all(test, feature = "wgpu"))]
@@ -394,6 +401,7 @@ mod tests {
         let _ = rs.device.poll(wgpu::PollType::Poll);
         assert!(loss.take().is_some(), "the app hears of the loss");
         assert!(rs.is_device_lost(), "egui-wgpu hears of the loss");
+        assert!(BEACON.graphics_lost(), "the hang report hears of the loss before a frame runs");
     }
 }
 

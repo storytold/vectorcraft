@@ -2,12 +2,138 @@ use super::*;
 use crate::tests::in_prophoto;
 
 #[test]
+fn hard_padding_keeps_stop_geometry_and_outer_ink() {
+    let bounds = Rect::new(0.0, 0.0, 120.0, 100.0);
+    let lead = GradientStop { swatch: Some("Ink".into()), opacity: 0.5, tint: 0.6, ..GradientStop::new(0.0, Color::WHITE) };
+    let tail = GradientStop { opacity: 0.25, ..GradientStop::new(1.0, Color::rgb(0.0, 1.0, 0.0)) };
+    for kind in [GradientKind::Linear, GradientKind::Radial] {
+        let mut paint = GradientPaint::new(Gradient::new(
+            kind,
+            vec![lead.clone(), GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK), tail.clone()],
+        ));
+        let mut geom = GradientGeom { start: Point::new(50.0, 50.0), end: Point::new(90.0, 50.0), aspect: 0.7, focal: None };
+        if kind == GradientKind::Radial {
+            geom.set_focal(Some(Point::new(43.0, 54.0)));
+        }
+        paint.geom = Some(geom);
+        let padded = paint.with_hard_padding(bounds, 0.01).unwrap();
+        let drawn = padded.resolve(bounds);
+        let before = Point::new(35.0, 50.0);
+        let middle = Point::new(70.0, 50.0);
+        let after = Point::new(105.0, 50.0);
+        let at = |point| padded.gradient.sample(drawn.param_at(kind, point) as f32);
+        assert_eq!(at(middle), (Color::BLACK, 1.0));
+        assert_eq!(at(after), (tail.color, tail.opacity));
+        if kind == GradientKind::Linear {
+            assert_eq!(at(before), (lead.color, lead.opacity));
+            assert_eq!(padded.gradient.stops[0], lead);
+        }
+        assert_eq!(padded.gradient.stops.last().unwrap(), &tail);
+        let outer = f64::from(padded.gradient.stops[padded.gradient.stops.len() - 2].offset);
+        assert!((drawn.param_at(kind, geom.end) - outer).abs() < 1e-6);
+    }
+}
+
+/// An end color over an interval narrower than a cell of a lookup table gets a cell of its own, with
+/// the jump where it was. An exported shading already holds it, and a wider interval needs none.
+#[test]
+fn a_narrow_end_color_gets_a_cell_to_draw() {
+    let bounds = Rect::new(0.0, 0.0, 100.0, 10.0);
+    let paint = |at: f32| {
+        let stops = [(0.0, Color::WHITE), (at, Color::WHITE), (at, Color::BLACK), (1.0, Color::BLACK)];
+        let stops = stops.map(|(o, c)| GradientStop::new(o, c)).to_vec();
+        let geom = GradientGeom { start: Point::new(0.0, 5.0), end: Point::new(100.0, 5.0), aspect: 1.0, focal: None };
+        GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient::new(GradientKind::Linear, stops)) }
+    };
+    let cell = 1.0 / 1024.0;
+    let narrow = paint(1e-5);
+    let drawn = narrow.with_drawn_padding(bounds, cell).unwrap();
+    let geom = drawn.resolve(bounds);
+    let at = |x: f64| drawn.gradient.sample(geom.param_at(GradientKind::Linear, Point::new(x, 5.0)) as f32).0;
+    assert_eq!((at(-20.0), at(-0.05), at(1.0), at(99.0)), (Color::WHITE, Color::WHITE, Color::BLACK, Color::BLACK));
+    let first_jump = drawn.gradient.stops.windows(2).find(|w| w[0].color != w[1].color).unwrap()[1].offset;
+    assert!(f64::from(first_jump) > cell * 0.99, "{first_jump}");
+    assert_eq!(narrow.with_hard_padding(bounds, 1e-5), None);
+    assert_eq!(paint(0.1).with_drawn_padding(bounds, cell), None);
+}
+
+#[test]
 fn sample_endpoints_and_mid() {
     let g = Gradient::default();
     assert_eq!(g.sample(0.0).0.to_hex(), "#ffffff");
     assert_eq!(g.sample(1.0).0.to_hex(), "#000000");
     let mid = g.sample(0.5).0.to_rgb()[0];
     assert!((mid - 0.5).abs() < 1e-5);
+}
+
+/// A gradient without a vector fits each box with the aspect ratio of its shape and with its focal
+/// point at the same place in the ellipse. Pinning keeps what it draws.
+#[test]
+fn a_shape_gives_a_fitted_gradient_its_aspect_and_focal_point() {
+    let paint = |kind| GradientPaint::new(Gradient { kind, ..Gradient::default() });
+    let mut placed = paint(GradientKind::Radial);
+    let mut geom = GradientGeom { start: Point::new(50.0, 50.0), end: Point::new(90.0, 50.0), aspect: 0.5, focal: None };
+    geom.set_focal(Some(Point::new(60.0, 55.0)));
+    placed.geom = Some(geom);
+    let in_ellipse = |g: &GradientGeom| g.unit_frame().unwrap().inverse() * g.focal.unwrap();
+    let fitted = GradientPaint { geom: None, shape: placed.own_shape(), ..placed };
+    for on in [Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(100.0, 0.0, 400.0, 80.0)] {
+        let drawn = fitted.resolve(on);
+        assert!((drawn.aspect - 0.5).abs() < 1e-9, "{drawn:?}");
+        assert!((drawn.start - on.center()).hypot() < 1e-9, "{drawn:?}");
+        assert!((in_ellipse(&drawn) - in_ellipse(&geom)).hypot() < 1e-6, "{drawn:?}");
+        let mut pinned = fitted.clone();
+        pinned.pin(on);
+        assert_eq!((pinned.geom, pinned.shape), (Some(drawn), None));
+    }
+
+    // Only a conic is mirrored, and only a kind around a center has a shape.
+    let mirrored = GradientGeom { aspect: -0.5, focal: None, ..geom };
+    for (kind, aspect) in [(GradientKind::Conic, -0.5), (GradientKind::Diamond, 0.5), (GradientKind::Linear, 1.0)] {
+        let g = GradientPaint { shape: Some(mirrored), ..paint(kind) };
+        assert_eq!(g.resolve(Rect::new(0.0, 0.0, 10.0, 10.0)).aspect, aspect, "{kind:?}");
+    }
+    let round = GradientGeom { aspect: 1.0, focal: None, ..geom };
+    for (kind, geom) in [(GradientKind::Linear, mirrored), (GradientKind::Conic, round)] {
+        assert_eq!(GradientPaint { geom: Some(geom), ..paint(kind) }.own_shape(), None, "{kind:?}");
+    }
+}
+
+/// Between two fitted conic gradients that sweep opposite ways the sweep turns over halfway, also when both are flat, which
+/// only the sign of their zero aspect ratios tells.
+#[test]
+fn fitted_conic_gradients_turn_their_sweep_over_halfway() {
+    let conic = |aspect| {
+        let shape = GradientGeom { start: Point::ORIGIN, end: Point::new(1.0, 0.0), aspect, focal: None };
+        GradientPaint { shape: Some(shape), ..GradientPaint::new(Gradient { kind: GradientKind::Conic, ..Gradient::default() }) }
+    };
+    for (size, steps) in [(0.0, [0.0, 0.0]), (0.5, [0.5, -0.5])] {
+        let (one, other) = (conic(size), conic(-size));
+        for (t, size) in [(0.25, steps[0]), (0.75, steps[1])] {
+            let aspect = one.shape_between(&other, t).unwrap().aspect;
+            assert!((aspect - size).abs() < 1e-9, "{aspect} at {t}");
+            assert_eq!(aspect.is_sign_negative(), t > 0.5, "{aspect} at {t}");
+        }
+        assert_eq!(one.shape_between(&one, 0.5), one.shape);
+    }
+}
+
+/// A radial or diamond gradient that a file gives a negative aspect ratio is drawn with its size,
+/// and its shape keeps the focal point on the same side of the vector.
+#[test]
+fn a_negative_aspect_from_a_file_draws_as_its_size() {
+    let on = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let geom = GradientGeom { start: on.center(), end: Point::new(100.0, 50.0), aspect: -0.5, focal: Some(Point::new(60.0, 60.0)) };
+    let in_ellipse = |g: &GradientGeom| g.unit_frame().unwrap().inverse() * g.focal.unwrap();
+    for (kind, aspect) in [(GradientKind::Radial, 0.5), (GradientKind::Diamond, 0.5), (GradientKind::Conic, -0.5)] {
+        let placed = GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient { kind, ..Gradient::default() }) };
+        let own = placed.resolve(on);
+        assert_eq!(own, GradientGeom { aspect, ..geom }, "{kind:?}");
+        let fitted = GradientPaint { geom: None, shape: placed.own_shape(), ..placed };
+        let drawn = fitted.resolve(on);
+        assert_eq!(drawn.aspect, aspect, "{kind:?}");
+        assert!((in_ellipse(&drawn) - in_ellipse(&own)).hypot() < 1e-9, "{kind:?}: {drawn:?}");
+    }
 }
 
 /// A linear gradient from `a` to `b`, linked to the swatches "First" and "Second".
@@ -1096,6 +1222,13 @@ fn placements_interpolate_by_middle_angle_and_length() {
     let turned = GradientGeom { focal: Some(Point::new(0.0, 5.0)), ..linear((0.0, 0.0), (0.0, 10.0)) };
     let g = focal.lerp(&turned, GradientKind::Radial, 0.5);
     assert!(g.focal.is_some_and(|f| f.distance(g.start.midpoint(g.end)) < 1e-6), "{g:?}");
+    // Between radials that draw alike, one with a negative aspect from a file, the focal point stays.
+    let round = GradientGeom { aspect: 0.5, focal: Some(Point::new(4.0, 1.0)), ..linear((0.0, 0.0), (10.0, 0.0)) };
+    let negative = GradientGeom { aspect: -0.5, ..round };
+    for (from, to) in [(round, negative), (negative, round)] {
+        let g = from.lerp(&to, GradientKind::Radial, 0.5);
+        assert!(g.aspect == 0.5 && g.focal.is_some_and(|f| close(f, Point::new(4.0, 1.0))), "{g:?}");
+    }
     // Between a conic and its mirror image the sweep turns over without going flat.
     for magnitude in [1.0_f64, 0.0] {
         let original = GradientGeom { aspect: magnitude, ..linear((0.0, 0.0), (10.0, 0.0)) };
@@ -2243,6 +2376,21 @@ fn ink_pixels_dither_only_the_inks_the_ramp_has() {
     }
     assert!(noisy.iter().zip(&plain).any(|(n, p)| n[3] != p[3]), "K gets its own noise");
     assert!(noisy.iter().zip(&plain).any(|(n, p)| (n[0] != p[0]) != (n[3] != p[3])), "the noise differs from channel to channel");
+}
+
+/// White, and a channel that is full from end to end, get no noise in an RGB image, so an image that is
+/// converted to inks puts none of them where the gradient has none.
+#[test]
+fn rgb_pixels_have_no_noise_in_a_full_channel() {
+    let b = Rect::new(0.0, 0.0, 64.0, 4.0);
+    let stops = [(0.0, 1.0), (0.5, 1.0), (1.0, 0.5)].map(|(offset, green)| GradientStop::new(offset, Color::rgb(1.0, green, 1.0)));
+    let g = GradientPaint::new(Gradient { dither: true, ..Gradient::new(GradientKind::Linear, stops.to_vec()) });
+    let [noisy, plain] = [true, false].map(|fill| g.pixels(b, b, 64, 4, fill, &Color::to_rgb).collect::<Vec<_>>());
+    assert_eq!((noisy.len(), plain.len()), (256, 256));
+    assert_ne!(noisy, plain, "the green has noise");
+    assert_eq!(noisy.iter().filter(|p| [p[0], p[2]] != [255; 2]).count(), 0, "red and blue stay full");
+    let white = noisy.iter().zip(0..).filter(|(_, i)| i % 64 < 32);
+    assert_eq!(white.filter(|(p, _)| p[1] != 255).count(), 0, "the white half stays white");
 }
 
 #[test]

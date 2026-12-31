@@ -2709,6 +2709,31 @@ fn remove_and_remove_all_refuse_art_on_a_locked_artboard() {
     assert_eq!(out, vec![json!(0)]);
 }
 
+/// `remove()` of a layer and `removeAll()` of a layer's sublayers throw while they hold art on a
+/// locked artboard, and the layers stay.
+#[test]
+fn layers_with_art_on_a_locked_artboard_stay() {
+    let (mut s, _, _) = doc();
+    log(
+        &mut s,
+        "var n = app.activeDocument.layers.add(); n.name = 'Top'; n.layers.add().name = 'Under';\
+         n.layers[0].pathItems.rectangle(200, 20, 30, 30);",
+    );
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let steps = undo_steps(&s);
+    for call in ["remove()", "layers.removeAll()", "layers[0].remove()"] {
+        let e = failure(&mut s, &format!("app.activeDocument.layers.getByName('Top').{call};"));
+        assert!(e.contains("cannot delete objects on a locked artboard"), "{call}: {e}");
+    }
+    let count = "var l = app.activeDocument.layers; vc.log([l.length, l[0].layers.length]);";
+    assert_eq!(log(&mut s, count), vec![json!([2, 1])]);
+    assert_eq!(undo_steps(&s), steps);
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": false})).unwrap();
+    let out = log(&mut s, "var l = app.activeDocument.layers; l[0].layers.removeAll(); l[0].remove(); vc.log(l.length);");
+    assert_eq!(out, vec![json!(1)]);
+}
+
 /// The `removeAll()` of a layer's or group's collections, and of `groupItems` and
 /// `compoundPathItems`, refuses art on a locked artboard as the document's `pageItems.removeAll()`
 /// does, and deletes nothing.

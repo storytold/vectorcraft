@@ -288,7 +288,7 @@ impl Opened {
     /// in them and they all hold the same one, as an import of its pages does ([`crate::import_profile`]); for a document read
     /// another way (an editor's own copy of the art) that has no CMYK profile of its own.
     pub fn adopt_cmyk_profile(&self, doc: &mut vectorcraft_doc::Document, warnings: &mut Vec<String>) {
-        let painted = || vectorcraft_doc::depth::with_deep_stack(|| crate::import_profile::paints_in_icc_cmyk(&self.pdf));
+        let painted = || vectorcraft_doc::depth::with_deep_stack(|| crate::import_profile::paints_in_icc_cmyk(&self.pdf, None, true));
         crate::import_profile::adopt_cmyk(&self.pdf, painted, doc, warnings);
     }
 

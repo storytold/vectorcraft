@@ -4,7 +4,7 @@
 //! reads its symbols' art and cuts it at the object's faces, and an output may hold many objects
 //! with such an effect.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
@@ -83,6 +83,8 @@ pub(crate) struct MappedArt {
     work: Cell<u64>,
     /// The steps of 3D geometry the output's effects took so far.
     geometry: Cell<u64>,
+    /// The objects whose 3D effect the output gives and was counted when it was admitted.
+    pub(super) admitted: RefCell<HashSet<NodeId>>,
 }
 
 /// The symbols that the graphics and Map Art in 3D effect parameters `params` name.

@@ -68,17 +68,11 @@ pub type ProfiledSample = ([u8; 4], Option<Arc<Vec<u8>>>, ProfileKind);
 /// Straight RGBA mesh samples in 0 to 1, the embedded ICC profile, and the decoded pixel model.
 pub type ProfiledGrid = (Vec<([f32; 3], f32)>, Option<Vec<u8>>, vectorcraft_color::cms::ProfileKind);
 
-/// The pixels of encoded image `bytes` as RGBA; `None` when they can't be decoded, would take
-/// more than `max` bytes as RGBA, or need more than `max` bytes to decode. The size is read from
-/// the header first: the decoder's limit is on the file's samples, and a gray image is a quarter
-/// of what it becomes here (#1717).
-fn rgba_within(bytes: &[u8], max: u64) -> Option<image::RgbaImage> {
-    Some(crate::decode::decode_within(bytes, max).ok()??.0.into_rgba8())
-}
-
 /// The pixels of encoded image `bytes` at the depth the file holds, converted to sRGB from the gray
 /// or RGB ICC profile the file embeds ([`crate::source_icc::in_srgb`]): the colors the renderer
-/// draws. `None` as in [`rgba_within`].
+/// draws. `None` when they can't be decoded, would take more than `max` bytes as RGBA, or need more
+/// than `max` bytes to decode. The size is read from the header first: the decoder's limit is on the
+/// file's samples, and a gray image is a quarter of what it is as RGBA (#1717).
 fn srgb_within(bytes: &[u8], max: u64) -> Option<image::DynamicImage> {
     let (img, icc) = crate::decode::decode_within(bytes, max).ok()??;
     Some(crate::source_icc::in_srgb(img, icc.as_deref()))
@@ -471,10 +465,11 @@ impl ImageBlob {
 
     /// How much of a colorize paint each pixel shows, row by row from the top: how dark the pixel
     /// is (255 less its Rec. 709 luma) scaled by its alpha, so white and transparent pixels are 0.
+    /// The pixels are read in sRGB ([`srgb_rgba_within`]), as the renderer reads them to colorize them.
     /// Returns the width, the height and one byte a pixel; `None` when the image can't be decoded
     /// within [`raster_allowance`].
     pub fn coverage(&self) -> Option<(u32, u32, Vec<u8>)> {
-        let img = rgba_within(&self.bytes, raster_allowance(&self.bytes))?;
+        let img = srgb_rgba_within(&self.bytes, raster_allowance(&self.bytes))?;
         let (w, h) = img.dimensions();
         let cover = img
             .pixels()
@@ -493,7 +488,7 @@ impl ImageBlob {
     /// and the alpha, one byte a pixel each; the alpha is `None` when every pixel is opaque. `None`
     /// when the image can't be decoded within [`raster_allowance`].
     pub fn darkness_and_alpha(&self) -> Option<DarknessAndAlpha> {
-        let img = rgba_within(&self.bytes, raster_allowance(&self.bytes))?;
+        let img = srgb_rgba_within(&self.bytes, raster_allowance(&self.bytes))?;
         let (w, h) = img.dimensions();
         let dark = img
             .pixels()
@@ -960,7 +955,7 @@ mod tests {
         let rgba = u64::from(w) * u64::from(h) * 4;
         assert!(rgba > 512 << 20);
         let png = png_with_one_red_pixel(w, h);
-        assert!(rgba_within(&png, rgba - 1).is_none(), "past the allowance");
+        assert!(srgb_rgba_within(&png, rgba - 1).is_none(), "past the allowance");
         let b = ImageBlob::png(png);
         assert!(b.map_rgb(|[r, g, bl]| [bl, g, r]).is_some(), "red becomes blue");
         assert_eq!(b.sample(0.5, 0.5, 1), Some([255, 0, 0, 255]));
@@ -974,9 +969,9 @@ mod tests {
         let grey = image::GrayImage::from_raw(4, 2, vec![7; 8]).unwrap();
         let mut png = Vec::new();
         grey.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
-        assert!(rgba_within(&png, 31).is_none(), "8 grey bytes are 32 as RGBA");
-        assert_eq!(rgba_within(&png, 32).map(|i| i.dimensions()), Some((4, 2)));
-        assert!(rgba_within(b"not an image", u64::MAX).is_none());
+        assert!(srgb_rgba_within(&png, 31).is_none(), "8 grey bytes are 32 as RGBA");
+        assert_eq!(srgb_rgba_within(&png, 32).map(|i| i.dimensions()), Some((4, 2)));
+        assert!(srgb_rgba_within(b"not an image", u64::MAX).is_none());
     }
 
     /// A little-endian TIFF whose header gives `w` × `h` 8-bit gray pixels in one strip. The file holds
@@ -1012,12 +1007,34 @@ mod tests {
     #[test]
     fn a_size_past_64_bits_as_rgba_is_not_decoded() {
         let huge = tiff_header(1 << 31, 1 << 31);
-        assert!(rgba_within(&huge, MAX_RASTER_ALLOC).is_none());
-        assert!(rgba_within(&huge, u64::MAX).is_none());
+        assert!(srgb_rgba_within(&huge, MAX_RASTER_ALLOC).is_none());
+        assert!(srgb_rgba_within(&huge, u64::MAX).is_none());
         let gray = image::GrayImage::from_raw(4, 2, vec![7; 8]).unwrap();
         let mut png = Vec::new();
         gray.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
-        assert_eq!(rgba_within(&png, 35).map(|i| i.dimensions()), Some((4, 2)), "32 bytes as RGBA, within 35");
+        assert_eq!(srgb_rgba_within(&png, 35).map(|i| i.dimensions()), Some((4, 2)), "32 bytes as RGBA, within 35");
+    }
+
+    /// The coverage of a colorized image is worked out from the sRGB colors its file's profile gives:
+    /// a ProPhoto gray of 109 is the sRGB gray 128, whose coverage is 127, where the number alone
+    /// would give 146.
+    #[test]
+    fn coverage_reads_the_pixels_through_the_profile_the_file_embeds() {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, encode};
+        let tagged = |icc: Option<&[u8]>| {
+            let img = Image::from_u8(2, 1, ChannelLayout::Rgba, vec![109, 109, 109, 255, 109, 109, 109, 0]).unwrap();
+            let img = img.with_icc(icc.map(<[u8]>::to_vec));
+            ImageBlob::png(encode(&img, Format::Png, &EncodeOptions { embed_icc: true, ..Default::default() }).unwrap())
+        };
+        let icc = cms::icc_bytes(cms::PROPHOTO_RGB).unwrap();
+        for (blob, want) in [(tagged(Some(&icc)), 127u8), (tagged(None), 146)] {
+            let (w, h, cover) = blob.coverage().unwrap();
+            assert_eq!((w, h, cover.len(), cover[1]), (2, 1, 2, 0));
+            assert!(cover[0].abs_diff(want) <= 1, "coverage {}, not {want}", cover[0]);
+            let (w, h, dark, alpha) = blob.darkness_and_alpha().unwrap();
+            assert_eq!((w, h, dark.len(), alpha), (2, 1, 2, Some(vec![255, 0])));
+            assert!(dark[0].abs_diff(want) <= 1, "darkness {}, not {want}", dark[0]);
+        }
     }
 
     #[test]

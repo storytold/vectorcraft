@@ -174,6 +174,26 @@ fn a_copy_leaves_out_its_own_formats_over_the_clipboards_limit_and_writes_the_re
     assert!(cb.has(&[SVG, PNG, TEXT]), "the clipboard keeps the earlier copy");
 }
 
+/// Copy notes why it goes without VectorCraft's own copy and without the objects for other Craft
+/// apps, once when the reason is the same, and notes nothing when it makes both.
+#[test]
+fn a_copy_notes_why_its_own_formats_are_left_out() {
+    let (mut app, _) = app();
+    copy_rect(&mut app);
+    let mut clip = app.session.clipboard.clone();
+    let noted = |clip: &InternalClipboard| {
+        let notes = Arc::default();
+        let parts = crate::sysclip::copy_parts(&Arc::new(clip.clone()), false, false, false, &notes).into_iter().take(2).collect();
+        let (parts, _) = crate::sysclip::rendered(parts, &notes);
+        let made: Vec<bool> = parts.iter().map(|part| matches!(part, CopyPart::Now(_))).collect();
+        (made, crate::sysclip::CopyNotes::take(&notes))
+    };
+    assert_eq!(noted(&clip), (vec![true, true], vec![]));
+    clip.shared_mask_objects = 250_001;
+    let note = clip.mask_note().unwrap();
+    assert_eq!(noted(&clip), (vec![false, false], vec![note]));
+}
+
 #[test]
 fn craft_objects_paste_before_svg_and_give_way_to_it_when_they_dont_decode() {
     let (mut source, _) = app();

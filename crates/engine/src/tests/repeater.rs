@@ -64,6 +64,47 @@ fn a_backdrop_is_not_sampled_without_the_memory_for_an_images_inks() {
     assert!(sample().unwrap().is_some(), "the image's colors");
 }
 
+/// A Repeater in an opacity mask that objects of a layer share is sampled once for all of them, and so is one that
+/// objects of a pattern share. They go on sharing the mask.
+#[test]
+fn the_backdrop_refresh_keeps_opacity_masks_shared() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use vectorcraft_doc::repeater::BackdropMode;
+    use vectorcraft_doc::{Appearance, Document, Node, OpacityMask, PatternDef, RepeatSpec};
+
+    let square = |id| {
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        Arc::new(Node::path(NodeId(id), path, Appearance::default_art()))
+    };
+    let mut repeat = RepeatSpec::repeater(vec![square(100)], square(101));
+    let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+    grid.backdrop.colorizer = BackdropMode::BackdropContent;
+    let mask = OpacityMask::new(Node::new(NodeId(102), NodeKind::Repeat(repeat)), true);
+    let masked = |id| Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone())));
+
+    let before = Document::new(100.0, 100.0);
+    let mut doc = before.clone();
+    for id in 200..203 {
+        doc.insert(doc.default_layer(), 0, masked(id)).unwrap();
+    }
+    doc.patterns.push(PatternDef::new("Marks", vec![Arc::new(masked(210)), Arc::new(masked(211))]));
+    let tile = doc.patterns.len() - 1;
+    let mut doc = Arc::new(doc);
+    let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
+    let refreshed = cmd::repeater::refresh_backdrops(&before, &mut doc, &HashSet::new(), &mut wrap, None).unwrap();
+    assert!(refreshed.is_some());
+
+    let layer: Vec<_> = doc.layers.iter().filter_map(|l| l.children()).flatten().collect();
+    for (objects, count) in [(layer, 3), (doc.patterns[tile].art.iter().collect(), 2)] {
+        let arts: Vec<_> = objects.iter().filter_map(|n| n.extras().mask.as_deref()).map(|m| &m.art).collect();
+        assert_eq!(arts.iter().filter(|art| Arc::ptr_eq(art, arts[0])).count(), count);
+        let NodeKind::Repeat(repeat) = &arts[0].kind else { panic!("expected a Repeater") };
+        let RepeatKind::Repeater(grid) = &repeat.kind else { panic!("expected a Repeater") };
+        assert!(grid.backdrop.sample.is_some());
+    }
+}
+
 #[test]
 fn the_backdrop_refresh_opens_only_the_changed_layer_of_shapes() {
     let mut s = session();

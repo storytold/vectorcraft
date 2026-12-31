@@ -34,6 +34,7 @@ pub(crate) fn blob_key_with(blob: &vectorcraft_doc::ImageBlob, embedded: bool) -
         tile: None,
         stack: 0,
         own_grid: false,
+        raw_inks: false,
     };
     (key, lut.map(|l| l.0), id.size)
 }
@@ -91,10 +92,13 @@ pub(crate) fn blob_pixmap_with(
             // past the allowance of one image, or with a side too long for a pixmap, the image is
             // read as other images are. See `paint::reduced_size` for which images are reduced.
             let lut = key.source.as_ref().map(|s| s.table()).or(lut);
+            // Those whose inks can be read in parts show them at that size.
+            let parts = lut.as_ref().and_then(|lut| paint::decode_inks(&blob.bytes, Some(lut)));
             // Without room or memory for the inks it isn't drawn: its RGB would show other colors,
             // and would be kept under this key once there is room.
             let sized = lut.and_then(|lut| Some((lut, blob.header_size()?)));
             let shown = match sized.map(|(lut, (w, h))| (lut, inks_fit(w, h))) {
+                _ if parts.is_some() => None,
                 None | Some((_, Err(paint::Undecoded::Unreadable))) => None,
                 Some((lut, Ok(()))) if deep_inks_fit(blob, 2) => {
                     ink::cmyk_pixmap(blob, &lut, threads).inspect_err(|_| paint::refuse_inks(&key.content)).ok()?
@@ -104,12 +108,13 @@ pub(crate) fn blob_pixmap_with(
                     return None;
                 }
             };
+            let note = if parts.is_some() { paint::note_undecoded_inks } else { paint::note_undecoded };
             let pm = match shown {
                 Some(pm) => pm,
-                None => match paint::decode_pixmap_or_why(&blob.bytes) {
+                None => match parts.unwrap_or_else(|| paint::decode_pixmap_or_why(&blob.bytes)) {
                     Ok(pm) => pm,
                     Err(why) => {
-                        paint::note_undecoded(&key, why);
+                        note(&key, why);
                         return None;
                     }
                 },

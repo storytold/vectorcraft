@@ -299,9 +299,9 @@ fn replacing_a_file_that_opening_left_things_out_of_asks_first() {
 }
 
 /// The OK about the path of a save allows that file alone: a file per artboard that the document was
-/// read from too is still refused, and no file of the set is written.
+/// read from too is asked about next. Cancel writes no file of the set, and OK writes them all.
 #[test]
-fn the_answer_about_the_path_of_a_save_keeps_the_files_beside_it() {
+fn the_answer_about_the_path_of_a_save_asks_about_the_files_beside_it() {
     let d = dir("lossy-beside-both");
     let path = d.join("Art.eps").to_string_lossy().to_string();
     let mut app = app();
@@ -320,18 +320,33 @@ fn the_answer_about_the_path_of_a_save_keeps_the_files_beside_it() {
     st.import_losses = vec!["hidden type".into()];
     st.other_losses = serde_json::from_value(json!({"files": [{"file": sibling, "losses": ["a filter"]}]})).unwrap();
     rect(&mut app);
-    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], confirm::KIND);
-    let (_, detail, _) = confirm::open_question(&app).expect("the save asks first");
-    assert!(detail.contains("“hidden type”"), "{detail}");
-    answer_top(&mut app, true);
+    for proceed in [false, true] {
+        assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], confirm::KIND);
+        let (_, detail, _) = confirm::open_question(&app).expect("the save asks first");
+        assert!(detail.contains("“hidden type”"), "{detail}");
+        answer_top(&mut app, true);
+        crate::background::wait_all(&mut app);
+        assert_eq!(confirm::open_replace_files(&app), Some(vec![sibling.clone()]));
+        let note = confirm::open_replace_note(&app).expect("the question is open");
+        assert!(note.contains("“a filter”"), "{note}");
+        assert_eq!([&path, &sibling].map(|file| std::fs::read(file).unwrap()), saved, "nothing is written while it asks");
+        answer_replace(&mut app, proceed);
+        crate::background::wait_all(&mut app);
+        assert!(!app.any_dialog_open(), "the answer asks nothing more");
+        let written = [(&path, &saved[0]), (&sibling, &saved[1])].map(|(file, saved)| std::fs::read(file).unwrap() != *saved);
+        assert_eq!((written, app.session.active().unwrap().is_dirty()), ([proceed; 2], !proceed));
+    }
+    // The files hold what the document has now, so the next save asks nothing.
+    rect(&mut app);
+    let _ = app.run("file.save", json!({}));
     crate::background::wait_all(&mut app);
-    assert_eq!([&path, &sibling].map(|file| std::fs::read(file).unwrap()), saved);
-    assert!(app.session.active().unwrap().is_dirty());
+    assert!(!app.any_dialog_open());
+    assert!(!app.session.active().unwrap().is_dirty());
     let _ = std::fs::remove_dir_all(d);
 }
 
 #[test]
-fn a_save_does_not_replace_the_file_read_from_through_a_file_written_beside_the_path() {
+fn a_save_asks_before_it_replaces_the_file_read_from_with_a_file_written_beside_the_path() {
     let d = dir("lossy-beside");
     let path = d.join("Art.eps").to_string_lossy().to_string();
     let mut app = app();
@@ -350,18 +365,27 @@ fn a_save_does_not_replace_the_file_read_from_through_a_file_written_beside_the_
     st.imported_from = Some(sibling.clone());
     st.import_losses = vec!["hidden type".into()];
     rect(&mut app);
-    let _ = app.run("file.saveAs", json!({"path": path, "options": options}));
-    crate::background::wait_all(&mut app);
-    // The document's last save wrote the files beside the path, so the save does not ask whether
-    // to replace them: it is refused.
-    assert!(confirm::open_replace_files(&app).is_none());
-    assert_eq!(std::fs::read(&sibling).unwrap(), saved);
-    assert!(!std::path::Path::new(&path).exists(), "no file of the set is written when one is refused");
+    for proceed in [false, true] {
+        let _ = app.run("file.saveAs", json!({"path": path, "options": options}));
+        crate::background::wait_all(&mut app);
+        // The document's last save wrote both files beside the path: the save asks only about the one
+        // that the document was read from.
+        assert_eq!(confirm::open_replace_files(&app), Some(vec![sibling.clone()]));
+        let note = confirm::open_replace_note(&app).expect("the question is open");
+        assert!(note.contains("“hidden type”"), "{note}");
+        assert_eq!(std::fs::read(&sibling).unwrap(), saved);
+        assert!(!std::path::Path::new(&path).exists(), "no file of the set is written while it asks");
+        answer_replace(&mut app, proceed);
+        crate::background::wait_all(&mut app);
+        assert!(!app.any_dialog_open(), "the answer asks nothing more");
+        assert_eq!(std::path::Path::new(&path).exists(), proceed);
+        assert_eq!(std::fs::read(&sibling).unwrap() == saved, !proceed);
+    }
     let _ = std::fs::remove_dir_all(d);
 }
 
 #[test]
-fn file_save_does_not_replace_the_file_read_from_through_a_file_written_beside_the_path() {
+fn file_save_asks_before_it_replaces_the_file_read_from_with_a_file_written_beside_the_path() {
     let d = dir("lossy-beside-save");
     let path = d.join("Art.eps").to_string_lossy().to_string();
     let mut app = app();
@@ -374,20 +398,24 @@ fn file_save_does_not_replace_the_file_read_from_through_a_file_written_beside_t
     let siblings = artboard_files(&d);
     assert_eq!(siblings.len(), 2, "{siblings:?}");
     let sibling = siblings[0].clone();
-    let saved = std::fs::read(&sibling).unwrap();
-    std::fs::remove_file(&path).unwrap();
+    let saved = [&path, &sibling].map(|file| std::fs::read(file).unwrap());
     let st = app.session.doc_mut().unwrap();
     st.imported_from = Some(sibling.clone());
     st.import_losses = vec!["hidden type".into()];
     rect(&mut app);
-    // File > Save to the document's own file reuses its options, so it writes the artboard files
-    // again; the one the document was read from is refused, as on Save As.
-    let _ = app.run("file.save", json!({}));
-    crate::background::wait_all(&mut app);
-    assert!(confirm::open_replace_files(&app).is_none());
-    assert_eq!(std::fs::read(&sibling).unwrap(), saved);
-    assert!(!std::path::Path::new(&path).exists(), "no file of the set is written when one is refused");
-    assert!(app.session.active().unwrap().is_dirty());
+    for proceed in [false, true] {
+        // File > Save to the document's own file reuses its options, so it writes the artboard files
+        // again, and asks about the one the document was read from, as Save As does.
+        let _ = app.run("file.save", json!({}));
+        crate::background::wait_all(&mut app);
+        assert_eq!(confirm::open_replace_files(&app), Some(vec![sibling.clone()]));
+        assert_eq!([&path, &sibling].map(|file| std::fs::read(file).unwrap()), saved, "no file of the set is written while it asks");
+        answer_replace(&mut app, proceed);
+        crate::background::wait_all(&mut app);
+        assert!(!app.any_dialog_open(), "the answer asks nothing more");
+        let written = [(&path, &saved[0]), (&sibling, &saved[1])].map(|(file, saved)| std::fs::read(file).unwrap() != *saved);
+        assert_eq!((written, app.session.active().unwrap().is_dirty()), ([proceed; 2], !proceed));
+    }
     let _ = std::fs::remove_dir_all(d);
 }
 

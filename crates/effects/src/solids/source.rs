@@ -170,7 +170,7 @@ fn builds_area(n: &Node) -> bool {
 }
 
 /// Is `n`, or a visible member of `n` at any depth of its groups and layers, one [`resolves`] takes?
-fn needs(n: &Node) -> bool {
+pub(super) fn needs(n: &Node) -> bool {
     let mut stack = vec![n];
     while let Some(n) = stack.pop() {
         if resolves(n) {
@@ -262,32 +262,44 @@ fn carried_solid(n: &Node) -> Option<Fx<'_>> {
 /// [`resolve`] for the 3D effect `fx` that builds from `n`, `None` for the Revolve it carries.
 /// Rotate turns every fill, so each fill a clipping path cuts keeps its own place among the strokes. The other
 /// effects build from the top fill, and the fills cut go together in the top fill's place. The
-/// Pathfinder effects of a symbol instance do nothing on it, so the group holds them hidden: they
-/// keep their places in the list, by which callers name the 3D effect.
+/// Pathfinder effects of an object that they do nothing on ([`ignores_pathfinder`]) are hidden in the
+/// group: they keep their places in the list, by which callers name the 3D effect.
 pub(crate) fn resolve_for<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>) -> Result<Cow<'a, Node>, String> {
-    resolve_with(doc, n, label, fx, false)
+    resolve_with(doc, n, label, fx, false, false)
+}
+
+/// The plain art of `n` for its Revolve (`revolves`) or its other 3D effect, with the object's own color
+/// adjustments applied.
+pub(super) fn resolve_recolored<'a>(doc: Option<&Document>, n: &'a Node, revolves: bool) -> Result<Cow<'a, Node>, String> {
+    let fx = if revolves { None } else { carried_solid(n) };
+    resolve_with(doc, n, "", fx, false, true)
 }
 
 /// [`resolve`] for the meshes of the solids, with the gradients of the art placed where it is
-/// painted without the 3D effect ([`mesh_paint::settled`]).
+/// painted without the 3D effect ([`mesh_paint::settled`]). The color adjustments of the object are applied
+/// too, as nothing recolors the meshes afterward.
 pub(super) fn resolve_placed<'a>(doc: Option<&Document>, n: &'a Node, label: &str) -> Result<Cow<'a, Node>, String> {
-    let resolved = resolve_with(doc, n, label, carried_solid(n), true)?;
-    Ok(mesh_paint::settled(&resolved).map_or(resolved, Cow::Owned))
+    let resolved = resolve_with(doc, n, label, carried_solid(n), true, true)?;
+    Ok(mesh_paint::settled(&resolved, false).map_or(resolved, Cow::Owned))
 }
 
 /// [`resolve_for`], with the gradients of art a clipping path cuts placed before the cut when `place`
 /// is set. Type in it that an envelope has bent is joined into one object first
-/// ([`bent_type::joined`]), as [`Resolver::content`] joins the type that the envelopes in it bend.
-fn resolve_with<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>, place: bool) -> Result<Cow<'a, Node>, String> {
+/// ([`bent_type::joined`]), as [`Resolver::content`] joins the type that the envelopes in it bend. The color
+/// adjustments of its fills, strokes and members are applied, and with `own`, so are those of the object itself.
+fn resolve_with<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>, place: bool, own: bool) -> Result<Cow<'a, Node>, String> {
     match bent_type::joined(n) {
-        Some(joined) => resolve_plain(doc, &joined, label, fx, place).map(|art| Cow::Owned(art.into_owned())),
-        None => resolve_plain(doc, n, label, fx, place),
+        Some(joined) => resolve_plain(doc, &joined, label, fx, place, own).map(|art| Cow::Owned(art.into_owned())),
+        None => resolve_plain(doc, n, label, fx, place, own),
     }
 }
 
-fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>, place: bool) -> Result<Cow<'a, Node>, String> {
+/// The plain art of `n` with its fill, stroke and member adjustments applied, and with `own` also
+/// its object adjustments. Swatches come from the document that supplies the art, with its placed resources.
+fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>, place: bool, own: bool) -> Result<Cow<'a, Node>, String> {
     if !needs(n) {
-        return Ok(without_originals(n));
+        let plain = without_originals(n);
+        return Ok(crate::adjust::solid_source_recolored(doc, &plain, own).map_or(plain, Cow::Owned));
     }
     let _shapes = crate::TypeOnOnePath::enter();
     let every_fill = fx.is_some_and(|(id, _)| super::is_plane(id));
@@ -345,12 +357,12 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
     out.extras_mut().shaper = None;
     out.extras_mut().compound_shape = false;
     out.kind = NodeKind::Group { children: children?, clip: false };
-    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+    if ignores_pathfinder(n) {
         for e in out.appearance.effects.iter_mut().filter(|e| is_pathfinder(&e.id)) {
             e.visible = false;
         }
     }
-    Ok(Cow::Owned(out))
+    Ok(Cow::Owned(crate::adjust::solid_source_recolored(r.doc(), &out, own).unwrap_or(out)))
 }
 
 /// `n`, or when it is a Shaper group a plain group of the shapes it draws.
@@ -366,10 +378,17 @@ fn without_originals(n: &Node) -> Cow<'_, Node> {
     Cow::Owned(out)
 }
 
+/// Do the Pathfinder effects of `n`, an object that a group stands for here, do nothing, on its 3D art
+/// either? Those of a clip group and a symbol instance do. Those of a clipping layer run on the layer, and
+/// those of a live object combine the faces of its 3D art ([`Node::has_faces`]).
+fn ignores_pathfinder(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::SymbolInstance { .. })
+}
+
 /// `art`, the art a 3D effect of `n` built from [`resolve_for`]'s group, without the Pathfinder
-/// effects of a symbol instance, which that group holds hidden.
-pub(crate) fn without_instance_pathfinder(n: &Node, mut art: Node) -> Node {
-    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+/// effects of an object that they do nothing on ([`ignores_pathfinder`]), which that group holds hidden.
+pub(crate) fn without_idle_pathfinder(n: &Node, mut art: Node) -> Node {
+    if ignores_pathfinder(n) {
         art.appearance.effects.retain(|e| !is_pathfinder(&e.id));
     }
     art
@@ -553,7 +572,7 @@ impl Resolver<'_> {
         self.nodes.restart_with(left as u64);
         let nodes = &self.nodes;
         let drawn =
-            vectorcraft_doc::live::with_inner_placement_work(&mut left, || (crate::reshape::draw_instance_on_plane(doc, member, h, nodes), 0));
+            vectorcraft_doc::live::with_inner_placement_work(&mut left, || (crate::reshape::draw_instance_on_plane(doc, member, h, nodes, true), 0));
         self.work = MAX_WORK - left;
         if drawn.is_some_and(|(complete, _)| complete) { Ok(()) } else { Err(self.too_much_work()) }
     }
@@ -679,7 +698,10 @@ impl Resolver<'_> {
                 let (inner, _) = listed?;
                 let mut out = vec![];
                 for c in &inner {
-                    let placed = self.place.then(|| mesh_paint::settled(c)).flatten();
+                    // The cut pieces have the paints of `c` and not its effects.
+                    let recolored = crate::adjust::member_recolored(self.doc(), c);
+                    let c = recolored.as_ref().unwrap_or(c);
+                    let placed = self.place.then(|| mesh_paint::settled(c, true)).flatten();
                     if let Some(c) = self.clipped(placed.as_ref().unwrap_or(c), &clip, depth + 1)? {
                         out.push(Arc::new(c));
                     }
@@ -829,10 +851,10 @@ impl Resolver<'_> {
                 let mut cut = vec![];
                 for mut s in shapes {
                     let one_color = if self.place { s.in_one_color() } else { Adrift::default() };
-                    let fit = s.gradient_box().filter(|_| self.place);
-                    if let Some(b) = fit {
+                    if let Some(b) = s.gradient_box().filter(|_| self.place) {
                         mesh_paint::before_cut(&mut s.items, b);
                     }
+                    let fit = s.spread_box().filter(|_| self.place);
                     let whole = one_color.on(mesh_paint::cut_from(shape(n, s.path, s.rule, s.items), fit, s.whole));
                     if let Some(c) = self.clipped(&whole, clip, depth + 1)? {
                         cut.push((s.scopes, c));
@@ -869,6 +891,7 @@ impl Resolver<'_> {
         let mut shapes = vec![carried::profile_of(n, path, rule, items)];
         carried::reshape(&n.appearance.effects, &mut shapes, &GeomContext::of(n), self.room);
         carried::pin_frames(&mut shapes);
+        carried::onto_plane(n, &mut shapes);
         let more = made.saturating_mul(shapes.len().saturating_sub(1));
         self.count_apart(more)?;
         self.spend(more)?;
@@ -881,10 +904,10 @@ impl Resolver<'_> {
         let mut pieces = vec![];
         for mut art in shapes {
             let one_color = if self.place { art.in_one_color() } else { Adrift::default() };
-            let fit = art.gradient_box().filter(|_| self.place);
-            if let Some(b) = fit {
+            if let Some(b) = art.gradient_box().filter(|_| self.place) {
                 mesh_paint::before_cut(&mut art.items, b);
             }
+            let fit = art.spread_box().filter(|_| self.place);
             let (path, rule, items) = (&art.path, art.rule, &art.items);
             // The cut leaves an area to fill without the outline that a contour gradient, or one
             // along or across a stroke, follows.
@@ -941,7 +964,12 @@ fn anchors_to_place(art: &Node) -> usize {
 /// they do not fit. An object other than a symbol instance counts nothing.
 pub(crate) fn spend_symbol_anchors(doc: Option<&Document>, n: &Node) -> bool {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return true };
-    let art = doc.and_then(|d| d.symbols.iter().find(|s| s.name == *symbol)).map(|s| &s.art);
+    spend_art_anchors(doc, symbol)
+}
+
+/// [`spend_symbol_anchors`] for the art of the symbol named `symbol`, placed once.
+pub(crate) fn spend_art_anchors(doc: Option<&Document>, symbol: &str) -> bool {
+    let art = doc.and_then(|d| d.symbols.iter().find(|s| s.name == symbol)).map(|s| &s.art);
     art.is_none_or(|art| spend_geometry_work(anchors_to_place(art).saturating_mul(ANCHOR_WORK)))
 }
 

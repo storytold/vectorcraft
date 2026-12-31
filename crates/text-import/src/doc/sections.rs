@@ -9,6 +9,11 @@
 //!   endnotes, and `sprmSRncFtn` and `sprmSRncEdn` where they restart. In a section whose numbers
 //!   don't restart, `sprmSNFtn` and `sprmSNEdn`, minus one, are added to them; in others these two are
 //!   ignored.
+//! - `sprmSBkc` gives the type of a section's break (§2.9.235,
+//!   <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/b8f8ff91-a8b8-4024-a924-8b15ee2fb312>).
+//!   §2.6.4 calls it the break that ends the section, and in a `.docx` document the type of a section is
+//!   how it starts (ECMA-376 Part 1 §17.6.22). A section is known to start a page only when its own type
+//!   and that of the section before it both do ([`Sections::pages`]).
 
 use super::boxes::entries;
 use super::numbers::{DEFAULTS, Numbers, Restart};
@@ -34,6 +39,24 @@ pub(super) struct Sections {
     pub(super) list: Option<Vec<Section>>,
 }
 
+impl Sections {
+    /// For each of the first `n` sections, the last one up to it that is known to start a page: nothing of
+    /// an earlier one is on a page of it. The first section, when none is known to.
+    pub(super) fn pages(&self, n: usize) -> Vec<usize> {
+        let list = self.list.as_deref().unwrap_or_default();
+        let on_new_page = |i: usize| i.checked_sub(1).and_then(|before| list.get(before..=i)).is_some_and(|both| both.iter().all(|s| s.new_page));
+        let mut page = 0;
+        (0..n)
+            .map(|i| {
+                if on_new_page(i) {
+                    page = i;
+                }
+                page
+            })
+            .collect()
+    }
+}
+
 /// What needs the sections' properties. When nothing does, only where the sections start is read.
 #[derive(Clone, Copy)]
 pub(super) struct Needed {
@@ -42,6 +65,10 @@ pub(super) struct Needed {
     pub(super) notes: bool,
     /// The headers and footers, which can't be read without all of the properties.
     pub(super) headers: bool,
+    /// Only a warning, about notes whose numbers restart on each page: it is right about more documents
+    /// when it is known which sections start a page. The document places without them, and they take
+    /// nothing from the limit on properties.
+    pub(super) pages: bool,
 }
 
 /// The properties of a section.
@@ -50,6 +77,8 @@ pub(super) struct Section {
     pub(super) title_page: bool,
     /// How its footnotes and its endnotes are numbered.
     pub(super) numbers: [Numbers; 2],
+    /// Its break is one to a new page, an even one or an odd one.
+    new_page: bool,
     /// Its properties lie outside the file, or one of them is cut short: that one and the ones after it
     /// aren't read.
     pub(super) cut_short: bool,
@@ -57,18 +86,20 @@ pub(super) struct Section {
 
 impl Default for Section {
     fn default() -> Self {
-        Self { title_page: false, numbers: DEFAULTS, cut_short: false }
+        Self { title_page: false, numbers: DEFAULTS, new_page: true, cut_short: false }
     }
 }
 
 impl Section {
     /// The section with the properties `grpprl`.
     fn of(grpprl: &[u8]) -> Self {
-        let Self { mut title_page, numbers: [mut footnotes, mut endnotes], .. } = Self::default();
+        let Self { mut title_page, numbers: [mut footnotes, mut endnotes], mut new_page, .. } = Self::default();
         let whole = each_prl(grpprl, |sprm, op| {
             let byte = op.first().copied().unwrap_or_default();
             let word = u16_at(op, 0).unwrap_or_default();
             match sprm {
+                // sprmSBkc: 0 is a continuous break and 1 one to a new column.
+                0x3009 => new_page = matches!(byte, 2..=4),
                 // sprmSFTitlePage.
                 0x300A => title_page = byte != 0,
                 // sprmSRncFtn and sprmSRncEdn.
@@ -84,7 +115,8 @@ impl Section {
             }
         });
         let numbers = [footnotes, endnotes].map(|n| if n.restart == Restart::Never { n } else { Numbers { start: 1, ..n } });
-        Self { title_page, numbers, cut_short: !whole }
+        // The type of the break can be among the properties cut off.
+        Self { title_page, numbers, new_page: new_page && whole, cut_short: !whole }
     }
 }
 
@@ -101,8 +133,8 @@ pub(super) fn count(table: &[u8], fib: &Fib, cmd: &str) -> Option<usize> {
 }
 
 /// The sections of the document of the WordDocument stream `wd`, whose tables are in the stream
-/// `table`; their properties, when they are `needed`, are taken from `prl_left`. None when there is no
-/// list of them, it is damaged, or there are more than [`count`] allows.
+/// `table`; their properties, when more than a warning `needed` them, are taken from `prl_left`. None
+/// when there is no list of them, it is damaged, or there are more than [`count`] allows.
 pub(super) fn read((wd, table): (&[u8], &[u8]), fib: &Fib, needed: Needed, prl_left: &mut usize, cmd: &str) -> Result<Option<Sections>> {
     let Ok(Some(plc)) = fib.part(table, PLCF_SED, cmd) else { return Ok(None) };
     let Some(n) = count(table, fib, cmd) else { return Ok(None) };
@@ -114,7 +146,14 @@ pub(super) fn read((wd, table): (&[u8], &[u8]), fib: &Fib, needed: Needed, prl_l
         cps.pop();
     }
     let by_notes = needed.notes && starts.is_some();
-    let list = if by_notes || needed.headers { properties(wd, plc, n, by_notes, prl_left, cmd)? } else { None };
+    let list = if by_notes || needed.headers {
+        properties(wd, plc, n, by_notes, prl_left, cmd)?
+    } else if needed.pages && starts.is_some() {
+        let mut left = *prl_left;
+        properties(wd, plc, n, true, &mut left, cmd).ok().flatten()
+    } else {
+        None
+    };
     Ok(Some(Sections { starts, list }))
 }
 
@@ -138,7 +177,7 @@ fn properties(wd: &[u8], plc: &[u8], n: usize, all: bool, prl_left: &mut usize, 
             *prl_left = before;
             return Ok(None);
         }
-        let section = grpprl.map_or_else(|| Section { cut_short: true, ..Section::default() }, Section::of);
+        let section = grpprl.map_or_else(|| Section { new_page: false, cut_short: true, ..Section::default() }, Section::of);
         if section.cut_short && !all {
             return Ok(None);
         }
@@ -196,7 +235,7 @@ mod tests {
                 limits::reading(MAX_TEXT as u64 + 1, || {
                     let most = limits::count(MAX_PRL_BYTES);
                     let mut left = most;
-                    let sections = super::read((&wd, &table), &fib, Needed { notes: true, headers: true }, &mut left, "test")?;
+                    let sections = super::read((&wd, &table), &fib, Needed { notes: true, headers: true, pages: false }, &mut left, "test")?;
                     spend(&mut left, EACH, "test")?;
                     let sections = sections.map(|s| (s.starts.map(|starts| starts.len()), s.list.map(|list| list.len())));
                     Ok((sections, most - left))
