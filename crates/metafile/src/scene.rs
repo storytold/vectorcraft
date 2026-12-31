@@ -276,6 +276,8 @@ pub(crate) struct Scene<'a> {
     nest: u32,
     /// Objects that the symbol instances written held, together ([`Self::symbol_art`]).
     symbol_nodes: u64,
+    /// How many symbol instances did not fit in what `symbol_nodes` may reach.
+    symbols_left_out: usize,
     /// Pattern tiles being written inside one another.
     pattern_depth: u32,
     /// Pattern tiles left to write ([`MAX_TILES`]).
@@ -324,6 +326,7 @@ impl<'a> Scene<'a> {
             opacity: 1.0,
             nest: 0,
             symbol_nodes: 0,
+            symbols_left_out: 0,
             pattern_depth: 0,
             tiles_left: MAX_TILES,
             tile_work: TileWork::default(),
@@ -555,7 +558,7 @@ impl<'a> Scene<'a> {
     fn symbol_art(&mut self, n: &Node, symbol: &str, xf: Affine) -> Option<Node> {
         let (doc, clips) = (self.doc, self.clips);
         if self.symbol_nodes >= vectorcraft_doc::MAX_SYMBOL_NODES {
-            self.warn(SYMBOLS_LEFT_OUT);
+            self.leave_out_symbol();
             return None;
         }
         let sym = doc.symbols.iter().find(|s| s.name == symbol)?;
@@ -575,9 +578,15 @@ impl<'a> Scene<'a> {
             (placed, count)
         });
         if placed.is_none() {
-            self.warn(SYMBOLS_LEFT_OUT);
+            self.leave_out_symbol();
         }
         placed.flatten()
+    }
+
+    /// Count and report a symbol instance past the objects they may hold together.
+    fn leave_out_symbol(&mut self) {
+        self.symbols_left_out += 1;
+        self.warn(SYMBOLS_LEFT_OUT);
     }
 
     /// The art that live object `n` is written as, with the fills and strokes of the groups in it as
@@ -895,12 +904,12 @@ impl<'a> Scene<'a> {
         self.tile_work.reserve(doc, def, count, writer, &mut art)
     }
 
-    /// Try whole tiles first. If they cannot merge, replay the visible parts with the
-    /// original budgets and diagnostics.
+    /// Try whole tiles first. If they cannot merge, or the symbols off the page took the room of
+    /// others, replay the visible parts with the original budgets and diagnostics.
     fn try_merge_tiles(&mut self, tiles: &[Tile<'_>], per_tile: usize) -> bool {
         let (first, whole, left, work, gradient_px, warned, painted) =
             (self.ops.len(), self.whole_tiles, self.tiles_left, self.tile_work.left(), self.gradient_px_left, self.warnings.len(), self.painted);
-        let symbol_nodes = self.symbol_nodes;
+        let (symbol_nodes, symbols_left_out) = (self.symbol_nodes, self.symbols_left_out);
         self.whole_tiles = true;
         let mut chunks = Vec::new();
         let (_, fallback) = stroke::without_lobe_fallback(|| {
@@ -914,7 +923,7 @@ impl<'a> Scene<'a> {
             })
         });
         self.whole_tiles = whole;
-        if merge_tiles(&mut self.ops, &chunks) {
+        if self.symbols_left_out == symbols_left_out && merge_tiles(&mut self.ops, &chunks) {
             if fallback {
                 stroke::note_lobe_fallback();
             }

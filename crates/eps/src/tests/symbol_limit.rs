@@ -61,6 +61,36 @@ fn symbols_in_symbols_past_the_object_limit_are_left_out_with_a_warning() {
     }
 }
 
+/// A 9-sliced symbol whose gradient square crosses the guides counts the clip groups it is written as.
+/// Without room for them it is left out, and a smaller instance after it is still written.
+#[test]
+fn a_sliced_symbol_counts_the_clip_groups_it_is_written_as() {
+    let xf = Affine::scale_non_uniform(2.0, 1.5);
+    let mut d = doc_with(|d| {
+        let rect = red_rect(d);
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), gradient, Paint::None, 0.0);
+        for (name, art) in [("S0", rect), ("Sliced", square)] {
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        let sliced = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sliced".into(), xf });
+        let small = Node { id: d.alloc_id(), ..instance("S0") };
+        vec![sliced, small]
+    });
+    d.set_symbol_nine_slice("Sliced", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let most = d.symbol_slice_map("Sliced", xf).unwrap().most_placed(&d.symbols[1].art, &d);
+    assert!(most > 1, "{most} objects");
+    // Room for both, and for one object less than the sliced one needs.
+    let whole = Scene::new(&d, &opts(&d)).run();
+    let fits = page(&d, most + 1);
+    assert!(!fits.warnings.iter().any(|w| w == SYMBOLS_LEFT_OUT), "{:?}", fits.warnings);
+    assert_eq!(fits.body, whole.body);
+    let short = page(&d, most - 1);
+    assert!(short.warnings.iter().any(|w| w == SYMBOLS_LEFT_OUT), "{:?}", short.warnings);
+    assert_eq!(fills(&short), 1, "{}", short.body);
+    assert!(short.body.contains("1 0 0 rg") && short.body.len() < whole.body.len(), "{}", short.body);
+}
+
 /// Symbols eight deep in one another are written, and a ninth level is left out with a warning.
 #[test]
 fn symbols_nested_past_the_depth_limit_are_left_out_with_a_warning() {

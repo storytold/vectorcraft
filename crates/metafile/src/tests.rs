@@ -2961,6 +2961,33 @@ fn pattern_tiles_written_again_charge_their_symbols_once() {
     assert!(!warnings.iter().any(|w| w == crate::scene::SYMBOLS_LEFT_OUT), "{warnings:?}");
 }
 
+/// Tiles tried as one shape include those whose art lies off the page. When their symbols take the room
+/// of a tile on the page, the tiles are written again without them, and every tile on the page has its art.
+#[test]
+fn symbols_off_the_page_take_no_room_from_the_tiles_on_it() {
+    use crate::scene::{Op, SYMBOLS_LEFT_OUT, Scene};
+    let placed = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "S0".into(), xf: Affine::translate((15.0, 15.0)) });
+    let mut def = PatternDef::new("symbols", vec![Arc::new(placed)]);
+    def.tile = Rect::new(0.0, 0.0, 30.0, 30.0);
+    // The tiles start at x -25, 5, 35 and 65. The art of the first ends 6 points left of the page.
+    let page = Rect::new(0.0, 0.0, 94.0, 29.0);
+    let xf = Affine::translate((-25.0, 0.0));
+    let paint = Paint::Pattern { pattern: "symbols".into(), xf };
+    let mut d = doc_with(94.0, 29.0, vec![path(shapes::rectangle(page), paint, Paint::None, 0.0)]);
+    assert_eq!(def.offsets_placed(xf, page).len(), 4);
+    d.patterns.push(def);
+    let art = path(shapes::rectangle(Rect::new(-4.0, -4.0, 4.0, 4.0)), red(), Paint::None, 0.0);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S0".into(), art: Arc::new(art) });
+    // How many fills there are, and whether an instance was left out: one shape with room for all four.
+    for (left, fills, short) in [(4, 1, false), (3, 3, false), (2, 2, true)] {
+        let used = vectorcraft_doc::MAX_SYMBOL_NODES - left;
+        let (ops, warnings) = Scene::new(&d, d.artboards[0].rect, true).with_symbol_nodes(used).run();
+        let written = ops.iter().filter(|op| matches!(op, Op::Fill { rgb: [255, 0, 0], .. })).count();
+        let warned = warnings.iter().any(|w| w == SYMBOLS_LEFT_OUT);
+        assert_eq!((written, warned), (fills, short), "room for {left}: {warnings:?}");
+    }
+}
+
 /// The discarded pass also charges tiles whose art lies off the page. When the second pass leaves
 /// those out and keeps every visible gradient as an image, the warnings from the discarded pass go too.
 #[test]

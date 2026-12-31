@@ -4725,7 +4725,7 @@ Effects in that art and the fills and strokes of its groups can be missing there
 included. An object whose raster effect goes past that is left unexpanded with its members, with a warning, and the
 instance's other objects are still expanded. The raster effects (shadows, glows, blurs, feathering) on art in blends,
 envelopes, repeats and other live objects are left out, with a warning. Another warning says when art more than 8 deep in symbols and live objects is left out. The symbol instances that remain
-after the expansion above are written as their art, with at most 16,000,000 objects in all in one file. An instance that would pass the limit is left out, with a
+after the expansion above are written as their art, with at most 16,000,000 objects in all in one file. An instance whose art could pass the limit is left out, with a
 warning, and later instances that fit are still written. With
 `transparentImages: "flatten"`, the visible see-through images of template layers are left out; hidden ones are
 written as `hiddenObjects` says. Each file holds the objects that touch its page after their effects are expanded. The
@@ -25136,7 +25136,7 @@ from the picture" once for all such images.
 Colorized grayscale and 1-bit images use their process or spot ink; the flattener leaves them alone unless they have opacity, a blending mode, an opacity mask or effects, or overlap other transparent art. Binary coverage leaves underlying art untouched. For a grayscale image, Level 3 leaves white (zero-coverage) pixels out, Level 2 writes them white, and gray midtones are written over white at both levels.
 
 The symbol instances of one page, those inside symbols included, are written with at most 16,000,000 objects in all. An
-instance that would pass the limit is left out, and later instances that fit are still written. Symbols nested more than 8
+instance whose art could pass the limit is left out, and later instances that fit are still written. Symbols nested more than 8
 deep in symbols and brush art are left out too. `warnings` says when either happened. Instances whose art is expanded first
 for the live effects in it, and those in the tiles of overprinting pattern fills, are counted apart, with limits of their own.
 
@@ -25607,7 +25607,7 @@ a paint is left out in the same way, with its brush art. An SVG filter or a Rast
 paint without art, still give a warning.
 
 The symbol instances of one picture, those inside symbols included, are written with at most 16,000,000 objects in all. An
-instance that would pass the limit is left out, with a warning, and later instances that fit are still written. Instances
+instance whose art could pass the limit is left out, with a warning, and later instances that fit are still written. Instances
 whose art is expanded first for the live effects in it are counted apart, with a limit of their own. The same limits and
 warning apply to a PICT picture and to each page of a CMX file.
 
