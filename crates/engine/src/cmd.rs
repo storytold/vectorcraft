@@ -289,7 +289,13 @@ pub(crate) fn input_schema(schema: &Value) -> Value {
 
 impl CommandSpec {
     pub fn info(&self, s: &Session) -> CommandInfo {
-        let e = (self.enabled)(s);
+        // The catalogue describes what the current selection supports with default parameters.
+        // Keep execution checks separate: callers can pass ids or override includeClipGroups.
+        let e = (self.enabled)(s).and_then(|()| match self.id {
+            "object.ungroup" if !selection_has_ungroup_target(s) => Err("no group to ungroup in the selection".into()),
+            "object.clippingMask.release" if !selection_has_clipping_release_target(s) => Err("no clipping mask to release in the selection".into()),
+            _ => Ok(()),
+        });
         let schema = self.schema.map(vectorcraft_apischema::ParamSchema::to_json);
         CommandInfo {
             id: self.id,
