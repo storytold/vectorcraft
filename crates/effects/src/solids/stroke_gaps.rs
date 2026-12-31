@@ -27,6 +27,8 @@ const ANCHOR_WORK: usize = 8;
 
 /// The most steps [`ClosedShape::contains`] takes for one shape: one for the bounds of each contour,
 /// and [`WINDING_ELEMENT_WORK`] for each element of a contour around the point.
+/// [`AreaContours::within`] takes at most as many for one area: one for the bounds of each contour
+/// it compares, and [`ANCHOR_WORK`] for each anchor of a contour it returns.
 const MAX_CONTAINMENT_STEPS: usize = 1 << 24;
 const WINDING_ELEMENT_WORK: usize = 8;
 
@@ -48,6 +50,7 @@ pub(super) fn width_limit(path: &PathData, rule: FillRule, item: &AppearanceItem
     }
     let most = stroke.width * WIDEST;
     let mut shape = None;
+    let mut contours = None;
     let mut gaps = false;
     let mut limit = most;
     // The holes run against the outlines. Subpath areas are measured relative to their start.
@@ -58,8 +61,11 @@ pub(super) fn width_limit(path: &PathData, rule: FillRule, item: &AppearanceItem
         if across >= most {
             continue;
         }
-        // The edge of a hole can run along the shape's own edge, so a point off both decides.
-        let inside = match point_within(&outline) {
+        let nested = contours.get_or_insert_with(|| AreaContours::of(area)).within(outline.bounding_box(), signed_area.abs());
+        let Some(nested) = nested else { return 0.0 };
+        // The edge of a hole can run along the shape's own edge, so a point off both decides. The
+        // fill of an island in the hole says nothing about the hole, so the point is off islands too.
+        let inside = match point_within(&outline, &nested) {
             Some(p) => match shape.get_or_insert_with(|| ClosedShape::of(path, rule)).contains(p) {
                 Some(inside) => inside,
                 None => return 0.0,
@@ -81,19 +87,90 @@ fn average_width(signed_area: f64, outline: &BezPath) -> f64 {
     if length > 0.0 { 2.0 * signed_area.abs() / length } else { 0.0 }
 }
 
-/// A point inside `outline` and off its edge: halfway across the widest part of it on a line over
-/// its shorter side. A line can touch a corner without crossing the edge there, so up to three
-/// lines are tried. `None` when none of them gives a point.
-fn point_within(outline: &BezPath) -> Option<Point> {
+/// A point inside `outline`, outside every contour in `nested` and off their edges: halfway across
+/// the widest such part of a line over the outline's shorter side. A line can touch a corner without
+/// crossing the edge there, or run through a nested contour all the way, so up to three lines are
+/// tried. `None` when none of them gives a point.
+fn point_within(outline: &BezPath, nested: &[BezPath]) -> Option<Point> {
     let b = outline.bounding_box();
     [0.4871, 0.3137, 0.7219].into_iter().find_map(|share| {
         let (x, y) = (b.x0 + b.width() * share, b.y0 + b.height() * share);
         let line = if b.height() > b.width() { Line::new((b.x0 - 1.0, y), (b.x1 + 1.0, y)) } else { Line::new((x, b.y0 - 1.0), (x, b.y1 + 1.0)) };
-        let mut at: Vec<f64> = outline.segments().flat_map(|s| s.intersect_line(line)).map(|hit| hit.line_t).collect();
-        at.sort_unstable_by(f64::total_cmp);
-        let [from, to] = at.as_chunks::<2>().0.iter().max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))?;
-        Some(line.p0.lerp(line.p1, (from + to) / 2.0)).filter(|p| outline.winding(*p) != 0)
+        // Where the line crosses each contour. The outline is contour 0.
+        let mut at: Vec<(f64, usize)> = Vec::new();
+        for (i, contour) in std::iter::once(outline).chain(nested).enumerate() {
+            at.extend(contour.segments().flat_map(|s| s.intersect_line(line)).map(|hit| (hit.line_t, i)));
+        }
+        at.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let (from, to) = widest_open_span(&at, nested.len() + 1)?;
+        Some(line.p0.lerp(line.p1, (from + to) / 2.0)).filter(|p| outline.winding(*p) != 0 && nested.iter().all(|n| n.winding(*p) == 0))
     })
+}
+
+/// The widest span between two neighbors of `crossings` that is inside contour 0 and outside every
+/// other one. `crossings` holds where a line crosses which of the `contours` contours, in order
+/// along the line.
+fn widest_open_span(crossings: &[(f64, usize)], contours: usize) -> Option<(f64, f64)> {
+    let mut entered = vec![false; contours];
+    let mut covers = 0usize;
+    let mut widest: Option<(f64, f64)> = None;
+    for (&(from, contour), &(to, _)) in crossings.iter().zip(crossings.iter().skip(1)) {
+        entered[contour] = !entered[contour];
+        if contour != 0 {
+            covers = if entered[contour] { covers + 1 } else { covers - 1 };
+        }
+        if entered[0] && covers == 0 && widest.is_none_or(|(a, b)| to - from >= b - a) {
+            widest = Some((from, to));
+        }
+    }
+    widest
+}
+
+/// The contours of a stroke's area with their bounds and absolute areas, by the left edge of the
+/// bounds.
+struct AreaContours<'a> {
+    by_left: Vec<(Rect, f64, &'a SubPath)>,
+    steps: usize,
+}
+
+impl<'a> AreaContours<'a> {
+    fn of(area: &'a PathData) -> Self {
+        let bounds = |sp: &SubPath| {
+            let mut contour = BezPath::new();
+            sp.to_bezpath_into(&mut contour);
+            contour.bounding_box()
+        };
+        let mut by_left: Vec<_> = area.subpaths.iter().map(|sp| (bounds(sp), sp.signed_area().abs(), sp)).collect();
+        by_left.sort_by(|a, b| a.0.x0.total_cmp(&b.0.x0));
+        Self { by_left, steps: MAX_CONTAINMENT_STEPS }
+    }
+
+    /// The contours that can be nested in a hole with these bounds and this absolute area: those
+    /// within its bounds and smaller than it. One beside the hole can be among them, which covers no
+    /// part of the hole. Returns `None` if a budget runs out.
+    fn within(&mut self, hole: Rect, hole_area: f64) -> Option<Vec<BezPath>> {
+        let from = self.by_left.partition_point(|c| c.0.x0 < hole.x0);
+        let to = self.by_left.partition_point(|c| c.0.x0 <= hole.x1);
+        let near = self.by_left.get(from..to)?;
+        let is_nested = |b: Rect, area: f64| b.y0 >= hole.y0 && b.x1 <= hole.x1 && b.y1 <= hole.y1 && area < hole_area;
+        let mut steps = self.steps.checked_sub(near.len())?;
+        if !spend_geometry_work(near.len()) {
+            return None;
+        }
+        let mut nested = Vec::new();
+        for (_, _, sp) in near.iter().filter(|(b, area, _)| is_nested(*b, *area)) {
+            let work = sp.anchors.len().saturating_mul(ANCHOR_WORK);
+            steps = steps.checked_sub(work)?;
+            if !spend_geometry_work(work) {
+                return None;
+            }
+            let mut contour = BezPath::new();
+            sp.to_bezpath_into(&mut contour);
+            nested.push(contour);
+        }
+        self.steps = steps;
+        Some(nested)
+    }
 }
 
 /// The path's fill contours, with bounds and the original closed flags.
@@ -213,14 +290,79 @@ mod tests {
         // The first scan crosses the retraced edge between the two filled areas.
         let points = [(0.0, 0.0), (0.4, 0.0), (0.6, 0.0), (1.0, 0.0), (1.0, 0.25), (0.6, 0.25), (0.6, 0.0), (0.4, 0.0), (0.4, 0.25), (0.0, 0.25)];
         let outline = PathData::new(vec![SubPath::polyline(&points.map(Point::from), true)]).to_bezpath();
-        let p = point_within(&outline).expect("a later line crosses the filled area");
+        let p = point_within(&outline, &[]).expect("a later line crosses the filled area");
         assert!(p.x > 0.0 && p.x < 0.4 && outline.winding(p) != 0, "{p:?}");
     }
 
     #[test]
     fn a_contour_without_area_has_no_inside_point() {
         let outline = PathData::new(vec![SubPath::polyline(&[Point::ZERO, Point::new(1.0, 0.0)], true)]).to_bezpath();
-        assert_eq!(point_within(&outline), None);
+        assert_eq!(point_within(&outline, &[]), None);
+    }
+
+    /// The point is off the whole island in a hole, the open middle of the island's stroke included.
+    #[test]
+    fn the_point_in_a_hole_is_outside_the_islands_in_it() {
+        let outline = |sp: SubPath| PathData::new(vec![sp]).to_bezpath();
+        let hole = outline(rect(0.0, 0.0, 4.0, 40.0));
+        let x = |nested: &[BezPath]| point_within(&hole, nested).map(|p| (p.x * 1000.0).round());
+        assert_eq!(x(&[]), Some(2000.0));
+        let ring = [outline(rect(0.5, 5.0, 2.5, 30.0)), outline(rect(1.0, 6.0, 1.5, 28.0))];
+        assert_eq!(x(&ring), Some(3500.0));
+        // An island over the first line alone leaves the next one free.
+        assert_eq!(x(&[outline(rect(-1.0, 18.0, 6.0, 3.0))]), Some(2000.0));
+        assert_eq!(x(&[outline(rect(-1.0, 5.0, 6.0, 30.0))]), None);
+    }
+
+    #[test]
+    fn only_smaller_contours_within_a_hole_are_nested_in_it() {
+        let hole = Rect::new(10.0, 10.0, 14.0, 50.0);
+        let area = PathData::new(vec![
+            rect(0.0, 0.0, 60.0, 60.0),
+            rect(10.0, 10.0, 4.0, 40.0),
+            rect(11.0, 20.0, 1.0, 2.0),
+            rect(12.0, 45.0, 1.0, 9.0),
+            rect(13.0, 20.0, 5.0, 2.0),
+            rect(30.0, 20.0, 1.0, 2.0),
+        ]);
+        let mut contours = AreaContours::of(&area);
+        let bounds = |nested: Vec<BezPath>| nested.iter().map(Shape::bounding_box).collect::<Vec<_>>();
+        assert_eq!(contours.within(hole, 160.0).map(bounds), Some(vec![Rect::new(11.0, 20.0, 12.0, 22.0)]));
+        // Four contours start in the hole's width, and the nested one has four anchors.
+        let needed = 4 + 4 * ANCHOR_WORK;
+        assert_eq!(MAX_CONTAINMENT_STEPS - contours.steps, needed);
+        contours.steps = needed - 1;
+        assert_eq!(contours.within(hole, 160.0).map(bounds), None);
+        contours.steps = 3;
+        assert_eq!(contours.within(hole, 160.0).map(bounds), None);
+        contours.steps = needed;
+        assert_eq!(vectorcraft_three_d::within_geometry_work(3, || contours.within(hole, 160.0).map(bounds)), None);
+        assert_eq!(vectorcraft_three_d::within_geometry_work(4, || contours.within(hole, 160.0).map(bounds)), None);
+    }
+
+    /// A filled island in a counter leaves the counter a hole of the art, alone and beside a stem
+    /// with a gap.
+    #[test]
+    fn an_island_in_a_counter_keeps_the_counters_bevel() {
+        let item = stroke(StrokeAlign::Inside);
+        let counter = vec![rect(0.0, 0.0, 80.0, 100.0), rect(30.0, 20.0, 1.5, 60.0)];
+        // The first line that looks for a point crosses the counter at 20 + 60 * 0.4871 = 49.2.
+        let island = rect(30.5, 48.7, 0.5, 1.0);
+        let gapped = rect(200.0, 0.0, 21.5, 100.0);
+        // The counter's average width is 2 * 90 / 123.
+        let beside_a_gap = 2.0 * 90.0 / 123.0 * CLEAR;
+        for (stems, expected) in [(vec![], 0.0), (vec![gapped], beside_a_gap)] {
+            let plain = PathData::new([counter.clone(), stems].concat());
+            let mut filled = plain.clone();
+            filled.subpaths.push(island.clone());
+            let (without, _) = region(&plain, FillRule::EvenOdd, &item);
+            let (with, _) = region(&filled, FillRule::EvenOdd, &item);
+            assert_eq!(with.subpaths.len(), without.subpaths.len() + 1);
+            for (path, area) in [(&plain, &without), (&filled, &with)] {
+                let limit = width_limit(path, FillRule::EvenOdd, &item, area);
+                assert!((limit - expected).abs() < 0.01, "{limit} is not {expected}");
+            }
+        }
     }
 
     #[test]
