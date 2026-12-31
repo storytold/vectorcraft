@@ -1,8 +1,9 @@
 //! Rotate (R), Reflect (O), Scale (S) and Shear tools.
 //!
-//! The reference point defaults to the centre of the selection. A click sets it (shown as a cyan
-//! target); a drag transforms about it with a live preview (Shift constrains to 45° / uniform, Alt
-//! at release makes a copy: Alt-drag, [`ToolContext::drag_copies`]). Alt-click (the release of a click made with Alt) sets the
+//! The reference point defaults to the center of the selection. A click sets it and shows a cyan
+//! target. A drag transforms around it with a live preview. Shift turns Rotate in steps of `rotationShiftStep`,
+//! constrains Reflect's axis to 45° steps, and makes Scale uniform.
+//! Alt at release makes a copy ([`ToolContext::drag_copies`]). Alt-click (the release of a click made with Alt) sets the
 //! point and opens the tool's dialog; double-click or Return opens the dialog too. A clicked or
 //! Alt-clicked point snaps to the nearest anchor or centre (Snap to Point / Smart Guides), else to a
 //! ruler guide or, with Smart Guides, a path (#12859), labelled while hovering, so transforms pivot
@@ -102,6 +103,8 @@ struct Drag {
     /// when the Alt state at the release changes what it transforms.
     pointer: Point,
     shift: bool,
+    /// Shift's step for Rotate (degrees) at the last drag event ([`ToolContext::rotation_shift_step`]).
+    shift_step: f64,
     /// The pointer's own movement since the press, before snapping: a snapped press can turn a
     /// level drag diagonal, so Scale's Shift-drag uses this to pick an axis (#6324).
     moved: Vec2,
@@ -187,6 +190,8 @@ struct SolveDrag<'a> {
     /// The pointer's own movement since the press, before snapping (#6324).
     moved: Vec2,
     shift: bool,
+    /// The degrees of one step of a Rotate drag with `shift`; the other tools do not read it.
+    shift_step: f64,
     /// The selection's bounds in the frame Shear acts in ([`BoxAxes::bounds_for`]); only Shear reads
     /// them.
     bounds: Rect,
@@ -400,7 +405,8 @@ impl TransformTool {
         !cx.selection.is_empty() || !self.guide_lines(cx).is_empty()
     }
 
-    /// Transform for dragging from `start` to `p` about `o`; returns the matrix and a readout.
+    /// Transform for dragging from `start` to `p` about `o`; returns the matrix and a readout. `shift`
+    /// turns Rotate in steps of 45°.
     pub fn matrix_for(&self, o: Point, start: Point, p: Point, shift: bool, bounds: Rect) -> (Affine, String) {
         self.matrix_in(0.0, o, start, p, shift, bounds)
     }
@@ -410,7 +416,9 @@ impl TransformTool {
     /// The other tools do not read `angle`: Scale stretches along the page's axes, and Reflect's
     /// default axis and Shift's 45° steps start from them.
     pub fn matrix_in(&self, angle: f64, o: Point, start: Point, p: Point, shift: bool, bounds: Rect) -> (Affine, String) {
-        let (m, a, b) = self.solve(angle, o, SolveDrag { start, p, moved: p - start, shift, bounds, ticks: TickSnap::NONE, level: None });
+        let shift_step = crate::rotation_step::DEFAULT_SHIFT;
+        let drag = SolveDrag { start, p, moved: p - start, shift, shift_step, bounds, ticks: TickSnap::NONE, level: None };
+        let (m, a, b) = self.solve(angle, o, drag);
         (m, self.label(angle, a, b))
     }
 
@@ -443,10 +451,10 @@ impl TransformTool {
     /// (Scale), or the angle of the shear axis on the page ([`shear_axis`]) and the shear angle, as
     /// `object.shear` takes them (Shear).
     fn solve(&self, angle: f64, o: Point, d: SolveDrag) -> (Affine, f64, f64) {
-        let SolveDrag { start, p, moved, shift, bounds, ticks, level } = d;
+        let SolveDrag { start, p, moved, shift, shift_step, bounds, ticks, level } = d;
         match self.kind {
             TransformKind::Rotate => {
-                let (a, deg) = rotate_for_drag_ticked(o, start, p, shift, ticks, level);
+                let (a, deg) = rotate_for_drag_ticked(o, start, p, shift.then_some(shift_step), ticks, level);
                 (a, deg, 0.0)
             }
             TransformKind::Reflect => {
@@ -661,6 +669,7 @@ impl Tool for TransformTool {
                     axes: BoxAxes::of(cx, self.kind),
                     pointer: p,
                     shift: false,
+                    shift_step: cx.rotation_shift_step,
                     moved: Vec2::ZERO,
                     last: Affine::IDENTITY,
                     revision: cx.revision,
@@ -735,12 +744,13 @@ impl Tool for TransformTool {
                 let angle = d.axes.angle_for(copy, ev.backquote);
                 let turn = sample.filter(|_| level.is_some());
                 let bounds = d.axes.bounds_for(angle, d.bounds);
-                let drag = SolveDrag { start: d.pick, p, moved, shift: ev.mods.shift, bounds, ticks, level: turn };
+                (d.shift, d.shift_step) = (ev.mods.shift, cx.rotation_shift_step);
+                let drag = SolveDrag { start: d.pick, p, moved, shift: d.shift, shift_step: d.shift_step, bounds, ticks, level: turn };
                 let (m, a, b) = self.solve(angle, d.origin, drag);
                 if let (TransformKind::Rotate, Some(level)) = (self.kind, levels.filter(|_| !ev.backquote)) {
                     self.hover.extend(level.overlays(cx, d.origin, a));
                 }
-                (d.last, d.shift, d.ticks) = (m, ev.mods.shift, ticks);
+                (d.last, d.ticks) = (m, ticks);
                 (d.pulled, d.backquote) = (hit, ev.backquote);
                 self.drag = Some(d);
                 self.guide = self.guide_end(d.origin, drag, a);
@@ -803,6 +813,7 @@ impl Tool for TransformTool {
                                 p: d.pointer,
                                 moved: d.moved,
                                 shift: d.shift,
+                                shift_step: d.shift_step,
                                 bounds: d.axes.bounds_for(angle, d.bounds),
                                 ticks: d.ticks,
                                 level: level.zip(d.level_settings).map(|(l, settings)| l.with_settings(settings)),
@@ -838,6 +849,7 @@ impl Tool for TransformTool {
                             p: d.point,
                             moved: d.point - first,
                             shift: ev.mods.shift,
+                            shift_step: d.shift_step,
                             bounds: d.bounds,
                             ticks: TickSnap::NONE,
                             level: None,
@@ -948,7 +960,7 @@ impl Tool for TransformTool {
             && d.transforming()
             && d.ticks != TickSnap::NONE
         {
-            o.extend(rotation_ticks(cx, d.origin, d.pick, d.pointer));
+            o.extend(rotation_ticks(cx, d.origin, d.pick, d.pointer, d.ticks.step()));
         }
         if let (Some(d), Some(to)) = (self.drag, self.guide) {
             o.extend(self.guide_overlays(cx, &d, to));
@@ -1169,7 +1181,7 @@ mod tests {
     /// #12272: with Smart Guides › Angle Ticks While Rotating on, the Rotate tool turning a ruler
     /// guide shows a tick every 5° around the pivot and a turn near a tick takes its angle, at the
     /// release too; one between two ticks, beyond Snapping Tolerance of both, stays. Off, or with
-    /// Smart Guides off, the turn follows the pointer and no tick shows. Shift keeps its 45° steps.
+    /// Smart Guides off, the turn follows the pointer and no tick shows. Shift turns in 45° steps by default.
     #[test]
     fn the_rotate_tool_snaps_a_ruler_guide_turn_to_angle_ticks() {
         let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
@@ -1185,12 +1197,81 @@ mod tests {
         assert_eq!(up.last(), Some(&Action::Commit));
         // 2.5° from either tick is 4.36 pt away at 100 pt, beyond the 4 px tolerance at 100%.
         assert!((turn_guide(&on, 32.5, false).0 - 32.5).abs() < 1e-9);
-        assert!((turn_guide(&on, 31.0, true).0 - 45.0).abs() < 1e-9, "Shift steps by 45°");
+        assert!((turn_guide(&on, 31.0, true).0 - 45.0).abs() < 1e-9, "Shift steps by 45° by default");
         for off in [ToolContext { rotation_angle_ticks: false, ..cx(&d, &s, &p) }, ToolContext { smart_guides: false, ..on }] {
             let (turn, ticks, _) = turn_guide(&off, 31.0, false);
             assert!((turn - 31.0).abs() < 1e-9, "{turn}");
             assert_eq!(ticks, 0);
         }
+    }
+
+    /// #973: the Rotate tool turns a ruler guide in the steps of Smart Guides › Shift Step While
+    /// Rotating with Shift held, and shows and snaps to the ticks of Angle Tick Step without it. The
+    /// release makes the turn the drag showed.
+    #[test]
+    fn the_rotate_tool_turns_in_the_steps_of_the_preferences() {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        let g = d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 100.0));
+        let mut s = Selection::default();
+        s.guides.push(g);
+        let p = paint();
+        let c = ToolContext { rotation_angle_ticks: true, rotation_tick_step: 30.0, rotation_shift_step: 15.0, ..cx(&d, &s, &p) };
+        for (deg, shift, want) in [(16.0, true, 15.0), (46.0, false, 46.0), (31.0, false, 30.0)] {
+            let (turn, ticks, up) = turn_guide(&c, deg, shift);
+            assert!((turn - want).abs() < 1e-9, "{deg}: {turn}");
+            assert!((turn_of(&up[0]) - want).abs() < 1e-9, "{deg}: {up:?}");
+            assert_eq!(ticks, 12, "{deg}");
+        }
+    }
+
+    #[test]
+    fn a_rotate_drag_updates_its_ticks_on_the_next_pointer_move() {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        let g = d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 100.0));
+        let mut s = Selection::default();
+        s.guides.push(g);
+        let p = paint();
+        let mut c = ToolContext { rotation_angle_ticks: true, rotation_tick_step: 30.0, ..cx(&d, &s, &p) };
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        let pivot = t.reference_point(&c).unwrap();
+        let from = pivot + Vec2::new(100.0, 0.0);
+        let drag = |deg: f64| {
+            let to = pivot + Vec2::from_angle(deg.to_radians()) * 100.0;
+            ev(PointerKind::Drag, to.x, to.y)
+        };
+        t.pointer(&c, &ev(PointerKind::Down, from.x, from.y));
+        let first = t.pointer(&c, &drag(31.0));
+        assert!((turn_of(first.last().unwrap()) - 30.0).abs() < 1e-9);
+        assert_eq!(tick_count(&t.overlays(&c), &c), 12);
+
+        c.rotation_tick_step = 20.0;
+        assert_eq!(tick_count(&t.overlays(&c), &c), 12);
+        let next = t.pointer(&c, &drag(21.0));
+        assert!((turn_of(next.last().unwrap()) - 20.0).abs() < 1e-9);
+        assert_eq!(tick_count(&t.overlays(&c), &c), 18);
+    }
+
+    /// Selected anchors keep the previewed turn when the Shift step changes before release.
+    #[test]
+    fn a_shift_rotate_drag_of_selected_anchors_keeps_its_step_on_release() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        s.anchors.insert(id, [(0, 0), (0, 1)].into());
+        let p = paint();
+        let mut c = ToolContext { rotation_shift_step: 20.0, ..cx(&d, &s, &p) };
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        let pivot = t.reference_point(&c).unwrap();
+        let from = pivot + Vec2::new(100.0, 0.0);
+        let to = pivot + Vec2::from_angle(31f64.to_radians()) * 100.0;
+        let shift = Mods { shift: true, ..Mods::default() };
+        assert!(t.pointer(&c, &ev(PointerKind::Down, from.x, from.y)).is_empty());
+        let drag = t.pointer(&c, &ev(PointerKind::Drag, to.x, to.y).with_mods(shift));
+        assert!((turn_of(&drag[1]) - 40.0).abs() < 1e-9, "{drag:?}");
+        c.rotation_shift_step = 45.0;
+        let up = t.pointer(&c, &ev(PointerKind::Up, to.x, to.y).with_mods(shift));
+        assert_eq!(matrix(&up[0]), matrix(&drag[1]));
+        assert_eq!(up.last(), Some(&Action::Commit));
     }
 
     /// #12272: a Rotate drag whose pointer Smart Guides pull onto another object's anchor keeps
@@ -1217,7 +1298,20 @@ mod tests {
             assert!(t.pointer(&on, &ev(PointerKind::Down, 200.0, 250.0)).is_empty());
             let a = t.pointer(&on, &ev(PointerKind::Drag, to.x, to.y));
             assert!((turn_of(&a[1]) - 31.0).abs() < 1e-9, "{to:?}: {}", turn_of(&a[1]));
-            assert_eq!(tick_count(&t.overlays(&on), &on), 0);
+            // The only guide lines are the upright and the level one through the anchor, no angle ticks.
+            let overlays = t.overlays(&on);
+            assert_eq!(tick_count(&overlays, &on), 2, "{to:?}: {overlays:?}");
+            let through = |a: Point, b: Point| {
+                let upright = (a.x - anchor.x).abs() < 1e-9 && (b.x - anchor.x).abs() < 1e-9;
+                let level = (a.y - anchor.y).abs() < 1e-9 && (b.y - anchor.y).abs() < 1e-9;
+                (upright, level)
+            };
+            for (upright, level) in [(true, false), (false, true)] {
+                let found = overlays.iter().any(
+                    |o| matches!(o, Overlay::Line { a, b, color, dashed: false } if *color == on.smart_guide_color && through(*a, *b) == (upright, level)),
+                );
+                assert!(found, "{to:?}: {overlays:?}");
+            }
             let up = t.pointer(&on, &ev(PointerKind::Up, to.x, to.y));
             assert!((turn_of(&up[0]) - 31.0).abs() < 1e-9, "{to:?}: {up:?}");
         }
@@ -1808,11 +1902,11 @@ mod tests {
         for at in [edge, guide_object, upright, slanted] {
             stays(&off, at);
         }
-        let locked = ToolContext { guides: false, ..cx(&d, &s, &p) };
+        let locked = ToolContext { guides_pickable: false, ..cx(&d, &s, &p) };
         moves(&locked, guide_object, Point::new(350.0, 470.0));
         moves(&locked, upright, Point::new(450.0, 320.0));
         moves(&locked, slanted, Point::new(270.0, 430.0));
-        let hidden = ToolContext { guides: false, guides_visible: false, ..smart };
+        let hidden = ToolContext { guides_pickable: false, guides_visible: false, ..smart };
         for at in [guide_object, upright, slanted] {
             stays(&hidden, at);
         }
@@ -1832,8 +1926,8 @@ mod tests {
         let (d, s) = doc_with_paths_and_guides();
         let p = paint();
         let shown = cx(&d, &s, &p);
-        let hidden = ToolContext { guides: false, guides_visible: false, ..cx(&d, &s, &p) };
-        let locked = ToolContext { guides: false, ..cx(&d, &s, &p) };
+        let hidden = ToolContext { guides_pickable: false, guides_visible: false, ..cx(&d, &s, &p) };
+        let locked = ToolContext { guides_pickable: false, ..cx(&d, &s, &p) };
         let points = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
         let (guide_object, ruler) = (Point::new(350.0, 471.0), Point::new(451.0, 320.0));
         for (at, on_guide, when_points) in
@@ -2811,7 +2905,7 @@ mod tests {
     }
 
     /// #12853: the dashed line of a Rotate drag turns from the pressed direction by the turn the
-    /// preview makes: Shift's 45° steps, the angle ticks, or the pointer's own. Scale and Shear
+    /// preview makes: Shift's steps, the angle ticks, or the pointer's own. Scale and Shear
     /// draw none.
     #[test]
     fn a_rotate_drags_dashed_line_turns_as_the_preview_does() {

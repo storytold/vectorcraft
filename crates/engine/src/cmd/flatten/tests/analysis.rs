@@ -946,7 +946,12 @@ fn symbol_art_past_the_object_limit_in_a_pattern_counts_only_where_the_pattern_s
         sc.symbol_nodes_left = 3;
         assert_eq!(layers_show_transparency(&mut sc, &d.layers), counts, "{what}");
         assert_eq!(sc.symbols_refused, counts, "{what}");
-        assert_eq!(sc.symbol_nodes_left, 0, "the tile's art is past the limit");
+        if counts {
+            assert_eq!(sc.symbol_nodes_left, 0, "the art of {what} is past the limit");
+        }
+        if what == "a solid fill" {
+            assert_eq!(sc.symbol_nodes_left, 3, "patterns that the file does not paint with take nothing from the limit");
+        }
 
         let mut sc = Scratch::new(d.clone(), Default::default());
         sc.symbol_nodes_left = 3;
@@ -954,6 +959,50 @@ fn symbol_art_past_the_object_limit_in_a_pattern_counts_only_where_the_pattern_s
         assert_eq!(sc.live_refused, counts, "{what}");
         let error = sc.outline_error.take().map(|e| e.to_string());
         assert_eq!(error.as_deref(), counts.then_some(TOO_MANY_SYMBOL_OBJECTS), "{what}");
+    }
+}
+
+/// The pattern tiles of a placed file off the page take nothing from the object limit of the art that
+/// shows. When they do not fit in the limit for art off the page, a placement of the file on the page
+/// prepares them.
+#[test]
+fn a_placed_file_off_the_page_leaves_its_patterns_to_one_that_shows() {
+    use crate::tests_links::{Folder, place, session, write};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, PatternDef, Symbol};
+
+    let mut source = Document::new(100.0, 100.0);
+    let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let squares = (0..10).map(|_| Arc::new(black_square(&mut source, rect))).collect();
+    let many = Node::group(source.alloc_id(), squares);
+    source.symbols.push(Symbol { name: "Many".into(), art: Arc::new(many), dynamic: false });
+    let tile = instance(&mut source, "Many");
+    source.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+    let look = Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Default::default() }, Paint::None, 0.0);
+    let patterned = Node { appearance: look.into(), ..black_square(&mut source, rect) };
+    source.insert(Some(source.layers[0].id), 0, patterned).unwrap();
+    let dir = Folder::new("flatten-placed-pattern-off-page");
+    let path = dir.file("source.vectorcraft");
+    write(&path, &vectorcraft_format::save_file(&source));
+    let mut s = session();
+    let id = place(&mut s, &path);
+    let d = s.doc().unwrap().doc.with_placed_art().into_owned();
+    let n = d.node(id).unwrap();
+    // The placed page is centered on (200, 150).
+    let (off, on) = (Rect::new(1000.0, 0.0, 1100.0, 100.0), Rect::new(0.0, 0.0, 400.0, 400.0));
+
+    for (unshown, prepared) in [(3, false), (50, true)] {
+        let mut sc = Scratch::new(d.clone(), Default::default());
+        (sc.symbol_nodes_left, sc.unshown_nodes_left) = (50, unshown);
+        let holds_symbol = |sc: &Scratch| sc.doc.patterns.iter().find(|p| p.name.ends_with("/Tile")).unwrap().art.iter().any(|a| holds_instance(a));
+
+        sc.plain_root(n, &d, id, Some(OutlineOutput::new(std::slice::from_ref(&off), &d, id)));
+        assert_eq!((sc.symbol_nodes_left, holds_symbol(&sc)), (50, !prepared), "off the page, {unshown} objects left");
+        assert_eq!(std::mem::take(&mut sc.symbols_refused), !prepared, "the file has a tile that does not fit, {unshown} objects left");
+
+        sc.plain_root(n, &d, id, Some(OutlineOutput::new(std::slice::from_ref(&on), &d, id)));
+        assert_eq!((sc.symbol_nodes_left < 50, holds_symbol(&sc)), (!prepared, false), "on the page, {unshown} objects left before");
+        assert_eq!((sc.live_refused, sc.outline_error.is_some()), (false, false), "{unshown} objects left before");
     }
 }
 
@@ -1332,18 +1381,21 @@ fn rendered_members_in_an_offset_group_follow_the_layer_around_it() {
     }
 }
 
-/// The art of a symbol instance without geometry effects does not follow the effects of the layer
-/// around the instance: a rendered member in it gives the shaded faces for the Offset Path of a group
-/// in the symbol, and its image without one.
+/// The Offset Path of a layer reaches the art of a symbol instance without geometry effects in it, as
+/// that of a group in the symbol does: a rendered member there gives the shaded faces. Under a
+/// Transform effect of the layer it gives its image.
 #[test]
-fn rendered_members_in_a_plain_instance_do_not_follow_the_effects_around_it() {
+fn rendered_members_in_a_plain_instance_follow_the_effects_around_it() {
     use serde_json::json;
     use vectorcraft_doc::Symbol;
 
     let effect = |id: &str| Effect { id: id.into(), params: json!({"offset": 2, "moveH": 10}), visible: true };
-    for (layer_effect, layer_paints, offset_group, image) in
-        [("distort.transform", true, true, false), ("path.offsetPath", false, false, true), ("path.offsetPath", false, true, false)]
-    {
+    for (layer_effect, layer_paints, offset_group, image) in [
+        ("distort.transform", true, true, false),
+        ("distort.transform", false, false, true),
+        ("path.offsetPath", false, false, false),
+        ("path.offsetPath", false, true, false),
+    ] {
         let mut d = Document::new(200.0, 200.0);
         let solid = group_with_solid(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0), true);
         d.symbols.push(Symbol { name: "Solid".into(), art: Arc::new(solid), dynamic: false });
@@ -1402,11 +1454,11 @@ fn rendered_members_in_an_offset_repeat_give_their_faces_in_a_painted_group() {
     }
 }
 
-/// A symbol instance without effects of its own stays whole under a layer whose effects leave
-/// images as they are, so its art, here an instance with a Transform, keeps the image of a 3D
-/// object in Rendered mode, as the raster draws it.
+/// A symbol instance without effects of its own is not baked, and it keeps the image of a 3D object in
+/// Rendered mode in its art, here in an instance with a Transform, when its layer has a fill of its own:
+/// the effects of such a layer leave the 3D effects in it as they are.
 #[test]
-fn a_plain_symbol_instance_keeps_its_image_under_the_effects_of_its_layer() {
+fn a_plain_symbol_instance_keeps_its_image_under_the_effects_of_a_painted_layer() {
     use serde_json::json;
     use vectorcraft_doc::Symbol;
 
@@ -1421,7 +1473,10 @@ fn a_plain_symbol_instance_keeps_its_image_under_the_effects_of_its_layer() {
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, root.clone()).unwrap();
     let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true };
-    d.node_mut(layer).unwrap().appearance.effects.push(offset);
+    let look = black_square(&mut d, Rect::ZERO).appearance;
+    let around = d.node_mut(layer).unwrap();
+    around.appearance = look;
+    around.appearance.effects.push(offset);
     assert!(!effects::needs_bake(&root), "the instance stays live");
 
     let plain = Scratch::new(d.clone(), Default::default()).plain_root(&root, &d, root.id, None);

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 use vectorcraft_three_d::fold::raster::{Image, MAX_PIXELS, MAX_SIDE};
 
-use super::{PrintKey, Settings, Shown, View, inside_color, show, status};
+use super::{DRAG_TURN, PrintKey, Settings, Shown, View, inside_color, show, status};
 use crate::VectorcraftApp;
 use crate::thumb_worker::SETTLE_SECS;
 
@@ -132,6 +132,7 @@ fn ui_fold_preview_sets_the_window_and_refuses_bad_values() {
         json!({"perspective": 170}),
         json!({"inside": "no such swatch"}),
         json!({"inside": 7}),
+        json!({"inside": "#ff000080"}),
         json!({"showFoldLines": "yes"}),
         json!({"base": [1, "2"]}),
         json!({"base": [5, 5]}),
@@ -153,11 +154,18 @@ fn ui_fold_preview_sets_the_window_and_refuses_bad_values() {
     assert_eq!(inside_color(doc, "#brand"), Some([0, 0, 255, 255]));
     assert_eq!(inside_color(doc, "#00ff00"), Some([0, 0, 255, 255]));
     assert_eq!(inside_color(doc, "#ff0000"), Some([255, 0, 0, 255]));
+    // A saved color with an alpha part keeps its color.
+    assert_eq!(inside_color(doc, "#ff000080"), Some([255, 0, 0, 255]));
     // White, the default, stays white beside a swatch named #ffffff.
     app.run("swatch.new", json!({"name": "#ffffff", "color": "#0000ff"})).unwrap();
     let doc = &app.session.active().expect("a document").doc;
     assert_eq!(inside_color(doc, &Settings::default().inside), Some([255; 4]));
     assert_eq!(inside_color(doc, "#ffffff"), Some([0, 0, 255, 255]));
+    app.run("swatch.new", json!({"name": "#ff000080", "color": "#0000ff"})).unwrap();
+    app.run("ui.foldPreview", json!({"inside": "#ff000080"})).unwrap();
+    assert_eq!(app.ui.fold_preview.inside, "#ff000080");
+    let doc = &app.session.active().expect("a document").doc;
+    assert_eq!(inside_color(doc, "#ff000080"), Some([0, 0, 255, 255]));
     app.run("ui.foldPreview", json!({"inside": ""})).unwrap();
     assert_eq!(app.ui.fold_preview.inside, "");
 }
@@ -396,6 +404,19 @@ impl Rig {
     /// A key event with no modifiers, as the keyboard reports a press or a release.
     fn key_event(key: Key, pressed: bool) -> Event {
         Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }
+    }
+}
+
+/// A press held past the longest click turns the view by a movement smaller than the click's slop. One that stays still
+/// turns nothing.
+#[test]
+fn a_slow_small_drag_turns_the_view() {
+    for by in [0.0, 2.0] {
+        let mut rig = Rig::front();
+        let at = rig.center();
+        rig.fx.drag_slowly_at(at, vec2(by, 0.0));
+        let turned = rig.settings().rotate_y;
+        assert!((turned - f64::from(by) * DRAG_TURN).abs() < 1e-3, "moved by {by}: turned by {turned}");
     }
 }
 

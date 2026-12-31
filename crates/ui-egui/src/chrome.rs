@@ -10,6 +10,7 @@ use craft::ui::buttons::{Button, IconButton, ToggleButton};
 use craft::ui::contract::{Bind, BodyCx, Gap, Props, Show, ShowContainer};
 use craft::ui::display::Picture;
 use craft::ui::layout_components::Row;
+use craft::ui::patterns::whats_new::WhatsNewButton;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::windows::{WindowAction, WindowHost};
 use craft::ui::shell::{Frame, MacInset, Title, TitleBar};
@@ -30,8 +31,8 @@ pub use control_bar::{
     AnchorControls, CONTROL_BAR_EDGES, CONTROL_BAR_GROUPS, anchor_buttons, anchor_controls, control_bar, control_bar_placement, read_hidden_groups,
 };
 pub(crate) use control_bar::{
-    BarOpener, BarPopovers, close_hidden_bar_popovers, control_bar_place, control_version, note_popover_opener, preference_switch, rank,
-    set_control_bar_place,
+    BarOpener, BarPopovers, close_hidden_bar_popovers, control_bar_place, control_version, group_on, keep_control_bar_place, note_popover_opener,
+    preference_switch, rank,
 };
 pub use document_bar::{DOCUMENT_BAR_SLOT, document_bar};
 pub(crate) use document_bar::{document_bar_version, document_bar_visible};
@@ -51,7 +52,7 @@ pub use tabs::{doc_tabs, isolation_bar, step_document};
 /// The application bar's height, in points (compact).
 pub const APP_BAR_HEIGHT: f32 = 32.0;
 
-/// Context menu on empty space of a bottom bar (Document Bar, Status Bar, Help Bar) with a single
+/// Context menu on empty space of a bottom bar (Document Bar, Help Bar) with a single
 /// hide item. Secondary releases over any rect in `occupied` leave the menu closed; keyboard
 /// context requests on the bar still open it. Returns `true` when the hide item was chosen.
 pub(crate) fn bar_hide_menu(
@@ -61,15 +62,28 @@ pub(crate) fn bar_hide_menu(
     item_label: &'static str,
     occupied: &[egui::Rect],
 ) -> bool {
+    use craft::ui::menu::MenuItem;
+
+    bar_menu(ui, bar_response, menu_label, occupied, |ui| MenuItem::new(item_label).show(ui).ran) == Some(true)
+}
+
+/// The context menu of [`bar_hide_menu`] with the items `rows` shows. Returns what `rows` returned while the menu is
+/// open.
+fn bar_menu<R>(
+    ui: &mut Ui,
+    bar_response: &egui::Response,
+    menu_label: &'static str,
+    occupied: &[egui::Rect],
+    mut rows: impl FnMut(&mut Ui) -> R,
+) -> Option<R> {
     use craft::ui::contract::overlay::Opener;
-    use craft::ui::menu::{Menu, MenuItem};
+    use craft::ui::menu::Menu;
 
     let on_member = Opener::context_release_at(bar_response).is_some_and(|pos| occupied.iter().any(|r| r.contains(pos)));
     if on_member {
-        return false;
+        return None;
     }
-    let menu = Menu::context(menu_label, bar_response).show(ui, |ui, _| MenuItem::new(item_label).show(ui).ran);
-    menu.inner == Some(true)
+    Menu::context(menu_label, bar_response).show(ui, |ui, _| rows(ui)).inner
 }
 
 /// Runs `command` to hide a bottom bar and posts an info toast telling the user where to show it again.
@@ -92,20 +106,23 @@ enum Trailing {
     Discord,
     /// The search icon that opens the command palette.
     Search,
+    /// The bell that opens What's New, with a dot while it has unread entries.
+    WhatsNew,
     /// The workspace switcher.
     Switcher,
 }
 
 impl Trailing {
     /// The controls in the order they are drawn.
-    const SHOWN: [Trailing; 4] = [Trailing::Discord, Trailing::Search, Trailing::Safe, Trailing::Switcher];
+    const SHOWN: [Trailing; 5] = [Trailing::Discord, Trailing::Search, Trailing::WhatsNew, Trailing::Safe, Trailing::Switcher];
 
-    /// The rank the bar gives it up in, lowest first: Discord, then the search. Each is also in a menu, so a hidden one
-    /// goes nowhere. Safe Mode and the switcher always show.
+    /// The rank the bar gives it up in, lowest first: Discord, then What's New, then the search. Each is also in a menu,
+    /// so a hidden one goes nowhere. Safe Mode and the switcher always show.
     fn rank(self) -> Option<u8> {
         match self {
             Trailing::Discord => Some(1),
-            Trailing::Search => Some(2),
+            Trailing::WhatsNew => Some(2),
+            Trailing::Search => Some(3),
             Trailing::Safe | Trailing::Switcher => None,
         }
     }
@@ -124,6 +141,7 @@ impl Trailing {
             Trailing::Search => {
                 IconButton::command(IconId::new("search"), PALETTE).label(tl!("Search commands")).show(ui);
             }
+            Trailing::WhatsNew => WhatsNewButton::new(crate::whats_new::listed(app)).show(ui),
             // PLAN: assumed `crate::workspaces::switcher(app: &mut VectorcraftApp, ui: &mut Ui)` (chrome-w14's `WorkspaceSwitcher`).
             Trailing::Switcher => crate::workspaces::switcher(app, ui),
         }
@@ -227,7 +245,7 @@ fn centered_buttons_frame(app: &VectorcraftApp, ctx: &egui::Context) -> Option<F
 }
 
 /// The application bar, the body of the shell's title bar: brand mark, ArtCraft mark, Home and menus, then Discord,
-/// the search and the workspace switcher at the end. The title bar draws
+/// the search, What's New and the workspace switcher at the end. The title bar draws
 /// the caption buttons and drags the window; it shows the title only while the menus are in the macOS
 /// menu bar, where the bar has the room the menus leave.
 pub fn app_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut VectorcraftApp) {
@@ -451,6 +469,58 @@ mod slot_tests {
             let english = version(Lang::EN);
             assert_eq!(version(Lang::EN), english, "document open: {document}, nothing changed");
             assert_ne!(version(german), english, "document open: {document}");
+        }
+    }
+
+    /// The lines along the edges of the title bar, the Control bar, the Help bar and the status bar meet no button of the
+    /// bars, and the status bar's snapping buttons stand on the line of its other buttons.
+    #[test]
+    fn the_lines_along_the_bars_meet_no_button() {
+        const WIDTH: f32 = 1600.0;
+        for contrast in ["standard", "high"] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            app.session.prefs.ui_contrast = contrast.into();
+            let mut panel = Panel::new(app, draw);
+            panel.room(egui::vec2(WIDTH, 500.0));
+            for per_point in [1.0, 1.5, 2.0] {
+                for _ in 0..8 {
+                    panel.paint_at(per_point);
+                }
+                let mut lines: Vec<egui::Rect> = panel
+                    .clipped_shapes()
+                    .iter()
+                    .filter(|(_, shape)| matches!(shape, egui::Shape::LineSegment { .. }))
+                    .map(|(clip, shape)| shape.visual_bounding_rect().intersect(*clip))
+                    .filter(|line| line.width() >= WIDTH && line.height() > 0.0 && line.height() < 2.0)
+                    .collect();
+                lines.sort_by(|a, b| a.top().total_cmp(&b.top()));
+                let [title, control, help, status] = lines[..] else {
+                    panic!("{contrast} contrast at {per_point}: each bar shows one line along it: {lines:?}")
+                };
+                let (home, menu, show) = (panel.rect("Home"), panel.rect("Panel menu"), panel.rect("Show"));
+                let in_order = [home.center().y, title.top(), menu.center().y, control.top(), help.top(), status.top(), show.center().y];
+                assert!(
+                    in_order.is_sorted_by(|a, b| a < b),
+                    "{contrast} contrast at {per_point}: each line stands at the edge of its bar: {in_order:?}"
+                );
+                let snapping = ["Smart Guides", "Smart Guides Options", "Snap to Point", "Snap to Grid", "Snapping"];
+                for name in ["Home", "Panel menu", "Show"].into_iter().chain(snapping) {
+                    for button in panel.rects(name) {
+                        for line in &lines {
+                            assert!(
+                                button.bottom() <= line.top() || button.top() >= line.bottom(),
+                                "{contrast} contrast at {per_point}: the line {line:?} covers a part of {name} at {button:?}"
+                            );
+                        }
+                    }
+                }
+                for name in snapping {
+                    // The Control bar has a control of the same name; the status bar is the lowest one.
+                    let line = panel.rects(name).iter().map(|button| button.center().y).fold(f32::MIN, f32::max);
+                    assert!((show.center().y - line).abs() < 0.5, "{contrast} contrast at {per_point}: {show:?} and {name} at {line}");
+                }
+            }
         }
     }
 

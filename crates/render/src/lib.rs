@@ -14,6 +14,8 @@ mod contour;
 #[doc(hidden)]
 pub use contour::with_contour_work_limit;
 pub use contour::{contour_fallbacks, contour_reductions};
+mod definitions;
+pub use definitions::DefinitionsKey;
 mod dither;
 pub mod encode;
 mod free_memory;
@@ -22,15 +24,19 @@ mod fx;
 mod group;
 mod guard;
 mod images;
-pub use images::{image_cached, image_decodable, image_known_decodable, keep_decoded_image, physical_memory, undecodable_images_noted};
+pub use images::{
+    forget_closed_images, image_cached, image_decodable, image_known_decodable, keep_decoded_image, physical_memory, undecodable_images_noted,
+};
 mod ink;
 pub use ink::{CmykProfiles, cmyk_rgba, display_inks, keep_cmyk_profiles};
+mod kept_renderer;
+pub use kept_renderer::{KeptRenderer, release_kept_renderers};
 pub use renderer::{RegionCoverage, RegionSample};
 mod live;
 mod lru;
 mod paint;
 pub use fx::{
-    band_fallback_image_lost, band_fallbacks_given, draws_transparent_bitmap, effect_pixel, give_band_fallbacks, holds_band_fallback,
+    band_fallback_image_lost, band_fallbacks_given, draws_transparent_bitmap, effect_pixel, give_band_fallbacks, holds_band_fallback, keeps_undrawn,
     leave_out_band_fallback_images, rasterize_band_fallbacks, tracks_band_fallback_images, with_band_fallback_images,
     without_rasterize_band_fallbacks,
 };
@@ -59,7 +65,10 @@ use lru::FrameCache;
 pub use brush_fx::instance_art;
 pub use changed::{Changed, DrawnAround, Moved, changed, moved_rigidly, placed_area, view_pixels};
 pub use effects::stroke::width_outline;
-pub use fx::{PluginEffectObjects, casts_alone, each_brushed_stroke, pinned_appearance_for_geometry_edit, plugin_overlays, solid_hides_brushes};
+pub use fx::{
+    BrushPlace, BrushRoom, PluginEffectObjects, beneath_effects, can_hold_brush, casts_alone, each_brushed_stroke, each_brushed_stroke_in_art,
+    kept_brush_art, live_brush_art, pinned_appearance_for_geometry_edit, plugin_overlays, solid_hides_brushes, solid_keeps_brushes,
+};
 pub use images::{IMAGE_CACHE_MAX, follow_installed_memory, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
 pub use live::{JoinedPieces, expand_live, joined_warp_pieces};
 pub use pattern::{render_pattern_swatch, render_pattern_swatch_words, strict_pattern_nesting_failures};
@@ -155,7 +164,7 @@ type OutlineSources = (Arc<Node>, Option<Arc<Node>>, u64);
 /// ([`vectorcraft_doc::placed_document::reads_revision`]) and the overprints that count
 /// ([`vectorcraft_doc::SymbolBoxes::darkened_overprints`]).
 type KeptBlend = (Arc<Node>, bool, u64, Option<NamedArtInputs>);
-type NamedArtInputs = (Arc<fx::DocInputs>, std::sync::Weak<BrushMap>, u64, (bool, bool));
+type NamedArtInputs = (Arc<fx::DocInputs>, std::sync::Weak<BrushMap>, u64, [bool; 3]);
 type BrushMap = vectorcraft_brush::serde_json::Map<String, vectorcraft_brush::serde_json::Value>;
 
 /// Sampling decisions for one cached content in [`Renderer::ink_pan_reuse`]: whether the CMY
@@ -228,6 +237,10 @@ pub struct Renderer {
     /// Clip regions of art whose type is on whole pixels of a view, by the art and the bits of the
     /// view's coefficients (see [`Self::drawn_clip_of`]).
     snapped_clips: FrameCache<frame::ArtInView, SnappedClipEntry>,
+    /// The regions of all that art paints, for the raster effects around it, kept as `snapped_clips`
+    /// keeps its own, by the bits of the raster effects resolution, by the view items that the frame
+    /// leaves out and by whether it draws dashed lines as solid lines (see [`Self::painted_region`]).
+    painted_clips: FrameCache<(frame::ArtInView, u64, view_items::ViewItems, bool), SnappedClipEntry>,
     /// The view and edge smoothing that the last raster of an object with raster effects drew its
     /// type with, where they differ from those that the object is drawn with or a Rasterize effect of
     /// the object made it (see [`Self::keep_letters_grid`]). The object is held weakly so its address cannot be reused.
@@ -330,9 +343,9 @@ pub struct Renderer {
     left_out_before: u64,
     /// Whether this frame left out made art that could affect cached pixels.
     made_art_omitted: bool,
-    /// About how many tiles the edges drawn into the current context cross since it was last
-    /// rendered, and the most it holds ([`Self::render_queued`]).
-    queued: u64,
+    /// What was drawn into the current context since it was last rendered, and the most tiles it
+    /// holds ([`Self::render_queued`]).
+    queued: made_art::Queued,
     queue_limit: u64,
     /// How the art in the current context can be rendered in parts.
     held: made_art::Held,
@@ -397,6 +410,10 @@ pub struct Renderer {
     live: live::LiveCache,
     /// Blurred, tinted drop shadow / outer glow rasters per object and effect (see `fx`).
     shadows: PtrMap<crate::frame::RasterKey, fx::ShadowEntry>,
+    /// How many entries `shadows` kept when it was last swept ([`Self::sweep_shadows`]).
+    shadows_kept: usize,
+    /// The frame stamp of the last shadow sweep.
+    shadows_swept: u64,
     /// Objects' content run through Photoshop-style effects, per object and content slot (see
     /// `fx`): kept only while drawn.
     pixel_fx: PtrMap<crate::frame::RasterKey, fx::PixelEntry>,
@@ -590,7 +607,7 @@ pub struct Renderer {
     moved_slices: PtrMap<frame::MovedSliceKey, frame::SliceKey>,
     /// What the image keys colour adjustments give their recoloured images name: the image
     /// recoloured and the adjustment, with its hash (see [`Self::adjusted_image`]).
-    adjusts: HashMap<String, (String, u64, vectorcraft_effects::ColorMap)>,
+    adjusts: HashMap<String, (String, u64, Arc<vectorcraft_effects::ColorMap>)>,
     /// Layer Options → Dim Images to, of the layer being drawn (screen views only): images show
     /// faded to this opacity over white.
     dim_images: Option<f32>,
@@ -645,8 +662,8 @@ pub struct Renderer {
     placed_proof_art: HashMap<String, placed_document::PlacedProof>,
     /// Composite proof documents keyed by the exact placed-file read.
     placed_composite_proof: FrameCache<usize, placed_document::CompositeProof>,
-    /// The most recent exact-read composite proof that could not be cached, kept during the frame.
-    frame_placed_composite_proof: Option<placed_document::CompositeProof>,
+    /// The composite proofs that could not be cached there, kept during the frame.
+    frame_placed_composite_proofs: placed_document::FrameProofs,
     /// [`Self::proof_art`] for the symbols and patterns of placed files that effects and live
     /// objects draw with ([`Self::with_placed_resources`]).
     mounted_proof_art: Option<proof::Prepared>,
@@ -669,6 +686,14 @@ pub struct Renderer {
     /// The kept tiles that the tiny pieces of the bent images in this frame share, one for each level
     /// of an image: neighboring pieces can draw from different levels.
     kept_tiles: Vec<renderer::KeptTiles>,
+    /// The tiles read from the files of the mesh-warped images whose pieces are being drawn
+    /// ([`Self::read_warp_tiles`]).
+    warp_tiles: Vec<renderer::WarpTiles>,
+    /// The tiles made from the files of stacks' images ([`Self::stack_of`]), each with its stack's
+    /// address, held until the last image of the stack is drawn.
+    stack_tiles: Vec<(usize, Arc<Pixmap>)>,
+    /// The files of the stack drawn last in this frame.
+    stack_files: Option<renderer::FoundStack>,
     /// The address of the document whose page is being drawn ([`Self::draw_page`]), 0 when none:
     /// images are drawn as stacks only there ([`Self::stack_of`]).
     stacked_page: usize,
@@ -726,10 +751,11 @@ mod view_items;
 
 pub use bounds::with_path_brush_hits;
 pub use bounds::{
-    bounds_within_limit, brush_art_meets_with, drawn_bounds, drawn_bounds_with, drawn_bounds_with_brush_art, drawn_bounds_with_brush_art_each,
-    drawn_outline, drawn_outlines, effect_bounds, effect_bounds_without_brush_art, effect_source_bounds, export_bounds, export_bounds_each,
-    export_bounds_without_brush_art_each, output_bounds, output_bounds_each, painted_bounds, painted_bounds_with, painted_extent,
-    painted_extent_with, rasterize_bounds, rasterize_bounds_with, rasterize_stage, rasterizes_in,
+    bounds_within_limit, brush_art_bounds_with, brush_art_meets_with, drawn_bounds, drawn_bounds_with, drawn_bounds_with_brush_art,
+    drawn_bounds_with_brush_art_each, drawn_bounds_without_guides_with, drawn_outline, drawn_outline_on_pixels, drawn_outline_with, drawn_outlines,
+    effect_bounds, effect_bounds_without_brush_art, effect_source_bounds, evaluated_within_limit, export_bounds, export_bounds_each,
+    export_bounds_without_brush_art_each, measured_within_limit, output_bounds, output_bounds_each, painted_bounds, painted_bounds_with,
+    painted_bounds_within_limit, painted_extent, painted_extent_with, rasterize_bounds, rasterize_bounds_with, rasterize_stage, rasterizes_in,
 };
 pub use frame::FrameStats;
 use frame::{
@@ -738,7 +764,7 @@ use frame::{
 };
 #[cfg(test)]
 use frame::{OFFSCREEN_PIXELS, Slices};
-pub use geometry::region_pixels;
+pub use geometry::{may_overlap, region_pixels};
 pub use made_art::{PICTURE_ART, made_art_left_out};
 pub use node_checks::draws_placed_documents;
 pub use node_checks::draws_plugin_effects;

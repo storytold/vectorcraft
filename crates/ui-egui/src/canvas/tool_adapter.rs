@@ -9,8 +9,8 @@ use craft::host::target::Caps;
 use craft::keymap::{Chord, Key};
 use craft::ui::canvas::ToolPath;
 use craft::ui::canvas::{
-    Autoscroll, CanvasTool, Momentary, MomentaryCommands, MomentaryShift, ToolAction, ToolClaims, ToolContext, ToolHost, ToolHostResponse, ToolKey,
-    ToolPass, ToolPointer, pan,
+    Autoscroll, CanvasTool, Momentary, MomentaryCommands, MomentaryShift, RotateViewOverlay, ToolAction, ToolClaims, ToolContext, ToolHost,
+    ToolHostResponse, ToolKey, ToolPass, ToolPointer, pan,
 };
 use craft::ui::primitives::PaintSlot;
 use craft::ui::runtime::drag;
@@ -460,9 +460,10 @@ impl ScreenPress {
 }
 
 /// Whether the active tool's gesture runs (a press, an open pick or loop), outside text editing: production gave the
-/// keys to the tool then and ran no shortcut. A press that waits for its release ([`ScreenPress`]) counts.
+/// keys to the tool then and ran no shortcut. A press that waits for its release ([`ScreenPress`]) counts. A pointer
+/// loaded with text from a port does not until a press places the text: the shortcuts run meanwhile.
 pub(crate) fn busy_tool(app: &VectorcraftApp) -> bool {
-    app.session.tool_busy() && !app.session.tool_wants_text() || press_waits(app)
+    app.session.tool_busy() && !app.session.tool_wants_text() && !app.session.tool_holds_loaded_text() || press_waits(app)
 }
 
 /// Whether a press waits for its release before the tool gets it ([`ScreenPress`]). The Home screen shows no canvas to
@@ -928,15 +929,19 @@ impl CanvasTool for SessionTool<'_> {
         if let Some(secs) = wait {
             self.ctx.request_repaint_after_secs(secs as f32);
         }
+        // PLAN: assumed the engine's own precise step is dropped (canvas-w25); the canvas's Caps Lock/preference state arrives as `cx.precise()`.
+        let own = if cx.precise() { c.precise() } else { c };
         // A tool with a brush tip shows the tip round the pointer, one cursor with its center marked.
-        if crate::cursors::takes_tip(c, cx.precise())
+        if crate::cursors::takes_tip(own)
             && pointer_shows_tip(&app, &self.ctx)
             && let Some(ring) = app.session.tool_pointer_ring(self.view)
         {
-            return crate::cursors::tip_cursor(c, ring, cx, &space.view);
+            return crate::cursors::tip_cursor(own, ring, cx, &space.view);
         }
-        // PLAN: assumed the engine's own precise step is dropped (canvas-w25); the canvas's Caps Lock/preference state arrives as `cx.precise()`.
-        tool_cursor(if cx.precise() { c.precise() } else { c })
+        // A tool with a pointer of its own keeps it inside the circle of its brush, one cursor as well.
+        let circle =
+            if crate::cursors::takes_circle(c) && pointer_shows_tip(&app, &self.ctx) { app.session.tool_pointer_circle(self.view) } else { None };
+        circle.map_or_else(|| tool_cursor(own), |circle| crate::cursors::circled_cursor(own, circle, &space.view))
     }
 
     fn takes_every_move(&self) -> bool {
@@ -1079,8 +1084,14 @@ fn fire_arrow_shortcut(app: &VectorcraftApp, mods: craft::keymap::Mods, arrow: K
 /// view (`shortcuts::escape_ends_one_thing`). An arrow key is kept for the app, which runs it after the pass as it runs
 /// an arrow with the other tools ([`canvas_arrow`]). While the canvas has the keys (the last field), a lone Alt is the
 /// canvas's, as with the other tools, so it does not give the menu bar the keys.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct RotateViewCanvasTool(craft::ui::canvas::RotateViewTool, Vec<(egui::Vec2, craft::keymap::Mods, Key, bool)>, bool);
+
+impl Default for RotateViewCanvasTool {
+    fn default() -> Self {
+        Self(craft::ui::canvas::RotateViewTool::default().overlay(RotateViewOverlay::AngleGuide), Vec::new(), false)
+    }
+}
 
 impl CanvasTool for RotateViewCanvasTool {
     fn each_pass(&mut self, cx: &mut ToolContext<'_>) {
@@ -1146,11 +1157,16 @@ impl CanvasTool for RotateViewCanvasTool {
     }
 }
 
+/// Builds the app's momentary tool set with Shift+Hand mapped to Rotate View and the angle-guide overlay.
+fn new_momentary(options: craft::ui::canvas::NavigationOptions) -> Momentary {
+    Momentary::new(options).shift(MomentaryShift::RotateView).rotate_overlay(RotateViewOverlay::AngleGuide)
+}
+
 /// Runs the tool host on `tool` with the app's momentary set, which the app keeps across passes. A finger, once a pen
 /// has been seen, only navigates (palm rejection).
 fn host_run(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, tool: &mut dyn CanvasTool) -> ToolHostResponse {
     let options = crate::app::view::navigation(&app.session.prefs);
-    let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| Momentary::new(options).shift(MomentaryShift::RotateView));
+    let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| new_momentary(options));
     momentary.set_options(options);
     momentary.hand_selected(app.session.tool_id() == "hand");
     let response = ToolHost::new().momentary(&mut momentary).navigates(crate::touch::finger_navigates_only()).run(ui, pass, tool);
@@ -1240,6 +1256,7 @@ fn end_tool_hover(app: &mut VectorcraftApp, view: ViewInfo, button_down: bool) {
 /// Takes the pointer and keys through the host, updates the view and finds the document point under the pointer.
 /// The returned view info is for painting overlays after the canvas has settled its transform.
 pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (ToolHostResponse, Option<ViewInfo>) {
+    app.canvas.rotate_view_ran = false;
     if crate::dialogs::three_d::gizmo_shown(app) {
         // The 3D dialog's gizmo owns the pointer.
         app.canvas.tool_hover = ToolHover::None;
@@ -1315,6 +1332,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
                 response
             }
             "rotateView" => {
+                app.canvas.rotate_view_ran = true;
                 app.canvas.hand = None;
                 app.canvas.zoom_tool = None;
                 let mut rotate = app.canvas.rotate_view_tool.take().unwrap_or_default();
@@ -1593,7 +1611,7 @@ fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> Too
     }
     // The host borrows the tool and the app both through the cell, one call at a time.
     let options = crate::app::view::navigation(&app.session.prefs);
-    let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| Momentary::new(options).shift(MomentaryShift::RotateView));
+    let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| new_momentary(options));
     momentary.set_options(options);
     momentary.hand_selected(app.session.tool_id() == "hand");
     drop(app);
@@ -1687,23 +1705,28 @@ pub(super) fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, space: &super
     }
 }
 
-/// Whether the pointer shows the tool's brush tip. Where it does not, [`tip_on_canvas`] does and the tool's cursor leaves
-/// the tip out: a finger on the screen, and a shell with no painted cursors (Wayland with no cursor theme), which keeps
-/// the system's.
+/// Whether the pointer shows the tool's brush tip or the circle of its brush. Where it does not, [`tip_on_canvas`] does
+/// and the tool's cursor leaves it out: a finger on the screen, and a shell with no painted cursors (Wayland with no
+/// cursor theme), which keeps the system's.
 fn pointer_shows_tip(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
     let pen = app.services.pen.as_ref().is_some_and(|pen| pen.current().is_some());
     craft::ui::runtime::env::Env::of_root(ctx).view().shell().caps.contains(Caps::SYSTEM_CURSOR)
         && !crate::touch::without_cursor(ctx.input(|i| i.any_touches()), pen)
 }
 
-/// The tool's brush tip as canvas feedback about the pointer `at`, for a pointer that does not show it
-/// ([`pointer_shows_tip`]).
+/// The tool's brush tip, or the circle of its brush, as canvas feedback about the pointer `at`, for a pointer that does
+/// not show it ([`pointer_shows_tip`]).
 fn tip_on_canvas(app: &mut VectorcraftApp, view: ViewInfo, at: Point) -> Vec<vectorcraft_tools::Overlay> {
     let precise = app.precise_cursors();
-    if !app.canvas.hover_cursor.is_some_and(|(.., c)| crate::cursors::takes_tip(c, precise)) {
-        return vec![];
+    match app.canvas.hover_cursor {
+        // The circle comes first: its tools have a crosshair with precise cursors, which a brush tip goes round too.
+        Some((.., c)) if crate::cursors::takes_circle(c) => app.session.tool_pointer_circle(view).map(|circle| circle.overlays(at)),
+        Some((.., c)) if crate::cursors::takes_tip(if precise { c.precise() } else { c }) => {
+            app.session.tool_pointer_ring(view).map(|ring| ring.overlays(at))
+        }
+        _ => None,
     }
-    app.session.tool_pointer_ring(view).map_or_else(Vec::new, |ring| ring.overlays(at))
+    .unwrap_or_default()
 }
 
 /// Whether the canvas has a tool gesture in progress. Only the current window's body is live: panes and the other
@@ -1827,6 +1850,7 @@ pub fn apply_requests(app: &mut VectorcraftApp, r: vectorcraft_engine::Result<Ve
                         }
                     }
                     vectorcraft_engine::UiRequest::Status(msg) => app.status(msg),
+                    vectorcraft_engine::UiRequest::Warnings(warnings) => app.show_warnings(&warnings),
                     vectorcraft_engine::UiRequest::ClearStatus(msg) => {
                         if app.ui.status == msg {
                             app.status("");

@@ -1,7 +1,7 @@
 //! Variables (data merge): named values bound to objects, applied per dataset.
 //!
 //! One template document produces many variants: bind a type object to a `text`
-//! variable, anything to a `visibility` variable, a linked image to an `image`
+//! variable, anything to a `visibility` variable, a linked image or placed document to an `image`
 //! variable, or a graph root to a `graph` variable (CSV data), put a row of values in
 //! each dataset, and `dataset.select` swaps the whole document to that row in one undo
 //! step. `dataset.import` / `dataset.export` move those rows as CSV (header: one
@@ -24,8 +24,8 @@ use super::edit::selected_roots;
 use super::fileio::{absolute_path, read_file_head, write_file};
 use super::textedit::set_story_text;
 use super::{
-    CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_or_selection, checked_ids_param, cmd, has_doc, has_selection, links,
-    str_param,
+    CommandSpec, EngineError, Result, Session, bad, checked_ids_or_selection, checked_ids_param, cmd, has_doc, has_selection, links,
+    recorded_switch_or, str_param,
 };
 
 mod csv;
@@ -129,10 +129,7 @@ fn named(v: Option<&str>, key: &str, cmd: &str) -> Result<String> {
 
 /// `key`'s value as a name, or `None` when it is missing or empty.
 fn optional_name(p: &Value, key: &str, cmd: &str) -> Result<Option<String>> {
-    match str_param(p, key).map(str::trim).filter(|v| !v.is_empty()) {
-        Some(v) => named(Some(v), key, cmd).map(Some),
-        None => Ok(None),
-    }
+    super::trimmed_param(p, key, cmd)?.map(|v| named(Some(v), key, cmd)).transpose()
 }
 
 /// The `names` of a delete, or without them `fallback` (what the panel acts on) as the one name.
@@ -149,7 +146,7 @@ fn names_param(p: &Value, cmd: &str, fallback: Option<String>, nothing: &str) ->
 /// Refuse what a variable of `kind` can't be bound to: art on a hidden layer or in a hidden group,
 /// art on a locked artboard, and, unless `kind` is visibility, art that is locked or on a locked
 /// layer or in a locked group; a text variable only drives type; an image variable only drives an
-/// image object; a variable of unknown kind drives nothing.
+/// image object or a placed document; a variable of unknown kind drives nothing.
 fn check_bindable(doc: &vectorcraft_doc::Document, ids: &[NodeId], kind: VariableKind, cmd: &str) -> Result<()> {
     if kind == VariableKind::Unknown {
         return Err(bad(cmd, "a variable of unknown kind can't be bound to objects"));
@@ -162,8 +159,8 @@ fn check_bindable(doc: &vectorcraft_doc::Document, ids: &[NodeId], kind: Variabl
             Some(n) if kind == VariableKind::Text && !matches!(n.kind, NodeKind::Text(_)) => {
                 return Err(bad(cmd, format!("node {} is not type", id.0)));
             }
-            Some(n) if kind == VariableKind::Image && !matches!(n.kind, NodeKind::Image(_)) => {
-                return Err(bad(cmd, format!("node {} is not an image", id.0)));
+            Some(n) if kind == VariableKind::Image && !n.takes_image_variable() => {
+                return Err(bad(cmd, format!("node {} is not an image or a linked file", id.0)));
             }
             Some(n) if kind == VariableKind::Graph && n.extras().graph.is_none() => {
                 return Err(bad(cmd, format!("node {} is not a graph", id.0)));
@@ -253,7 +250,7 @@ fn define(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Whether the object `id`, bound to the variable `name`, can stay bound to it once the variable
 /// is of `kind`: a text variable drives type that holds no other text variable, an image variable
-/// drives an image object, a graph variable drives a graph root, and a visibility variable drives
+/// drives an image object or a placed document, a graph variable drives a graph root, and a visibility variable drives
 /// any object. Locks and hidden layers don't count, as they don't unbind anything else either.
 fn keeps_binding(doc: &Document, id: NodeId, name: &str, kind: VariableKind) -> bool {
     let Some(n) = doc.node(id) else { return false };
@@ -265,7 +262,7 @@ fn keeps_binding(doc: &Document, id: NodeId, name: &str, kind: VariableKind) -> 
                 })
         }
         VariableKind::Visibility => true,
-        VariableKind::Image => matches!(n.kind, NodeKind::Image(_)),
+        VariableKind::Image => n.takes_image_variable(),
         VariableKind::Graph => n.extras().graph.is_some(),
         VariableKind::Unknown => false,
     }
@@ -409,7 +406,7 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
 /// does not edit the document or add an undo step.
 fn lock(s: &mut Session, p: &Value) -> Result<Value> {
     let was = s.doc()?.doc.variables.locked;
-    let locked = bool_or(p, "locked", !was);
+    let locked = recorded_switch_or(p, "locked", !was, "variable.lock")?;
     if locked != was {
         s.edit(if locked { "Lock Variables" } else { "Unlock Variables" }, |d, _| {
             d.variables.locked = locked;
@@ -458,11 +455,11 @@ fn unbind(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The kind of variable that drives the content of `n`: text for type, image for an image object
-/// and graph for a graph root. `None` for other objects, which have only a visibility slot.
+/// or a placed document, and graph for a graph root. `None` for other objects, which have only a visibility slot.
 pub(crate) fn content_kind(n: &vectorcraft_doc::Node) -> Option<VariableKind> {
     match &n.kind {
         NodeKind::Text(_) => Some(VariableKind::Text),
-        NodeKind::Image(_) => Some(VariableKind::Image),
+        NodeKind::Image(_) | NodeKind::PlacedDocument(_) => Some(VariableKind::Image),
         _ if n.extras().graph.is_some() => Some(VariableKind::Graph),
         _ => None,
     }
@@ -488,7 +485,7 @@ fn slot_kind(doc: &Document, id: NodeId, p: &Value, cmd: &str) -> Result<(&'stat
 
 /// Bind one object's visibility or content to one variable, or to none, in one undo step: the
 /// object's other variables of that slot's kind are unbound. The content of type takes a text
-/// variable, of a linked image an image variable and of a graph root a graph variable; an embedded
+/// variable, of a linked image or a placed document an image variable and of a graph root a graph variable; an embedded
 /// image can't be bound to an image variable. The checks of `variable.bind` apply, and nothing
 /// changes when one fails. A call that leaves the bindings as they were adds no undo step.
 fn set_binding(s: &mut Session, p: &Value) -> Result<Value> {
@@ -769,7 +766,7 @@ fn dataset_capture(s: &mut Session, p: &Value) -> Result<Value> {
 /// writes no value adds no undo step.
 fn dataset_update(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "dataset.update";
-    let all = bool_or(p, "all", false);
+    let all = recorded_switch_or(p, "all", false, C)?;
     let given = match p.get("name") {
         None => None,
         Some(v) => Some(named(v.as_str(), "name", C)?),
@@ -865,6 +862,7 @@ fn apply_dataset(s: &mut Session, name: &str) -> Result<Value> {
         let mut typed = Vec::new();
         // What the row's image files warn of, each file once, for the reply's `warnings`.
         let mut notes = links::ProfileNotes::default();
+        let mut refused = links::ProfileNotes::default();
         let images = d.variables.variables.iter().any(|v| v.kind == VariableKind::Image).then(|| links::shown_files(d));
         for (id, var) in pairs {
             // A binding whose variable is gone, whose value this row doesn't carry, or whose
@@ -901,10 +899,12 @@ fn apply_dataset(s: &mut Session, name: &str) -> Result<Value> {
                     true
                 }),
                 // Swap the linked file; keep the object's bounds. A missing path skips.
-                (VariableKind::Image, DataValue::Image(path)) => match links::set_image_from_path(d, id, path, doc_path.as_deref(), &mut notes) {
-                    Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
-                    set => set.is_ok(),
-                },
+                (VariableKind::Image, DataValue::Image(path)) => {
+                    match links::set_image_from_path(d, id, path, doc_path.as_deref(), &mut notes, &mut refused) {
+                        Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+                        set => set.is_ok(),
+                    }
+                }
                 (VariableKind::Graph, DataValue::Graph(csv)) => super::graph::apply_csv(d, id, csv).is_ok(),
                 _ => false,
             };
@@ -920,7 +920,9 @@ fn apply_dataset(s: &mut Session, name: &str) -> Result<Value> {
         d.variables.active_dataset = Some(name.to_string());
         // Every selected object left hidden or locked, such as one the row hid, is deselected.
         sel.deselect_uneditable(d);
-        Ok((applied, skipped, typed, bound, notes.warnings()))
+        let mut warnings = notes.warnings();
+        warnings.extend(refused.warnings());
+        Ok((applied, skipped, typed, bound, warnings))
     })?;
     // Two text variables on one object rewrite it twice; it is named once.
     typed.sort_unstable();
@@ -1005,7 +1007,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rename Variable",
             ["Window", "Variables"],
             None,
-            "{name, newName?, kind?: text|visibility|image|graph} Variable Options: rename a variable, with its bindings and its values in every dataset, change its kind, or both, in one undo step (none when the name and the kind are the ones it has). A kind change unbinds every object that can't hold the new kind (a text variable keeps type that has no other text variable, an image variable keeps image objects, a graph variable keeps graph roots, a visibility variable keeps every object) and drops the variable's values in every dataset; locked and hidden objects keep their binding when they can hold it. Needs `newName` or `kind`, and a null or empty one is refused; refused while the variables are locked → {from, name, kind, unbound: [id…], droppedValues}",
+            "{name, newName?, kind?: text|visibility|image|graph} Variable Options: rename a variable, with its bindings and its values in every dataset, change its kind, or both, in one undo step (none when the name and the kind are the ones it has). A kind change unbinds every object that can't hold the new kind (a text variable keeps type that has no other text variable, an image variable keeps image objects and placed documents, a graph variable keeps graph roots, a visibility variable keeps every object) and drops the variable's values in every dataset; locked and hidden objects keep their binding when they can hold it. Needs `newName` or `kind`, and a null or empty one is refused; refused while the variables are locked → {from, name, kind, unbound: [id…], droppedValues}",
             variables_unlocked,
             rename
         ),
@@ -1059,7 +1061,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Bind Variable",
             ["Window", "Variables"],
             None,
-            "{variable, ids?} bind objects (default: the selection) to a variable; text needs type, image needs an image object, graph needs a graph root, art on a locked artboard is refused, and so are locked art and art in a locked layer or group except by a visibility variable. A type object holds one text variable: binding it to another text variable is refused, and the error names the one it has. Variables of other kinds can share an object, and binding an object to a variable it already has changes nothing → {bound, already}",
+            "{variable, ids?} bind objects (default: the selection) to a variable; text needs type, image needs an image object or a placed document, graph needs a graph root, art on a locked artboard is refused, and so are locked art and art in a locked layer or group except by a visibility variable. A type object holds one text variable: binding it to another text variable is refused, and the error names the one it has. Variables of other kinds can share an object, and binding an object to a variable it already has changes nothing → {bound, already}",
             has_doc,
             bind
         ),
@@ -1077,7 +1079,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Bind Variable",
             [],
             None,
-            "{id, slot: visibility|content, variable?} bind the object `id`'s visibility or content to one variable, or with `variable` left out or null to none, in one undo step (none when the bindings stay as they were): the object's other variables of that slot's kind are unbound. The content of type takes a text variable, of a linked image an image variable and of a graph root a graph variable; other objects have no content slot, and an embedded image can't be bound to an image variable. A variable of another kind is refused, and so is art variable.bind refuses → {id, slot, variable, unbound: [name…]}",
+            "{id, slot: visibility|content, variable?} bind the object `id`'s visibility or content to one variable, or with `variable` left out or null to none, in one undo step (none when the bindings stay as they were): the object's other variables of that slot's kind are unbound. The content of type takes a text variable, of a linked image or a placed document an image variable and of a graph root a graph variable; other objects have no content slot, and an embedded image can't be bound to an image variable. A variable of another kind is refused, and so is art variable.bind refuses → {id, slot, variable, unbound: [name…]}",
             has_doc,
             set_binding
         ),
@@ -1160,7 +1162,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Data Set",
             ["Window", "Variables"],
             None,
-            "{name} apply a dataset in one undo step (none when it leaves the document as it was), deselecting every selected object left hidden or locked (the key object too); a text value bound to a frame of threaded text replaces the whole story → {applied, skipped, overflow?: [id…] (area type and type on a path whose text it rewrote and that no longer fits, the story's last frame for threaded text; left out when all fits), warning? (when no object is bound to a variable that the dataset has a value for, so nothing was applied), warnings?: [text…] (when an image file embeds a CMYK profile that can't be used)}",
+            "{name} make a dataset active and apply its values in one undo step (none when it leaves the document as it was), deselecting every selected object left hidden or locked (the key object too); a text value bound to a frame of threaded text replaces the whole story → {applied, skipped, overflow?: [id…] (area type and type on a path whose text it rewrote and that no longer fits, the story's last frame for threaded text; left out when all fits), warning? (when no object is bound to a variable that the dataset has a value for, so nothing was applied), warnings?: [text…] (image or placed document file warnings, including why a document file could not be read or shown)}",
             has_doc,
             dataset_select
         ),

@@ -1,6 +1,6 @@
 use craft_geom::{Point, shapes};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Node, NodeKind, TextObject};
+use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, TextObject};
 
 use super::png::{PngOptions, encode, pixels_per_metre};
 use super::*;
@@ -1052,6 +1052,158 @@ fn drawn_bounds_of_a_plain_group_share_the_live_brush_budget() {
     assert!(b.x1 > alone.x1 + 10.0, "the right edge keeps room past the second grid's brush art: {b:?}, second grid alone: {alone:?}");
 }
 
+/// The image of Object › Rasterize, the picture of copied objects and a thumbnail end where the brush art
+/// of a blend or a repeat does, in a group too. An area beside that art holds none of it. A key of the
+/// blend with a Rasterize effect, which paints a background over its box, keeps the room.
+#[test]
+fn image_bounds_of_live_objects_end_with_their_brush_art() {
+    type Make = fn(&mut Document) -> Node;
+    let repeat: Make = |d| {
+        let lines = nib_lines(d);
+        nib_grid(d, lines, 1)
+    };
+    let grouped: Make = |d| {
+        let blend = nib_blend(d);
+        Node::group(d.alloc_id(), vec![Arc::new(blend)])
+    };
+    let measured = |d: &Document, n: &Node| {
+        [
+            ("rasterize", crate::rasterize_bounds(d, n).unwrap()),
+            ("a picture", crate::drawn_bounds_with_brush_art(d, n).unwrap()),
+            ("a thumbnail", crate::painted_extent(d, n).unwrap()),
+        ]
+    };
+    let cases: [(&str, Make); 3] = [("a blend", nib_blend), ("a repeat", repeat), ("a blend in a group", grouped)];
+    for (what, make) in cases {
+        let mut d = nib_doc();
+        let n = make(&mut d);
+        for (measure, b) in measured(&d, &n) {
+            assert!(is_box(b, Rect::new(40.0, 30.0, 70.0, 70.0)), "{what}, {measure}: {b:?}");
+        }
+        assert!(!crate::rasterizes_in(&d, &n, Rect::new(28.0, 40.0, 38.0, 60.0)), "{what}: beside its brush art");
+        assert!(crate::rasterizes_in(&d, &n, Rect::new(28.0, 40.0, 42.0, 60.0)), "{what}: on its brush art");
+    }
+
+    let mut d = nib_doc();
+    let mut blend = nib_blend(&mut d);
+    let NodeKind::Blend { children, .. } = &mut blend.kind else { panic!("a blend") };
+    let params = serde_json::json!({"background": "white"});
+    Arc::make_mut(&mut children[0]).appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+    for (measure, b) in measured(&d, &blend) {
+        assert!(b.x0 < 30.0 && b.x1 > 80.0, "a rasterized key, {measure}: {b:?}");
+    }
+}
+
+/// Repeats that lie off the artboard take nothing from the 4,096 objects that one measurement makes
+/// brush art of: the repeat on the artboard ends with its brush art, whether they are above or below it.
+#[test]
+fn artboard_bounds_do_not_count_brushed_repeats_on_other_artboards() {
+    let mut d = nib_doc();
+    let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    let near = nib_grid(&mut d, vec![Arc::new(line)], 10);
+    // 45 × 45 copies and their groups leave 44 of the 4,096 objects, and the 10 × 10 copies need 202.
+    let [below, above] = [0, 1].map(|_| {
+        let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        line.transform(craft_geom::Affine::translate((5000.0, 0.0)), false);
+        nib_grid(&mut d, vec![Arc::new(line)], 45)
+    });
+    let d = [below, near, above].into_iter().fold(d, holding);
+
+    let board = Rect::new(0.0, 0.0, 400.0, 400.0);
+    let b = art_bounds_on(&d, board).unwrap();
+    assert!((b.x0 - 40.0).abs() < 0.5 && (b.y0 - 30.0).abs() < 0.5, "the repeat ends with its brush art: {b:?}");
+    let mut renderer = Renderer::new();
+    let empty = Rect::new(1000.0, 0.0, 1400.0, 400.0);
+    assert_eq!([empty, board].map(|board| renderer.art_bounds_on(&d, board)), [None, Some(b)], "through a renderer");
+}
+
+/// The steps of a blend between a thin brushed line and a thick plain one draw the brush with a stroke up
+/// to nearly half as wide as the thick one's: they count on an artboard that no brush art of a key reaches.
+#[test]
+fn artboard_bounds_hold_the_steps_of_a_blend_past_the_brush_art_of_its_keys() {
+    let mut d = nib_doc();
+    // Round joins on both keys leave no room for miter spikes in the box that culling uses.
+    let mut thin = nib_line(&mut d, Paint::solid(Color::BLACK));
+    thin.appearance.stroke_mut().unwrap().join = vectorcraft_doc::LineJoin::Round;
+    let mut thick = nib_line(&mut d, Paint::solid(Color::BLACK));
+    let stroke = thick.appearance.stroke_mut().unwrap();
+    (stroke.brush, stroke.width, stroke.join) = (None, 301.0, vectorcraft_doc::LineJoin::Round);
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(9), ..Default::default() };
+    let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![Arc::new(thin), Arc::new(thick)], spec: Box::new(spec) });
+    let symbols = d.symbol_boxes();
+    assert!(!fx::brush_room_holds(&symbols, &blend), "the room for the keys does not hold the steps");
+    let grid = nib_grid_of_a_line();
+    assert!(fx::brush_room_holds(&grid.0.symbol_boxes(), &grid.1), "the room for a line holds its copies");
+    let board = Rect::new(800.0, 0.0, 900.0, 100.0);
+    let room = crate::brush_fx::cull_bounds(&symbols, &blend);
+    assert!(room.is_some_and(|b| b.x1 < board.x0), "the box that culling uses ends before the artboard: {room:?}");
+    drop(symbols);
+    // The widest step that has the brush is at least 91 pt wide, and its 20 pt nib is as many times larger.
+    let b = art_bounds_on(&holding(d, blend), board);
+    assert!(b.is_some_and(|b| b.x1 > board.x1), "the steps are on the artboard: {b:?}");
+}
+
+/// A document and a 2 × 2 repeat of a brushed line in it.
+fn nib_grid_of_a_line() -> (Document, Node) {
+    let mut d = nib_doc();
+    let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    let grid = nib_grid(&mut d, vec![Arc::new(line)], 2);
+    (d, grid)
+}
+
+/// The brush art bounds that a renderer keeps for the next artboards do not hold for an artboard that
+/// has another part of the limit left. A 45 × 45 repeat on the first artboard takes most of it, so the
+/// repeat above it, on both artboards, keeps the room there and ends with its brush art on the second.
+#[test]
+fn kept_brush_art_bounds_do_not_depend_on_the_artboards_measured_before() {
+    let mut d = nib_doc();
+    let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    let both = nib_grid(&mut d, vec![Arc::new(line)], 10);
+    let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    line.transform(craft_geom::Affine::translate((-5000.0, 0.0)), false);
+    let first = nib_grid(&mut d, vec![Arc::new(line)], 45);
+    let d = [both, first].into_iter().fold(d, holding);
+
+    let boards = [Rect::new(-5100.0, 0.0, 400.0, 400.0), Rect::new(0.0, 0.0, 400.0, 400.0)];
+    let fresh = boards.map(|board| art_bounds_on(&d, board));
+    assert!(fresh[1].is_some_and(|b| (b.x0 - 40.0).abs() < 0.5), "the second artboard alone: {fresh:?}");
+    let mut renderer = Renderer::new();
+    assert_eq!(boards.map(|board| renderer.art_bounds_on(&d, board)), fresh);
+}
+
+/// Copied pictures of several objects share one limit of 4,096 objects: of two 40 × 40 repeats, the first
+/// one measured ends with its brush art and the second one keeps the room.
+#[test]
+fn pictures_of_several_repeats_share_the_limit_on_brush_art() {
+    let mut d = nib_doc();
+    let grids = [0, 1].map(|_| {
+        let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        nib_grid(&mut d, vec![Arc::new(line)], 40)
+    });
+    let left = crate::drawn_bounds_with_brush_art_each(&d.symbol_boxes(), |measure| [&grids[0], &grids[1]].map(|n| measure(n).unwrap().x0));
+    assert!((left[0] - 40.0).abs() < 0.5, "the first repeat: {left:?}");
+    assert!(left[1] < 39.0, "the second repeat: {left:?}");
+}
+
+/// The shadow in the art of a scatter brush paints past the room that culling leaves for the brush. A
+/// repeat drawn with it counts on the artboard that only the shadow reaches.
+#[test]
+fn artboard_bounds_hold_the_shadow_in_the_art_of_a_repeats_brush() {
+    let mut d = with_brush_kind(nib_doc(), |kind| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut art = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(-4.0, -4.0, 4.0, 4.0)), look);
+        let params = serde_json::json!({"x": 100, "y": 0, "blur": 0});
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        *kind = vectorcraft_brush::BrushKind::Scatter(vectorcraft_brush::Scatter { art, ..Default::default() });
+    });
+    let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    let repeat = nib_grid(&mut d, vec![Arc::new(line)], 1);
+    let culled = crate::brush_fx::cull_bounds(&d.symbol_boxes(), &repeat).unwrap();
+    assert!(culled.x1 < 120.0, "the room for the brush ends before the artboard: {culled:?}");
+    let b = art_bounds_on(&holding(d, repeat), Rect::new(120.0, 0.0, 200.0, 100.0));
+    assert!(b.is_some_and(|b| b.x1 > 145.0), "the shadow is on the artboard: {b:?}");
+}
+
 fn wide_nib_doc() -> Document {
     let mut d = nib_doc();
     let mut lib = vectorcraft_brush::library(&d);
@@ -1746,10 +1898,17 @@ fn artboard_bounds_measure_each_contour_of_a_randomly_brushed_piece() {
     }
 }
 
-/// A clipping layer's mask that its Pathfinder result keeps is one object with its brush art, also
-/// on an artboard that only the art to the side of the mask overlaps.
+/// The mask of a clipping layer with a Pathfinder effect, kept past the budget of Add or clipping under
+/// Trap, is one object with its brush art, also on an artboard that only the art to the side of the
+/// mask overlaps.
 #[test]
 fn artboard_bounds_hold_a_kept_mask_with_its_brush_art() {
+    for trap in [false, true] {
+        kept_mask_with_brush_art(trap);
+    }
+}
+
+fn kept_mask_with_brush_art(trap: bool) {
     let mut d = with_brush_kind(nib_doc(), |kind| {
         let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
         let art = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), look);
@@ -1766,14 +1925,293 @@ fn artboard_bounds_hold_a_kept_mask_with_its_brush_art() {
     if let NodeKind::Layer { clip, .. } = &mut layer.kind {
         *clip = true;
     }
-    let params = serde_json::json!({});
-    layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params, visible: true });
+    if trap {
+        let params = serde_json::json!({});
+        layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params, visible: true });
+    } else {
+        crate::tests::add_past_its_budget(layer);
+    }
     let on = |x0: f64, x1: f64| art_bounds_on(&d, Rect::new(x0, 0.0, x1, 100.0));
     let whole = on(0.0, 100.0).unwrap();
     assert!(whole.width() > 40.0, "the line and the copies beside it: {whole:?}");
     assert_eq!(on(45.0, 55.0), Some(whole), "an artboard with the line");
     let beside = [on(5.0, 15.0), on(85.0, 95.0)];
     assert_eq!(beside.iter().flatten().collect::<Vec<_>>(), [&whole], "an artboard with the copies: {beside:?}");
+}
+
+/// A document whose clipping paths make too many copies is sized with them open. An unpainted path adds
+/// nothing itself, and one that paints counts with its copies.
+#[test]
+fn a_size_with_open_clips_holds_the_members_and_the_painted_copies() {
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let copies = vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 15, "copies": 2}), visible: true };
+    for (look, picked, want) in [
+        (Appearance::default(), false, Rect::new(20.0, 0.0, 30.0, 10.0)),
+        (Appearance::default(), true, Rect::new(0.0, 0.0, 40.0, 10.0)),
+        (black.clone(), false, Rect::new(0.0, 0.0, 40.0, 10.0)),
+    ] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        clip.appearance.effects.push(copies.clone());
+        clip.set_clipping_path(true);
+        let member = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 0.0, 30.0, 10.0)), black.clone());
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(member)]);
+        group.set_clips(true);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+        assert!(opened_for_size(&d, &d.layers, &|_| picked).is_none(), "the copies fit");
+        assert_eq!(shown_art_bounds(&with_clips_opened(&d, &d.layers, &|_| picked, 100)), Some(want), "picked: {picked}");
+    }
+}
+
+#[test]
+fn a_size_with_open_clips_keeps_the_copies_that_the_holder_paints() {
+    let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    for layer in [false, true] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        clip.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"moveH": 15, "copies": 2}),
+            visible: true,
+        });
+        let member = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(12.0, 0.0, 20.0, 10.0)), Appearance::default_art());
+        let children = vec![Arc::new(clip), Arc::new(member)];
+        let holder = if layer {
+            let holder = Arc::make_mut(&mut d.layers[0]);
+            *holder.children_mut().unwrap() = children;
+            holder
+        } else {
+            let group = Arc::new(Node::group(d.alloc_id(), children));
+            let children = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+            children.push(group);
+            Arc::make_mut(children.last_mut().unwrap())
+        };
+        holder.appearance = stroke.clone().into();
+        holder.set_clips(true);
+        let opened = with_clips_opened(&d, &d.layers, &|_| false, 100);
+        let bounds = shown_art_bounds(&opened).unwrap();
+        assert!(bounds.x0 < 1.0 && bounds.x1 > 39.0, "{bounds:?}");
+    }
+}
+
+/// The fill of a group around a clip group paints the shape of its path, shown or hidden, so the size holds
+/// the copies of that path.
+#[test]
+fn a_size_with_open_clips_keeps_the_shape_that_a_group_around_it_paints() {
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    for visible in [true, false] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        clip.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"moveH": 15, "copies": 2}),
+            visible: true,
+        });
+        clip.set_clipping_path(true);
+        clip.visible = visible;
+        let member = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(12.0, 0.0, 20.0, 10.0)), Appearance::default());
+        let mut clipped = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(member)]);
+        clipped.set_clips(true);
+        let within = Node::group(d.alloc_id(), vec![Arc::new(clipped)]);
+        let mut around = Node::group(d.alloc_id(), vec![Arc::new(within)]);
+        around.appearance = black.clone().into();
+        d.insert(Some(d.layers[0].id), 0, around).unwrap();
+        for drawn in [&d, &with_clips_opened(&d, &d.layers, &|_| false, 100)] {
+            let bounds = shown_art_bounds(drawn).unwrap();
+            assert!((bounds.x0 - 0.0).abs() < 1e-6 && (bounds.x1 - 40.0).abs() < 1e-6, "visible: {visible}, {bounds:?}");
+        }
+    }
+}
+
+#[test]
+fn a_picked_unpainted_clip_is_measured_by_its_region() {
+    let mut d = Document::new(200.0, 200.0);
+    let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    let mut square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), stroke);
+    square.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveH": 15, "copies": 2}),
+        visible: true,
+    });
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(square)]);
+    clip.set_clipping_path(true);
+    let id = clip.id;
+    let mut holder = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+    holder.set_clips(true);
+    d.insert(Some(d.layers[0].id), 0, holder).unwrap();
+
+    let opened = with_clips_opened(&d, &d.layers, &|n| n.id == id, 100);
+    let bounds = shown_art_bounds(&opened).unwrap();
+    assert!((bounds.x0 - 0.0).abs() < 1e-6 && (bounds.x1 - 40.0).abs() < 1e-6, "{bounds:?}");
+}
+
+/// A clipping path that clips to where its members overlap, picked for a size, counts by that region.
+#[test]
+fn a_size_with_open_clips_holds_the_overlap_of_a_picked_path() {
+    let copies = vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 5, "copies": 1}), visible: true };
+    let mut d = Document::new(200.0, 200.0);
+    let mut square = |x| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 10.0)), Appearance::default());
+    let (mut first, second, member) = (square(0.0), square(40.0), square(45.0));
+    first.appearance.effects.push(copies);
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(first), Arc::new(second)]);
+    clip.extras_mut().clip_intersect = true;
+    clip.set_clipping_path(true);
+    let picked = clip.id;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(member)]);
+    group.set_clips(true);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, group).unwrap();
+    let opened = with_clips_opened(&d, &d.layers, &|n| n.id == picked, 100);
+    let region = opened.node(picked).and_then(|n| n.geometric_bounds()).unwrap();
+    assert!((region.x0 - 40.0).abs() < 1e-6 && (region.x1 - 55.0).abs() < 1e-6, "{region:?}");
+}
+
+/// A group in an open clipping path that clips to where its members overlap counts by that region, and the
+/// member beside it keeps its paint.
+#[test]
+fn an_open_clipping_path_holds_the_overlap_of_a_group_in_it() {
+    let square = |id, x| {
+        let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 10.0)), stroke))
+    };
+    let mut overlap = Node::group(NodeId(903), vec![square(901, 0.0), square(902, 40.0)]);
+    overlap.extras_mut().clip_intersect = true;
+    let clip = Node::group(NodeId(905), vec![Arc::new(overlap), square(904, 100.0)]);
+    let drawn = crate::effects::drawn_clip(true, &clip).unwrap();
+    let [region, beside] = drawn.children().unwrap().as_slice() else { panic!("the group and the member beside it") };
+    let b = region.geometric_bounds().unwrap();
+    assert!((b.x0 - 40.0).abs() < 1e-6 && (b.x1 - 50.0).abs() < 1e-6, "{b:?}");
+    assert_eq!(*beside, square(904, 100.0));
+}
+
+/// The picked clipping paths share the room for their copies: one that does not fit after the first is
+/// measured without them, but what a path or its holder paints keeps its copies.
+#[test]
+fn the_picked_paths_of_a_size_with_open_clips_share_the_room_for_copies() {
+    let copies = vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 15, "copies": 2}), visible: true };
+    let square = |id, look| {
+        let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        n.appearance.effects.push(copies.clone());
+        n.set_clipping_path(true);
+        n
+    };
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut d = Document::new(200.0, 200.0);
+    for (i, (look, holder)) in [
+        (Appearance::default(), Appearance::default()),
+        (Appearance::default(), Appearance::default()),
+        (black.clone(), Appearance::default()),
+        (Appearance::default(), black),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut group = Node::group(NodeId(800 + i as u64), vec![Arc::new(square(700 + i as u64, look))]);
+        group.appearance = holder.into();
+        group.set_clips(true);
+        d.insert(Some(d.layers[0].id), i, group).unwrap();
+    }
+    // Each path makes three squares, and the first of them holds its copies in any room.
+    for (room, second) in [(1, 10.0), (5, 10.0), (6, 40.0)] {
+        let opened = with_clips_opened(&d, &d.layers, &|_| true, room);
+        let clip = |id| opened.node(NodeId(id)).unwrap();
+        let width = |id| clip(id).geometric_bounds().unwrap().width().round();
+        assert_eq!([width(700), width(701)], [40.0, second], "room for {room}");
+        for id in [702, 703] {
+            assert_eq!(clip(id).appearance.effects, std::slice::from_ref(&copies), "{id}, room for {room}");
+        }
+    }
+}
+
+/// Below an effect that places art by its box, a group whose clipping path makes copies is measured where it
+/// draws while the outlines have room: showing all its members would move the art.
+#[test]
+fn sizes_below_an_effect_placed_by_its_box_keep_the_clip_of_copies() {
+    let fx = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let clipped = |id: u64| {
+        let mut clip = Node::path(NodeId(id + 1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        clip.appearance.effects.push(fx("distort.transform", serde_json::json!({"moveH": 10, "copies": 1})));
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let art = Node::path(NodeId(id + 2), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 10.0)), black);
+        let mut n = Node::group(NodeId(id), vec![Arc::new(clip), Arc::new(art)]);
+        n.set_clips(true);
+        n
+    };
+    let half = || fx("distort.transform", serde_json::json!({"scaleH": 50}));
+    let warp = || fx("warp.arc", serde_json::json!({"bend": 50}));
+    let with = |mut n: Node, effect| {
+        n.appearance.effects.push(effect);
+        n
+    };
+    let doc = |n: Node| {
+        let mut d = Document::new(200.0, 200.0);
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        d
+    };
+    let around = || Node::group(NodeId(710), vec![Arc::new(clipped(700))]);
+    let instance = Node::new(NodeId(711), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: craft_geom::Affine::IDENTITY });
+    let mut shown = doc(with(instance, half()));
+    shown.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Clipped".into(), art: Arc::new(clipped(700)) });
+    let size = |d: &Document| shown_art_bounds(d).unwrap();
+    let cases = [
+        ("the group", doc(with(clipped(700), half()))),
+        ("a group around it", doc(with(around(), half()))),
+        ("a warp", doc(with(around(), warp()))),
+        ("an instance", shown),
+    ];
+    for (what, d) in cases {
+        let (want, got) = (size(&d), size(&with_clips_opened(&d, &d.layers, &|_| false, 100)));
+        let far = [want.x0 - got.x0, want.y0 - got.y0, want.x1 - got.x1, want.y1 - got.y1].into_iter().fold(0.0, |far: f64, by| far.max(by.abs()));
+        assert!(far < 1e-6, "{what}: {got:?}, not {want:?}");
+    }
+
+    // An effect that only moves the art does not need its box, so the group opens.
+    let moved = doc(with(clipped(700), fx("distort.transform", serde_json::json!({"moveH": 30}))));
+    assert_eq!(size(&with_clips_opened(&moved, &moved.layers, &|_| false, 100)).width().round(), 100.0);
+    // Two outlines of two squares share the room for copies.
+    let mut two = doc(with(clipped(700), half()));
+    two.insert(Some(two.layers[0].id), 1, with(clipped(720), half())).unwrap();
+    for (room, clips) in [(4, [true, true]), (3, [true, false])] {
+        let opened = with_clips_opened(&two, &two.layers, &|_| false, room);
+        assert_eq!([700, 720].map(|id| opened.node(NodeId(id)).unwrap().clips()), clips, "room for {room}");
+    }
+    // Measuring the same group again takes no more of it.
+    let room = crate::effects::ClipRoom::new(4);
+    for id in [700, 700, 720] {
+        let clip = two.node(NodeId(id)).unwrap().clipping_path().unwrap();
+        assert_eq!(room.region(clip).unwrap().geometric_bounds(), Some(Rect::new(0.0, 0.0, 20.0, 10.0)), "{id}");
+    }
+    // The art of a symbol shows when it is hidden itself.
+    let instance = Node::new(NodeId(711), NodeKind::SymbolInstance { symbol: "Hidden".into(), xf: craft_geom::Affine::IDENTITY });
+    let mut root = doc(with(instance, half()));
+    let art = Arc::new(Node { visible: false, ..clipped(700) });
+    root.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Hidden".into(), art });
+    assert!(with_clips_opened(&root, &root.layers, &|_| false, 100).symbols[0].art.clips());
+    // One that is hidden takes none of it, nor does one in a symbol that nothing shows.
+    let mut hidden = doc(Node { visible: false, ..with(clipped(700), half()) });
+    hidden.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Unused".into(), art: Arc::new(with(clipped(740), half())) });
+    hidden.insert(Some(hidden.layers[0].id), 1, with(clipped(720), half())).unwrap();
+    let opened = with_clips_opened(&hidden, &hidden.layers, &|_| false, 2);
+    assert_eq!([700, 720].map(|id| opened.node(NodeId(id)).unwrap().clips()), [false, true]);
+    assert!(!opened.symbols[0].art.clips());
+}
+
+/// The original shapes that a Shaper group keeps are not drawn, so a clipping path in them that makes copies
+/// makes no size approximate.
+#[test]
+fn copied_clips_in_the_original_shapes_of_a_shaper_group_are_not_shown() {
+    let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    let mut clip = square(701);
+    let params = serde_json::json!({"moveH": 10, "copies": 1});
+    clip.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    let mut source = Node::group(NodeId(700), vec![Arc::new(clip), Arc::new(square(702))]);
+    source.set_clips(true);
+    let mut group = Node::group(NodeId(703), vec![Arc::new(source), Arc::new(square(704))]);
+    let d = Document::new(200.0, 200.0);
+    assert!(shows_copied_clip(&d, vec![Arc::new(group.clone())]));
+    group.extras_mut().shaper = Some(Box::default());
+    assert!(!shows_copied_clip(&d, vec![Arc::new(group)]));
 }
 
 #[test]

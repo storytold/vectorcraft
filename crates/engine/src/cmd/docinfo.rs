@@ -10,7 +10,7 @@ use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind, RepeatKind, R
 use vectorcraft_engine_art::type_layout::drawn_runs;
 use vectorcraft_text::embed::Embedding;
 
-use super::{CommandSpec, Result, Session, bad, cmd, has_doc, has_selection, str_param, switch_or, targets};
+use super::{CommandSpec, Result, Session, bad, cmd, has_doc, has_selection, switch_or, targets};
 
 mod held_gradients;
 mod path_metrics;
@@ -184,11 +184,10 @@ fn font_use(used: &super::fonts::UsedFont, uses: usize) -> (Value, (String, Stri
     (json!({ "font": label, "type": kind, "uses": uses }), (label, format!("{name}; {count}")))
 }
 
-/// Counts text object `t` once for each font its runs are drawn in, a composite font's parts in
-/// place of its name ([`super::fonts::run_fonts`]).
+/// Counts text object `t` once for each font its runs and Ruby readings are drawn in, a composite
+/// font's parts in place of its name ([`super::fonts::type_fonts`]).
 fn count_fonts(fonts: &mut BTreeMap<super::fonts::UsedFont, usize>, t: &vectorcraft_doc::TextObject) {
-    let own: BTreeSet<super::fonts::UsedFont> = t.runs.iter().flat_map(super::fonts::run_fonts).collect();
-    for font in own {
+    for font in super::fonts::type_fonts(t) {
         *fonts.entry(font).or_default() += 1;
     }
 }
@@ -782,12 +781,12 @@ fn object_paints(d: &Document, spots: &HashSet<&str>, members: &HashSet<*const N
 
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "document.info";
-    let category = str_param(p, "category");
+    let category = super::recorded_text(p, "category", C)?;
     if let Some(c) = category.filter(|c| !CATEGORIES.iter().any(|(id, _)| id == c)) {
         let ids: Vec<&str> = CATEGORIES.iter().map(|(id, _)| *id).collect();
         return Err(bad(C, format!("category `{c}`: one of {}", ids.join(", "))));
     }
-    let text = match str_param(p, "format") {
+    let text = match super::recorded_text(p, "format", C)? {
         None | Some("json") => false,
         Some("text") => true,
         Some(f) => return Err(bad(C, format!("format `{f}`: text or json"))),
@@ -1106,6 +1105,7 @@ fn pixel_perfect(s: &mut Session, p: &Value) -> Result<Value> {
     ids.retain(|id| seen.insert(*id));
     let n = ids.len();
     s.edit_with_mesh_transforms("Make Pixel Perfect", |d, _, record| {
+        let mut masks = vectorcraft_doc::TransformedMasks::default();
         for id in &ids {
             let Some(node) = d.node_mut(*id) else { continue };
             // Whole-pixel stroke weights; odd ones centre on half pixels.
@@ -1120,7 +1120,7 @@ fn pixel_perfect(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if let Some(b) = node.geometric_bounds() {
                 let xf = snap_xf(b, odd);
-                node.transform(xf, false);
+                node.transform_with(xf, false, &mut masks);
                 record(*id, xf, Default::default());
             }
         }

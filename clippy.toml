@@ -6,7 +6,20 @@ allow-panic-in-tests = true
 disallowed-types = [
     { path = "egui::ComboBox", reason = "use craft_ui::ComboBox: egui's combo box menu can't grow back while open (egui#5225)" },
 ]
+disallowed-macros = [
+    { path = "egui::include_image", reason = "egui's image loaders drop and remake images while several windows are open: draw icons with craft_ui, and pictures from a texture" },
+]
 disallowed-methods = [
+    { path = "egui_extras::install_image_loaders", reason = "the loaders drop and remake images while several windows are open: draw icons with craft_ui, and pictures from a texture" },
+    { path = "egui::Image::new", reason = "its source can be an SVG that egui's image loaders remake while several windows are open: use egui::Image::from_texture" },
+    { path = "egui::Image::from_uri", reason = "egui's image loaders drop and remake images while several windows are open: use egui::Image::from_texture" },
+    { path = "egui::Image::from_bytes", reason = "egui's image loaders drop and remake images while several windows are open: use egui::Image::from_texture" },
+    { path = "egui::Ui::image", reason = "its source can be an SVG that egui's image loaders remake while several windows are open: use egui::Image::from_texture" },
+    { path = "egui::Button::image", reason = "its source can be an SVG that egui's image loaders remake while several windows are open: use Button::new with egui::Image::from_texture" },
+    { path = "egui::Button::image_and_text", reason = "its source can be an SVG that egui's image loaders remake while several windows are open: use Button::new with egui::Image::from_texture" },
+    { path = "egui::Button::opt_image_and_text", reason = "its source can be an SVG that egui's image loaders remake while several windows are open: use Button::new with egui::Image::from_texture" },
+    { path = "egui::Ui::menu_image_button", reason = "its source can be an SVG that egui's image loaders remake while several windows are open: use a MenuButton with egui::Image::from_texture" },
+    { path = "egui::Ui::menu_image_text_button", reason = "its source can be an SVG that egui's image loaders remake while several windows are open: use a MenuButton with egui::Image::from_texture" },
     { path = "std::env::args", reason = "it panics on an argument that is not Unicode, such as the path of a file: use std::env::args_os" },
     { path = "std::net::TcpStream::try_clone", reason = "on Windows child processes inherit the copy (rust-lang/rust#70719) and hold the connection open after it is closed: read and write through one handle (`&TcpStream`, or an `Arc` of it)" },
     { path = "craft_font_store::Index::bundled", allow-invalid = true, reason = "it leaves out the sources the person added and a newer font list: use `FontStore::current_indexes`" },

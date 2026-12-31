@@ -58,11 +58,10 @@ fn tiff_rgba(tiff: &[u8]) -> Option<image::RgbaImage> {
 /// that page's `Orientation`; with `alpha_only`, only a palette with an alpha sample. `None` for
 /// anything else.
 fn palette_page(tiff: &[u8], alpha_only: bool) -> Option<(image::RgbaImage, u16)> {
-    let info = craft_image_codecs::tiff_info(tiff).ok()?;
-    let index = info.default_page()?;
-    let at = usize::try_from(info.pages.get(index)?.ifd_offset).ok()?;
+    let page = craft_image_codecs::tiff_default_page(tiff).ok()?;
+    let at = usize::try_from(page.ifd_offset).ok()?;
     let stored = crate::tiff::palette_rgba(tiff, Some(at), alpha_only)?;
-    Some((stored, craft_image_codecs::tiff_page_orientation(tiff, index)))
+    Some((stored, craft_image_codecs::tiff_page_orientation(tiff, page.index)))
 }
 
 /// The size of `stored` turned upright for orientation `o`: width and height swap for 5 to 8.

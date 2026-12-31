@@ -564,10 +564,12 @@ fn show_step_dialog(app: &mut VectorcraftApp) {
     let Some(playing) = app.ui.action_playing.as_ref() else { return };
     let Some(token) = playing.asking.as_ref().filter(|asking| asking.shown.is_none()).map(|asking| Arc::clone(&asking.token)) else { return };
     let Some(step) = playing.next_step().cloned() else { return };
+    let plays = playing.art.step_params(&app.session, &step.command, &step.params);
     let (confirmed, canceled) = (Arc::clone(&token), token);
     let opened = crate::dialogs::action_step::open(
         app,
         step,
+        plays.as_ref(),
         move |app, step| {
             // An automation request that answers a person's playback runs its step, and those after it, within its roots.
             if confirmed_by_control(app, &confirmed) {
@@ -741,10 +743,12 @@ pub struct Playing {
 }
 
 /// Runs steps of a playback with the file access and as the automation, or the person, that it was `asked` with,
-/// narrowed to what the caller may reach as well.
+/// narrowed to what the caller may reach as well. A step writes the paths recorded in it, and a name that an open dialog
+/// holds stays noted as free.
 fn as_asked<T>(app: &mut VectorcraftApp, asked: &(ScopeHandle, bool), run: impl FnOnce(&mut VectorcraftApp) -> T) -> T {
     let (scope, automated) = asked.clone();
     let automated = automated || app.file_asks.automated();
+    let run = |app: &mut VectorcraftApp| vectorcraft_engine::cmd::fileio::NewNames::apart(|| run(app));
     scope.within_current().run(|| crate::file_asks::as_automated(app, automated, run))
 }
 

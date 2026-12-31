@@ -16,7 +16,7 @@ use super::ImportOptions;
 use super::parts::{CANCELED, CHUNK_MEMORY, Parts, Room};
 use super::reader::Drawing;
 use crate::MAX_NEST;
-use crate::dwg::{NO_DISK, NO_MEMORY, TOO_LARGE};
+use crate::dwg::{CANT_READ, NO_DISK, NO_MEMORY};
 
 /// The most referenced drawings one import reads where the free memory isn't known. Elsewhere only the
 /// references of a drawing that was followed before count, and this many are read for each drawing
@@ -412,7 +412,8 @@ impl<'o, 'r> Loader<'o, 'r> {
                 }
                 Ok(None) => return,
                 Err(why) if why == NO_MEMORY => format!(" {XREF_MEMORY}"),
-                Err(why) if why == NO_DISK || why == TOO_LARGE || why == SourceError::Changed.to_string() => format!(": {why}"),
+                Err(why) if why == NO_DISK || why == SourceError::Changed.to_string() => format!(": {why}"),
+                Err(why) if why.starts_with(CANT_READ) => format!(": {why}"),
                 Err(_) => format!(" {NOT_A_DRAWING}"),
             },
             XrefFile::Unreadable { why, .. } => format!(": {why}"),
@@ -622,6 +623,24 @@ mod tests {
         assert_eq!(load("C"), (1, 2));
     }
 
+    /// The warning for a file that the system did not read gives the system's error.
+    #[test]
+    fn a_reference_the_system_does_not_read_says_why() {
+        let options = ImportOptions::default();
+        let bytes = Arc::new(b"0\nEOF\n".to_vec());
+        let read = |path: &str, _: Option<&str>, _| XrefFile::Read { path: path.into(), file: XrefData::Memory(bytes.clone()) };
+        let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+        let warning = |why: &str| {
+            let mut loader = Loader::new(&options, &xrefs, Room::default());
+            loader.drawings.insert("plan.dwg".into(), Known { version: ReadVersion::Memory(bytes.clone()), read: Err(why.into()) });
+            loader.load(&[("PLAN".into(), "Plan".into(), Some("plan.dwg".into()), false)], Holder::default());
+            loader.warnings
+        };
+        let why = format!("{CANT_READ}no files");
+        assert_eq!(warning(&why), [format!("the external reference `Plan` (plan.dwg): {why}: it is left out")]);
+        assert_eq!(warning("damaged"), [format!("the external reference `Plan` (plan.dwg) {NOT_A_DRAWING}: it is left out")]);
+    }
+
     #[test]
     fn a_given_nested_path_bypasses_the_repeat_lookup_limit() {
         let options = ImportOptions { xref_paths: vec![("Plan|Door".into(), "door.dxf".into())], ..ImportOptions::default() };
@@ -641,23 +660,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_oversized_dwg_reference_reports_the_size_limit() {
+    fn a_dwg_reference_that_does_not_fit_in_memory_says_so() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("plan.dwg");
         std::fs::write(&path, b"AC1015").unwrap();
         std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len((8 << 30) + 1).unwrap();
-        let read = |stored: &str, _: Option<&str>, max: u64| {
+        let read = |stored: &str, _: Option<&str>, _| {
             let file = OpenFile::open(&path).unwrap();
-            assert!(file.len() <= max);
             XrefFile::Read { path: stored.into(), file: XrefData::Disk(Arc::new(file)) }
         };
         let xrefs = Xrefs { read: &read, ..Xrefs::none() };
         let options = ImportOptions::default();
-        with_free(Some(u64::MAX), None, || {
+        with_free(Some(8 << 30), None, || {
             let mut loader = Loader::new(&options, &xrefs, Room::default());
             loader.load(&[("PLAN".into(), "Plan".into(), Some("plan.dwg".into()), false)], Holder::default());
             assert!(loader.files.is_empty());
-            assert_eq!(loader.warnings, [format!("the external reference `Plan` (plan.dwg): {TOO_LARGE}: it is left out")]);
+            assert_eq!(loader.warnings, [format!("the external reference `Plan` (plan.dwg) {XREF_MEMORY}: it is left out")]);
         });
     }
 

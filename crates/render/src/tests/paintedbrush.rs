@@ -395,7 +395,7 @@ fn a_retained_unpainted_path_keeps_the_paint_its_plugin_supplies() {
     let layer = Arc::make_mut(&mut d.layers[0]);
     *layer.children_mut().unwrap() = vec![Arc::new(mask), Arc::new(n)];
     layer.set_clips(true);
-    layer.appearance.effects.push(Effect { id: "pathfinder.trap".into(), params: json!({}), visible: true });
+    super::add_past_its_budget(layer);
     let mut renderer = Renderer::new();
     for installed in [false, true, false] {
         if installed {

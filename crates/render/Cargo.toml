@@ -24,6 +24,7 @@ bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 image = { workspace = true }
 craft-gif = { workspace = true }
 craft-image-codecs = { workspace = true }
+craft-memory = { workspace = true }
 jpeg-encoder = { workspace = true }
 craft-stream-codecs = { workspace = true }
 flate2 = { workspace = true }
@@ -42,7 +43,8 @@ winsafe = { version = "0.0.29", default-features = false, features = ["kernel"] 
 [dev-dependencies]
 # The TIFF LZW writer before craft-stream-codecs, the reference encode/tests_tiff.rs compares it with.
 weezl = "0.2"
-vectorcraft-testkit = { workspace = true }
+# Without vectorcraft-engine, which depends on this crate.
+vectorcraft-testkit = { package = "vectorcraft-testkit-core", path = "../testkit-core" }
 # A variable font built in code (no font file is committed).
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 # Live-effect plug-ins the cache tests install, written in WebAssembly text.

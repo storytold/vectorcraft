@@ -230,8 +230,7 @@ pub fn pixels_per_metre(ppi: f64) -> u32 {
 }
 
 /// PNG CRC-32 (the polynomial ZIP uses) of `parts` read one after another.
-#[cfg(test)]
-fn crc32(parts: &[&[u8]]) -> u32 {
+pub(crate) fn crc32(parts: &[&[u8]]) -> u32 {
     let mut crc = !0u32;
     for &b in parts.iter().flat_map(|p| p.iter()) {
         crc ^= u32::from(b);
@@ -339,6 +338,11 @@ mod tests {
             let x_count = head.len() + 8 + 3 * 20 + 4;
             first[x_count..x_count + 8].copy_from_slice(&num(2, 8));
             assert_eq!(resolution(&first), None, "XResolution count 2, little-endian {le}");
+            // Without a YResolution, the fifth entry, the XResolution is that of both axes.
+            let mut one_axis = [head.clone(), directory(0, (300, 150), 2, 0)].concat();
+            let y_tag = head.len() + 8 + 4 * 20;
+            one_axis[y_tag..y_tag + 2].copy_from_slice(&num(284, 2));
+            assert_eq!(resolution(&one_axis), Some((300.0, 300.0)), "XResolution alone, little-endian {le}");
             let unitless = [head, directory(0, (300, 150), 1, 0)].concat();
             assert_eq!(resolution(&unitless), None, "little-endian {le}");
         }

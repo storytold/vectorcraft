@@ -472,6 +472,19 @@ fn lines_text_and_clipped_images_take_their_blending_mode() {
     assert_eq!(found, [&want[..], &[("path", invert), ("path", normal), ("text", invert), ("image", invert)]].concat());
 }
 
+/// TextFace with the underline bit, then LongText of spaces at (10, 20): the line under them is drawn.
+#[test]
+fn underlined_spaces_draw_their_line() {
+    let text = [be(&[20, 10]), vec![3], b"   ".to_vec()].concat();
+    let [plain, lined] = [0, 4].map(|face| {
+        let p = import_pict(&v2([0, 0, 50, 50], &[(0x04, vec![face]), (0x28, text.clone())])).unwrap();
+        paths(&p.document).iter().filter_map(Node::geometric_bounds).collect::<Vec<_>>()
+    });
+    assert_eq!((plain.len(), lined.len()), (0, 1));
+    let b = lined[0];
+    assert!((b.x0 - 10.0).abs() < 0.01 && b.width() > b.height() && b.y0 > 20.0 && b.y1 < 30.0, "{b:?}");
+}
+
 #[test]
 fn spaces_in_a_copy_mode_fill_their_cells() {
     let objects = |mode: i16| {
@@ -553,6 +566,26 @@ fn a_picture_that_never_ends_stops_at_the_opcode_limit() {
     let p = import_pict(&b).unwrap();
     assert_eq!(paths(&p.document).len(), 1);
     assert!(p.warnings.iter().any(|w| w.contains("limit on what one file may hold")), "{:?}", p.warnings);
+}
+
+/// When free memory is known, each 4 MiB chunk gets its own opcode budget.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn the_opcodes_of_a_picture_are_limited_for_each_chunk() {
+    use crate::import::PICT_TRUNCATED;
+    use vectorcraft_doc::source::with_free;
+
+    let mut b = v2([0, 0, 50, 50], &[(0x31, rect(0, 0, 10, 10))]);
+    b.truncate(b.len() - 2);
+    b.resize(b.len() + 2 * ((1 << 22) + 1), 0);
+    b.extend(be(&[0x31, 20, 20, 30, 30, 0xFF]));
+
+    let p = with_free(None, None, || import_pict(&b)).unwrap();
+    assert_eq!(paths(&p.document).len(), 1);
+    assert!(p.warnings.iter().any(|w| w == PICT_TRUNCATED), "{:?}", p.warnings);
+    let p = with_free(Some(u64::MAX), None, || import_pict(&b)).unwrap();
+    assert_eq!(paths(&p.document).len(), 2);
+    assert!(!p.warnings.iter().any(|w| w == PICT_TRUNCATED), "{:?}", p.warnings);
 }
 
 /// Regions share one budget of inversion points per picture: past it, a region is left out.

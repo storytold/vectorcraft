@@ -98,7 +98,7 @@ fn open_bytes_with(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, pa
     // drawing (DXF Import Options), a text file (Text Import Options, unless `p` gives `text`) and
     // a PSD file with several layers or with slices (PSD Import Options), unless `p` says how its
     // layers come in.
-    if dialogs::import_opens::offer(app, name, file, path.as_deref(), p) {
+    if dialogs::import_opens::offer(app, name, file, path.as_deref(), p)? {
         return Ok(Value::Null);
     }
     open_document(app, name, file, path, p)
@@ -752,7 +752,8 @@ pub fn open_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
     ask_open_many(app, request, Owner::Free, open_each_reporting)
 }
 
-/// Type › Add Font Files: choose font bytes using the browser's normal file picker.
+/// Type › Add Font Files: choose font bytes using the browser's normal file picker. The browser
+/// keeps them for the next visit ([`crate::kept_fonts`]).
 pub(crate) fn add_session_fonts(app: &mut VectorcraftApp) -> Result<Value, String> {
     if !crate::io::is_web(app) {
         return Err("Session font files are available in the web app.".into());
@@ -760,7 +761,7 @@ pub(crate) fn add_session_fonts(app: &mut VectorcraftApp) -> Result<Value, Strin
     if app.file_dialog_open() {
         return Err(file_asks::busy().into());
     }
-    let limit = crate::session_fonts::picker_read_limit();
+    let limit = crate::session_fonts::picker_read_limit(app.services.kept_fonts.is_some());
     if limit == 0 {
         return Err("The session font byte limit has been reached.".into());
     }
@@ -772,26 +773,7 @@ pub(crate) fn add_session_fonts(app: &mut VectorcraftApp) -> Result<Value, Strin
             Picked::Failed(error) => return Err(error),
             _ => return Err("The browser picker must supply font bytes.".into()),
         };
-        let mut added = 0usize;
-        let mut skipped = Vec::new();
-        for (name, bytes) in files {
-            match crate::session_fonts::add(&name, bytes) {
-                Ok(count) => added += count,
-                Err(error) => skipped.push((name, error)),
-            }
-        }
-        let status = match skipped.first() {
-            None => crate::i18n::msg_n(added as u64, "{n} font face added for this session", "{n} font faces added for this session", &[]),
-            Some((name, reason)) => crate::i18n::msg_n(
-                added as u64,
-                "{n} font face added for this session. Files skipped: {count}. {name}: {e}",
-                "{n} font faces added for this session. Files skipped: {count}. {name}: {e}",
-                &[("count", &skipped.len().to_string()), ("name", name), ("e", reason)],
-            ),
-        };
-        app.status(status);
-        let skipped: Vec<_> = skipped.into_iter().map(|(name, reason)| format!("{name}: {reason}")).collect();
-        Ok(json!({"added": added, "skipped": skipped}))
+        Ok(crate::kept_fonts::add_picked(app, files))
     }))
 }
 
@@ -1334,7 +1316,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         // A PDF with several pages or a password, a DXF drawing, a text file, or a PSD file with
         // several layers or with slices asks first, as at once. It goes on the recent files once
         // its options are confirmed and it opens.
-        if dialogs::import_opens::offer(app, path, &bytes, Some(path), p) {
+        if dialogs::import_opens::offer(app, path, &bytes, Some(path), p)? {
             return Ok(Value::Null);
         }
         let params = crate::dialogs::import_pdf::with_preferred_text_as(app, Value::Null);

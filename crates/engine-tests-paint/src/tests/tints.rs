@@ -71,6 +71,57 @@ fn a_swatch_applies_at_a_tint_and_the_tint_follows_swatch_edits() {
     assert!(s.execute("paint.setFill", &json!({"color": "#ff0000", "tint": 50})).is_err(), "a tint needs a swatch");
 }
 
+/// Each command that takes a paint for a fill, a stroke or a part refuses a tint without a swatch, and
+/// changes nothing. It takes the tint of a swatch. A saved step paints without the stray tint.
+#[test]
+fn commands_that_take_a_paint_refuse_a_tint_without_a_swatch() {
+    let mut s = inks();
+    let square = rect(&mut s);
+    let parts = [rect(&mut s).0, rect(&mut s).0];
+    let instance = run(&mut s, "symbol.new", json!({"name": "Pair", "ids": parts, "type": "dynamic"}))["id"].clone();
+    let commands = [
+        ("appearance.setItem", json!({"ids": [square.0], "index": 0}), None),
+        ("symbol.instance.setAppearance", json!({"id": instance, "path": [0]}), Some("fill")),
+        ("symbol.instance.setAppearance", json!({"id": instance, "path": [0]}), Some("stroke")),
+        ("shapeBuilder.copyRegion", json!({"ids": [square.0], "point": [20, 20]}), Some("fill")),
+        ("shapeBuilder.copyRegion", json!({"ids": [square.0], "point": [20, 20]}), Some("stroke")),
+        ("shapeBuilder.merge", json!({"ids": [square.0], "points": [[20, 20]]}), Some("fill")),
+    ];
+    let given = |target: &Value, part: Option<&str>, paint: Value| {
+        let mut p = target.clone();
+        match part {
+            Some(part) => p[part] = paint,
+            None => p.as_object_mut().unwrap().extend(paint.as_object().unwrap().clone()),
+        }
+        p
+    };
+    let undo_len = |s: &Session| s.doc().unwrap().history.undo.len();
+    let before = (doc(&s).clone(), undo_len(&s));
+    for (cmd, target, part) in &commands {
+        for paint in [json!({"color": "#ff0000", "tint": 50}), json!({"tint": 50})] {
+            let p = given(target, *part, paint);
+            let e = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(e.contains("`tint` goes with"), "{cmd} {p}: {e}");
+            assert!((doc(&s).clone(), undo_len(&s)) == before, "{cmd} {p} changed something");
+        }
+    }
+    let half_ink = |s: &Session| {
+        let mut painted = 0;
+        doc(s).visit_paints(&mut |p| painted += usize::from(*p == linked(MAGENTA.tinted(0.5), "Ink", 0.5)));
+        painted
+    };
+    for (cmd, target, part) in &commands {
+        assert_eq!(half_ink(&s), 0, "before {cmd}");
+        run(&mut s, cmd, given(target, *part, json!({"swatch": "Ink", "tint": 50})));
+        assert!(half_ink(&s) > 0, "{cmd} {part:?} paints with half the ink");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    for (color, tint) in [("#ff0000", json!(50)), ("#00ff00", json!("50"))] {
+        s.replay("appearance.setItem", &json!({"ids": [square.0], "index": 0, "color": color, "tint": tint})).unwrap();
+        assert_eq!(fill(&s, square), Paint::solid(Color::from_hex(color).unwrap()));
+    }
+}
+
 #[test]
 fn new_swatch_saves_a_tint_swatch_linked_to_its_base() {
     let mut s = inks();
@@ -183,6 +234,86 @@ fn global_mode_shifts_tints_of_linked_colours_only() {
     assert_eq!(fill(&s, a), linked(MAGENTA, "Ink", 1.0));
     let r = run(&mut s, "edit.colors.adjustBalance", json!({"mode": "global", "tint": 10}));
     assert_eq!(r["changed"], 0);
+}
+
+/// Every command that paints with a swatch refuses a tint outside 0 to 100, without changing the
+/// document or recording an undo step, and takes both ends of the range.
+#[test]
+fn a_tint_outside_0_to_100_is_refused_by_every_command_that_takes_one() {
+    let mut s = inks();
+    let text = run(&mut s, "text.create", json!({"x": 10, "y": 80, "text": "Ab"}))["id"].clone();
+    rect(&mut s);
+    run(&mut s, "object.mesh.create", json!({"rows": 1, "cols": 1}));
+    let mesh = s.doc().unwrap().selection.objects[0].0;
+    rect(&mut s);
+    let stops = |tint: f64| json!([{"offset": 0, "swatch": "Ink", "tint": tint}, {"offset": 1, "color": "#ffffff"}]);
+    let calls = |tint: f64| -> [(&str, Value); _] {
+        [
+            ("paint.setFill", json!({"swatch": "Ink", "tint": tint})),
+            ("paint.setStroke", json!({"swatch": "Ink", "tint": tint})),
+            ("paint.setFill", json!({"gradient": {"stops": stops(tint)}})),
+            ("paint.editGradient", json!({"stops": stops(tint)})),
+            ("appearance.setItem", json!({"index": 0, "swatch": "Ink", "tint": tint})),
+            ("swatch.new", json!({"swatch": "Ink", "tint": tint})),
+            ("swatch.new", json!({"colors": [{"swatch": "Ink", "tint": tint}]})),
+            ("text.setRangeStyle", json!({"id": text, "fill": {"swatch": "Ink", "tint": tint}})),
+            ("object.mesh.setPointColor", json!({"id": mesh, "index": 0, "swatch": "Ink", "tint": tint})),
+        ]
+    };
+    let recolor = |tint: f64| ("recolor.apply", json!({"map": [{"from": "#ffffff", "to": "#ff0000", "tint": tint}]}));
+    for tint in [-1.0, 100.5, 1e300] {
+        for (command, p) in calls(tint).into_iter().chain([recolor(tint)]) {
+            let before = doc(&s).clone();
+            let undo = s.doc().unwrap().history.undo.len();
+            let error = s.execute(command, &p).unwrap_err().to_string();
+            assert!(error.contains("`tint` must be from 0 to 100"), "{command} {p}: {error}");
+            assert!(*doc(&s) == before, "{command} {p}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{command} {p}");
+        }
+    }
+    for tint in [0.0, 100.0] {
+        for (command, p) in calls(tint) {
+            run(&mut s, command, p);
+        }
+    }
+}
+
+/// A saved step recorded with a tint outside the range plays with the nearest end of it.
+#[test]
+fn a_saved_step_with_a_tint_outside_the_range_still_plays() {
+    let mut s = inks();
+    let a = rect(&mut s);
+    for (tint, want) in [(140, 1.0), (-5, 0.0)] {
+        s.replay("paint.setFill", &json!({"swatch": "Ink", "tint": tint})).unwrap();
+        assert_eq!(fill(&s, a), linked(MAGENTA.tinted(want), "Ink", want), "{tint}");
+    }
+}
+
+/// A tint swatch whose base swatch is not in the document has no tint to change: a tint given for it is
+/// refused, and without one it paints with the color it keeps.
+#[test]
+fn a_tint_of_a_tint_swatch_without_its_base_is_refused() {
+    let mut s = inks();
+    let a = rect(&mut s);
+    run(&mut s, "swatch.new", json!({"swatch": "Ink", "tint": 40}));
+    s.edit("Test", |d, _| {
+        d.swatches.retain(|w| w.name != "Ink");
+        Ok(())
+    })
+    .unwrap();
+    let kept = doc(&s).swatch("Ink 40%").unwrap().paint.clone();
+    let before = doc(&s).clone();
+    for command in ["paint.setFill", "paint.setStroke", "swatch.new"] {
+        let error = s.execute(command, &json!({"swatch": "Ink 40%", "tint": 20})).unwrap_err().to_string();
+        assert!(error.contains("`Ink 40%`") && error.contains("`Ink`"), "{command}: {error}");
+        assert!(*doc(&s) == before, "{command}");
+    }
+    run(&mut s, "paint.setFill", json!({"swatch": "Ink 40%"}));
+    assert_eq!(fill(&s, a), kept);
+    // A step saved when the tint was dropped plays as it did then.
+    run(&mut s, "paint.setFill", json!({"color": "#000000"}));
+    s.replay("paint.setFill", &json!({"swatch": "Ink 40%", "tint": 20})).unwrap();
+    assert_eq!(fill(&s, a), kept);
 }
 
 #[test]

@@ -1,0 +1,405 @@
+//! `cargo xtask whats-new`: What's New has the entries of the release being built.
+//!
+//! `release.yml` runs it before it builds anything (`docs/releasing.md`). The list is [`LIST`]: its `RELEASE` names the
+//! release it is for, as `MAJOR.MINOR`, so a patch release and a release candidate use the list of their release.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use crate::version;
+
+/// The file with the list.
+const LIST: &str = "crates/ui-egui/src/whats_new/features.rs";
+/// The folder with the pictures of its entries, each a `<name>-light.png` and a `<name>-dark.png`.
+const PICTURES: &str = "assets/whats-new";
+/// The start of the comment in an entry with the pull requests it covers.
+const PULLS: &str = "// Pull requests:";
+/// The first bytes of every PNG file, and the last: the type and the checksum of the chunk that ends it.
+const PNG_START: &[u8] = b"\x89PNG\r\n\x1a\n";
+const PNG_END: &[u8] = b"IEND\xaeB`\x82";
+
+const USAGE: &str = "usage: cargo xtask whats-new [--version X.Y.Z[-pre]]\n       cargo xtask whats-new uncovered <pull requests file>";
+
+pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
+    match args {
+        [] => {
+            let manifest = read(root, "Cargo.toml")?;
+            check(root, &version::read(&manifest)?)
+        }
+        ["--version", version] => check(root, version),
+        ["uncovered", file] => {
+            let merged = std::fs::read_to_string(file).map_err(|e| format!("read {file}: {e}"))?;
+            print!("{}", uncovered(&parse(&read(root, LIST)?)?, &merged)?);
+            Ok(())
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+/// What `cargo xtask version set` says when the list is not for the release of `version`.
+pub fn reminder(root: &Path, version: &str) -> Option<String> {
+    match read(root, LIST).and_then(|source| outdated(&parse(&source)?, version)) {
+        Ok(None) => None,
+        Ok(Some(problem)) | Err(problem) => Some(format!("reminder: {problem}")),
+    }
+}
+
+fn read(root: &Path, file: &str) -> Result<String, String> {
+    std::fs::read_to_string(root.join(file)).map_err(|e| format!("read {file}: {e}"))
+}
+
+/// Fails unless the list is ready for `version`.
+fn check(root: &Path, version: &str) -> Result<(), String> {
+    let list = parse(&read(root, LIST)?)?;
+    let problems =
+        problems(&list, version, &|name| ["light", "dark"].iter().all(|theme| is_png(&root.join(PICTURES).join(format!("{name}-{theme}.png")))))?;
+    if problems.is_empty() {
+        println!("whats-new: {} entries for {}", list.entries.len(), list.release);
+        return Ok(());
+    }
+    Err(format!("What's New is not ready for {version} (docs/releasing.md):\n  {}", problems.join("\n  ")))
+}
+
+/// Whether the file at `path` is a PNG file with its last chunk, so not one that was cut short.
+fn is_png(path: &Path) -> bool {
+    std::fs::read(path).is_ok_and(|bytes| bytes.starts_with(PNG_START) && bytes.ends_with(PNG_END))
+}
+
+/// The list as its source file has it.
+#[derive(Debug, PartialEq)]
+struct List {
+    /// The release it is for, as `MAJOR.MINOR`.
+    release: String,
+    entries: Vec<Entry>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Entry {
+    id: String,
+    /// The name its picture files start with.
+    picture: Option<String>,
+    /// The `When` variant that says when the app shows it; none for an entry it always shows.
+    when: Option<String>,
+    /// Whether it is about a feature of an earlier version, so without a New mark.
+    known: bool,
+    /// The pull requests it covers.
+    pulls: Vec<u64>,
+}
+
+/// Reads the list from its source, one field a line as rustfmt writes it.
+fn parse(source: &str) -> Result<List, String> {
+    let texts: HashMap<&str, &str> = source.lines().filter_map(text_constant).collect();
+    let release = texts.get("RELEASE").ok_or_else(|| format!("{LIST} has no `const RELEASE: &str = \"MAJOR.MINOR\";`"))?;
+    version::validate(&format!("{release}.0")).map_err(|_| format!("RELEASE in {LIST} is `{release}`, which is not a release like 0.28"))?;
+
+    let mut entries: Vec<Entry> = vec![];
+    for (number, line) in source.lines().enumerate().map(|(i, line)| (i + 1, line.trim())) {
+        if line == "Feature {" {
+            entries.push(Entry::default());
+        } else if let Some(entry) = entries.last_mut() {
+            if let Some(numbers) = line.strip_prefix(PULLS) {
+                let numbers = pull_numbers(numbers).ok_or_else(|| format!("{LIST}:{number}: write the pull requests as `{PULLS} #1, #2.`"))?;
+                entry.pulls.extend(numbers);
+            } else if let Some(id) = line.strip_prefix("id: ") {
+                let id = id.trim_end_matches(',');
+                let text = quoted(id).or_else(|| texts.get(id).copied());
+                entry.id = text.ok_or_else(|| format!("{LIST}:{number}: the id `{id}` is not a text or a text constant of this file"))?.into();
+            } else if let Some(name) = line.strip_prefix("pictures: pictures!(") {
+                entry.picture = name.trim_end_matches(',').strip_suffix(')').and_then(quoted).map(str::to_owned);
+            } else if let Some(when) = line.strip_prefix("when: When::") {
+                entry.when = Some(when.chars().take_while(char::is_ascii_alphanumeric).collect());
+            } else if line.starts_with("marked_new: false") {
+                entry.known = true;
+            }
+        }
+    }
+    Ok(List { release: (*release).to_owned(), entries })
+}
+
+/// The name and the text of a line like `pub(super) const NAME: &str = "text";`.
+fn text_constant(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    let (name, value) = line.strip_prefix("pub(super) ").unwrap_or(line).strip_prefix("const ")?.split_once(": &str = ")?;
+    Some((name, quoted(value.strip_suffix(';')?)?))
+}
+
+/// The text between the quotes of a string literal without escapes.
+fn quoted(literal: &str) -> Option<&str> {
+    literal.strip_prefix('"')?.strip_suffix('"').filter(|text| !text.contains(['"', '\\']))
+}
+
+/// The numbers of ` #1, #2.`.
+fn pull_numbers(text: &str) -> Option<Vec<u64>> {
+    text.trim().trim_end_matches('.').split(", ").map(|number| number.strip_prefix('#')?.parse().ok()).collect()
+}
+
+/// Says that the list is for another release than the one of `version`.
+fn outdated(list: &List, version: &str) -> Result<Option<String>, String> {
+    version::validate(version)?;
+    let core = version.split_once('-').map_or(version, |(core, _)| core);
+    let release = core.rsplit_once('.').map_or(core, |(release, _)| release);
+    Ok((release != list.release).then(|| {
+        format!(
+            "the entries of What's New are for {}, not {release}: in {LIST}, set RELEASE to \"{release}\" and replace the entries, and their pictures in {PICTURES}",
+            list.release
+        )
+    }))
+}
+
+/// Whether two entries can have one id, as `When` in [`LIST`] says: they are never in the list together, so one has the
+/// variant `Name` and the other `NoName`.
+fn can_share_an_id(one: &Entry, other: &Entry) -> bool {
+    let (Some(when), Some(other_when)) = (one.when.as_deref(), other.when.as_deref()) else { return false };
+    let take_turns = when.strip_prefix("No") == Some(other_when) || other_when.strip_prefix("No") == Some(when);
+    // The app keeps a drawn picture under the id, and screen colors can come and go while it runs.
+    let one_picture = one.picture == other.picture || !when.ends_with("ScreenColors");
+    // The app takes the ids of entries about earlier features as seen, whatever their variants, and refuses one id twice.
+    take_turns && one_picture && !one.known && !other.known
+}
+
+/// Why the list is not ready for `version`; empty when it is. `has_pictures` tells whether the files of a picture name
+/// exist.
+fn problems(list: &List, version: &str, has_pictures: &dyn Fn(&str) -> bool) -> Result<Vec<String>, String> {
+    let mut problems: Vec<String> = outdated(list, version)?.into_iter().collect();
+    if list.entries.is_empty() {
+        problems.push(format!("the list has no entries: add the main new features to {LIST}"));
+    }
+    let prefix = format!("{}.", list.release);
+    let mut with_id: HashMap<&str, Vec<&Entry>> = HashMap::new();
+    for entry in &list.entries {
+        // The app shows no entries at all when two that it shows together have one id.
+        let earlier = with_id.entry(&entry.id).or_default();
+        if earlier.iter().any(|other| !can_share_an_id(other, entry)) {
+            problems.push(format!("two entries have the id \"{}\": give each its own in {LIST}", entry.id));
+        }
+        earlier.push(entry);
+        if !entry.id.starts_with(&prefix) {
+            problems.push(format!("the id \"{}\" does not start with \"{prefix}\": remove the entries of an earlier release from {LIST}", entry.id));
+        }
+        match &entry.picture {
+            None => problems.push(format!("\"{}\" has no picture: give it `pictures!(\"name\")` in {LIST}", entry.id)),
+            Some(name) if !has_pictures(name) => {
+                problems.push(format!("\"{}\" has no picture: add {PICTURES}/{name}-light.png and {PICTURES}/{name}-dark.png", entry.id));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(problems)
+}
+
+/// The pull requests of `merged` that no entry covers, as Markdown for a job summary. `merged` has one a line, as
+/// `[number, "title"]`.
+fn uncovered(list: &List, merged: &str) -> Result<String, String> {
+    let covered: HashSet<u64> = list.entries.iter().flat_map(|entry| &entry.pulls).copied().collect();
+    let pulls = merged
+        .lines()
+        .map(|line| serde_json::from_str::<(u64, String)>(line).map_err(|e| format!("a pull request line `{line}`: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let left: Vec<&(u64, String)> = pulls.iter().filter(|(number, _)| !covered.contains(number)).collect();
+    let mut out = format!(
+        "### What's New\n\n{} of the {} feature pull requests merged since the last release are in no entry of `{LIST}`. \
+         An entry names the ones it covers in its `{PULLS}` line.\n\n",
+        left.len(),
+        pulls.len()
+    );
+    for (number, title) in left {
+        out.push_str(&format!("- [#{number}](https://github.com/storytold/vectorcraft/pull/{number}) {}\n", plain(title)));
+    }
+    Ok(out)
+}
+
+/// `title` with its punctuation escaped, so that Markdown shows it as it is written.
+fn plain(title: &str) -> String {
+    title.chars().flat_map(|c| c.is_ascii_punctuation().then_some('\\').into_iter().chain([c])).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SOURCE: &str = r#"
+/// The release the entries are for.
+pub(super) const RELEASE: &str = "0.28";
+pub(super) const AVIF: &str = "0.28.avif";
+
+pub(super) struct Feature {
+    pub(super) id: &'static str,
+}
+
+const DRAWING: &[Feature] = &[
+    Feature {
+        // Pull requests: #12, #34.
+        id: "0.28.hexGrid",
+        name: tl_later!("Hex Grid"),
+        pictures: pictures!("hex-grid"),
+        shows: Shows::PanelWithSetting { panel: "align", setting: "alignPushTogether", row: ROW },
+    },
+    Feature {
+        id: AVIF,
+        pictures: pictures!("avif"),
+        when: When::Avif, // Native builds.
+        marked_new: false,
+        ..FEATURE
+    },
+];
+"#;
+
+    fn list() -> List {
+        parse(SOURCE).unwrap()
+    }
+
+    /// The problems of `list` for `version` while every picture is there.
+    fn problems_for(list: &List, version: &str) -> Vec<String> {
+        problems(list, version, &|_| true).unwrap()
+    }
+
+    #[test]
+    fn reads_the_release_and_the_entries() {
+        let entries = vec![
+            Entry { id: "0.28.hexGrid".into(), picture: Some("hex-grid".into()), when: None, known: false, pulls: vec![12, 34] },
+            Entry { id: "0.28.avif".into(), picture: Some("avif".into()), when: Some("Avif".into()), known: true, pulls: vec![] },
+        ];
+        assert_eq!(list(), List { release: "0.28".into(), entries });
+    }
+
+    #[test]
+    fn refuses_a_list_it_cannot_read() {
+        for (from, to, message) in [
+            ("const RELEASE", "const OTHER", "has no `const RELEASE"),
+            ("\"0.28\"", "\"0.28.0\"", "not a release like 0.28"),
+            ("#12, #34.", "12 and 34", "write the pull requests as"),
+            ("id: AVIF", "id: UNKNOWN", "`UNKNOWN` is not a text"),
+        ] {
+            let error = parse(&SOURCE.replacen(from, to, 1)).unwrap_err();
+            assert!(error.contains(message), "{to}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_release_its_patches_and_its_candidates_use_one_list() {
+        for version in ["0.28.0", "0.28.1", "0.28.0-rc.1", "0.28.0-rc-1.2"] {
+            assert_eq!(problems_for(&list(), version), Vec::<String>::new(), "{version}");
+        }
+    }
+
+    #[test]
+    fn the_list_of_another_release_is_refused() {
+        for (version, release) in [("0.29.0", "0.29"), ("0.29.0-rc.1", "0.29"), ("1.28.0", "1.28"), ("0.2.8", "0.2")] {
+            let problems = problems_for(&list(), version);
+            assert_eq!(problems.len(), 1, "{version}: {problems:?}");
+            assert!(problems[0].contains(&format!("set RELEASE to \"{release}\"")) && problems[0].contains(LIST), "{problems:?}");
+        }
+        assert!(problems(&list(), "0.29", &|_| true).is_err(), "a version needs its patch number");
+    }
+
+    #[test]
+    fn a_list_without_entries_is_refused() {
+        let empty = List { release: "0.28".into(), entries: vec![] };
+        let problems = problems_for(&empty, "0.28.0");
+        assert!(matches!(&problems[..], [one] if one.contains("no entries")), "{problems:?}");
+    }
+
+    #[test]
+    fn an_entry_left_from_an_earlier_release_is_refused() {
+        let left = parse(&SOURCE.replacen("\"0.28\"", "\"0.29\"", 1)).unwrap();
+        let problems = problems_for(&left, "0.29.0");
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("0.28.hexGrid") && problems[1].contains("0.28.avif"), "{problems:?}");
+    }
+
+    #[test]
+    fn two_entries_with_one_id_are_refused() {
+        let repeated = parse(&SOURCE.replacen("\"0.28.hexGrid\"", "AVIF", 1)).unwrap();
+        let problems = problems_for(&repeated, "0.28.0");
+        assert!(matches!(&problems[..], [one] if one.contains("two entries have the id \"0.28.avif\"")), "{problems:?}");
+    }
+
+    #[test]
+    fn entries_that_take_each_others_place_have_one_id() {
+        for (whens, repeated) in [
+            (&["Avif", "NoAvif"][..], 0),
+            (&["NoAvif", "Avif"], 0),
+            (&["Avif", "Avif"], 1),
+            (&["Avif", "ScreenColors"], 1),
+            (&["Always", "NoAvif"], 1),
+            (&["Avif", "NoAvif", "Avif"], 1),
+        ] {
+            let entries = whens.iter().map(|when| shown_when(when, "images", false)).collect();
+            let list = List { release: "0.28".into(), entries };
+            assert_eq!(problems_for(&list, "0.28.0").len(), repeated, "{whens:?}");
+        }
+    }
+
+    /// An entry with the id every other one of this function has.
+    fn shown_when(when: &str, picture: &str, known: bool) -> Entry {
+        Entry { id: "0.28.images".into(), picture: Some(picture.into()), when: Some(when.into()), known, pulls: vec![] }
+    }
+
+    #[test]
+    fn entries_that_can_change_places_while_the_app_runs_share_an_id_only_with_one_picture() {
+        for (whens, pictures, shares) in [
+            (["ScreenColors", "NoScreenColors"], ["one", "one"], true),
+            (["ScreenColors", "NoScreenColors"], ["one", "other"], false),
+            (["NoScreenColors", "ScreenColors"], ["one", "other"], false),
+            (["Avif", "NoAvif"], ["one", "other"], true),
+        ] {
+            let [one, other] = [0, 1].map(|i| shown_when(whens[i], pictures[i], false));
+            assert_eq!(can_share_an_id(&one, &other), shares, "{whens:?} {pictures:?}");
+        }
+    }
+
+    #[test]
+    fn an_entry_about_an_earlier_feature_shares_no_id() {
+        for (known, shares) in [([true, true], false), ([true, false], false), ([false, true], false), ([false, false], true)] {
+            let [one, other] = [shown_when("Avif", "images", known[0]), shown_when("NoAvif", "images", known[1])];
+            assert_eq!(can_share_an_id(&one, &other), shares, "{known:?}");
+        }
+    }
+
+    #[test]
+    fn an_entry_without_a_picture_is_refused() {
+        let missing = problems(&list(), "0.28.0", &|name| name != "avif").unwrap();
+        assert!(matches!(&missing[..], [one] if one.contains("avif-light.png") && one.contains("avif-dark.png")), "{missing:?}");
+
+        let none = parse(&SOURCE.replacen("pictures!(\"hex-grid\")", "[&[], &[]]", 1)).unwrap();
+        let problems = problems_for(&none, "0.28.0");
+        assert!(matches!(&problems[..], [one] if one.contains("0.28.hexGrid")), "{problems:?}");
+    }
+
+    #[test]
+    fn a_picture_is_a_png_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let written = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        assert!(is_png(&written("picture", b"\x89PNG\r\n\x1a\n...IEND\xaeB`\x82")));
+        assert!(!is_png(&written("cut short", b"\x89PNG\r\n\x1a\n...")));
+        assert!(!is_png(&written("text", b"not a picture")));
+        assert!(!is_png(&written("empty", b"")));
+        assert!(!is_png(&dir.path().join("missing")));
+    }
+
+    #[test]
+    fn setting_another_release_brings_the_reminder() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(LIST);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, SOURCE).unwrap();
+        assert_eq!(reminder(dir.path(), "0.28.1"), None);
+        assert!(reminder(dir.path(), "0.29.0-rc.1").is_some_and(|text| text.contains("set RELEASE to \"0.29\"")));
+        std::fs::write(&file, "").unwrap();
+        assert!(reminder(dir.path(), "0.28.1").is_some_and(|text| text.contains("no `const RELEASE")), "a list it cannot read is reported");
+    }
+
+    #[test]
+    fn the_summary_lists_the_pull_requests_no_entry_covers() {
+        let summary = uncovered(&list(), "[12,\"Hex grid\"]\n[56,\"Type: <b> and [x](y)\"]\n").unwrap();
+        assert!(summary.contains("1 of the 2 feature pull requests"), "{summary}");
+        assert!(summary.contains("pull/56) Type\\: \\<b\\> and \\[x\\]\\(y\\)\n"), "{summary}");
+        assert!(!summary.contains("pull/12)"), "{summary}");
+        assert!(uncovered(&list(), "").unwrap().contains("0 of the 0"));
+        assert!(uncovered(&list(), "not a pull request").is_err());
+    }
+}

@@ -128,6 +128,7 @@ impl Document {
             open_fills_hidden: _,
             inline_cycles: _,
             kept_inline_sizes: _,
+            kept_slice_boxes: _,
             mounted_art: _,
             clipping_replacements: _,
             clipping_copies: _,
@@ -396,7 +397,7 @@ impl Document {
             metadata: DocMetadata::default(),
             raster_effects: RasterEffectsSettings::default(),
             last_view: None,
-            transparency_grid: false,
+            transparency_grid: None,
             layers_open: None,
             color_profiles: ColorProfiles::default(),
             profile_owners: Default::default(),
@@ -428,6 +429,7 @@ impl Document {
             open_fills_hidden: false,
             inline_cycles: Default::default(),
             kept_inline_sizes: Default::default(),
+            kept_slice_boxes: Default::default(),
             mounted_art: vec![],
             clipping_replacements: vec![],
             clipping_copies: vec![],
@@ -459,6 +461,10 @@ impl Document {
     /// a new link ([`Self::link_given`]).
     pub fn set_fresh_id(&mut self, n: &mut Node) {
         n.id = self.alloc_id();
+        // Only art with the id 0 uses the flags.
+        if let Some(extras) = n.extras_if_any() {
+            (extras.clip_apart, extras.solid_art) = (false, false);
+        }
         let linked = match &n.kind {
             NodeKind::Image(im) => im.link.is_some(),
             NodeKind::PlacedDocument(_) => true,
@@ -471,6 +477,11 @@ impl Document {
 
     pub fn peek_next_id(&self) -> u64 {
         self.next_id
+    }
+
+    /// How many ids are left to give out.
+    pub fn ids_left(&self) -> u64 {
+        MAX_NEXT_ID.saturating_sub(self.next_id)
     }
 
     /// Makes the next id at least `id`, so ids below it are not given out again.

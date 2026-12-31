@@ -40,7 +40,7 @@ pub const TOOL_GROUPS: &[&[ToolInfo]] = &[
         t("anchorPoint", "Anchor Point Tool", Some("Shift+C"), "tool-anchor"),
         t(crate::quickpen::ID, "Quick Pen Tool", Some("Alt+P"), "tool-quick-pen"),
         // Smart Pen's tool, kept out of `addons::GROUPS` so that `all_tools` lists it once.
-        t(crate::addons::smart_pen::ID, "Smart Pen Tool", None, "spline-pointer"),
+        t(crate::addons::smart_pen::ID, "Smart Pen Tool", None, "dc-smart-pen"),
     ],
     &[t("curvature", "Curvature Tool", Some("Shift+~"), "tool-curvature")],
     &[

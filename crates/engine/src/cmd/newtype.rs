@@ -24,8 +24,24 @@ pub(crate) const ID: &str = "text.newTypeStyle";
 
 /// The keys of `text.setRangeStyle` that new type takes no setting from: the characters it styles,
 /// the paints (new type takes [Normal Character Style]'s, #7975) and what belongs to one character.
-const NOT_FOR_NEW_TYPE: [&str; 12] =
-    ["id", "start", "end", "story", "keepLineGap", "fill", "stroke", "keepModel", "strokeWidth", "strokeOptions", "kerningBefore", "glyphAlternate"];
+const NOT_FOR_NEW_TYPE: [&str; 16] = [
+    "id",
+    "start",
+    "end",
+    "story",
+    super::type_selection::TYPE_SELECTION,
+    super::type_selection::SELECTED_TEXT,
+    super::type_selection::CARET_KERNING,
+    "keepLineGap",
+    "fill",
+    "stroke",
+    "keepModel",
+    "strokeWidth",
+    "strokeOptions",
+    "kerningBefore",
+    "glyphAlternate",
+    "glyphSpan",
+];
 
 /// The attributes of a face, kept together: a style name or an axis setting means nothing in
 /// another family.
@@ -37,7 +53,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         "Character Settings for New Type",
         [],
         None,
-        "{reset?: bool = false (first go back to [Normal Character Style] with the charAttrs of [Normal Paragraph Style] over it), …character settings of text.setRangeStyle} choose the character settings the Type tools give new type in the active document, what the Character and OpenType panels, the Control panel and the font menus do with no type selected; settings left out stay as chosen, and with none given nothing changes. id, start, end, story, keepLineGap, fill, stroke, keepModel, strokeWidth, strokeOptions, kerningBefore and glyphAlternate are refused. Kept until the document closes: not saved, not undoable. text.create takes them only from its own `attrs` → {attrs: {name: value} (the settings chosen, less a value that new type had already when it was chosen, except a `language` that it had from the Hyphenation preferences, other than the default English: USA, which a style's language replaces, and a `charAlign` that it had from a Japanese interface; a setting stays when a style later gives the same value, until another value is chosen for it or `reset`; as text.create and charStyle.new take them), fontChanged?: bool (with font: whether new type was set in another family before), warning?: text (the font or style set isn't available: new type is drawn in the fallback font or the family's closest style)}",
+        "{reset?: bool = false (first go back to [Normal Character Style] with the charAttrs of [Normal Paragraph Style] over it), …character settings of text.setRangeStyle} choose the character settings the Type tools give new type in the active document, what the Character and OpenType panels, the Control panel and the font menus do with no type selected; settings left out stay as chosen, and with none given nothing changes. id, start, end, story, typeSelection, selectedText, caretKerning, keepLineGap, fill, stroke, keepModel, strokeWidth, strokeOptions, kerningBefore, glyphAlternate and glyphSpan are refused. Kept until the document closes: not saved, not undoable. text.create takes them only from its own `attrs` → {attrs: {name: value} (the settings chosen, less a value that new type had already when it was chosen, except a `language` that it had from the Hyphenation preferences, other than the default English: USA, which a style's language replaces, and a `charAlign` that it had from a Japanese interface; a setting stays when a style later gives the same value, until another value is chosen for it or `reset`; as text.create and charStyle.new take them), fontChanged?: bool (with font: whether new type was set in another family before), warning?: text (the font or style set isn't available: new type is drawn in the fallback font or the family's closest style), warningDetails?: [each warning by itself]}",
         has_doc,
         set
     )]
@@ -107,9 +123,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if change.sets_font() {
         let run = TextRun { text: String::new(), style, inline: None };
-        if let Some(w) = super::fonts::set_font_warning(super::fonts::run_fonts(&run).into_iter().collect()) {
-            out["warning"] = json!(w);
-        }
+        super::fonts::warn_set_fonts(&mut out, super::fonts::run_fonts(&run).into_iter().collect());
     }
     Ok(out)
 }

@@ -12,6 +12,29 @@ use crate::{VectorcraftApp, menus};
 
 include!("../../../../ui-egui/src/tests/support/addons/pathtools/tests.rs");
 
+/// An X typed for one anchor and not entered is dropped when another anchor is selected, here one with the same X.
+#[test]
+fn an_unfinished_anchor_position_does_not_reach_another_anchor() {
+    use craft::ui::contract::Role;
+    use egui::Key;
+    let mut app = app();
+    let anchors = json!([{"x": 10, "y": 10}, {"x": 110, "y": 10}, {"x": 110, "y": 110}]);
+    let id = app.run("path.create", json!({"anchors": anchors, "closed": false})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    let mut panel = Panel::new(app, super::show);
+    panel.click_role("X", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("20+");
+    panel.app().run("select.anchors", json!({"id": id, "anchors": [[0, 2]], "mode": "set"})).unwrap();
+    panel.frame();
+    panel.type_text("30");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let app = panel.app();
+    let node = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap();
+    let x = node.path_data().unwrap().subpaths[0].anchors[2].p.x;
+    assert!((x - 30.0).abs() < 1e-6, "the other anchor takes 30, not 20+30: {x}");
+}
+
 /// In a wide panel as in a narrow one, every button is inside the panel, and the full-width buttons end at the edge the
 /// fields above them end at. The buttons of the anchor edits are as wide as their labels.
 #[test]

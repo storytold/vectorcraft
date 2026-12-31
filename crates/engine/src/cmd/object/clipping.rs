@@ -2,12 +2,15 @@
 //! among its members, and stops clipping when the edit takes the clipping path out of it.
 //! Explicit blend starts follow the same key members when the edit reorders them.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::compound::release_clip;
+use crate::cmd::intertwine::fit_freed_wraps;
+use crate::cmd::textwrap_results::with_dropped;
 
 /// [`Document::mark_clipping_replacement`]. A clip whose clipping path became art is released
 /// ([`refresh`]).
@@ -238,6 +241,104 @@ fn outcome(was: Option<&Node>, now: &Node, (old, doc): (&Document, &Document), r
     }
     // A new child at the old index alone does not identify a replacement for a deleted mask.
     Some(Outcome::Release(None))
+}
+
+/// Takes text wrap options off art that no longer clips in `doc` as it did in `before`, the document before
+/// the edit, as far as the work limit needs it ([`fit_freed_wraps`]). Returns whether it took any off.
+///
+/// Type wraps around a clip group by its clipping path, and around a clipping path that clips to where its
+/// members overlap by that overlap. Once they do not clip, type wraps around all their members.
+pub(crate) fn fit_released(before: &Document, doc: &mut Arc<Document>) -> crate::Result<bool> {
+    let released = released(before, doc);
+    if released.is_empty() {
+        return Ok(false);
+    }
+    let ((), dropped) = with_dropped(|| fit_freed_wraps(before, Arc::make_mut(doc), released))?;
+    Ok(dropped)
+}
+
+/// Returns the clip groups and overlap clipping paths that stop clipping after the edit from `before` to
+/// `doc` ([`fit_released`]), with or without text wrap options. The outermost surviving descendants stand
+/// for a clip group or clipping path that is gone.
+pub(crate) fn released(before: &Document, doc: &Document) -> Vec<NodeId> {
+    let mut out = vec![];
+    let lookup = ReleaseLookup { doc, nodes: OnceCell::new() };
+    unclipped(&before.layers, &doc.layers, &lookup, &mut out);
+    // A removed clip group and its removed overlap path can expose the same descendants.
+    let mut seen = HashSet::new();
+    out.retain(|id| seen.insert(*id));
+    out
+}
+
+struct ReleaseLookup<'a> {
+    doc: &'a Document,
+    nodes: OnceCell<HashMap<NodeId, &'a Node>>,
+}
+
+impl<'a> ReleaseLookup<'a> {
+    /// The first missing ID triggers one tree walk for the remaining lookups.
+    fn node(&self, id: NodeId) -> Option<&'a Node> {
+        if let Some(nodes) = self.nodes.get() {
+            return nodes.get(&id).copied();
+        }
+        self.doc.node(id).or_else(|| {
+            let nodes = self.nodes.get_or_init(|| {
+                let mut nodes = HashMap::new();
+                self.doc.walk(|node| {
+                    nodes.entry(node.id).or_insert(node);
+                });
+                nodes
+            });
+            nodes.get(&id).copied()
+        })
+    }
+}
+
+/// Collects the objects of [`released`] among and inside the container's `before` members. `after` holds
+/// the container's current members. Objects that the edit did not change are not visited.
+fn unclipped(before: &[Arc<Node>], after: &[Arc<Node>], lookup: &ReleaseLookup<'_>, out: &mut Vec<NodeId>) {
+    let mut by_id: Option<HashMap<NodeId, &Arc<Node>>> = None;
+    for (i, was) in before.iter().enumerate() {
+        let Some(children) = was.children() else { continue };
+        let beside = match after.get(i) {
+            Some(n) if n.id == was.id => Some(n),
+            _ => by_id.get_or_insert_with(|| after.iter().map(|n| (n.id, n)).collect()).get(&was.id).copied(),
+        };
+        let now = beside.map(|n| &**n).or_else(|| lookup.node(was.id));
+        if now.is_some_and(|n| std::ptr::eq(n, &**was)) {
+            continue;
+        }
+        if was.clips() && !was.is_layer() {
+            match now {
+                Some(n) if n.clips() => {}
+                Some(n) => out.push(n.id),
+                None => surviving_descendants(was, lookup, out),
+            }
+        }
+        if let Some(path) = was.clipping_path().filter(|path| path.holds_clip_overlap()) {
+            let clips = |n: &Node| {
+                n.holds_clip_overlap()
+                    && lookup.doc.parent_of(n.id).and_then(|p| lookup.node(p)).and_then(Node::clipping_path).is_some_and(|c| c.id == n.id)
+            };
+            match lookup.node(path.id) {
+                Some(n) if clips(n) => {}
+                Some(n) => out.push(n.id),
+                None => surviving_descendants(path, lookup, out),
+            }
+        }
+        unclipped(children, now.and_then(Node::children).map_or(&[], Vec::as_slice), lookup, out);
+    }
+}
+
+/// Adds the outermost descendants of `node` that still exist in the edited document.
+fn surviving_descendants(node: &Node, lookup: &ReleaseLookup<'_>, out: &mut Vec<NodeId>) {
+    for child in node.children().into_iter().flatten() {
+        if lookup.node(child.id).is_some() {
+            out.push(child.id);
+        } else {
+            surviving_descendants(child, lookup, out);
+        }
+    }
 }
 
 /// Mark the objects `ids` as clipping paths, or take the mark off them.

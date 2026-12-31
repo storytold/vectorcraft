@@ -51,6 +51,7 @@ mod excerpt;
 mod export;
 mod file_info;
 mod forms;
+mod gray_images;
 mod images;
 mod import;
 mod import_color;
@@ -140,7 +141,7 @@ pub struct PdfOptions {
     /// Tag the file: a structure tree with a paragraph (`/P`) for each type object that draws
     /// content in reading order, an element (`/Link`) for each link annotation, with the type it is
     /// over in it, and everything else marked as an artifact. Refused in PDF 1.3 files
-    /// ([`check_tagged`]).
+    /// ([`check_tagged`]). The writer reads this and not [`PdfSettings::tagged`].
     pub tagged: bool,
     /// Creation date as Unix seconds (UTC); `None` = now (native) / omitted (wasm). PDF/A needs a date.
     pub created: Option<i64>,

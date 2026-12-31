@@ -732,6 +732,12 @@ antiAlias	Sharp	Nítido
 	Edit Path	Editar caminho
 	Mask	Máscara
 	Crop Marks	Marcas de corte
+page-box	Art	Arte
+page-box	Bleed	Sangria
+page-box	Bounding Box	Caixa delimitadora
+page-box	Crop	Recorte
+page-box	Media	Mídia
+page-box	Trim	Aparo
 	Crop To	Recortar para
 	Crystallize Tool	Ferramenta Cristalizar
 	Current Brush	Pincel atual
@@ -10071,7 +10077,7 @@ swatch	Yellow Green	Verde-amarelado
 @msg	give a pattern name or select an object painted with a pattern	informe o nome de um padrão ou selecione um objeto pintado com um padrão
 @msg	give at least one of clip, invert, disabled, linked	informe pelo menos um de clip, invert, disabled, linked
 @msg	give color, none, swatch or gradient	informe color, none, swatch ou gradient
-@msg	give color, none, swatch, gradient or opacity	informe color, none, swatch, gradient ou opacity
+@msg	give color, none, swatch, gradient, pattern or opacity	informe color, none, swatch, gradient, pattern ou opacity
 @msg	give dataBase64	informe dataBase64
 @msg	give either at (a click) or area (a path drawn around the overlaps)	informe at (um clique) ou area (um caminho desenhado em volta das sobreposições)
 @msg	give exactly one of `at`, `rect` and `points`	informe exatamente um de `at`, `rect` e `points`

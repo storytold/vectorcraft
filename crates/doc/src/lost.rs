@@ -3,6 +3,22 @@
 
 use std::cell::Cell;
 
+use crate::read_notes::CountedNote;
+
+/// The templates of [`Lost::notes`], which [`is_note`] tells by their starts and ends.
+const MOCKUPS: CountedNote = CountedNote {
+    one: "the settings of {n} Mockup can't be used; its photo and artwork open as a plain group",
+    other: "the settings of {n} Mockups can't be used; their photos and artwork open as plain groups",
+};
+const DISTORTIONS: CountedNote = CountedNote {
+    one: "the distortion of {n} image can't be used; the image opens without it",
+    other: "the distortion of {n} images can't be used; the images open without it",
+};
+const BLENDS: CountedNote = CountedNote {
+    one: "some matched points of {n} blend can't be used; they are matched automatically",
+    other: "some matched points of {n} blends can't be used; they are matched automatically",
+};
+
 std::thread_local! {
     /// What the objects read on this thread lost since [`counting`] began. `None` outside it.
     static LOST: Cell<Option<Lost>> = const { Cell::new(None) };
@@ -22,30 +38,13 @@ pub struct Lost {
 impl Lost {
     /// The warnings for the file, one for each kind of setting lost.
     pub fn notes(self) -> Vec<String> {
-        let note = |count: usize, one: &str, more: String| match count {
-            0 => None,
-            1 => Some(one.to_owned()),
-            _ => Some(more),
-        };
         let Self { mockups, distortions, blends } = self;
-        let notes = [
-            note(
-                mockups,
-                "the settings of a Mockup can't be used; its photo and artwork open as a plain group",
-                format!("the settings of {mockups} Mockups can't be used; their photos and artwork open as plain groups"),
-            ),
-            note(
-                distortions,
-                "the distortion of an image can't be used; the image opens without it",
-                format!("the distortion of {distortions} images can't be used; the images open without it"),
-            ),
-            note(
-                blends,
-                "some matched points of a blend can't be used; they are matched automatically",
-                format!("some matched points of {blends} blends can't be used; they are matched automatically"),
-            ),
-        ];
-        notes.into_iter().flatten().collect()
+        [MOCKUPS.fill(mockups), DISTORTIONS.fill(distortions), BLENDS.fill(blends)].into_iter().flatten().collect()
+    }
+
+    /// The templates of [`Self::notes`] (see [`crate::read_notes::templates`]).
+    pub(crate) fn templates() -> Vec<String> {
+        [MOCKUPS, DISTORTIONS, BLENDS].map(CountedNote::template).into()
     }
 }
 
@@ -106,7 +105,7 @@ mod tests {
         assert_eq!(Lost::default().notes(), Vec::<String>::new());
         let notes = Lost { mockups: 1, distortions: 2, blends: 1 }.notes();
         assert_eq!(notes.len(), 3, "{notes:?}");
-        assert!(notes[0].contains("a Mockup") && notes[1].contains("2 images") && notes[2].contains("a blend"), "{notes:?}");
+        assert!(notes[0].contains("1 Mockup ") && notes[1].contains("2 images ") && notes[2].contains("1 blend "), "{notes:?}");
     }
 
     #[test]

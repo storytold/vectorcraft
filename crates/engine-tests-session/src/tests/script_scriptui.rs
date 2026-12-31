@@ -122,6 +122,7 @@ fn a_missing_wrong_or_unused_step_ends_the_run_and_rolls_it_back() {
         (window(json!([{"control": "Name:", "event": "click"}])), "cannot be clicked"),
         (window(json!([{"control": "pick", "event": "change", "value": 3}])), "has no item 3"),
         (window(json!([{"control": "OK", "event": "click"}, {"event": "close"}])), "has 1 step the dialog did not use"),
+        (window(json!([{"control": "OK", "event": "click"}, {"event": "close"}, {"event": "close"}])), "has 2 steps the dialog did not use"),
     ] {
         let e = headless(&mut s, &source, given.clone()).unwrap_err().to_string();
         assert!(e.contains(says), "{given}: {e}");

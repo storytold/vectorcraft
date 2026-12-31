@@ -562,9 +562,24 @@ pub struct FindReplaceArtUi {
     pub highlighted_revision: u64,
     /// The objects found for Highlight, of which the canvas outlines [`HIGHLIGHT_LIMIT`].
     pub highlighted_ids: Arc<[u64]>,
-    /// The notice under the buttons, in English; [`crate::i18n::msg`] shows it.
-    pub status: Option<(Tone, String)>,
+    /// The notice under the buttons.
+    pub status: Option<Status>,
     search: Option<Search>,
+}
+
+/// What the notice under the buttons says.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    /// A message in English; [`crate::i18n::msg`] shows it.
+    Message(Tone, String),
+    /// The Find color of the condition `row`, or with `replace` its Replace color, as it is now. Nothing shows while that
+    /// color is empty, or while the condition is gone or of another kind.
+    Color {
+        /// The id of the condition.
+        row: u64,
+        /// Whether it is the Replace color.
+        replace: bool,
+    },
 }
 
 /// What the panel finds: the ids of the objects, or why the search failed.
@@ -612,6 +627,23 @@ impl FindReplaceArtUi {
     pub fn clear(&mut self) {
         let scope = self.scope;
         *self = Self { scope, ..Default::default() };
+    }
+
+    /// Puts `message`, in English, under the buttons.
+    fn say(&mut self, tone: Tone, message: impl Into<String>) {
+        self.status = Some(Status::Message(tone, message.into()));
+    }
+
+    /// The notice under the buttons, in the language of the app.
+    pub(crate) fn notice(&self) -> Option<(Tone, String)> {
+        match self.status.as_ref()? {
+            Status::Message(tone, message) => Some((*tone, crate::i18n::msg(message))),
+            Status::Color { row, replace } => {
+                let row = self.conditions.iter().find(|r| r.id == *row && r.kind == ConditionKind::Color)?;
+                let text = row.color_text(*replace)?;
+                Some((Tone::Neutral, format!("{} {text}", if *replace { tl!("Replace:") } else { tl!("Find:") })))
+            }
+        }
     }
 
     /// Ensures only conditions allowed for `object_type` remain, adding a default row if empty.
@@ -777,10 +809,9 @@ fn load_from_selection(app: &mut VectorcraftApp) {
 /// so: the pick can come from another panel, which keeps the focus.
 pub(crate) fn set_color(app: &mut VectorcraftApp, row: u64, replace: bool, pick: ColorPick) {
     let panel = &mut app.ui.find_replace_art_panel;
-    if let Some(row) = panel.conditions.iter_mut().find(|r| r.id == row) {
-        let text = pick.text();
-        row.set_pick(replace, pick);
-        panel.status = Some((Tone::Neutral, format!("{} {text}", if replace { tl!("Replace:") } else { tl!("Find:") })));
+    if let Some(condition) = panel.conditions.iter_mut().find(|r| r.id == row) {
+        condition.set_pick(replace, pick);
+        panel.status = Some(Status::Color { row, replace });
     }
 }
 
@@ -1255,7 +1286,7 @@ fn show_footer(
     has_matches: bool,
     can_replace: bool,
     highlight_active: bool,
-    status: Option<&(Tone, String)>,
+    notice: Option<&(Tone, String)>,
 ) -> FooterClicks {
     let mut clicks = FooterClicks::default();
     Divider::horizontal().show(ui);
@@ -1283,8 +1314,8 @@ fn show_footer(
         }
     });
 
-    if let Some((tone, msg)) = status {
-        Notice::new(*tone, crate::i18n::msg(msg)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+    if let Some((tone, text)) = notice {
+        Notice::new(*tone, text.clone()).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
     }
     clicks
 }
@@ -1332,14 +1363,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let has_matches = match_count > 0;
     let can_replace = preview.is_ok() && !matches_nothing && app.ui.find_replace_art_panel.has_replace_action();
     let highlight_active = app.ui.find_replace_art_panel.highlight_active;
-    let status = app.ui.find_replace_art_panel.status.clone();
+    let notice = app.ui.find_replace_art_panel.notice();
 
     let mut body_clicks = BodyClicks::default();
     let mut footer_clicks = FooterClicks::default();
     Stack::new()
         .fill()
         .footer(|ui, _| {
-            footer_clicks = show_footer(ui, match_count, preview_err, has_matches, can_replace, highlight_active, status.as_ref());
+            footer_clicks = show_footer(ui, match_count, preview_err, has_matches, can_replace, highlight_active, notice.as_ref());
         })
         .show(ui, |ui, _| {
             Stack::new().label(tl!("Find & Replace Art")).fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
@@ -1349,7 +1380,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 
     let mut query_changed = false;
     if let Err(err) = colors::run(app, ui, body_clicks.colors) {
-        app.ui.find_replace_art_panel.status = Some((Tone::Bad, err));
+        app.ui.find_replace_art_panel.say(Tone::Bad, err);
     }
     if let Some(id) = body_clicks.remove_id {
         app.ui.find_replace_art_panel.conditions.retain(|row| row.id != id);
@@ -1429,7 +1460,7 @@ fn apply_actions(app: &mut VectorcraftApp, act: PanelAction, matched_ids: Arc<[u
             panel.highlighted_doc = None;
             panel.highlighted_revision = 0;
             panel.highlighted_ids = Arc::default();
-            panel.status = Some((Tone::Neutral, "Highlight cleared.".to_string()));
+            panel.say(Tone::Neutral, "Highlight cleared.");
         } else {
             let n = matched_ids.len();
             panel.highlight_active = true;
@@ -1442,13 +1473,13 @@ fn apply_actions(app: &mut VectorcraftApp, act: PanelAction, matched_ids: Arc<[u
             } else {
                 msg_n(n as u64, "{n} object highlighted", "{n} objects highlighted", &[])
             };
-            panel.status = Some((Tone::Neutral, msg));
+            panel.say(Tone::Neutral, msg);
         }
     }
 
     if act.select {
         if act.matches_nothing {
-            app.ui.find_replace_art_panel.status = Some((Tone::Neutral, "No matching objects".to_string()));
+            app.ui.find_replace_art_panel.say(Tone::Neutral, "No matching objects");
         } else {
             let mut params = app.ui.find_replace_art_panel.filter_params(act.active_artboard);
             if let Some(m) = params.as_object_mut() {
@@ -1465,10 +1496,10 @@ fn apply_actions(app: &mut VectorcraftApp, act: PanelAction, matched_ids: Arc<[u
                         ],
                         &v["notSelected"],
                     );
-                    app.ui.find_replace_art_panel.status = Some((Tone::Neutral, msg));
+                    app.ui.find_replace_art_panel.say(Tone::Neutral, msg);
                 }
                 Err(err) => {
-                    app.ui.find_replace_art_panel.status = Some((Tone::Bad, err));
+                    app.ui.find_replace_art_panel.say(Tone::Bad, err);
                 }
             }
         }
@@ -1487,10 +1518,10 @@ fn apply_actions(app: &mut VectorcraftApp, act: PanelAction, matched_ids: Arc<[u
                     ],
                     &v["notChanged"],
                 );
-                app.ui.find_replace_art_panel.status = Some((Tone::Neutral, msg));
+                app.ui.find_replace_art_panel.say(Tone::Neutral, msg);
             }
             Err(err) => {
-                app.ui.find_replace_art_panel.status = Some((Tone::Bad, err));
+                app.ui.find_replace_art_panel.say(Tone::Bad, err);
             }
         }
     }
@@ -1753,7 +1784,7 @@ mod tests {
         ] {
             panel.click_role(button, craft::ui::contract::Role::BUTTON);
             panel.frame();
-            assert_eq!(panel.app().ui.find_replace_art_panel.status, Some((Tone::Neutral, notice.to_string())));
+            assert_eq!(panel.app().ui.find_replace_art_panel.status, Some(Status::Message(Tone::Neutral, notice.to_string())));
             assert!(panel.shows(notice), "{notice}");
         }
         assert_eq!(panel.app().session.doc().unwrap().selection.objects, [NodeId(ids[2])]);

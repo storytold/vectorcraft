@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RulerMode, SymbolBoxes, Unit};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RulerMode, Selection, SymbolBoxes, TransformedMasks, Unit};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 use vectorcraft_tools::meshedit::EditPoints;
 
@@ -16,7 +16,7 @@ use super::clipboard::SwatchChoices;
 use super::{
     CommandSpec, Result, Session, always, bad, can_clear_history, can_redo, can_undo, check_numbers, checked_ids_param, clock_date, cmd, date_param,
     f64_req, finite_numbers, has_clipboard, has_doc, has_selection, has_selection_guides_or_artboard_tool, has_selection_or_guides, index, number_or,
-    object_param, ok, point_param, str_param, switch_or, u64_req,
+    object_param, ok, optional_point, str_param, switch_or, u64_req,
 };
 use crate::{Clipboard, DocState, EngineError, SourceLayer, inspect};
 
@@ -755,7 +755,7 @@ fn undo_group_end(s: &mut Session, p: &Value) -> Result<Value> {
 /// document. A preview that Real-time Drawing off left unapplied is applied first, as the tool's own
 /// commit applies it; when it fails, the interaction is canceled. The applied preview's warning
 /// goes to the running command's result or the tool's status messages, as the tool's own commit
-/// reports it ([`Session::note_settled_warning`]). A dialog's live preview is canceled instead:
+/// reports it ([`Session::note_settled_preview_warnings`]). A dialog's live preview is canceled instead:
 /// only the dialog's OK keeps its values. So is a gesture with a plug-in's tool, which only its
 /// release keeps. Commands that ran on the preview, such as Copy, stay in the journal for their
 /// effects outside the document.
@@ -778,9 +778,10 @@ pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
     let settled = match (!s.previewing).then(|| s.interaction_preview_for_commit()).flatten() {
         Some((cmd, p)) => match s.preview(&cmd, &p) {
             Ok(v) => {
-                if let Some(w) = v.get("warning").and_then(Value::as_str) {
-                    s.note_settled_warning(w);
+                if by_tool {
+                    s.mark_pen_endpoint(&cmd);
                 }
+                s.note_settled_preview_warnings(&v);
                 s.commit_interaction()
             }
             Err(_) => s.cancel_interaction(),
@@ -1017,6 +1018,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.transform_again = follow_transform_again(st, e.transform_again, follow, group_step);
     // Move ordinary stamps for IDs the restored allocator can give to a new object.
     let previous_next_id = turned.doc.peek_next_id();
+    turned.studio_makers = vectorcraft_doc::ActionStudio::note_undone(&mut st.action_studio, st.doc.peek_next_id());
     turned.svg_source_targets = st.take_freed_svg_source_targets(previous_next_id);
     turned.recost_paints();
     st.history.push_redo(turned);
@@ -1101,6 +1103,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.gradient_marks = restored.map(|step| step.redoing(marks));
     turned.transform_again = follow_transform_again(st, e.transform_again, follow, e.group_redo);
     st.svg_source_targets.extend(e.svg_source_targets);
+    vectorcraft_doc::ActionStudio::note_redone(&mut st.action_studio, &e.studio_makers, st.doc.peek_next_id());
     let previous_next_id = turned.doc.peek_next_id();
     turned.recost_paints();
     st.history.push_undo(turned);
@@ -1298,8 +1301,13 @@ pub(crate) fn no_symbol_part(s: &Session) -> std::result::Result<(), String> {
 pub(crate) fn selected_roots_to_transform(s: &Session) -> Result<Vec<NodeId>> {
     refuse_symbol_part(s)?;
     let st = s.doc()?;
-    let (ids, paths) = placed_in_paint_order(&st.doc, &st.selection.objects);
-    Ok(roots_placed(&st.doc, ids, &paths, |_, _| true))
+    Ok(transform_roots(&st.doc, &st.selection))
+}
+
+/// Returns the selected transform roots in paint order, without checking for a selected symbol part.
+pub(crate) fn transform_roots(doc: &Document, selection: &Selection) -> Vec<NodeId> {
+    let (ids, paths) = placed_in_paint_order(doc, &selection.objects);
+    roots_placed(doc, ids, &paths, |_, _| true)
 }
 
 /// Shape Pathfinder can replace selected members of a Repeater's compound boundary in place.
@@ -1319,8 +1327,7 @@ pub(crate) fn selected_roots_for_pathfinder(s: &Session) -> Result<Vec<NodeId>> 
 
 /// The objects of `objects` that are in `doc`, in paint order as
 /// [`vectorcraft_doc::Selection::in_paint_order`] gives them, with their places in the tree. One
-/// walk finds the places for both the order and [`roots_placed`] ([`roots_within`] after
-/// `in_paint_order` walks the tree twice).
+/// walk finds the places for both the order and [`roots_placed`].
 fn placed_in_paint_order(doc: &Document, objects: &[NodeId]) -> (Vec<NodeId>, HashMap<NodeId, Vec<usize>>) {
     let paths = doc.index_paths(objects.iter().copied());
     let mut ids: Vec<NodeId> = objects.iter().copied().filter(|id| paths.contains_key(id)).collect();
@@ -1342,14 +1349,9 @@ pub(crate) fn selected_roots_inside(s: &Session, root: NodeId, members: bool) ->
     Ok(roots_placed(&st.doc, ids, &paths, |compound, _| members || compound == root))
 }
 
-/// The top-level objects among `ids` (in paint order): compound-path members stand for their
-/// compound, and ids whose ancestor is also listed, and layers, are dropped.
-pub(crate) fn roots_of(doc: &Document, ids: Vec<NodeId>) -> Vec<NodeId> {
-    roots_within(doc, ids, |_, _| false)
-}
-
-/// [`roots_of`] the objects of `ids` that are in `doc`, in paint order whatever the order they are
-/// listed in.
+/// The top-level objects among the `ids` that are in `doc`, in paint order whatever the order they
+/// are listed in: compound-path members stand for their compound, and ids whose ancestor is also
+/// listed, and layers, are dropped.
 pub(crate) fn roots_in_paint_order(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let (ids, paths) = placed_in_paint_order(doc, ids);
     roots_placed(doc, ids, &paths, |_, _| false)
@@ -1386,15 +1388,9 @@ pub(crate) fn editable_roots(doc: &Document, ids: &[NodeId], cmd: &str) -> Resul
     Ok(roots_in_paint_order(doc, ids))
 }
 
-/// [`roots_of`]; a compound path's member listed stays itself when `keep_member` holds for the
-/// compound's id or the member's id.
-fn roots_within(doc: &Document, ids: Vec<NodeId>, keep_member: impl Fn(NodeId, NodeId) -> bool) -> Vec<NodeId> {
-    // Every id's place in the tree, found in one walk (a lookup per id is a walk per id).
-    let paths = doc.index_paths(ids.iter().copied());
-    roots_placed(doc, ids, &paths, keep_member)
-}
-
-/// [`roots_within`] with `paths`, the places of `ids` in `doc`'s tree, found already.
+/// The top-level objects among `ids`, which are in paint order with their places in `doc`'s tree in
+/// `paths` ([`placed_in_paint_order`]), as [`roots_in_paint_order`] gives them. A compound path's
+/// member listed stays itself when `keep_member` holds for the compound's id and the member's.
 fn roots_placed(doc: &Document, ids: Vec<NodeId>, paths: &HashMap<NodeId, Vec<usize>>, keep_member: impl Fn(NodeId, NodeId) -> bool) -> Vec<NodeId> {
     without_inner(doc, compounds_placed(doc, ids, paths, keep_member))
         .filter(|(_, path)| path.as_deref().and_then(|p| doc.node_at(p)).is_some_and(|n| !n.is_layer()))
@@ -1403,8 +1399,8 @@ fn roots_placed(doc: &Document, ids: Vec<NodeId>, paths: &HashMap<NodeId, Vec<us
 }
 
 /// The objects and layers of `ids` that are in `doc`, each once, in paint order, less those whose
-/// ancestor is also listed. A compound path's member stands for its compound, as in [`roots_of`],
-/// which drops the layers.
+/// ancestor is also listed. A compound path's member stands for its compound, as in
+/// [`roots_in_paint_order`], which drops the layers.
 pub(crate) fn outermost_in_paint_order(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let (ids, paths) = placed_in_paint_order(doc, ids);
     without_inner(doc, compounds_placed(doc, ids, &paths, |_, _| false)).map(|(id, _)| id).collect()
@@ -1435,9 +1431,9 @@ fn compounds_placed(
 }
 
 /// `ids` in the order given, less those whose ancestor is also listed: an object listed with a
-/// group that holds it is dropped, as [`roots_of`] drops it from a selection. Nothing else is
-/// dropped or replaced: unlike `roots_of`, it keeps layers, ids that aren't in the document and
-/// compound-path members.
+/// group that holds it is dropped, as [`roots_in_paint_order`] drops it from a selection. Nothing
+/// else is dropped or replaced: unlike `roots_in_paint_order`, it keeps layers, ids that aren't in
+/// the document and compound-path members.
 pub(crate) fn outermost(doc: &Document, ids: Vec<NodeId>) -> Vec<NodeId> {
     let paths = doc.index_paths(ids.iter().copied());
     let placed = ids.into_iter().map(|id| (id, paths.get(&id).cloned())).collect();
@@ -1520,12 +1516,12 @@ fn clipboard_node_on_artboard(node: &Node, doc: &Document, symbols: &SymbolBoxes
 
 /// Pasteboard art of `doc` in `clip` keeps its document coordinates in an in-place paste. A plain group's combined
 /// bounds can straddle an artboard even when all of its members are on the pasteboard. Objects that share too large an
-/// opacity mask ([`Clipboard::check_mask_copies`]) are measured with the fonts of `doc`.
+/// opacity mask ([`Clipboard::check_document_masks`]) are measured with the fonts of `doc`.
 fn keep_pasteboard_place(clip: &mut Clipboard, doc: &Document) {
     if clip.nodes.is_empty() || clip.source_artboard.is_none() {
         return;
     }
-    let copied = (!doc.unresolved_fonts.is_empty() && clip.check_mask_copies(1).is_ok()).then(|| clip.measuring_document());
+    let copied = (!doc.unresolved_fonts.is_empty() && clip.check_document_masks().is_ok()).then(|| clip.measuring_document());
     let symbols = copied.as_ref().unwrap_or(doc).symbol_boxes();
     if !clip.nodes.iter().any(|node| clipboard_node_on_artboard(node, doc, &symbols)) {
         clip.source_artboard = None;
@@ -1907,7 +1903,7 @@ fn drop_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let at = point("at")?;
     let profile = super::colormgmt::PasteProfile::param(p, CMD)?;
     let clip = drop_clip(s, p, CMD)?;
-    clip.check_mask_copies(1)?;
+    clip.check_paste_masks(s.doc()?, 1)?;
     let bounds = clip.bounds().ok_or_else(|| bad(CMD, "the art has no bounds"))?;
     let center = bounds.center() + Vec2::new(at[0] - grab[0], at[1] - grab[1]);
     if !center.x.is_finite() || !center.y.is_finite() {
@@ -2005,7 +2001,10 @@ fn paste(s: &mut Session, p: &Value, mode: PasteMode) -> Result<Value> {
     let profile = super::colormgmt::PasteProfile::param(p, mode.label())?;
     // Before the colors are converted, which copies each object's mask. `paste_clip` counts every
     // artboard it pastes on.
-    s.clipboard.check_mask_copies(1)?;
+    match s.doc() {
+        Ok(st) => s.clipboard.check_paste_masks(st, 1)?,
+        Err(_) => s.clipboard.check_mask_copies(1)?,
+    }
     // Taken out of the session for the edit (and put back whatever happens).
     let clip = std::mem::take(&mut s.clipboard);
     // A bitmap another app copied follows Color Settings' policies in the document it goes into.
@@ -2062,6 +2061,7 @@ pub(crate) fn report_paste_profiles(reply: &mut Value, report: Vec<Value>) {
 pub(crate) fn place_clip(s: &mut Session, clip: &Clipboard, center: craft_geom::Point) -> Result<Value> {
     let choices = SwatchChoices::parse(PasteMode::Library.label(), &json!({}))?;
     let st = s.doc()?;
+    clip.check_paste_masks(st, 1)?;
     let (converted, _) = super::colormgmt::paste_profiles(clip, &st.doc, None, true, clip.source_doc == Some(st.uid));
     let mut reply = paste_clip(s, &json!({ "center": [center.x, center.y] }), PasteMode::Library, converted.as_ref().unwrap_or(clip), &choices)?;
     append_read_warnings(&mut reply, clip.read_warnings.clone());
@@ -2148,17 +2148,41 @@ fn onto_artboards(doc: &Document, targets: Option<&[usize]>, clip: &Clipboard) -
     rects.iter().map(|o| Affine::translate(*o - src)).collect()
 }
 
+/// The `center` that `p` gives a paste of `mode`, for the modes that take one.
+fn paste_center(p: &Value, mode: PasteMode, cmd: &str) -> Result<Option<craft_geom::Point>> {
+    match mode {
+        PasteMode::Offset | PasteMode::Library => optional_point(p, "center", cmd),
+        _ => Ok(None),
+    }
+}
+
+/// The `artboardsAt` that `p` gives Paste.
+fn paste_artboards_at(p: &Value, cmd: &str) -> Result<Option<craft_geom::Point>> {
+    p.get("artboardsAt")
+        .map(|v| finite_numbers::<2>(v).map(|[x, y]| craft_geom::Point::new(x, y)).ok_or_else(|| bad(cmd, "`artboardsAt` must be [x, y]")))
+        .transpose()
+}
+
+/// Checks `swatchConflict` and `profileMismatch` for Edit paste commands, and `center`, `artboardsAt`,
+/// `dx`, and `dy` for Paste and Paste without Formatting. Errors name the requested command `id`.
+pub fn check_paste(id: &str, p: &Value) -> Result<()> {
+    match id {
+        "edit.paste" | "edit.pasteWithoutFormatting" => {
+            check_numbers(p, &["dx", "dy"], id)?;
+            paste_center(p, PasteMode::Offset, id)?;
+            paste_artboards_at(p, id)?;
+        }
+        "edit.pasteInFront" | "edit.pasteInBack" | "edit.pasteInPlace" | "edit.pasteOnAllArtboards" => {}
+        _ => return Ok(()),
+    }
+    super::clipboard::check_paste_answers(p, id)
+}
+
 /// Insert clipboard resources atomically in the active editable context using the requested placement mode.
 fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, choices: &SwatchChoices) -> Result<Value> {
     let off = s.prefs.paste_offset;
-    let boards_at = match p.get("artboardsAt") {
-        Some(v) if mode == PasteMode::Offset => Some(
-            point_param(p, "artboardsAt")
-                .filter(|c| v.as_array().is_some_and(|a| a.len() == 2) && c.x.is_finite() && c.y.is_finite())
-                .ok_or_else(|| bad("edit.paste", "`artboardsAt` must be [x, y]"))?,
-        ),
-        _ => None,
-    };
+    let boards_at = if mode == PasteMode::Offset { paste_artboards_at(p, "edit.paste")? } else { None };
+    let center = paste_center(p, mode, "edit.paste")?;
     let targets = match mode {
         PasteMode::Front => paste_targets(s, p, "edit.pasteInFront")?,
         PasteMode::Back => paste_targets(s, p, "edit.pasteInBack")?,
@@ -2219,7 +2243,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         None
     };
     // The point the objects are centered on, once the import below shows the bounds they have here.
-    let center = point_param(p, "center").filter(|_| boards.is_none() && matches!(mode, PasteMode::Offset | PasteMode::Library));
+    let center = center.filter(|_| boards.is_none());
     let mut placements: Vec<Affine> = match (mode, boards) {
         (_, Some((_, dv))) => vec![Affine::translate(dv)],
         (PasteMode::Offset | PasteMode::Library | PasteMode::Drag, None) => vec![match center {
@@ -2241,7 +2265,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
     } else {
         vec![Affine::IDENTITY]
     };
-    clip.check_mask_copies(placements.len())?;
+    clip.check_paste_masks(s.doc()?, placements.len())?;
     let (ids, imported, artboards, into) = s.edit(mode.label(), |d, sel| {
         // Converted colors are compared with the document's resources, as another document's are
         // (`Clipboard::import_into`); its images are still the document's own.
@@ -2277,10 +2301,12 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         // Objects pasted into each parent so far (keeps their order in front and back pastes).
         let mut placed: BTreeMap<Option<NodeId>, usize> = BTreeMap::new();
         let mut new_ids = vec![];
+        let parts: Vec<Arc<Node>> = clip.nodes.iter().cloned().map(Arc::new).collect();
         for xf in placements {
             let mut frames = HashMap::new();
-            for (k, n) in clip.nodes.iter().enumerate() {
-                let mut c = d.reid(n);
+            // A pasted connector is attached to the objects pasted with it.
+            let copies = d.reid_connector_parts(&parts);
+            for (k, (n, mut c)) in clip.nodes.iter().zip(copies).enumerate() {
                 if !clip.text_threads.is_empty() {
                     pasted_frame_ids(n, &c, &mut frames);
                 }
@@ -2316,16 +2342,14 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                         (par, if back { placed.get(&par).copied().unwrap_or(0) } else { usize::MAX })
                     }
                 };
-                *placed.entry(par).or_default() += 1;
                 let compound_par = par.filter(|p| d.node(*p).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })));
                 if let Some(par_id) = compound_par {
+                    // A compound path draws its hidden members too, so hidden art goes beside it and stays hidden.
                     match c.kind {
-                        NodeKind::Compound { children, .. } => {
-                            let count = children.len();
+                        NodeKind::Compound { children, .. } if c.visible => {
+                            *placed.entry(par).or_default() += children.len();
                             for (offset, child) in children.into_iter().enumerate() {
                                 let mut child_node = Arc::unwrap_or_clone(child);
-                                let child_id = d.alloc_id();
-                                child_node.id = child_id;
                                 child_node.appearance = Default::default();
                                 if let NodeKind::Path { live, .. } = &mut child_node.kind {
                                     *live = None;
@@ -2336,11 +2360,8 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                                 let insert_idx = if idx == usize::MAX { usize::MAX } else { idx.saturating_add(offset) };
                                 new_ids.push(d.insert(par, insert_idx, child_node)?);
                             }
-                            if count > 1 {
-                                *placed.entry(par).or_default() += count - 1;
-                            }
                         }
-                        NodeKind::Path { .. } => {
+                        NodeKind::Path { .. } if c.visible => {
                             c.appearance = Default::default();
                             if let NodeKind::Path { live, .. } = &mut c.kind {
                                 *live = None;
@@ -2349,14 +2370,21 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                             if c.extras().pixel_aligned {
                                 c.extras_mut().pixel_aligned = false;
                             }
+                            *placed.entry(par).or_default() += 1;
                             new_ids.push(d.insert(par, idx, c)?);
                         }
                         _ => {
                             let outer_par = d.parent_of(par_id);
-                            let beside_idx = d.position(par_id).map(|(_, i, _)| i + 1).unwrap_or(usize::MAX);
-                            let offset = *placed.entry(outer_par).or_default();
-                            *placed.entry(outer_par).or_default() += 1;
-                            let insert_idx = if beside_idx == usize::MAX { usize::MAX } else { beside_idx.saturating_add(offset) };
+                            let above = placed.entry(outer_par).or_default();
+                            let insert_idx = match d.position(par_id) {
+                                // Each object put behind the compound path moves it up by one.
+                                Some((_, i, _)) if back => i,
+                                Some((_, i, _)) => {
+                                    *above += 1;
+                                    i.saturating_add(*above)
+                                }
+                                None => usize::MAX,
+                            };
                             super::object::keep_pixel_aligned(&mut c, sc);
                             new_ids.push(d.insert(outer_par, insert_idx, c)?);
                         }
@@ -2364,6 +2392,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                 } else {
                     super::object::keep_pixel_aligned(&mut c, sc);
                     super::buildcmds::clear_part_name(d, par, &mut c);
+                    *placed.entry(par).or_default() += 1;
                     new_ids.push(d.insert(par, idx, c)?);
                 }
             }
@@ -2371,8 +2400,9 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         }
         limit_pasted(d, clip, placed.keys().copied().flatten(), &mut new_ids, &mut imported.warnings)?;
         super::intertwine::check_placed(d, &new_ids, mode.label())?;
+        let mut masks = TransformedMasks::default();
         for id in &new_ids {
-            super::object::keep_compound_aligned(d, *id, vectorcraft_doc::Scaling::default());
+            super::object::keep_compound_aligned(d, *id, vectorcraft_doc::Scaling::default(), &mut masks);
         }
         // A pasted graph whose design the document has under the same name draws with the document's,
         // as those in the art of the symbols the paste added do already. The pasted instances'
@@ -2386,7 +2416,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         // The graphs already in the document that draw with a design the paste added are drawn
         // again with it; the pasted ones already draw with it.
         if !imported.added_designs.is_empty() {
-            super::graph::refresh_graphs(d, &imported.added_designs, &new_ids, &imported.added_symbols)?;
+            super::graph::refresh_graphs(d, &imported.added_designs, &new_ids, &imported.added_symbols, &imported.added_patterns)?;
         }
         sel.set(new_ids.iter().copied());
         // Copied ruler guides (#3226): on the layer new art goes to, moved as the objects are (a

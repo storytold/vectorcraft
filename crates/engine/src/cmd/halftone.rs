@@ -247,7 +247,10 @@ fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
             n
         })
         .collect();
-    let ArtRead { read, incomplete, failed, uncut_before } = read_art(&st.doc, &nodes, &ht, (region, scale), keep)?;
+    let (around, nodes) = vectorcraft_flatten::art::with_knockout_around(&st.doc, nodes);
+    let found = read_art(&around, &nodes, &ht, (region, scale), keep);
+    drop(around);
+    let ArtRead { read, incomplete, failed, uncut_before } = found?;
     cancel::check()?;
     super::rasterfx::refuse_without_inks(failed)?;
     let decode_warning = super::rasterfx::undecoded_warning(failed);

@@ -118,6 +118,8 @@ pub struct FontDb {
     faces: RwLock<Vec<Arc<FontFace>>>,
     bundled: std::sync::OnceLock<()>,
     outlines: Mutex<HashMap<(u32, u32), Arc<BezPath>>>,
+    /// The glyphs Retype has read from the loaded faces.
+    pub(crate) kept_glyphs: Mutex<crate::retype::KeptGlyphs>,
     /// [`FontDb::glyph_image`]'s answers per (face, glyph), misses too.
     images: Mutex<GlyphImages>,
     colours: Mutex<GlyphColours>,
@@ -435,7 +437,7 @@ mod alias_tests {
         // An installed face whose family name shares nothing with its PostScript name: Source
         // Sans 3 Semibold as the family Honoka Gothic, its PostScript name HonokaMinch-Semibold
         // (each name as long as the one it replaces, in the name table's UTF-16 and ASCII records).
-        let mut data = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Semibold.ttf")).unwrap();
+        let mut data = std::fs::read(crate::tests::font_dir().join("SourceSans3-Semibold.ttf")).unwrap();
         for (from, to) in [("Source Sans 3", "Honoka Gothic"), ("SourceSans3", "HonokaMinch")] {
             let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
             for (from, to) in [(utf16(from), utf16(to)), (from.as_bytes().to_vec(), to.as_bytes().to_vec())] {
@@ -481,8 +483,7 @@ mod race_tests {
     fn a_family_loaded_by_another_thread_meanwhile_is_still_found() {
         // Two threads ask for the same installed family at once: each must get it, not the
         // fallback (the second one's load finds every face already added).
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
-        let db: &'static FontDb = Box::leak(Box::new(FontDb::with_font_dirs(vec![dir])));
+        let db: &'static FontDb = Box::leak(Box::new(FontDb::with_font_dirs(vec![crate::tests::font_dir()])));
         // Only the catalog knows Inter (the bundled faces are dropped).
         db.write_faces().retain(|f| f.family != "Inter");
         let threads: Vec<_> = (0..8).map(|_| std::thread::spawn(move || db.face("Inter", "Regular").map(|f| f.family.clone()))).collect();

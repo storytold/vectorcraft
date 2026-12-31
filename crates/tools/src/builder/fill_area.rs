@@ -74,7 +74,8 @@ pub struct AreaFinder {
     full: Option<(BuilderMap, Vec<usize>)>,
     /// The last maps of the paths in a window, each with the index of each of its shapes in
     /// `inputs`: a search near the last one maps the same paths. At most [`WINDOW_MAPS`], or one
-    /// with `one_shot`.
+    /// with `one_shot`. Of these maps and `full`, only the one built last can hold its sweep
+    /// ([`BuilderMap::filled_sweep`]), wherever it is in the list.
     windows: Vec<(BuilderMap, Vec<usize>)>,
     /// Only one search is made, so a window's map goes before the next map is made.
     one_shot: bool,
@@ -206,29 +207,39 @@ pub(super) type Masks = std::collections::HashMap<NodeId, Option<Mask>>;
 /// A clipping mask's id and outline: None for a mask that clips to nothing, which hides all it clips.
 pub(super) type Mask = (NodeId, Option<Area>);
 
-/// The clipping mask of `clip`, for cutting paths to it.
-pub(super) fn mask_of(clip: &Node) -> Option<Mask> {
-    let (id, outline) = mask_outline(clip)?;
+/// The clipping mask of `clip`, for cutting paths to it, as [`mask_outline`] reads it.
+pub(super) fn mask_of(doc: &Document, clip: &Node) -> Option<Mask> {
+    let (id, outline) = mask_outline(doc, clip)?;
     Some((id, outline.map(|(path, rule)| Area::new(path, rule))))
 }
 
-/// The id of the clipping mask of `clip`, with its outline and fill rule as [`mask_of`] takes them.
-pub(super) fn mask_outline(clip: &Node) -> Option<(NodeId, Option<(PathData, FillRule)>)> {
+/// The clipping mask of object `clip` of `doc`, as [`mask_of`] gives it.
+pub(super) fn mask_in(doc: &Document, clip: NodeId) -> Option<Mask> {
     #[cfg(test)]
     MASK_LOOKUPS.with(|n| n.set(n.get() + 1));
+    mask_of(doc, doc.node(clip)?)
+}
+
+/// The id of the clipping mask of `clip`, with its outline and fill rule. The bounds of inline graphics
+/// in its type come from the symbols of `doc`, so `clip` can also be art that `doc` does not hold yet.
+pub(super) fn mask_outline(doc: &Document, clip: &Node) -> Option<(NodeId, Option<(PathData, FillRule)>)> {
     let mask = clip.clipping_path()?;
-    let outline = vectorcraft_effects::clip_outline(mask).and_then(|(bp, rule)| {
-        let mut p = PathData::from_bezpath(&bp);
-        // A fill closes an open outline with a line, which is an edge of the mask as well.
-        p.subpaths.iter_mut().for_each(|sp| sp.closed = true);
-        (!p.is_empty()).then_some((p, rule))
-    });
-    Some((mask.id, outline))
+    let resolved = doc.inline_resolved_art(mask);
+    Some((mask.id, closed_outline(resolved.as_deref().unwrap_or(mask))))
+}
+
+/// The outline clipping mask `mask` clips to, with its fill rule. None when it clips to nothing.
+fn closed_outline(mask: &Node) -> Option<(PathData, FillRule)> {
+    let (bp, rule) = vectorcraft_effects::clip_outline(mask)?;
+    let mut p = PathData::from_bezpath(&bp);
+    // A fill closes an open outline with a line, which is an edge of the mask as well.
+    p.subpaths.iter_mut().for_each(|sp| sp.closed = true);
+    (!p.is_empty()).then_some((p, rule))
 }
 
 #[cfg(test)]
 thread_local! {
-    /// How many times this thread has looked for a clip's mask ([`mask_outline`]).
+    /// How many times this thread has looked for a clip's mask ([`mask_in`]).
     static MASK_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -247,7 +258,7 @@ fn unmasked(doc: &Document, leaf: &Node, shape: po::Shape, masks: &mut Masks, un
     let filled = leaf.appearance.has_drawn_fill();
     let (mut out, mut around, mut cut) = (Some(shape), vec![], vec![]);
     for a in line.iter().filter(|a| **a != leaf.id) {
-        let Some((mask, outline)) = masks.entry(*a).or_insert_with(|| doc.node(*a).and_then(mask_of)) else { continue };
+        let Some((mask, outline)) = masks.entry(*a).or_insert_with(|| mask_in(doc, *a)) else { continue };
         // A mask that clips to nothing hides the subpaths no mask could cut, and its own paths, as
         // well.
         let m = outline.as_ref()?;
@@ -321,11 +332,19 @@ pub(super) fn shows_through(mask: &Area, p: Point, dir: craft_geom::Vec2) -> boo
 /// on its edge ([`shows_through`]), so a hidden part of an outline does not close an area. A
 /// subpath with more segments or crossings than [`po::addons::pathtools::crossings_on`] takes is
 /// left out of the shape and goes whole to `unresolved`, since the part of it that shows is not
-/// known. None when nothing of the rest is inside.
+/// known. So do the closed subpaths when they cross the mask too often to be cut. None when nothing of
+/// the rest is inside.
 pub(super) fn clip_to(shape: po::Shape, filled: bool, mask: &Area, unresolved: &mut Vec<PathData>) -> Option<po::Shape> {
-    clip_to_with(shape, filled, mask, unresolved, |path, own, around| Ok(po::boolean(path, own, around, mask.rule, po::BoolOp::Intersect)))
-        .ok()
-        .flatten()
+    let mut refused = None;
+    let cut = clip_to_with(shape, filled, mask, unresolved, |path, own, around| {
+        let shown = po::try_boolean(path, own, around, mask.rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION);
+        Ok(shown.unwrap_or_else(|_| {
+            refused = Some(path.clone());
+            PathData::default()
+        }))
+    });
+    unresolved.extend(refused);
+    cut.ok().flatten()
 }
 
 /// Cut to the mask using the caller's closed-contour intersection of a path, filled with its rule,
@@ -664,7 +683,7 @@ impl AreaFinder {
                 if self.windows.len() >= most {
                     self.windows.remove(0);
                 }
-                let map = self.map_of(&picked);
+                let map = self.make_map(&picked);
                 self.windows.push((map, picked));
             }
             let (map, picked) = self.windows.last()?;
@@ -718,7 +737,7 @@ impl AreaFinder {
             if self.one_shot {
                 self.windows.clear();
             }
-            let map = self.map_of(&picked);
+            let map = self.make_map(&picked);
             if !map.gaps_limited() {
                 self.windows.clear();
             }
@@ -746,8 +765,12 @@ impl AreaFinder {
         if every { self.full.is_some() } else { self.windows.iter().any(|(_, of)| of == picked) }
     }
 
-    /// The map of the inputs `picked`.
-    fn map_of(&self, picked: &[usize]) -> BuilderMap {
+    /// Makes the map of the inputs `picked`. The maps made before it let go of their sweeps, which
+    /// are large.
+    fn make_map(&mut self, picked: &[usize]) -> BuilderMap {
+        for (older, _) in self.windows.iter_mut().chain(&mut self.full) {
+            older.release_sweep();
+        }
         let shapes: Vec<po::Shape> = picked.iter().filter_map(|&i| self.inputs.get(i).map(|(s, ..)| s.clone())).collect();
         BuilderMap::of_shapes(shapes, false, self.gap)
     }
@@ -880,8 +903,9 @@ pub struct FillAreaTool {
 }
 
 /// The document revision, gap, open-filled rule, isolated object and stroke trimming key an
-/// [`AreaFinder`] was made with.
-type FinderKey = ((u64, u64), f64, bool, Option<NodeId>, u64);
+/// [`AreaFinder`] uses. It also tracks fonts and plug-ins for clipping path outlines, and placed
+/// files for artboard membership while any artboard is locked.
+type FinderKey = ((u64, u64), f64, bool, Option<NodeId>, u64, (u64, u64));
 
 /// A search for the area under `p` on another thread, which hands back the finder it took.
 struct HoverJob {
@@ -986,7 +1010,10 @@ impl FillAreaTool {
     }
 
     fn finder_key(&self, cx: &ToolContext) -> FinderKey {
-        (cx.revision, self.gap(), self.open_filled_as_closed(), cx.isolation, vectorcraft_effects::stroke::trim_key())
+        let trim = vectorcraft_effects::stroke::trim_key();
+        let (outlines, placed) = crate::select::hover_inputs();
+        let placed = if cx.doc.artboards.iter().any(|artboard| artboard.locked) { placed } else { 0 };
+        (cx.revision, self.gap(), self.open_filled_as_closed(), cx.isolation, trim, (outlines, placed))
     }
 
     /// The finder for the document as `cx` has it, made again when the key changed. In isolation
@@ -1288,7 +1315,7 @@ impl Tool for FillAreaTool {
 #[cfg(test)]
 mod mask_boundary_tests {
     use super::*;
-    use crate::testutil::{cx, doc_with_stroke_lobe_clip, paint};
+    use crate::testutil::{HELD_OUTSIDE_INPUTS, cx, doc_with_rect, doc_with_stroke_lobe_clip, hold_outside_inputs, paint};
     use craft_geom::shapes;
 
     fn shows_through(mask: &PathData, rule: FillRule, p: Point, dir: craft_geom::Vec2) -> bool {
@@ -1362,6 +1389,24 @@ mod mask_boundary_tests {
         });
     }
 
+    /// Searches reuse paths across placed file changes when every artboard is unlocked, and read
+    /// them again when fonts or plug-ins change.
+    #[test]
+    fn fill_area_reads_the_paths_again_after_a_change_outside_the_document() {
+        let _held = hold_outside_inputs();
+        let (doc, _) = doc_with_rect();
+        let (selection, paint) = (Default::default(), paint());
+        let cx = cx(&doc, &selection, &paint);
+        let mut tool = FillAreaTool::new();
+        let before = source::READS.with(std::cell::Cell::get);
+        let mut reads_after = |inputs: (u64, u64)| {
+            HELD_OUTSIDE_INPUTS.set(Some(inputs));
+            assert!(tool.area_at(&cx, Point::new(150.0, 150.0)).0.is_some());
+            source::READS.with(std::cell::Cell::get) - before
+        };
+        assert_eq!([reads_after((1, 0)), reads_after((1, 0)), reads_after((1, 1)), reads_after((2, 1))], [1, 1, 1, 2]);
+    }
+
     /// A search that widens over several windows leaves a finder for one search with the last
     /// window's map alone. A finder kept for the hover keeps several. Both find the same area and
     /// both release their window maps when the map of every path answers.
@@ -1405,6 +1450,40 @@ mod mask_boundary_tests {
             }
             assert_eq!((once.windows.len(), once.full.is_some()), if found { (1, false) } else { (0, true) }, "{p:?}");
         }
+    }
+
+    /// Of the maps a finder keeps, only the one made last holds its sweep. A map that let go of its
+    /// sweep gives the same area as before.
+    #[test]
+    fn fill_area_keeps_the_sweep_of_the_newest_map_only() {
+        let mut d = Document::new(2000.0, 2000.0);
+        let l = d.layers[0].id;
+        // Two pairs of overlapping squares, far apart: each pair is a window of its own.
+        let roots = [0.0, 50.0, 1000.0, 1050.0].map(|x| {
+            let id = d.alloc_id();
+            let square = shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0));
+            d.insert(Some(l), 0, Node::path(id, square, vectorcraft_doc::Appearance::default_art())).unwrap();
+            id
+        });
+        let mut finder = AreaFinder::new(&d, &roots, None, 0.0, false);
+        let [near, far] = [75.0, 1075.0].map(|x| Point::new(x, 50.0));
+        let held = |finder: &AreaFinder| finder.windows.iter().map(|(map, _)| map.holds_sweep()).collect::<Vec<_>>();
+        let area = finder.find(near).expect("the first pair overlaps here");
+        assert_eq!(held(&finder), [true]);
+        assert!(finder.find(far).is_some());
+        assert_eq!(held(&finder), [false, true]);
+        // The first pair's map answers again and goes last.
+        assert_eq!(finder.find(near), Some(area));
+        assert_eq!(held(&finder), [true, false]);
+        // Between the pairs no window has an area, and the map of every path is made.
+        assert_eq!(finder.find(Point::new(500.0, 50.0)), None);
+        assert!(finder.windows.is_empty());
+        let full_holds = |finder: &AreaFinder| finder.full.as_ref().map(|(map, _)| map.holds_sweep());
+        assert_eq!(full_holds(&finder), Some(true));
+        // Past its gap search's work limit that map stays, and windows are searched first.
+        finder.full.as_mut().unwrap().0.gaps_limited = std::sync::OnceLock::from(true);
+        assert!(finder.find(far).is_some());
+        assert_eq!((held(&finder), full_holds(&finder)), (vec![true], Some(false)));
     }
 
     /// A path with too many segments for a window's map, checked against the area of the last

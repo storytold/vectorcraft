@@ -277,19 +277,22 @@ impl FontDb {
 
     /// The fonts (family, style) composite font `name` sets `text` in: those of the parts its
     /// grapheme clusters fall in (each by its first character, as layout splits them), each once,
-    /// in the order first used; the Kanji part's for text without characters. `None` when `name` is
-    /// no composite font.
+    /// in the order first used; the Kanji part's for empty text. Control characters, such as line
+    /// breaks, draw no glyph and don't count, so text of them alone has none. The list markers and tab
+    /// leaders drawn at them are in [`FontDb::composite_control_fonts`]. `None` when `name` is no
+    /// composite font.
     pub fn composite_fonts_for(&self, name: &str, text: &str) -> Option<Vec<(String, String)>> {
         let f = self.composite_font(name)?;
         let lookup = self.custom_lookup(&f);
         let mut classes: Vec<CompositeClass> = Vec::new();
-        for g in text.graphemes(true) {
+        let mut seen = std::collections::HashSet::new();
+        for g in text.graphemes(true).filter(|g| !g.chars().all(char::is_control)) {
             let c = g.chars().next().map_or(KANJI, |c| lookup.of(c));
-            if !classes.contains(&c) {
+            if seen.insert(c) {
                 classes.push(c);
             }
         }
-        if classes.is_empty() {
+        if text.is_empty() {
             classes.push(KANJI);
         }
         let mut fonts: Vec<(String, String)> = Vec::with_capacity(classes.len());
@@ -300,6 +303,13 @@ impl FontDb {
             }
         }
         Some(fonts)
+    }
+
+    /// The font (family, style) of the part that composite font `name` sets character `c` in, control
+    /// characters included. `None` when `name` is no composite font.
+    pub(crate) fn composite_part_of(&self, name: &str, c: char) -> Option<(String, String)> {
+        let f = self.composite_font(name)?;
+        Some(self.part_font(&f, self.composite_class(&f, c)))
     }
 
     /// How composite font `name` draws the runs of text `texts` (each split into grapheme clusters

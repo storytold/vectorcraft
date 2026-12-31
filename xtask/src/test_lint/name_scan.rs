@@ -12,7 +12,7 @@
 //! - a list that each pass of the loop starts afresh;
 //! - a list whose length the loop compares with a number or a constant (`list.len() < MAX`);
 //! - a search bounded by a constant `take` after only `rev`, `copied`, `cloned`, `enumerate` or
-//!   `skip` steps (`list.iter().rev().take(8).any(…)`);
+//!   `skip` steps (`list.iter().rev().take(8).any(…)`), when no step after it reads the list again;
 //! - a loop over an array, a range or a constant that the code writes out;
 //! - a loop that ends when it has added an entry (`list.push(…); break;`).
 //!
@@ -105,7 +105,9 @@ pub(super) fn searched(m: &[u8], at: usize) -> Option<String> {
         let open = step.len();
         let Some(close) = matching(steps.as_bytes(), open) else { break };
         let count = &steps[open + 1..close];
-        let few = constant(count) && count.bytes().all(|c| is_ident(c) || c == b':') && !steps.contains(".chain(");
+        // `.take(1).flat_map(|_| list.iter())` goes through the whole list again.
+        let again = || !words(steps.as_bytes(), list.as_bytes(), close + 1, steps.len()).is_empty();
+        let few = constant(count) && count.bytes().all(|c| is_ident(c) || c == b':') && !steps.contains(".chain(") && !again();
         match step {
             ".take" if few => return None,
             ".rev" | ".copied" | ".cloned" | ".enumerate" | ".skip" => steps = &steps[close + 1..],
@@ -169,6 +171,8 @@ mod tests {
             "for i in items {\n    if !sheet.rows.iter().filter(|r| r.shown).take(8).any(|r| r.name == i.name) {\n        sheet.rows.push(i.row());\n    }\n}",
             "for i in items {\n    if !sheet.rows.iter().take(sheet.rows.len() + Row::EXTRA).any(|r| r.name == i.name) {\n        sheet.rows.push(i.row());\n    }\n}",
             "for i in items {\n    if !sheet.rows.iter().take(8).chain(more.iter()).any(|r| r.name == i.name) {\n        sheet.rows.push(i.row());\n    }\n}",
+            // The few entries lead back to the whole list.
+            "for i in items {\n    if !sheet.rows.iter().take(1).flat_map(|_| sheet.rows.iter()).any(|r| r.name == i.name) {\n        sheet.rows.push(i.row());\n    }\n}",
             // A name compared without its case, and a loop that empties another list.
             "let mut paper: Vec<(i64, Def)> = vec![];\nfor i in items.iter().filter(|i| i.shown) {\n    let Some(name) = i.label() else { continue };\n    if !paper.iter().any(|(_, l)| l.name.eq_ignore_ascii_case(name)) {\n        paper.push((i.at, Def { name: name.to_string() }));\n    }\n}",
             "for (name, size) in std::mem::take(&mut self.waiting) {\n    if !sheet.rows.iter().any(|r| r.name == name) {\n        sheet.rows.push(Row { name, size });\n    }\n}",
@@ -199,6 +203,7 @@ mod tests {
             "for i in items {\n    let mut parts = vec![];\n    parts.push(i.part());\n    if parts.iter().any(|p| p.name == i.name) {\n        done(parts);\n    }\n}",
             "for i in items {\n    let rows = &mut i.rows;\n    if !rows.iter().any(|r| r.name == name) {\n        rows.push(row());\n    }\n}",
             "for i in items {\n    if !out.iter().rev().take(8).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().take(8).flat_map(|o| layout.iter()).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             // The list has a limit.
             "for i in items {\n    if out.len() < MAX_ITEMS && !out.iter().any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if out.len() >= Item::MAX {\n        break;\n    }\n    if !out.iter().any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
