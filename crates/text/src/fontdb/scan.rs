@@ -265,6 +265,22 @@ pub(super) fn cataloged_face_names(catalog: &Catalog, face: &FaceInfo) -> Vec<Fa
     }
 }
 
+/// The version ([`super::FontFace::version`]) and the styles ([`face_styles`]) of cataloged `face`,
+/// a font's only face or the first of its collection, reading at most `max_read` bytes of the file,
+/// which is opened as [`cataloged_fonts`] opens it. No `cmap` table is read. `None` when the names
+/// can't be read within that.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn cataloged_aliases(catalog: &Catalog, face: &FaceInfo, max_read: u64) -> Option<(String, Vec<FaceStyle>)> {
+    let aliases = |font: &skrifa::FontRef<'_>| vec![(name(font, &[StringId::VERSION_STRING]).unwrap_or_default(), face_styles(font))];
+    let mut faces = if face.path.as_deref().is_some_and(crate::suitcase::is_suitcase) {
+        let data = catalog.load_within(face, max_read).ok()?;
+        reader_faces_within(std::io::Cursor::new(data.bytes), 1, max_read, false, &mut 0, aliases)
+    } else {
+        reader_faces_within(face.open_file().ok()?, 1, max_read, false, &mut 0, aliases)
+    };
+    faces.pop()
+}
+
 /// The styles [`file_face_names_counted`] finds within the limits.
 #[cfg(all(not(target_arch = "wasm32"), test))]
 pub(crate) fn file_face_names_within(path: &Path, max_faces: u32, max_read: u64) -> Vec<FaceStyle> {
@@ -320,12 +336,26 @@ fn fork_face_names((fonts, bytes, too_long): (Vec<Vec<u8>>, u64, bool), max_face
 /// `read`, 0 at first, becomes the bytes read.
 #[cfg(not(target_arch = "wasm32"))]
 fn reader_face_names_within(
-    mut file: impl std::io::Read + std::io::Seek,
+    file: impl std::io::Read + std::io::Seek,
     max_faces: u32,
     max_read: u64,
     read_cmap: bool,
     read: &mut u64,
 ) -> Vec<FaceStyle> {
+    reader_faces_within(file, max_faces, max_read, read_cmap, read, face_styles)
+}
+
+/// What `describe` gives for each face [`reader_face_names_within`] reads, from a font that holds
+/// just the tables read.
+#[cfg(not(target_arch = "wasm32"))]
+fn reader_faces_within<T>(
+    mut file: impl std::io::Read + std::io::Seek,
+    max_faces: u32,
+    max_read: u64,
+    read_cmap: bool,
+    read: &mut u64,
+    describe: impl Fn(&skrifa::FontRef<'_>) -> Vec<T>,
+) -> Vec<T> {
     use std::io::SeekFrom;
     /// The largest table read from a (possibly damaged) file, other than `cmap`.
     const MAX_NAME_TABLE: u32 = 1 << 20;
@@ -395,7 +425,7 @@ fn reader_face_names_within(
                 tables.push((b"cmap", cmap.as_slice()));
                 font = sfnt_of(&tables)?;
             }
-            Some(face_styles(&skrifa::FontRef::new(&font).ok()?))
+            Some(describe(&skrifa::FontRef::new(&font).ok()?))
         })
         .flatten()
         .collect()
