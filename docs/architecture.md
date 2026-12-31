@@ -91,6 +91,7 @@ See [pdf-backend.md](pdf-backend.md).
   batch per frame (#1709).
 - **MCP:** `vectorcraft-cli mcp`, attached to a running app or headless ([mcp.md](mcp.md)).
 - **Sandboxing:** `--automation-read-root` / `--automation-write-root` confine what agents read and write.
+  `--control` and `vectorcraft-cli mcp` need both, unless the person lets agents use files outside their folders.
 
 ## Robustness
 

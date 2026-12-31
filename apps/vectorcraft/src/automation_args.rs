@@ -1,10 +1,12 @@
 //! Parse the control flags and automation roots before starting any desktop services. A malformed
-//! flag must not silently remove a root and leave the control channel unconfined, or leave the app
-//! running without the control channel that was asked for.
+//! flag must not silently remove a root and leave the control channel with other folders than the
+//! ones named, or leave the app running without the control channel that was asked for.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use craft::automation::args::{ControlOptions, OptionsError, Source, control_port};
+use vectorcraft_engine::session_files::{FolderCommand, Program, SessionFiles};
 
 pub struct AutomationArgs {
     pub read_roots: Vec<PathBuf>,
@@ -48,6 +50,30 @@ impl AutomationArgs {
         }
         roots.push(value.into());
         Ok(true)
+    }
+
+    /// The files that control requests may use when the app listens on `port` ([`SessionFiles::new`]): `any_file` says
+    /// whether “Let agents use files outside their folders” is on. `Err`, which the app prints instead of starting, when
+    /// a kind of folder is missing or one isn't an existing folder.
+    pub fn files(&self, port: u16, any_file: impl FnOnce() -> bool) -> Result<SessionFiles, String> {
+        SessionFiles::new(&self.read_roots, &self.write_roots, any_file, |missing| {
+            let folder = vectorcraft_ui_egui::agents::default_folder().unwrap_or_else(|| "agent-files".into());
+            let exe = std::env::current_exe().unwrap_or_else(|_| "vectorcraft".into());
+            format!(
+                "--control (or VECTORCRAFT_CONTROL_PORT) needs --automation-read-root, a folder control requests may open files from, and --automation-write-root, a folder they may save files to: {missing}.\n\
+                 For example (make the folders first if they aren't there, and add your other options, such as --safe-mode):\n  {}\n\
+                 Without either folder, --control works only while “Let agents use files outside their folders” is on in Preferences › AI Integrations: control requests can then open, change and replace any file that you can.",
+                self.example(port, &exe, |key| std::env::var_os(key), &folder)
+            )
+        })
+    }
+
+    /// A command line for this install with the folders given, and `default` for a missing kind.
+    fn example(&self, port: u16, exe: &Path, env: impl Fn(&str) -> Option<OsString>, default: &Path) -> String {
+        let text = |folders: &[PathBuf]| folders.iter().filter_map(|folder| folder.to_str().map(str::to_owned)).collect::<Vec<_>>();
+        let (read, write) = (text(&self.read_roots), text(&self.write_roots));
+        let options = vec!["--control".to_owned(), port.to_string()];
+        FolderCommand { program: Program::App, options, read: &read, write: &write }.line(exe, env, default)
     }
 }
 
@@ -166,6 +192,37 @@ mod tests {
             assert!(control.consume(&a, &mut args)?, "{a}");
         }
         Ok(control.options())
+    }
+
+    /// A control port needs a folder of both kinds, on the command line or from the environment. The setting for any file
+    /// counts only without either.
+    #[test]
+    fn a_control_port_needs_both_folders() {
+        let dir = Some(std::env::temp_dir());
+        for (read, write, why) in [
+            (None, None, "neither was given"),
+            (dir.clone(), None, "--automation-write-root is missing"),
+            (None, dir.clone(), "--automation-read-root is missing"),
+        ] {
+            let neither = read.is_none() && write.is_none();
+            let args = AutomationArgs::new(read, write);
+            let error = args.files(7979, || false).map(drop).unwrap_err();
+            for part in ["--automation-read-root", "--automation-write-root", why, " --control 7979 ", "Preferences › AI Integrations"] {
+                assert!(error.contains(part), "{part}: {error}");
+            }
+            assert_eq!(matches!(args.files(7979, || true), Ok(SessionFiles::Any)), neither, "{why}");
+        }
+        for on in [false, true] {
+            let files = AutomationArgs::new(dir.clone(), dir.clone()).files(7979, || on);
+            assert!(matches!(files, Ok(SessionFiles::Folders(roots)) if !roots.is_any_file()), "{on}");
+        }
+    }
+
+    #[test]
+    fn the_example_keeps_the_port_and_the_folder_given() {
+        let args = AutomationArgs::new(Some("/work/in".into()), None);
+        let line = args.example(7979, Path::new("/usr/bin/vectorcraft"), |_| None, Path::new("/work/agents"));
+        assert_eq!(line, "/usr/bin/vectorcraft --control 7979 --automation-read-root /work/in --automation-write-root /work/agents");
     }
 
     #[test]
