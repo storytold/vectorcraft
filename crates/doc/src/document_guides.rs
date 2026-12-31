@@ -1180,8 +1180,11 @@ impl Document {
     pub fn with_own_symbol_sets(&mut self, art: &Node, densities: &BTreeMap<NodeId, serde_json::Value>) -> Option<Node> {
         let mut sets = HashSet::new();
         let mut max = 0;
+        // While the counter is in the lower half of the range, the ids it gives out do not reach the upper
+        // half. Raising it above an id there could leave the document no ids.
+        let end = if self.peek_next_id() < MAX_NEXT_ID / 2 { MAX_NEXT_ID / 2 } else { MAX_NEXT_ID };
         crate::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| {
-            if n.id.0 < MAX_NEXT_ID {
+            if n.id.0 < end {
                 max = max.max(n.id.0);
             }
             if is_symbol_set(n) {
@@ -1267,29 +1270,41 @@ impl Document {
         if densities.is_empty() && !self.unknown.contains_key(Self::SYMBOL_SET_DENSITY_KEY) {
             return;
         }
-        let mut pairs = vec![(source, copy)];
-        while let Some((s, c)) = pairs.pop() {
-            match densities.get(&s.id) {
-                Some(v) => {
-                    if let serde_json::Value::Object(m) =
-                        self.unknown.entry(Self::SYMBOL_SET_DENSITY_KEY).or_insert_with(|| serde_json::Value::Object(Default::default()))
-                    {
-                        m.insert(c.id.0.to_string(), v.clone());
-                    }
-                }
-                None => {
-                    if let Some(serde_json::Value::Object(m)) = self.unknown.get_mut(Self::SYMBOL_SET_DENSITY_KEY) {
-                        m.remove(&c.id.0.to_string());
-                    }
+        each_copied(source, copy, |s, c| match densities.get(&s.id) {
+            Some(v) => {
+                if let serde_json::Value::Object(m) =
+                    self.unknown.entry(Self::SYMBOL_SET_DENSITY_KEY).or_insert_with(|| serde_json::Value::Object(Default::default()))
+                {
+                    m.insert(c.id.0.to_string(), v.clone());
                 }
             }
-            if let (Some(sc), Some(cc)) = (s.children(), c.children()) {
-                pairs.extend(sc.iter().zip(cc.iter()).map(|(a, b)| (&**a, &**b)));
+            None => {
+                if let Some(serde_json::Value::Object(m)) = self.unknown.get_mut(Self::SYMBOL_SET_DENSITY_KEY) {
+                    m.remove(&c.id.0.to_string());
+                }
             }
-            if let (Some(sm), Some(cm)) = (&s.extras().mask, &c.extras().mask) {
-                pairs.push((&*sm.art, &*cm.art));
-            }
+        });
+    }
+
+    /// What `reid` makes of `art`: a copy with new ids and the same tree. `art` is not in the document yet, and
+    /// a command gave the objects in it with ids from `first` on their ids, `first` being what
+    /// [`Self::peek_next_id`] was before. [`Self::reid`] does not find the symbol sets among those in the
+    /// document, so their copies get the Symbol Set Densities recorded for them here.
+    pub fn reid_made(&mut self, first: u64, art: Node, reid: impl FnOnce(&mut Self, Node) -> Node) -> Node {
+        let made = first..self.peek_next_id();
+        let densities = self.set_densities_where([&art], |n| made.contains(&n.id.0));
+        if densities.is_empty() {
+            return reid(self, art);
         }
+        let copy = reid(self, art.clone());
+        let mut copied = BTreeMap::new();
+        each_copied(&art, &copy, |s, c| {
+            if let Some(density) = densities.get(&s.id) {
+                copied.insert(c.id, density.clone());
+            }
+        });
+        self.add_set_densities(copied);
+        copy
     }
 
     /// Copy related artwork with fresh IDs, retaining only connector targets inside the copy.
@@ -1572,6 +1587,21 @@ pub fn with_settled_symbol_sets(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
         }
     }
     art
+}
+
+/// Calls `f` with `source` and its copy `copy`, and with each object in `source`, opacity masks included, and
+/// its copy.
+fn each_copied(source: &Node, copy: &Node, mut f: impl FnMut(&Node, &Node)) {
+    let mut pairs = vec![(source, copy)];
+    while let Some((s, c)) = pairs.pop() {
+        f(s, c);
+        if let (Some(sc), Some(cc)) = (s.children(), c.children()) {
+            pairs.extend(sc.iter().zip(cc.iter()).map(|(a, b)| (&**a, &**b)));
+        }
+        if let (Some(sm), Some(cm)) = (&s.extras().mask, &c.extras().mask) {
+            pairs.push((&*sm.art, &*cm.art));
+        }
+    }
 }
 
 /// Whether `n` has the id and name of `set` and the same objects in it, as far apart ([`spaced_alike`]).

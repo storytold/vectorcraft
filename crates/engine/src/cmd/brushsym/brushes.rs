@@ -1192,7 +1192,7 @@ pub(super) fn brush_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
     b.name = brush::unique_name(&lib, &format!("{} copy", name.trim()));
     let copy = b.name.clone();
     s.edit("Replace Brush Art", |d, _| {
-        own_symbol_sets(d, &mut b, lib.get(i));
+        own_symbol_sets(d, &mut b, None);
         lib.insert(i + 1, b);
         d.unknown.insert(brush::CURRENT_KEY.into(), json!(copy));
         brush::store(d, &lib);

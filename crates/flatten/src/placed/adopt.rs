@@ -490,8 +490,17 @@ fn same_brush(dst: &Document, ours: &Brush, theirs: &Brush) -> bool {
 /// Is `ours`, the pieces of art of a brush of `dst`, the art `theirs` of a brush to place, whatever ids they
 /// have ([`canon`])? The symbol sets of `ours` can have got ids of `dst` ([`with_settled_symbol_sets`]).
 fn same_brush_art(dst: &Document, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
-    let (ours, theirs) = (with_settled_symbol_sets(ours), with_settled_symbol_sets(theirs));
-    ours.len() == theirs.len() && canon(dst, &named(dst, &ours)).same(&canon(dst, &theirs))
+    ours.len() == theirs.len() && canon_own_brush_art(dst, ours).same(&canon_brush_art(dst, theirs))
+}
+
+/// The pieces of art of a brush to place, to compare in [`same_brush_art`].
+fn canon_brush_art(dst: &Document, theirs: &[Arc<Node>]) -> ArtTrees {
+    canon(dst, &with_settled_symbol_sets(theirs))
+}
+
+/// The pieces of art of a brush of `dst`, to compare in [`same_brush_art`].
+fn canon_own_brush_art(dst: &Document, ours: &[Arc<Node>]) -> ArtTrees {
+    canon(dst, &named(dst, &with_settled_symbol_sets(ours)))
 }
 
 /// Do graph designs `a` and `b` draw the same, with their connectors attached to the same objects of
@@ -1044,10 +1053,14 @@ fn reusable_name(
                 refs(art, &mut masks, &mut rename);
             }
             let (incoming, art) = incoming.apart();
+            // The candidates are compared with one copy of the art.
+            let theirs = std::cell::OnceCell::new();
             held.brushes.matching(&key.1, &key.1, only, |candidate| {
                 let (mut normalized, own) = candidate.apart();
                 normalized.name = incoming.name.clone();
-                normalized == incoming && same_brush_art(dst, &own, &art)
+                normalized == incoming
+                    && own.len() == art.len()
+                    && canon_own_brush_art(dst, &own).same(theirs.get_or_init(|| canon_brush_art(dst, &art)))
             })
         }
         ResourceKind::GraphDesign => {
@@ -1773,7 +1786,8 @@ fn share_sources(dst: &mut Document, src: &Document, names: &Renames) {
 }
 
 /// Copy the resources that `n` uses and `dst` lacks from `src`, a copy of `dst` that resources were
-/// added to, under the names they have there.
+/// added to, under the names they have there. The symbol sets in their art have the Symbol Set Densities that
+/// `src` records.
 pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
     let composites = src.composite_fonts.len() > dst.composite_fonts.len();
     let (used, src_brushes, families, dimension_families) = collect_resources(src, std::slice::from_mut(n), composites, true, None);
@@ -1794,6 +1808,7 @@ pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
     for name in lacking {
         if let Some(symbol) = src.symbols.iter().find(|s| s.name == *name) {
             dst.symbols.push(symbol.clone());
+            dst.add_set_densities(src.set_densities_in([&*symbol.art]));
             SymbolOptions::of(src, name).give(dst, name);
         }
     }
@@ -1802,6 +1817,7 @@ pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
             && let Some(pattern) = src.pattern(name)
         {
             dst.patterns.push(pattern.clone());
+            dst.add_set_densities(src.set_densities_in(pattern.art.iter().map(|art| &**art)));
         }
     }
     let held: HashSet<&str> = dst.graph_designs.iter().map(|g| g.name.as_str()).collect();
@@ -1809,6 +1825,7 @@ pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
     for name in lacking {
         if let Some(design) = src.graph_designs.iter().find(|g| g.name == *name) {
             dst.graph_designs.push(design.clone());
+            dst.add_set_densities(src.set_densities_in([&*design.art]));
         }
     }
     for name in &used.swatches {
@@ -1822,6 +1839,7 @@ pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
     let lacks = |name: &&String| !held.iter().any(|b| b.name == **name);
     let brushes: Vec<Brush> = used.brushes.iter().filter(lacks).filter_map(|name| src_brushes.iter().find(|b| b.name == *name)).cloned().collect();
     vectorcraft_brush::append(dst, &brushes);
+    dst.add_set_densities(src.set_densities_in(brushes.iter().flat_map(Brush::art)));
     let named =
         |name: &String| CompositeFont::named(&src.composite_fonts, name).filter(|f| CompositeFont::named(&dst.composite_fonts, &f.name).is_none());
     let fonts: Vec<CompositeFont> = families.union(&dimension_families).filter_map(named).cloned().collect();
@@ -2435,6 +2453,40 @@ mod linked_swatch_tests {
         for (d, what) in [(placed, "placed"), (copied, "copied")] {
             assert_eq!(d.tint_paint("Ink", 0.5).and_then(|p| p.color()), Some(rgb.tinted(0.5)), "{what}");
         }
+    }
+
+    /// The symbol sets in the symbol, pattern, graph design and brush copied from an expanded copy of the
+    /// document have the densities recorded there. The set of an object on a layer there leaves its own behind.
+    #[test]
+    fn copied_definitions_bring_the_densities_of_their_sets() {
+        let set = |id: u64| {
+            let mut set = Node::group(NodeId(id), vec![Arc::new(filled(id + 1, Paint::solid(RED)))]);
+            set.name = Some(vectorcraft_doc::SYMBOL_SET.into());
+            set
+        };
+        let mut from = holding(&[]);
+        from.symbols.push(Symbol { dynamic: false, name: "Badge".into(), art: Arc::new(set(900)) });
+        from.patterns.push(PatternDef::new("Tile", vec![Arc::new(set(910))]));
+        from.graph_designs.push(GraphDesign { name: "Bar".into(), art: Arc::new(set(920)) });
+        let kind = BrushKind::Art(vectorcraft_brush::ArtBrush { art: set(930), ..Default::default() });
+        vectorcraft_brush::store(&mut from, &[Brush { name: "Nib".into(), kind }]);
+        let layer = from.layers[0].id;
+        from.insert(Some(layer), 0, set(940)).unwrap();
+        from.raise_next_id(1000);
+        let densities = serde_json::json!({"900": 2.0, "910": 3.0, "920": 4.0, "930": 6.0, "940": 7.0});
+        from.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), densities);
+
+        let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY });
+        let mut painted = filled(2, pattern_paint("Tile"));
+        painted.appearance.set_stroke(Paint::solid(RED));
+        painted.appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+        let mut graph = Node::group(NodeId(3), vec![]);
+        graph.extras_mut().graph = Some(Box::new(GraphSpec { series_markers: vec![Some("Bar".into())], ..Default::default() }));
+        let mut art = Node::group(NodeId(4), [instance, painted, graph].map(Arc::new).to_vec());
+        let mut d = holding(&[]);
+        copy_added(&mut d, &from, &mut art);
+        assert_eq!((d.symbols.len(), d.patterns.len(), d.graph_designs.len()), (1, 1, 1));
+        assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY], serde_json::json!({"900": 2.0, "910": 3.0, "920": 4.0, "930": 6.0}));
     }
 
     /// An ink that the document holds in the same CMYK color takes the RGB color of the file's, unless it

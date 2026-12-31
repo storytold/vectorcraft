@@ -978,11 +978,14 @@ fn a_set_in_a_brush_keeps_its_density() {
         ("expand", "deleted"),
         ("outline", "changed"),
         ("outline", "deleted"),
+        ("outline scaled", "changed"),
         ("duplicate", "changed"),
+        ("tile", "changed"),
     ] {
         let mut s = session();
         let set = sparse_set(&mut s);
         row_brush(&mut s, set);
+        s.execute("brush.new", &json!({"type": "pattern", "name": "Tiled", "ids": [set.0]})).unwrap();
         if source == "deleted" {
             s.select(|_, sel| sel.set([set])).unwrap();
             s.execute("edit.clear", &json!({})).unwrap();
@@ -999,8 +1002,13 @@ fn a_set_in_a_brush_keeps_its_density() {
                 let line = line_with_row_brush(&mut s);
                 s.execute("object.expandBrush", &json!({"ids": [line]})).unwrap();
             }
-            "outline" => {
+            "outline" | "outline scaled" => {
                 let line = line_with_row_brush(&mut s);
+                if case == "outline scaled" {
+                    // With Scale Strokes & Effects on, the outlined art gets new ids a second time.
+                    let params = json!({"moveV": 30, "strokes": true});
+                    s.execute("effect.apply", &json!({"ids": [line], "item": null, "effect": "distort.transform", "params": params})).unwrap();
+                }
                 s.select(|_, sel| sel.set([NodeId(line.as_u64().unwrap())])).unwrap();
                 s.execute("object.path.outlineStroke", &json!({})).unwrap();
             }
@@ -1010,13 +1018,47 @@ fn a_set_in_a_brush_keeps_its_density() {
                 s.execute("brush.placeArt", &json!({"name": copy})).unwrap();
             }
             _ => {
-                s.execute("brush.placeArt", &json!({"name": "Row"})).unwrap();
+                s.execute("brush.placeArt", &json!({"name": if case == "tile" { "Tiled" } else { "Row" }})).unwrap();
             }
         }
         let made: Vec<NodeId> = layer_sets(&s).into_iter().filter(|id| !had.contains(id)).collect();
         assert_eq!(made.len(), 1, "{case} {source}");
         assert_packs_from_density_2(&mut s, made[0], &format!("{case} {source}"));
     }
+}
+
+/// Replace Brush Art that adds a copy of a pattern brush gives the sets in the tiles it leaves as they are ids
+/// of their own, with the density they have in the brush.
+#[test]
+fn a_brush_copy_with_a_new_tile_has_sets_of_its_own() {
+    let mut s = session();
+    let set = sparse_set(&mut s);
+    s.execute("object.pattern.make", &json!({"name": "Tile", "ids": [set.0], "edit": false})).unwrap();
+    s.execute("brush.new", &json!({"type": "pattern", "name": "Tiled", "ids": [set.0]})).unwrap();
+    s.execute("brush.options", &json!({"name": "Tiled", "params": {"start_tile": "Tile"}})).unwrap();
+    let line = s.execute("shape.line", &json!({"x1": 50, "y1": 200, "x2": 350, "y2": 200})).unwrap()["id"].clone();
+    s.execute("brush.apply", &json!({"name": "Tiled", "ids": [line]})).unwrap();
+    let side = s.execute("shape.rectangle", &json!({"x": 40, "y": 100, "width": 60, "height": 20})).unwrap()["id"].clone();
+    let copy = s.execute("brush.replaceArt", &json!({"name": "Tiled", "ids": [side], "applyToStrokes": false})).unwrap()["name"].clone();
+    assert_ne!(copy, "Tiled");
+
+    let d = &s.doc().unwrap().doc;
+    let start_set = |name: &str| {
+        let brush = vectorcraft_brush::find(d, name).unwrap();
+        let vectorcraft_brush::BrushKind::Pattern(tiles) = &brush.kind else { panic!("{name} is no pattern brush") };
+        let mut sets = vec![];
+        tiles.start.as_ref().unwrap().walk(&mut |n| {
+            if vectorcraft_engine::cmd::is_symbol_set(n) {
+                sets.push(n.id);
+            }
+        });
+        assert_eq!(sets.len(), 1, "{name}");
+        sets[0]
+    };
+    let (own, copied) = (start_set("Tiled"), start_set(copy.as_str().unwrap()));
+    assert_ne!(own, copied);
+    let density = |id: NodeId| d.unknown[Document::SYMBOL_SET_DENSITY_KEY][id.0.to_string()].as_f64();
+    assert_eq!([density(own), density(copied)], [Some(2.0), Some(2.0)]);
 }
 
 /// Choosing the pattern with a set that a brush already has as its tile changes nothing and adds no undo step.

@@ -1049,6 +1049,65 @@ fn stored_art_gets_symbol_sets_of_its_own() {
     assert!(d.with_own_symbol_sets(&Node::group(a, vec![]), &given).is_none());
 }
 
+/// A set that a graph draws can come from either of two designs with the same instances: it has their density
+/// when it is one, and none when the designs have different ones.
+#[test]
+fn a_graph_set_has_no_density_when_its_designs_differ() {
+    let set = |id: u64| {
+        let instance = Node::new(NodeId(id + 1), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+        let mut set = Node::group(NodeId(id), vec![Arc::new(instance)]);
+        set.name = Some(SYMBOL_SET.into());
+        Arc::new(set)
+    };
+    let mut d = Document::new(100.0, 100.0);
+    d.graph_designs.extend([("Dots", 500), ("Spots", 510)].map(|(name, id)| GraphDesign { name: name.into(), art: set(id) }));
+    let mut graph = Node::group(NodeId(520), vec![set(530)]);
+    let series_markers = vec![Some("Dots".into()), Some("Spots".into())];
+    graph.extras_mut().graph = Some(Box::new(GraphSpec { series_markers, ..Default::default() }));
+    for (spots, want) in [(2.0, Some(2.0)), (3.0, None)] {
+        d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"500": 2.0, "510": spots}));
+        assert_eq!(d.graph_set_densities(&graph).get(&NodeId(530)).and_then(serde_json::Value::as_f64), want);
+    }
+}
+
+/// The set in art with an id at the end of the range gets an id of its own, and the document keeps ids to give out.
+#[test]
+fn stored_art_with_an_id_at_the_end_of_the_range_leaves_the_document_ids() {
+    let (mut d, a, _) = doc_with_rects();
+    let last = NodeId((1 << 62) - 1);
+    let mut set = Node::group(a, vec![]);
+    set.name = Some(SYMBOL_SET.into());
+    let left = d.ids_left();
+    let own = d.with_own_symbol_sets(&Node::group(last, vec![Arc::new(set)]), &[(a, serde_json::json!(2.0))].into_iter().collect()).unwrap();
+    let set = own.children().unwrap()[0].id;
+    assert_eq!(own.id, last);
+    assert!(set != a && set != last, "{set:?}");
+    assert_eq!(d.ids_left(), left - 1);
+    assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY], serde_json::json!({ set.0.to_string(): 2.0 }));
+}
+
+/// A second copy of a set that is not in the document yet takes the density recorded for the first. A set with an
+/// id from before takes none, since the record under that id is of another set.
+#[test]
+fn a_copy_of_a_set_a_command_made_keeps_its_density() {
+    let (mut d, _, _) = doc_with_rects();
+    let earlier = d.alloc_id();
+    let first = d.peek_next_id();
+    let made = d.alloc_id();
+    let set = |id: NodeId| {
+        let mut set = Node::group(id, vec![]);
+        set.name = Some(SYMBOL_SET.into());
+        Arc::new(set)
+    };
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({ earlier.0.to_string(): 9.0, made.0.to_string(): 2.0 }));
+    let art = Node::group(NodeId(0), vec![set(earlier), set(made)]);
+    let copy = d.reid_made(first, art, Document::reid_drawn);
+    let density = |id: NodeId| d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(id.0.to_string()).and_then(serde_json::Value::as_f64);
+    let copies: Vec<NodeId> = copy.children().unwrap().iter().map(|c| c.id).collect();
+    assert!(!copies.contains(&earlier) && !copies.contains(&made), "{copies:?}");
+    assert_eq!(copies.iter().map(|id| density(*id)).collect::<Vec<_>>(), [None, Some(2.0)]);
+}
+
 /// The copy of a set in an object's opacity mask takes the density recorded for the set.
 #[test]
 fn carry_set_densities_follows_an_opacity_mask() {

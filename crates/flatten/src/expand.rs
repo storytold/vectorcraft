@@ -253,14 +253,16 @@ fn expand_beside_images(
 /// ([`reshape`](vectorcraft_render::effects::reshape)), with ids of its own ([`with_own_ids`]).
 pub(crate) fn drawn_pieces(d: &mut Document, l: &Node) -> Option<Node> {
     let art = vectorcraft_render::effects::reshape(Some(d), l, None)?;
-    Some(with_own_ids(d, art))
+    let first = d.peek_next_id();
+    Some(with_own_ids(d, art, first))
 }
 
 /// `art`, which the canvas draws for a path or compound shape, with new ids so that it can take the
 /// place of that object ([`vectorcraft_brush::reid_drawn`]). Random in a Transform effect takes its seed from the
 /// id, so the ones in the paths of `art` get the values they have there, with Random off. The opacity mask
-/// of `art` moves to the new art as it is, with the ids and the Random of its objects.
-pub(crate) fn with_own_ids(d: &mut Document, mut art: Node) -> Node {
+/// of `art` moves to the new art as it is, with the ids and the Random of its objects. The objects in `art` with
+/// ids from `first` on were made for it ([`Document::reid_made`]).
+pub(crate) fn with_own_ids(d: &mut Document, mut art: Node, first: u64) -> Node {
     fn settle(n: &mut Node) {
         settle_own(n);
         // The members of a compound path draw nothing of their own. The steps of a blend and the copies of a
@@ -271,7 +273,7 @@ pub(crate) fn with_own_ids(d: &mut Document, mut art: Node) -> Node {
     }
     let mask = art.extras_if_any().and_then(|e| e.mask.take());
     settle(&mut art);
-    let mut own = vectorcraft_brush::reid_drawn(d, art);
+    let mut own = d.reid_made(first, art, vectorcraft_brush::reid_drawn);
     if mask.is_some() {
         own.extras_mut().mask = mask;
     }
@@ -422,12 +424,13 @@ fn expanded_image_within(
     (limit, placed): (usize, usize),
     mut expand: impl FnMut(&mut Document, &Node, usize) -> Option<Node>,
 ) -> Option<Node> {
+    let first = d.peek_next_id();
     let art = if vectorcraft_render::effects::images_transform_art(&image.art) {
         within_generated_limit(&mut expand, |expand| expand_pieces(d, &image.art, limit, expand))?
     } else {
         expand(d, &image.art, limit)?
     };
-    image.placed(d, art, placed)
+    image.placed(d, art, first, placed)
 }
 
 /// Path `l` for the copies of it whose Rasterize images its own Transform effects place
