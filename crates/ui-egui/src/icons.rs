@@ -117,7 +117,7 @@ pub fn tool_icon(name: &str) -> &'static str {
         "tool-pen" => "dc-pen",
         "tool-pen-add" => "dc-pen-add",
         "tool-pen-delete" => "dc-pen-delete",
-        "tool-anchor" => "dc-anchor",
+        "tool-anchor" => "dc-pen-convert",
         "tool-quick-pen" => "dc-quick-pen",
         "tool-curvature" => "dc-curvature",
         "tool-type" => "dc-type",
@@ -485,10 +485,10 @@ mod tests {
     }
 
     // Regression test for #479: the Add and Delete Anchor Point tools' icons were drawn apart from
-    // the Pen tool's, so the three tools didn't read as one family. Add and Delete have one nib, made
-    // of the same parts at the same angle as the Pen's, with a plus or a minus beside it.
+    // the Pen tool's, so the tools didn't read as one family. The Pen's icon is a nib alone, and every
+    // other pen tool shows the same nib with a badge of its own beside it.
     #[test]
-    fn the_add_and_delete_anchor_tool_icons_are_the_pen_icon_with_a_badge() {
+    fn the_pen_tools_show_the_pen_icon_with_a_badge_each() {
         // The nib is the icon's turned group; the badge follows it.
         let split = |tool: &str| -> (String, String) {
             let svg = app_svg(tool_icon(tool));
@@ -496,19 +496,16 @@ mod tests {
             let nib = nib.split_once("<g ").unwrap_or_else(|| panic!("{tool}'s icon has a nib group")).1;
             (nib.to_owned(), badge.trim().trim_end_matches("</svg>").to_owned())
         };
-        // The group's turn, then the kinds of its shapes in their order.
-        let parts = |nib: &str| -> Vec<String> {
-            let shapes = nib.split('<').skip(1).filter_map(|shape| shape.split(' ').next());
-            nib.split('>').take(1).chain(shapes).map(str::to_owned).collect()
-        };
-        let (pen, curve) = split("tool-pen");
-        let ((add, plus), (delete, minus)) = (split("tool-pen-add"), split("tool-pen-delete"));
-        assert!(parts(&pen).len() > 2, "the Pen's nib has shapes: {pen}");
-        assert!(curve.contains("<circle") && curve != plus && curve != minus, "the Pen draws a curve to an anchor point, no badge: {curve}");
-        assert_eq!(add, delete, "Add and Delete show one nib");
-        assert_eq!(parts(&add), parts(&pen), "the nib has the parts of the Pen's");
-        assert!(!plus.is_empty() && !minus.is_empty(), "each has a badge");
-        assert_ne!(plus, minus, "plus and minus differ");
+        let (pen, no_badge) = split("tool-pen");
+        assert!(pen.matches("<path").count() == 2, "the nib has a light and a shaded half: {pen}");
+        assert_eq!(no_badge, "", "the Pen shows the nib alone");
+        let mut badges = std::collections::HashSet::new();
+        for tool in ["tool-pen-add", "tool-pen-delete", "tool-anchor", "tool-curvature", "tool-quick-pen", "dc-smart-pen"] {
+            let (nib, badge) = split(tool);
+            assert_eq!(nib, pen, "{tool} shows the Pen's nib");
+            assert!(!badge.is_empty(), "{tool} has a badge");
+            assert!(badges.insert(badge), "{tool} shares its badge with another pen tool");
+        }
         assert_eq!((tool_icon("tool-pen-add"), tool_icon("tool-pen-delete")), ("dc-pen-add", "dc-pen-delete"), "each tool shows its own badge");
     }
 

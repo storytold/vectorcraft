@@ -742,6 +742,7 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     ("view.livePaintGaps", "dc-live-paint-gaps"),
     ("view.curvatureComb", "dc-curvature-comb"),
     ("view.fontMetricGuides", "dc-font-metric-guides"),
+    ("view.objectCenters", "dc-center-show"),
     ("view.guides", "dc-guide-vertical"),
     ("view.guides.lock", "dc-lock-guides"),
     ("view.guides.make", "dc-make-guides"),
