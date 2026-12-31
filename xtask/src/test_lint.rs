@@ -392,6 +392,9 @@
 //! `link-on-ui` also reads code that ships: a command of the interface that reads linked files on the UI
 //! thread ([`link_on_ui`]).
 //!
+//! `unnamed-area` also reads code that ships: a part of a panel or a dialog that takes clicks, drags or the
+//! keyboard focus and gives a screen reader no role and no name ([`unnamed_area`]).
+//!
 //! These rules find code that the compiler or Clippy refuses in a build that is not made before a push:
 //! - `complex-type`: a type that Clippy's `type_complexity` refuses ([`complex_type`]).
 //! - `fixed-chunks`: `chunks_exact(4)`, which Clippy's `chunks_exact_to_as_chunks` refuses
@@ -564,6 +567,7 @@ mod unheld_answer;
 mod unknown_command;
 mod unmade_folder;
 mod unmarked_paint;
+mod unnamed_area;
 mod unpainted_bounds;
 mod unpainted_stroke;
 mod unread_params;
@@ -738,6 +742,7 @@ pub enum Rule {
     EnglishLabel,
     ClearedCache,
     LinkOnUi,
+    UnnamedArea,
     IdleFrame,
     UntargetedField,
     UnmarkedClipPaint,
@@ -875,6 +880,7 @@ impl Rule {
         Rule::EnglishLabel,
         Rule::ClearedCache,
         Rule::LinkOnUi,
+        Rule::UnnamedArea,
         Rule::IdleFrame,
         Rule::UntargetedField,
         Rule::UnmarkedClipPaint,
@@ -1012,6 +1018,7 @@ impl Rule {
             Rule::EnglishLabel => "english-label",
             Rule::ClearedCache => "cleared-cache",
             Rule::LinkOnUi => "link-on-ui",
+            Rule::UnnamedArea => "unnamed-area",
             Rule::IdleFrame => "idle-frame",
             Rule::UntargetedField => "untargeted-field",
             Rule::UnmarkedClipPaint => "unmarked-clip-paint",
@@ -1336,6 +1343,9 @@ impl Rule {
             Rule::LinkOnUi => {
                 "run the command through `placing::update`, `placing::relink`, `placing::relink_one` or `placing::embed` of crates/ui-egui, which read the files on another thread first. In a function that one of them runs, say so in an allow comment"
             }
+            Rule::UnnamedArea => {
+                "use a component of `craft::ui`, such as `IconButton` or `choice::Swatch`, or call `widget_info` on the response with the role and the translated name. If another control has the same action and a name, say so in an allow comment"
+            }
             Rule::IdleFrame => "call `vectorcraft_text::FontDb::global().wait_for_installed()` first: the end of the font scan asks for a frame",
             Rule::UntargetedField => {
                 "add `.edit_target(selection_target(app))`, or `shape_edit_target(app)` where the edit clears the selected anchors. If the value is no value of the selection, say so in an allow comment"
@@ -1493,6 +1503,7 @@ fn route_gate_changed(
 /// `cleared-cache` when the function starts to make textures, which read the code that ships too, of
 /// `hex-alpha`, whose check or caller can be on another line, and of `unchecked-row` and `dropped-range`,
 /// whose hit is on the row or the field while a later call or statement can lead to it.
+/// An `unnamed-area` hit also counts if the area lost its `widget_info`.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts, and an `untargeted-field`
 /// hit if the field lost its target.
 /// An `unmade-folder` hit also counts if the test lost the line that made the folder.
@@ -1535,6 +1546,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::EnglishLabel
             | Rule::ClearedCache
             | Rule::LinkOnUi
+            | Rule::UnnamedArea
             | Rule::IdleFrame
             | Rule::UntargetedField
             | Rule::UnmadeFolder
@@ -4342,6 +4354,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(english_label::hits(&file, inherited_cfgs));
     hits.extend(cleared_cache::hits(&file, inherited_cfgs));
     hits.extend(link_on_ui::hits(&file, inherited_cfgs));
+    hits.extend(unnamed_area::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
     hits.extend(untargeted_field::hits(&file, inherited_cfgs));
     hits.extend(unmarked_paint::hits(&file, inherited_cfgs));
@@ -23457,12 +23470,14 @@ mod tests {
         let field =
             "fn row(ui: &mut Ui, app: &mut App) {\n    let out = NumberField::new(\"Width\", bind).show(ui);\n    apply(app, out.edit.events);\n}\n";
         let row = "fn params() -> Vec<Param> {\n    vec![\n        Param::custom(\"tones\", \"\", draw)\n            .full_width()\n            .companions(KEYS),\n    ]\n}\n";
+        let area = "fn grip(ui: &mut Ui) {\n    let r = ui.interact(rect, id, Sense::click());\n    r.clicked();\n}\n";
         let repo = TempRepo::new("later-line");
         std::fs::create_dir_all(repo.join("crates/ui-egui/src/panels")).unwrap();
         git(&repo, &["init", "--quiet"]).unwrap();
         for (src, before, rule, at) in [
             (field, field.replace("apply(app, out.edit.events)", "apply(app, out)"), Rule::DroppedRange, 2),
             (row, row.replace("            .companions(KEYS),\n", ""), Rule::UncheckedRow, 3),
+            (area, area.replace("    r.clicked", "    r.widget_info(info);\n    r.clicked"), Rule::UnnamedArea, 2),
         ] {
             assert_ne!(src, before);
             let of_rule = |src: &str| -> Vec<Hit> { lint_file(path, src, &ctx()).into_iter().filter(|h| h.rule == rule).collect() };
