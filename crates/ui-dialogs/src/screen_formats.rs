@@ -432,8 +432,9 @@ pub fn artboard_size_check(ui: &mut Ui, on: bool, off: Option<&'static str>) -> 
 /// dialog's format presets), the Format Settings gear (which sets `__settings`), the format rows
 /// (scale, suffix, format) and Add Scale, as wide as `ui` allows: the dialog's and the Asset Export
 /// panel's rows. A row edit makes `preset` "". With `off`, everything but `menu` is disabled and its
-/// tooltip gives that reason. Nothing is kept between passes: the rows are built over `fields` each
-/// pass.
+/// tooltip gives that reason. The rows are built over `fields` each pass. Only a click on Add Scale is
+/// kept for the next one, which scrolls the new row into view; rows a preset or a platform sets leave
+/// the view where it is.
 pub fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Option<FormatMenu<'_>>, off: Option<&'static str>) -> Response {
     let mut rows: Vec<Value> = fields.get("formats").and_then(Value::as_array).cloned().unwrap_or_default();
     let preset = text(fields, "preset").to_string();
@@ -456,6 +457,7 @@ pub fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Option<Forma
     let (mut platform, mut remove) = (None, None);
     let one = rows.len() == 1;
     let first = settings_format(&rows);
+    let added = ui.scope_id().with("efs-added");
     let shown = Stack::new().show(ui, |ui, _| {
         // The label stands on the buttons' line; the buttons end at the right edge, and a column too narrow for them puts
         // them on more lines.
@@ -538,7 +540,13 @@ pub fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Option<Forma
                 }
             }
         });
-        add |= off_for(Button::new(tl!("+ Add Scale")), off).show(ui).clicked();
+        let button = off_for(Button::new(tl!("+ Add Scale")), off).show(ui);
+        add |= button.clicked();
+        // The row Add Scale added in the last pass is above the button now: both are scrolled into view.
+        if ui.data_mut(|d| d.remove_temp::<bool>(added)) == Some(true) {
+            let row = button.rect.height() + ui.spacing().item_spacing.y;
+            ui.scroll_to_rect(button.rect.with_min_y(button.rect.min.y - row), None);
+        }
     });
     if open_settings {
         fields.insert("__settings".into(), json!(first));
@@ -562,6 +570,8 @@ pub fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Option<Forma
         let size = ScreenSize::Scale(largest.floor() + 1.0);
         rows.push(json!({"format": "png", "scale": size.label(), "suffix": size.suffix()}));
         edited = true;
+        ui.data_mut(|d| d.insert_temp(added, true));
+        ui.ctx().request_repaint();
     }
     // Rows changed by hand are no longer a preset's.
     if edited {

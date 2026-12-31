@@ -919,7 +919,7 @@ fn check_import_size(path: &str, explicit: bool) -> Result<(), String> {
         if let Ok(f) = std::fs::File::open(path) {
             let _ = f.take(64 << 10).read_to_end(&mut head);
         }
-        if fileio::detect(path, &head).is_some() {
+        if fileio::detects_readable(path, &head) {
             return Ok(());
         }
     }

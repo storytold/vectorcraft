@@ -69,7 +69,10 @@ pub(crate) fn objects_in_range(d: &Document, ids: &[NodeId]) -> bool {
     // Coordinates at most this far from 0 keep a curve's measured bounds within `limit` whatever
     // the rounding of its extrema.
     let points_limit = limit * (1.0 - 1e-9);
-    let node_ok = |n: &vectorcraft_doc::Node| points_in_range(n, points_limit) || n.geometric_bounds().is_none_or(|b| rect_within(b, limit));
+    // Bounds are folded with min and max, which skip NaN, so the points are checked by themselves.
+    let node_ok = |n: &vectorcraft_doc::Node| {
+        points_in_range(n, points_limit) || (points_finite(n) && n.geometric_bounds().is_none_or(|b| rect_within(b, limit)))
+    };
     // A cached document or a few ids: look each one up. Otherwise one walk of the tree, with no
     // path vectors allocated.
     if d.has_lookup_cache() || ids.len() <= 16 {
@@ -94,4 +97,15 @@ fn points_in_range(n: &vectorcraft_doc::Node, limit: f64) -> bool {
         NodeKind::Compound { .. } => n.editing_children().iter().all(|c| points_in_range(c, limit)),
         _ => false,
     }
+}
+
+/// Whether every anchor and handle of the paths in `n` is finite. `true` for an object without paths.
+fn points_finite(n: &vectorcraft_doc::Node) -> bool {
+    let mut finite = true;
+    n.walk(&mut |c| {
+        if let NodeKind::Path { path, .. } = &c.kind {
+            finite &= path.subpaths.iter().flat_map(|s| &s.anchors).all(|a| a.p.is_finite() && a.h_in.is_finite() && a.h_out.is_finite());
+        }
+    });
+    finite
 }
