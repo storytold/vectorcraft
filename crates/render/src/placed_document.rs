@@ -2288,6 +2288,8 @@ struct PastBitmap {
     /// document is cropped to it ([`painted_past_crop`]).
     frame: Rect,
     painted: Option<Rect>,
+    /// How many files deep `painted` was measured, the file itself included.
+    files: usize,
 }
 
 /// The plug-in revision, the layout inputs, for a file that places others the revision of the files
@@ -2299,30 +2301,48 @@ impl PastBitmap {
     fn shows_in(&self, n: &Node) -> bool {
         (self.blends && !n.isolate) || self.painted.is_some()
     }
+
+    /// Was it measured no deeper than [`MAX_DEPTH`] files from the outermost file being measured? One that
+    /// no file is around always fits.
+    fn fits_depth(&self) -> bool {
+        let outside = MEASURED.with_borrow(Vec::len);
+        outside == 0 || outside + self.files <= MAX_DEPTH
+    }
+
+    /// Count the files it was measured from in the measurement under way.
+    fn count_depth(&self) {
+        let outside = MEASURED.with_borrow(Vec::len);
+        DEEPEST.set(DEEPEST.get().max(outside + self.files));
+    }
 }
 
 thread_local! {
-    /// The files whose art this thread is measuring ([`measured_past_crop`]): a file can place itself.
+    /// The files whose art this thread is measuring, from the outermost file to the current one.
+    /// The outermost file counts as the first of up to [`MAX_DEPTH`] files, as it does when drawing.
     static MEASURED: RefCell<Vec<String>> = const { RefCell::new(vec![]) };
-    /// How many times this thread left out the art of a file because it was being measured.
+    /// How many times this thread skipped measuring a file already on the stack or past [`MAX_DEPTH`].
     static LEFT_OUT: Cell<u64> = const { Cell::new(0) };
+    /// The most files deep that the measurement under way went, counted as [`MEASURED`] counts them.
+    static DEEPEST: Cell<usize> = const { Cell::new(0) };
+    #[cfg(test)]
+    static CROP_MEASUREMENTS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The key of a file in [`MEASURED`] while its art is measured.
 struct Measuring;
 
 impl Measuring {
-    /// `None` while the art of the file under `key` is being measured.
+    /// Start measuring the file under `key`. Count it in [`LEFT_OUT`] and return `None` if it is
+    /// already being measured or if [`MAX_DEPTH`] files are already being measured.
     fn begin(key: &str) -> Option<Self> {
         MEASURED.with_borrow_mut(|files| {
-            let new = !files.iter().any(|k| k == key);
-            if !new {
+            if files.len() >= MAX_DEPTH || files.iter().any(|k| k == key) {
                 LEFT_OUT.set(LEFT_OUT.get().wrapping_add(1));
+                return None;
             }
-            new.then(|| {
-                files.push(key.to_owned());
-                Self
-            })
+            files.push(key.to_owned());
+            DEEPEST.set(DEEPEST.get().max(files.len()));
+            Some(Self)
         })
     }
 }
@@ -2350,8 +2370,8 @@ pub(crate) fn painted_past_crop(doc: &Document, p: &PlacedDocument) -> Option<Re
 }
 
 /// What the art of `read`, `p`'s file, paints when that reaches past the frame. Only the own fills,
-/// strokes and effects of a layer and the files placed in the file do. `None` while the art is being
-/// measured.
+/// strokes and effects of a layer and the files placed in the file do. `None` if the file is already
+/// being measured or is past the depth limit.
 fn measured_past_crop(p: &PlacedDocument, read: &ReadDocument) -> Option<Option<Rect>> {
     let paints = |n: &Node| !n.clips() && crate::effects::has_container_appearance(n);
     let own = paints(&read.art) || read.art.children().is_some_and(|c| c.iter().any(|c| paints(c)));
@@ -2359,6 +2379,8 @@ fn measured_past_crop(p: &PlacedDocument, read: &ReadDocument) -> Option<Option<
         return Some(None);
     }
     let _measuring = Measuring::begin(&p.key)?;
+    #[cfg(test)]
+    CROP_MEASUREMENTS.set(CROP_MEASUREMENTS.get() + 1);
     // What is found is kept for Preview.
     let _preview = LayerMode::now().filter(|m| m.outline).map(|m| LayerMode { outline: false, ..m }.enter());
     let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&read.doc.composite_fonts);
@@ -2401,7 +2423,13 @@ fn remembered_past_shows_in(p: &PlacedDocument, n: &Node) -> bool {
 /// What was found last of `p`'s file ([`past_bitmap`]), also after its read was let go.
 fn remembered_past(p: &PlacedDocument) -> Option<PastBitmap> {
     let key = past_key(p);
-    lock(&PAST_BITMAPS).get(&key).cloned()
+    let past = lock(&PAST_BITMAPS).get(&key).cloned()?;
+    if !past.fits_depth() {
+        LEFT_OUT.set(LEFT_OUT.get().wrapping_add(1));
+        return None;
+    }
+    past.count_depth();
+    Some(past)
 }
 
 /// Whether the art of `p`'s file, which `n` shows, draws what its bitmap cannot show, so that `n` is
@@ -2411,40 +2439,45 @@ fn draws_past_bitmap(f: &Frame, n: &Node, p: &PlacedDocument) -> bool {
     read_at_hand(f, p).is_some_and(|read| past_bitmap(p, &read).shows_in(n))
 }
 
-/// The [`PastBitmap`] of `p`'s file as `read`, found once for each read and its inputs. What the file is found
-/// to draw with and without Layer Options is remembered together, so that it is known for a frame of either
-/// kind once the read is let go.
+/// The [`PastBitmap`] of `p`'s file as `read`. Only the outermost file checks both Layer Options
+/// settings. Each outer measurement asks nested files for the current setting alone. Complete
+/// nested results can be remembered for both settings across the two measurements. Remembered
+/// results are available after the read is released.
 fn past_bitmap(p: &PlacedDocument, read: &Arc<ReadDocument>) -> PastBitmap {
-    let (found, is_new) = past_bitmap_now(p, read);
-    let mode = LayerMode::now().unwrap_or(LayerMode::EXPORT);
-    let mut other = past_key(p);
-    other.3 = !mode.options;
-    if is_new || !lock(&PAST_BITMAPS).contains_key(&other) {
+    let found = past_bitmap_now(p, read);
+    if MEASURED.with_borrow(Vec::is_empty) {
+        let mode = LayerMode::now().unwrap_or(LayerMode::EXPORT);
         let _other = LayerMode { options: !mode.options, ..mode }.enter();
         past_bitmap_now(p, read);
     }
     found
 }
 
-/// [`past_bitmap`] for this frame's Layer Options alone, and whether it was not known yet.
-fn past_bitmap_now(p: &PlacedDocument, read: &Arc<ReadDocument>) -> (PastBitmap, bool) {
+/// [`past_bitmap`] for this frame's Layer Options alone. What was found is used again inside another file
+/// only when it was measured no deeper than [`MAX_DEPTH`] files from the outermost one.
+fn past_bitmap_now(p: &PlacedDocument, read: &Arc<ReadDocument>) -> PastBitmap {
     let revision = read.places_files().then(vectorcraft_doc::placed_document::reads_revision);
     let inputs = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), revision, p.bounding);
     let source = Arc::downgrade(read);
-    let current = |known: &&PastBitmap| known.inputs == inputs && Weak::ptr_eq(&known.read, &source);
+    let outside = MEASURED.with_borrow(Vec::len);
+    let current = |known: &&PastBitmap| known.inputs == inputs && Weak::ptr_eq(&known.read, &source) && known.fits_depth();
     let key = past_key(p);
     if let Some(known) = lock(&PAST_BITMAPS).get(&key).filter(current) {
-        return (known.clone(), false);
+        known.count_depth();
+        return known.clone();
     }
     let few = few_objects(read);
     let blends = few && read.art_blends(vectorcraft_brush::is_brush);
     let left_out = LEFT_OUT.get();
+    let deepest = DEEPEST.replace(outside);
     let measured = if few && p.bounding { measured_past_crop(p, read) } else { Some(None) };
-    let found = PastBitmap { read: source, inputs, blends, frame: read.frame, painted: measured.flatten() };
-    // Measured inside a file that it shows, which was left out, it can lack what it paints by itself.
-    let lacks = LEFT_OUT.get() != left_out && MEASURED.with_borrow(|files| !files.is_empty());
+    let files = DEEPEST.get() - outside;
+    DEEPEST.set(DEEPEST.get().max(deepest));
+    let found = PastBitmap { read: source, inputs, blends, frame: read.frame, painted: measured.flatten(), files };
+    // A nested result can miss art skipped because of a cycle or the depth limit.
+    let lacks = LEFT_OUT.get() != left_out && outside > 0;
     if lacks || crate::effects::render_allowance::refused() {
-        return (found, false);
+        return found;
     }
     let mut known = lock(&PAST_BITMAPS);
     if known.len() >= PAST_BITMAPS_KEPT && !known.contains_key(&key) {
@@ -2457,7 +2490,7 @@ fn past_bitmap_now(p: &PlacedDocument, read: &Arc<ReadDocument>) -> (PastBitmap,
         }
     }
     known.insert(key, found.clone());
-    (found, true)
+    found
 }
 
 /// Whether drawing `read` draws at most [`MOST_EXACT_OBJECTS`] objects: its own
@@ -3324,6 +3357,64 @@ mod tests {
             vectorcraft_doc::placed_document::prime(&cropped(key), blob.bytes.clone(), (file, Node::group(NodeId(1), art), frame));
         }
         assert_eq!(keys.map(|key| painted_past_crop(&host, &cropped(key)).is_some()), [true, true]);
+    }
+
+    #[test]
+    fn rings_of_cropped_files_are_measured_once_per_layer_options_setting() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::NodeId;
+        use vectorcraft_doc::placed_document::read_cached_file;
+
+        let _serial = serial();
+        let _mode = LayerMode::EXPORT.enter();
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let page = Node::path(NodeId(3), craft_geom::shapes::rectangle(frame), look);
+        // The eight-file ring fits in MAX_DEPTH. Its next placement points back to the first file.
+        for (size, expected) in [(2, 4), (4, 8), (8, 16)] {
+            let ring: Vec<_> = (0..size)
+                .map(|i| {
+                    let key = format!("past-crop-measurement-ring-{size}-{i}");
+                    let p = PlacedDocument { bounding: true, ..linked_placement(&key, "/art/measurement-ring.vectorcraft") };
+                    let blob = ImageBlob::new("application/json", key.into_bytes());
+                    (p, blob)
+                })
+                .collect();
+            let mut host = Document::new(100.0, 100.0);
+            for (i, (p, blob)) in ring.iter().enumerate() {
+                let (next, next_blob) = &ring[(i + 1) % ring.len()];
+                let mut file = Document::new(40.0, 20.0);
+                let id = file.layers[0].id;
+                file.insert(Some(id), 0, page.clone()).unwrap();
+                Arc::make_mut(&mut file.layers[0]).appearance =
+                    vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0).into();
+                file.images.insert(next.key.clone(), next_blob.clone());
+                let placed = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(next.clone())));
+                let art = Node::group(NodeId(90), vec![file.layers[0].clone(), Arc::new(placed)]);
+                host.keep_placed_read(p, blob.bytes.clone(), (file, art, frame));
+            }
+            let (first, blob) = &ring[0];
+            let _reads = host.use_prepared_placed_reads();
+            let read = read_cached_file(first, &blob.bytes).expect("the read");
+            CROP_MEASUREMENTS.set(0);
+            past_bitmap(first, &read);
+            let count = CROP_MEASUREMENTS.replace(0);
+            let remembered = [false, true].map(|options| {
+                let _mode = LayerMode { options, ..LayerMode::EXPORT }.enter();
+                remembered_past(first).is_some_and(|past| past.painted.is_some_and(|b| b.x1 > 43.0))
+            });
+            {
+                let mut known = lock(&PAST_BITMAPS);
+                for (p, _) in &ring {
+                    let mut key = past_key(p);
+                    known.remove(&key);
+                    key.3 = true;
+                    known.remove(&key);
+                }
+            }
+            assert_eq!(count, expected, "{size} files");
+            assert_eq!(remembered, [true, true], "both Layer Options results for the first of {size} files");
+        }
     }
 
     /// The objects of the files placed in a file count for each place that shows them, also when a file
