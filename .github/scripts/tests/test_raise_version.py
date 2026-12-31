@@ -42,6 +42,15 @@ class RaiseVersionTests(unittest.TestCase):
         # `answer` replaces the list of pull requests.
         self.pulls, self.calls, self.refuses, self.answer = [], [], False, None
         self.start_patch(patch.object(raise_version, "run", self.stand_in(raise_version.run)))
+        # What GitHub has found out about the pull requests after a wait, and the number of waits.
+        self.found, self.waits = "MERGEABLE", 0
+        self.start_patch(patch.object(raise_version.time, "sleep", self.wait))
+
+    def wait(self, _):
+        self.waits += 1
+        for pull in self.pulls:
+            if pull["mergeable"] == "UNKNOWN":
+                pull["mergeable"] = self.found
 
     def start_patch(self, patcher):
         patcher.start()
@@ -133,7 +142,7 @@ class RaiseVersionTests(unittest.TestCase):
     def move_main(self):
         """A commit on main that does not touch the version."""
         self.git("reset", "--quiet", "--hard", self.start)
-        Path("other").write_text("x", encoding="utf-8")
+        Path("other").write_text(self.start, encoding="utf-8")
         self.git("add", "other")
         self.git(*raise_version.AUTHOR, "commit", "--quiet", "-m", "Main moves")
         self.start = self.git("rev-parse", "HEAD")
@@ -147,6 +156,18 @@ class RaiseVersionTests(unittest.TestCase):
         self.pulls[0]["mergeable"] = "CONFLICTING"
         self.assertEqual(self.raise_to("0.28.0-dev")[0], 0)
         self.assertEqual(self.git("rev-parse", f"{self.branch()}^"), self.start)
+
+    def test_an_unknown_state_is_asked_for_again_and_does_not_hide_a_conflict(self):
+        for found, waits in (("CONFLICTING", 1), ("UNKNOWN", raise_version.ASKS - 1)):
+            with self.subTest(found):
+                self.pulls.clear()
+                self.raise_to("0.28.0-dev")
+                self.move_main()
+                self.found, self.waits = found, 0
+                code, printed, _ = self.raise_to("0.28.0-dev")
+                self.assertEqual((code, self.waits), (0, waits))
+                self.assertIn("#7 now raises main", printed)
+                self.assertEqual(self.git("rev-parse", f"{self.branch()}^"), self.start)
 
     def test_another_lock_file_on_main_makes_the_branch_again(self):
         self.raise_to("0.28.0-dev")
