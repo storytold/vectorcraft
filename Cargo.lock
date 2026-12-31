@@ -9109,6 +9109,7 @@ dependencies = [
  "vectorcraft-testkit",
  "vectorcraft-text",
  "windows",
+ "winresource",
  "winsafe",
 ]
 
@@ -9685,6 +9686,7 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-format",
  "vectorcraft-testkit-core",
+ "winsafe",
 ]
 
 [[package]]
@@ -10125,6 +10127,7 @@ dependencies = [
  "png 0.18.1",
  "windows",
  "windows-core",
+ "winresource",
 ]
 
 [[package]]
