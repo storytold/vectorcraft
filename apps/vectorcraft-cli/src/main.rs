@@ -773,11 +773,11 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
 /// Writes the PNG `png` to `output`. `output` is compared with `input` once more right before it is
 /// replaced: it can have become another name of the drawing since `thumbnail` started.
 fn write_thumbnail(input: &str, output: &str, png: &[u8]) -> Result<(), String> {
-    let rename = |tmp: &Path, out: &Path| {
+    let checked_replace = |tmp: &Path, out: &Path| {
         refuse_input_as_thumbnail(input, output).map_err(std::io::Error::other)?;
         replace(tmp, out)
     };
-    write_whole(Path::new(output), png, rename, &mut std::io::stderr()).map_err(|e| format!("{output}: {e}"))
+    write_whole(Path::new(output), png, checked_replace, &mut std::io::stderr()).map_err(|e| format!("{output}: {e}"))
 }
 
 /// An error when `output` is the file `input`, under any name: a thumbnail would replace the drawing.
