@@ -82,11 +82,17 @@ impl StagedSymbols {
     }
 
     /// Does type in `n` show a symbol inline whose art holds an image that moves? Type in a clipping path of
-    /// `n` that only clips draws no graphics and does not count.
+    /// `n` that only clips draws no graphics and does not count, unless it is in live art ([`shown_symbols`]).
     pub fn shows_moving_inline(&self, n: &Node) -> bool {
-        let clip = n.unpainted_clip_index();
+        self.draws_moving_inline(n, false)
+    }
+
+    /// [`Self::shows_moving_inline`] of `n`, which with `in_live` is in live art.
+    fn draws_moving_inline(&self, n: &Node, in_live: bool) -> bool {
+        let in_live = in_live || vectorcraft_doc::live::is_live(n);
+        let clip = if in_live { None } else { n.unpainted_clip_index() };
         effects::inline_symbols(n).any(|symbol| self.moves(symbol))
-            || n.children().is_some_and(|ch| ch.iter().enumerate().any(|(at, c)| clip != Some(at) && self.shows_moving_inline(c)))
+            || n.children().is_some_and(|ch| ch.iter().enumerate().any(|(at, c)| clip != Some(at) && self.draws_moving_inline(c, in_live)))
     }
 
     /// Is `n`, or an object inside it, an instance of a symbol whose art holds an image that moves, or type
@@ -319,9 +325,9 @@ fn with_symbols_around(shown_by: &BTreeMap<&str, BTreeSet<&str>>, names: BTreeSe
 }
 
 /// Add to `found` the symbols that `n`, art of a symbol, shows, inline in type too. A blend can show its
-/// hidden members, so all objects in live art count. `in_live`: `n` is in live art. `root`: it is the whole
-/// art. `masks`: the art of opacity masks counts too. Type in a clipping path that only clips draws no inline
-/// graphics, so those do not count.
+/// hidden members and paint type that only clips in one of its keys, so all objects in live art count.
+/// `in_live`: `n` is in live art. `root`: it is the whole art. `masks`: the art of opacity masks counts too.
+/// Outside live art, type in a clipping path that only clips draws no inline graphics, so those do not count.
 fn shown_symbols<'a>(n: &'a Node, (in_live, root): (bool, bool), masks: bool, found: &mut Vec<&'a str>) {
     drawn_symbols(n, (in_live, root, false), masks, found);
 }
@@ -341,7 +347,7 @@ fn drawn_symbols<'a>(n: &'a Node, (in_live, root, only_clips): (bool, bool, bool
         shown_symbols(art, (false, true), masks, found);
     }
     let in_live = in_live || vectorcraft_doc::live::is_live(n);
-    let clip = n.unpainted_clip_index();
+    let clip = if in_live { None } else { n.unpainted_clip_index() };
     for (at, c) in n.children().into_iter().flatten().enumerate() {
         drawn_symbols(c, (in_live, false, only_clips || clip == Some(at)), masks, found);
     }

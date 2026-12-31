@@ -1584,7 +1584,7 @@ impl RepeaterSymbols {
 /// inline, when it is type, and with those of each instance and type in it that is not at 0% opacity and
 /// that an export of `layers` writes, a hidden one included. What the art of those symbols shows is left
 /// out, and so are the inline graphics of type in a clipping path that only clips. `in_blend`: `n` is in a
-/// blend, whose steps can show members that are hidden or at 0% opacity.
+/// blend, whose steps can show members that are hidden or at 0% opacity and paint type that only clips.
 fn shown_instances(n: &Node, in_blend: bool, layers: WrittenLayers, found: &mut dyn FnMut(&Node, &str)) {
     instances_in(n, in_blend, false, layers, found);
 }
@@ -1608,7 +1608,8 @@ fn instances_drawn(n: &Node, (in_blend, only_clips): (bool, bool), clear: bool, 
         NodeKind::Repeat(r) => r.repeated(),
         _ => n.children().map_or(&[][..], Vec::as_slice),
     };
-    let clip = n.unpainted_clip_index();
+    // The steps of a blend can take the paint of the other key's type.
+    let clip = if blend { None } else { n.unpainted_clip_index() };
     for (at, c) in members.iter().enumerate().filter(|(_, c)| blend || !layers.leave_out(c)) {
         instances_drawn(c, (blend, only_clips || clip == Some(at)), clear, layers, found);
     }

@@ -6084,6 +6084,14 @@ mod tests {
             assert_eq!([symbols.moves("S"), symbols.moves("Around")], [true, painted], "painted: {painted}");
             let found = [symbols.reshapes_nested(&group), symbols.reshapes_nested(&clipped), symbols.shows_moving_inline(&group)];
             assert_eq!(found, [painted; 3], "painted: {painted}");
+
+            // The steps of a blend can take the paint of the other key's type.
+            let keys = vec![Arc::new(clipped.clone()), Arc::new(clipped)];
+            let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec: Default::default() });
+            let mut around = Node::group(doc.alloc_id(), vec![Arc::new(blend)]);
+            around.appearance.effects.clone_from(&group.appearance.effects);
+            let found = [symbols.reshapes_nested(&around), symbols.shows_moving_inline(&around)];
+            assert_eq!(found, [true; 2], "painted: {painted}, in a blend");
         }
     }
 

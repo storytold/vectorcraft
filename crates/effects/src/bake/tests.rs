@@ -8227,6 +8227,13 @@ fn the_symbols_an_object_shows_leave_out_the_inline_graphics_of_type_that_only_c
         shown_instances(&group, false, WrittenLayers::default(), &mut |_, name| names.push(name.to_owned()));
         assert_eq!(names, if painted { vec!["Copies", "Member"] } else { vec!["Member"] }, "painted: {painted}");
 
+        // The steps of a blend can take the paint of the other key's type.
+        let keys = vec![Arc::new(group.clone()), Arc::new(shows("Key"))];
+        let blend = Node::new(NodeId(821), NodeKind::Blend { children: keys, spec: Default::default() });
+        names.clear();
+        shown_instances(&blend, false, WrittenLayers::default(), &mut |_, name| names.push(name.to_owned()));
+        assert_eq!(names, ["Copies", "Member", "Key"], "painted: {painted}, in a blend");
+
         let mut d = doc_with_copies();
         d.symbols.push(symbol("Clipped", group));
         assert_eq!(repeater_symbols(&d, WrittenLayers::default()).shown.contains("Clipped"), painted, "painted: {painted}");
