@@ -1858,6 +1858,40 @@ fn symbols_made_of_a_thread_keep_its_continued_paragraph() {
     assert_eq!(masks_in(s.doc().unwrap().doc.node(layer).unwrap()), page, "in that mask on the editing layer");
 }
 
+/// Each copy of an opacity mask made of a thread keeps its continued paragraph: that of a duplicate, of an
+/// offset path and of a path released from a compound path.
+#[test]
+fn copies_of_an_opacity_mask_made_of_a_thread_keep_its_continued_paragraph() {
+    let (mut s, frames) = greek_thread(["λέγοντες ", "ἔχοντες"]);
+    let page = states_of(&s, &frames);
+    assert_eq!(page.last(), Some(&(0, (true, true), true)));
+    s.execute("symbol.new", &json!({"name": "Story", "ids": frames, "keepArt": true})).unwrap();
+    let mask_with_story = |s: &mut Session, id: u64| {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let story = Node::clone(&doc.symbols.iter().find(|x| x.name == "Story").unwrap().art);
+        doc.node_mut(NodeId(id)).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(story, true)));
+    };
+    let square = |s: &mut Session, x: f64| new_id(s.execute("shape.rectangle", &json!({"x": x, "y": 100, "width": 50, "height": 50})).unwrap());
+    let masks = |s: &Session| {
+        let mut masks = vec![];
+        s.doc().unwrap().doc.walk(|n| masks.extend(n.extras().mask.iter().map(|m| frame_states(&m.art))));
+        masks
+    };
+    let one = square(&mut s, 10.0);
+    mask_with_story(&mut s, one);
+    s.execute("select.set", &json!({"ids": [one]})).unwrap();
+    s.execute("edit.duplicate", &json!({"dx": 0, "dy": 60})).unwrap();
+    assert_eq!(masks(&s), vec![page.clone(); 2], "a duplicate");
+    s.execute("object.path.offsetPath", &json!({"offset": 5})).unwrap();
+    assert_eq!(masks(&s), vec![page.clone(); 3], "an offset path");
+    let pair = [200.0, 300.0].map(|x| square(&mut s, x));
+    s.execute("select.set", &json!({"ids": pair})).unwrap();
+    let compound = new_id(s.execute("object.compoundPath.make", &json!({})).unwrap());
+    mask_with_story(&mut s, compound);
+    s.execute("object.compoundPath.release", &json!({"ids": [compound]})).unwrap();
+    assert_eq!(masks(&s), vec![page; 5], "the paths of a compound path");
+}
+
 /// A pattern tile and an opacity mask made of a thread keep what its frames took from it on the layer where
 /// they are edited, and after an edit there. A file saved during pattern editing opens with it on that layer,
 /// and Done puts it in the pattern.

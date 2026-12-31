@@ -233,7 +233,7 @@ thread_local! {
 fn copy_mask_art(d: &mut Document, art: &Node) -> Arc<Node> {
     #[cfg(test)]
     MASKS_COPIED.with(|c| c.set(c.get() + 1));
-    Arc::new(d.reid_with_connectors(art))
+    Arc::new(d.reid_stored(art))
 }
 
 /// How many objects a copy of `n`'s opacity mask makes, 0 without a mask: all that its art holds, the
