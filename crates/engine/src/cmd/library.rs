@@ -2503,7 +2503,7 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
             let only = super::paint::defaults_only(s, p, C, stroke)?;
             let color = data.get("color").cloned().ok_or_else(|| bad(C, "no colour"))?;
             let set = if stroke { "paint.setStroke" } else { "paint.setFill" };
-            match str_param(&data, "spot").map(str::trim).filter(|n| !n.is_empty()) {
+            match super::trimmed_param(&data, "spot", C)? {
                 Some(ink) => use_spot(s, p, set, ink, &data, only)?,
                 None => super::paint::paint_selection(s, p, set, json!({ "color": color }), only)?,
             }
