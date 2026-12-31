@@ -21,8 +21,9 @@
 //! The rule reads the names in the code. It does not compare the path that a function checks with the
 //! one it opens, or see whether a refusal stops the function. A file opened with `OpenOptions` may be
 //! written after a check for reading. The rule does not follow `use std::fs::read;` or
-//! `use std::fs::write;`. It leaves out `metadata()`, `is_file()` and `is_dir()`, which open files and
-//! directory entries have too.
+//! `use std::fs::write;`. A local or a parameter with the name of one of [`FORMAT_WRITES`] counts as a
+//! write where it is used, so give it another name. The rule leaves out `metadata()`, `is_file()` and
+//! `is_dir()`, which open files and directory entries have too.
 
 use std::collections::BTreeMap;
 use std::path::Path;

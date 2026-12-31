@@ -100,6 +100,8 @@ pub struct DimensionTool {
     snapped: Option<(Point, Option<PointRef>)>,
     /// The object that the last Linear pick worked out landed on.
     landed_on: SnappedObject,
+    /// Whether Use Preview Bounds was on for [`Self::landed_on`].
+    landed_with_preview: bool,
     /// Whether the last Linear pick worked out landed on the end of a line of a dimension already
     /// drawn, or on a corner of an object's preview bounds (shown as an anchor).
     on_end: bool,
@@ -964,6 +966,12 @@ fn own_link(cx: &ToolContext, p: Point, corner: Option<NodeId>) -> Option<FreePo
     }
 }
 
+/// Whether the object `id` is a dimension or part of one.
+fn in_dimension(doc: &vectorcraft_doc::Document, id: NodeId) -> bool {
+    let holders = doc.ancestry(id).unwrap_or_default();
+    holders.into_iter().any(|holder| doc.node(holder).is_some_and(|n| n.extras().dimension.is_some()))
+}
+
 impl DimensionTool {
     /// Where a Linear pick at `p` lands: with Use Preview Bounds on, on the nearest corner of an
     /// object's preview bounds within reach, where they differ from its anchors, unless another
@@ -981,10 +989,11 @@ impl DimensionTool {
     /// A point the guides leave where the pointer is (right on a guide line) stays there, and with
     /// Snap to Pixel or Snap to Grid on a point stays where they place it.
     /// [`Self::landed_on`] gets the object of the anchor, the bounds, the guide or the line that the
-    /// point lands on, and none for a dimension's line.
+    /// point lands on, and none for the art of a dimension ([`in_dimension`]).
     fn snap_linear(&mut self, cx: &ToolContext, p: Point) -> (Point, Option<PointRef>) {
         let (at, reference, object) = self.linear_landing(cx, p);
         self.landed_on = SnappedObject::new(cx, p, object);
+        self.landed_with_preview = cx.preview_bounds;
         (at, reference)
     }
     /// [`Self::snap_linear`], with the object that the point lands on.
@@ -1019,7 +1028,7 @@ impl DimensionTool {
             self.snap.label(q, "anchor");
             return (q, None, None);
         }
-        let object = self.snap.hover_object(cx, p).map(|target| target.id);
+        let object = self.snap.hover_object(cx, p).map(|target| target.id).filter(|&id| !in_dimension(cx.doc, id));
         if guided.distance(p) > 1e-9 || !self.snap.guides().is_empty() || cx.snap_to_pixel || cx.snap_to_grid {
             return (guided, None, object);
         }
@@ -1401,10 +1410,12 @@ impl Tool for DimensionTool {
             self.snap.clear();
         }
     }
-    /// The object that a Linear click at `p` lands on. None while a dimension is placed, and where Shift
-    /// takes the second point off the object.
+    /// The object that a Linear click at `p` lands on. None on the art of another dimension, while a
+    /// dimension is placed, where Shift takes the second point off the object, and after Use Preview
+    /// Bounds changed, until the pointer moves.
     fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<HoverTarget> {
-        let (at, _) = self.snapped.as_ref().filter(|_| self.kind == Kind::Linear && self.pending.is_none())?;
+        let picks = self.kind == Kind::Linear && self.pending.is_none() && self.landed_with_preview == cx.preview_bounds;
+        let (at, _) = self.snapped.as_ref().filter(|_| picks)?;
         let object = self.landed_on.at(cx, p)?;
         let first = self.points.last().filter(|_| mods.shift);
         let stays = first.is_none_or(|(first, _)| constrained(cx, *first, *at).distance(*at) <= 1e-9);
@@ -1761,6 +1772,43 @@ mod tests {
             click(&mut t, second);
             assert!(t.pending.is_some(), "{second:?}");
             assert_eq!(t.hover_object(&c, second.into(), none), None, "both points are picked");
+        }
+        // The corner of the preview bounds is no landing place once Use Preview Bounds is off.
+        let mut t = DimensionTool::default();
+        assert_eq!(named(&mut t, &bounds, (99.5, 99.5), none), Some(id));
+        assert_eq!(t.hover_object(&c, Point::new(99.5, 99.5), none), None, "Use Preview Bounds changed");
+    }
+
+    /// A point on the line of another dimension lands there and names no object. The same line outside a
+    /// dimension is named.
+    #[test]
+    fn a_linear_pick_on_another_dimension_names_no_object() {
+        let _held = hold_outside_inputs();
+        let (s, p) = (Selection::default(), paint());
+        for in_dimension in [true, false] {
+            let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+            let (l, line, group) = (d.layers[0].id, d.alloc_id(), d.alloc_id());
+            let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(300.0, 300.0), Point::new(400.0, 300.0)], false));
+            let mut n = Node::group(group, vec![Node::path(line, path, Default::default()).into()]);
+            if in_dimension {
+                let (a, b) = (Point::new(300.0, 320.0), Point::new(400.0, 320.0));
+                let recipe = DimensionTool::default().recipe(DimensionMode::Linear, a, b, Point::new(350.0, 300.0), None);
+                n.extras_mut().dimension = Some(Box::new(recipe));
+            }
+            d.insert(Some(l), 0, n).expect("the group of the line");
+            let want = (!in_dimension).then_some(line);
+            for anchor_path_labels in [true, false] {
+                let c = ToolContext { smart_guides: true, snap_to_point: true, anchor_path_labels, ..cx(&d, &s, &p) };
+                // Beside the line, right on it, and beside its middle.
+                for at in [(330.5, 302.0), (330.5, 300.0), (351.0, 302.0)] {
+                    let mut t = DimensionTool::default();
+                    t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.0, at.1));
+                    let landed = t.snapped.as_ref().map(|(landed, _)| landed.y);
+                    assert!(landed.is_some_and(|y| (y - 300.0).abs() < 1e-6), "{at:?}: {landed:?}");
+                    let named = t.hover_object(&c, at.into(), Mods::default()).map(|h| h.id);
+                    assert_eq!(named, want, "{at:?}, labels: {anchor_path_labels}");
+                }
+            }
         }
     }
 

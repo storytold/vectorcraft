@@ -171,7 +171,8 @@ pub enum SurroundingUnit {
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoverTarget {
     /// The object: what the Eyedropper reads or changes, the type a Type tool edits or the path it
-    /// uses, or the object that a transform or drawing tool's click snaps to.
+    /// uses, the path the Scissors cut, or the object that the click of a transform tool, a drawing
+    /// tool or the Dimension tool snaps to.
     pub id: NodeId,
     /// An arrow (document units) from the path to the side of it that new type along it takes; None
     /// when the click sets no type along a path.
