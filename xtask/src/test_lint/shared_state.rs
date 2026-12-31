@@ -27,8 +27,8 @@
 //!   `let old = *LOCK.lock().unwrap();` keeps a copy and unlocks. For a change in a `Drop`,
 //!   the guard is declared before the value that is dropped, so that it goes away after it, and for
 //!   one in a closure that a local holds, it is there where the test uses the closure.
-//! - A test that runs in a process of its own (`in_own_process`), as `shared-color` reads it, an
-//!   ignored one, and the only test of a file in the `tests` folder itself.
+//! - A test that runs in a process of its own (`in_own_process` with the name of that test), as
+//!   `shared-color` reads it, an ignored one, and the only test of a file in the `tests` folder itself.
 //! - A call that sets the value in use again, such as
 //!   `set_hyphenation_exceptions(&hyphenation_exceptions())`. In an engine crate,
 //!   `packs::set_backend` counts a change also then.
@@ -37,7 +37,7 @@
 //! - A change made through a function outside the test. `shared-color` reports the color settings.
 
 use super::document_date::Span;
-use super::shared_process::{anywhere_in, borrowed, copied, expected_to_fail, ignored, isolated};
+use super::shared_process::{anywhere_in, borrowed, copied, expected_to_fail, idle_hit, ignored, runs_alone, starts_another};
 use super::{
     File, Hit, Rule, TestFn, calls_at, contains, enclosing_open, find_all, in_stringify, is_allowed, is_ident, item_at, matching, norm, skip_ws,
     split_args, statement_end, statement_start, words,
@@ -114,10 +114,14 @@ pub(super) fn hits(file: &File, allows: &[(usize, Rule)]) -> Vec<Hit> {
         let changes = SETTERS.iter().flat_map(|&(setter, reader)| changes(file, t, setter, reader));
         let languages = changes_of_language(file, t).into_iter().filter(|_| !unit);
         let changes = changes.chain(languages).chain(preferences(file, t, EXCEPTIONS, Some("\"\"")));
+        // A lock does not help a test that starts another one: it does not come to the change.
+        let idle = |at: usize| runs(file, t, at, false, false, FUEL).iter().any(|place| starts_another(file, t, place.0));
         let shared = |at: usize, locks: bool| {
             let line = file.lines.of(at);
-            let alone = |&place: &Span| !isolated(file, t, place.0) && !(locks && guarded(file, t, t.open, place));
-            !is_allowed(allows, Rule::SharedState, line, line) && !isolated(file, t, at) && runs(file, t, at, false, locks, FUEL).iter().any(alone)
+            let open = |&place: &Span| !runs_alone(file, t, t, place.0) && !(locks && guarded(file, t, t.open, place));
+            !is_allowed(allows, Rule::SharedState, line, line)
+                && !runs_alone(file, t, t, at)
+                && (idle(at) || runs(file, t, at, false, locks, FUEL).iter().any(open))
         };
         let fonts = if engine { font_changes(file, t) } else { vec![] };
         let (at, note) = if let Some(at) = fonts.into_iter().filter(|&at| shared(at, false)).min() {
@@ -127,7 +131,11 @@ pub(super) fn hits(file: &File, allows: &[(usize, Rule)]) -> Vec<Hit> {
         } else {
             continue;
         };
-        hits.push(anywhere_in(file, t, file.hit(at, Rule::SharedState, &t.name, note.to_owned())));
+        hits.push(if idle(at) {
+            idle_hit(file, t, at, Rule::SharedState)
+        } else {
+            anywhere_in(file, t, file.hit(at, Rule::SharedState, &t.name, note.to_owned()))
+        });
     }
     hits
 }
@@ -622,6 +630,7 @@ fn guarded(file: &File, t: &TestFn, since: usize, (from, to): Span) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::shared_process::STARTS_ANOTHER;
     use super::super::{Ctx, finish, lint_file, touches};
 
     fn found(path: &str, src: &str) -> Vec<(usize, String)> {
@@ -843,6 +852,29 @@ json!({\"command\": \"text.rescanFonts\"})
             ("let _serial = serial();\nset_hyphenation_exceptions(\"a-b\");\nfonts_changed();", 5),
         ] {
             assert_eq!(engine(body), [line], "{body}");
+        }
+    }
+
+    /// `t` starts the test it names and returns, so nothing after the guard runs for `t`.
+    #[test]
+    fn a_guard_for_another_test_does_not_count() {
+        let told = |path: &str, name: &str, body: &str| -> Vec<(usize, String)> {
+            let src = format!("#[test]\nfn t() {{\nif !super::in_own_process(\"{name}\") {{\nreturn;\n}}\n{body}\n}}\n");
+            let hits = lint_file(path, &src, &Ctx::default());
+            hits.into_iter().filter(|hit| hit.rule.id() == "shared-state").map(|hit| (hit.line, hit.note)).collect()
+        };
+        for (path, body, line) in [
+            ("crates/x/src/tests.rs", "proof::set_view(cmyk());", 6),
+            ("crates/x/src/tests.rs", "let _serial = serial();\nproof::set_view(cmyk());", 7),
+            ("crates/x/src/tests.rs", "let set = || proof::set_view(cmyk());\nset();", 6),
+            ("crates/x/src/tests.rs", "let set = || {\nlet _one = serial();\nproof::set_view(cmyk());\n};\nset();", 8),
+            ("crates/engine-tests-files/src/tests/fontlist.rs", "s.execute(\"text.rescanFonts\", &json!({})).unwrap();", 6),
+        ] {
+            let found = told(path, "tests::other", body);
+            assert_eq!(found.len(), 1, "{body}: {found:?}");
+            assert!(found[0].0 == line && found[0].1.starts_with(STARTS_ANOTHER), "{body}: {found:?}");
+            let name = if path.ends_with("/fontlist.rs") { "tests::fontlist::t" } else { "tests::t" };
+            assert_eq!(told(path, name, body), [], "its own name: {body}");
         }
     }
 

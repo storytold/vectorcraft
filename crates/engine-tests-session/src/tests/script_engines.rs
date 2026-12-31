@@ -37,6 +37,12 @@ fn a_named_engine_keeps_its_globals_and_functions_between_runs() {
     log(&mut s, "#targetengine main\nvar m = 1;");
     assert_eq!(log(&mut s, "#targetengine main\nvc.log(typeof m, $.engineName);\nvc.log($.engineName);"), json!(["undefined", "main"]));
     assert_eq!(names(&mut s), ["session", "Session", "other"]);
+    log(&mut s, "#targetengine session; // shared\nn = 7;");
+    assert_eq!(
+        log(&mut s, "#engine 'session'; /* one */ /* two */; // three\nvc.log(n);"),
+        json!([7]),
+        "a `;` and comments are not part of the name"
+    );
     assert_eq!(log(&mut s, "#targetengine \"Ünï cödé 1\"\nvc.log($.engineName);"), json!(["Ünï cödé 1"]));
     let r = s.execute("script.run", &json!({"source": "#targetengine session\n$.engineName = 'x'; vc.log($.engineName);"})).unwrap();
     assert_eq!(r["log"], json!(["session"]), "$.engineName is read-only");
@@ -53,6 +59,12 @@ fn engine_names_and_places_are_checked_before_anything_runs() {
         ("#targetengine a b".into(), "#targetengine needs a name of letters, digits and _", 1),
         ("#targetengine 9a".into(), "#targetengine needs a name of letters, digits and _", 1),
         ("#targetengine \"a\" \"b\"".into(), "#targetengine takes one name", 1),
+        ("#targetengine 'a'; b // c".into(), "#targetengine takes one name", 1),
+        ("#targetengine \"a\" /* c */ b".into(), "#targetengine takes one name", 1),
+        ("#targetengine 'a' /* c".into(), "#targetengine takes one name", 1),
+        ("#targetengine a /* c */ b".into(), "#targetengine needs a name of letters, digits and _", 1),
+        ("#targetengine a /* c".into(), "#targetengine needs a name of letters, digits and _", 1),
+        ("#targetengine ; // c".into(), "#targetengine needs a name", 1),
         (format!("#targetengine \"{long}\""), "#targetengine needs a name of at most 64 bytes", 1),
         (format!("#targetengine {long}"), "#targetengine needs a name of at most 64 bytes", 1),
         (control.into(), "#targetengine needs a name without control characters", 1),

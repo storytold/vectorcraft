@@ -187,14 +187,13 @@ pub(super) struct Brushes {
 }
 
 impl Brushes {
-    /// The reader's work comparing the colors of the paths checked so far
-    /// ([`crate::import::BrushesRead::compared`]).
-    pub fn compared(&self) -> usize {
-        self.read.as_ref().map_or(0, crate::import::BrushesRead::compared)
+    /// What the reader spends on the paths checked so far ([`crate::import::BrushesRead::compared`]).
+    pub fn compared(&self) -> crate::import::BrushWork {
+        self.read.as_ref().map(crate::import::BrushesRead::compared).unwrap_or_default()
     }
 
     /// Give back that work past `compared` ([`crate::import::BrushesRead::compare_back`]).
-    pub fn compare_back(&mut self, compared: usize) {
+    pub fn compare_back(&mut self, compared: crate::import::BrushWork) {
         if let Some(read) = &mut self.read {
             read.compare_back(compared);
         }
@@ -626,12 +625,13 @@ impl Writer<'_> {
             // The art is the brush's own: not on `%_` lines, in a drawn look, in a symbol or in a
             // pattern's tile that first uses the brush.
             (std::mem::take(&mut self.hidden), std::mem::take(&mut self.in_look), std::mem::take(&mut self.in_symbol), self.tile_level.take()),
-            // The document's objects written with art styles, and those warned about for their hidden
-            // members, by id: none of them is the brush's art, which may hold objects with the same ids.
-            (std::mem::take(&mut self.styled), std::mem::take(&mut self.hidden_moved)),
+            // The brush's art may reuse ids of objects with art styles, hidden-member warnings or
+            // strokes moved from their characters.
+            (std::mem::take(&mut self.styled), std::mem::take(&mut self.hidden_moved), std::mem::take(&mut self.own_strokes)),
             (std::mem::take(&mut self.applied_groups), std::mem::take(&mut self.defined_groups)),
-            // Nor are the gradients in it those of the art being written.
-            (self.gradients_flat, self.gradients_limited),
+            // Nor are the gradients in it those of the art being written, or its overprints those of a
+            // stroke of another brush.
+            (self.gradients_flat, self.gradients_limited, std::mem::take(&mut self.brush_marks)),
         );
         (self.to_art, self.grad_space, self.canvas, self.block_end) = (to_section, to_section, to_section, usize::MAX);
         self.state(false, false);
@@ -670,9 +670,9 @@ impl Writer<'_> {
             (self.clip, self.shown),
             (self.block_start, self.block_end),
             (self.hidden, self.in_look, self.in_symbol, self.tile_level),
-            (self.styled, self.hidden_moved),
+            (self.styled, self.hidden_moved, self.own_strokes),
             (self.applied_groups, self.defined_groups),
-            (self.gradients_flat, self.gradients_limited),
+            (self.gradients_flat, self.gradients_limited, self.brush_marks),
         ) = saved;
         let text = std::mem::replace(&mut self.body, body);
         if !std::mem::replace(&mut self.warnings, warnings).is_empty() {
@@ -680,7 +680,7 @@ impl Writer<'_> {
             self.replaced_since(before);
             self.brush_set.lacked_objects |= self.left_out_objects() > before.left_out - before.left_out_anchors;
             if self.left_out_since(before) {
-                self.warn(super::OBJECT_LIMIT);
+                self.warn_of_limit();
             }
             return None;
         }
@@ -963,5 +963,38 @@ impl Writer<'_> {
             objects.push_str("%AI5_End_NonPrinting--\n");
         }
         (art, objects)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_doc::{CharStyle, StrokeAlign, TextObject};
+
+    /// The brush section treats a real object stroke as its own art even when its type shares an
+    /// id with type whose character stroke moved to the object on the layers.
+    #[test]
+    fn brush_art_keeps_its_object_stroke_when_layer_type_shares_its_id() {
+        let mut doc = Document::new(200.0, 100.0);
+        let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 2.0, stroke_align: StrokeAlign::Inside, ..CharStyle::default() };
+        let text = TextObject::point(Point::new(20.0, 60.0), "Type", style);
+        let id = doc.alloc_id();
+        doc.insert(Some(doc.layers[0].id), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+        let (promoted, ids) = super::super::with_own_strokes(&doc).unwrap();
+
+        let text = TextObject::point(Point::new(20.0, 60.0), "Brush", CharStyle::default());
+        let mut art = Node::new(id, NodeKind::Text(Box::new(text)));
+        art.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 2.0)));
+        let brush = Scatter { art, ..Scatter::default() };
+        let mut writer = Writer::new(&promoted, Affine::IDENTITY, (0.0, 0.0));
+        writer.own_strokes.clone_from(&ids);
+
+        // Brush definitions reject type before this step. At the section boundary, the real object
+        // stroke requires outlines and a warning, so the section is rejected. Moving the stroke
+        // to the characters would silently let the section through.
+        let before = super::super::TYPE_OUTLINED.get();
+        assert!(writer.brush_art_section("Brush Art 1", &brush.art, Affine::IDENTITY).is_none());
+        assert_eq!(super::super::TYPE_OUTLINED.get(), before + 1);
+        assert_eq!(writer.own_strokes, ids);
     }
 }

@@ -1,6 +1,6 @@
 use super::common::{
     PenRecord, SIZES, Sample, brush_region, fills_part_of, path_kind, path_mut, path_of, poly_bounds, pressure_region, ranged, samples_param,
-    size_profile, smooth_blob_pressure, stroke_paint, subpath_len, target_paths, usize_opt, within_input_bound,
+    size_profile, smooth_blob_pressure, stroke_paint, subpath_len, target_paths, tip_precision, usize_opt, within_input_bound,
 };
 use super::tip::{PenTip, Variations, draw_random, tip_variations};
 use super::{
@@ -961,7 +961,7 @@ fn adjacent_to_topmost(doc: &Document, touched: &[NodeId], look: &NewArt) -> Vec
 /// The paths of `ids` that a Blob Brush stroke with `look` over `region` merges with
 /// ([`adjacent_to_topmost`]), with their geometry and fill rules. A path among them that is too complex
 /// to intersect is an error.
-fn merge_targets(doc: &Document, ids: Vec<NodeId>, region: &PathData, look: &NewArt) -> Result<Vec<(NodeId, PathData, FillRule)>> {
+fn merge_targets(doc: &Document, ids: Vec<NodeId>, region: &PathData, look: &NewArt, precision: f64) -> Result<Vec<(NodeId, PathData, FillRule)>> {
     let mut touched = vec![];
     let mut complex = vec![];
     for id in ids {
@@ -972,7 +972,7 @@ fn merge_targets(doc: &Document, ids: Vec<NodeId>, region: &PathData, look: &New
         if !pd.is_closed() {
             continue;
         }
-        match fills_part_of(&pd, rule, region) {
+        match fills_part_of(&pd, rule, region, precision) {
             Ok(true) => touched.push((id, pd, rule)),
             Ok(false) => {}
             Err(e) => complex.push((id, e)),
@@ -991,7 +991,7 @@ fn merge_targets(doc: &Document, ids: Vec<NodeId>, region: &PathData, look: &New
 /// size), which varies as `vary` says. With `fidelity`, the brush follows the stroke fitted to it.
 /// A value on Random is drawn once for the stroke, and one that follows something the pen did not
 /// give stays as it is.
-fn blob_region(samples: &[Sample], tip: [f64; 3], mut vary: Variations, fidelity: Option<f64>) -> Result<PathData> {
+fn blob_region(samples: &[Sample], tip: [f64; 3], mut vary: Variations, fidelity: Option<f64>) -> Result<(PathData, f64)> {
     let pts: Vec<Point> = samples.iter().map(|s| s.pt).collect();
     let tip = draw_random(tip, &mut vary, &pts);
     let pen = PenRecord::of_samples(samples);
@@ -1006,7 +1006,10 @@ fn blob_region(samples: &[Sample], tip: [f64; 3], mut vary: Variations, fidelity
         vary[0] = (Variation::Fixed, 0.0);
     }
     if vectorcraft_tools::draw2::blob_paints_between_tips(vary.map(|(mode, _)| mode), roundness) {
-        return pen_blob_region(samples, &pts, PenTip { tip, vary, pen }, fidelity);
+        let size = (size - vary[2].1).max(vectorcraft_tools::draw2::MIN_BRUSH_SIZE);
+        let roundness = (roundness - vary[1].1).clamp(0.1, 100.0);
+        let short = (size * roundness / 100.0).max(2.0 * vectorcraft_tools::draw2::MIN_HALF_AXIS);
+        return Ok((pen_blob_region(samples, &pts, PenTip { tip, vary, pen }, fidelity)?, tip_precision(short)));
     }
     let tip = vectorcraft_tools::draw2::blob_tip(angle, roundness);
     let squash = tip.inverse();
@@ -1032,6 +1035,8 @@ fn blob_region(samples: &[Sample], tip: [f64; 3], mut vary: Variations, fidelity
     {
         *profile = smoothed;
     }
+    let narrowest = pressure.as_ref().map_or(size, |(_, variation)| vectorcraft_tools::draw2::pressure_size(size, *variation, 0.0));
+    let short = narrowest * roundness.clamp(0.1, 100.0) / 100.0;
     let mapped_pts: Vec<Point> = mapped_samples.into_iter().map(|s| s.pt).collect();
     let spine = |tol: Option<f64>| {
         let path = match tol {
@@ -1064,7 +1069,7 @@ fn blob_region(samples: &[Sample], tip: [f64; 3], mut vary: Variations, fidelity
             fitted.unwrap_or_else(|| brush_region(&mapped_pts, size))
         }
     };
-    Ok(if roundness < 100.0 { region.transformed(tip) } else { region })
+    Ok((if roundness < 100.0 { region.transformed(tip) } else { region }, tip_precision(short)))
 }
 
 /// [`blob_region`] for a tip whose shape or angle follows the pen. A stroke whose points all lie at
@@ -1113,7 +1118,7 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "`fidelity` must be from 0.01 to 100 pt"));
     }
     let vary = tip_variations(p, C)?;
-    let region = blob_region(&samples, [angle, roundness, size], vary, fidelity)?;
+    let (region, precision) = blob_region(&samples, [angle, roundness, size], vary, fidelity)?;
     let pts: Vec<Point> = samples.into_iter().map(|s| s.pt).collect();
     // The widest the brush gets: the area merges look in.
     let reach = size + vary[2].1;
@@ -1138,14 +1143,14 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
         let from = if only_selection { &st.selection } else { &all };
         // A fitted stroke can curve outside the points' bounds, so the area also takes in the shape.
         let area = region.control_bounds().map_or_else(|| poly_bounds(&pts, reach), |b| b.union(poly_bounds(&pts, reach)));
-        merge_ids = merge_targets(&st.doc, target_paths(st, from, area), &region, &look)?;
+        merge_ids = merge_targets(&st.doc, target_paths(st, from, area), &region, &look, precision)?;
     }
     if merge_ids.is_empty() {
         return insert_look(s, "Blob Brush", path_kind(region), look, None, keep_selected);
     }
     let mut inputs: Vec<(&PathData, FillRule)> = vec![(&region, FillRule::NonZero)];
     inputs.extend(merge_ids.iter().map(|(_, pd, r)| (pd, *r)));
-    let merged = po::try_unite_all(&inputs).map_err(|e| EngineError::Other(e.to_string()))?;
+    let merged = po::try_unite_all_with(&inputs, precision).map_err(|e| EngineError::Other(e.to_string()))?;
     let Some(keep) = st.doc.paint_order(merge_ids.iter().map(|m| m.0)).last().copied() else {
         return insert_look(s, "Blob Brush", path_kind(region), look, None, keep_selected);
     };

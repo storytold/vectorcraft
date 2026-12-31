@@ -102,9 +102,22 @@ fn a_tiff_with_a_profile_is_written_with_it() {
     }
 }
 
-/// An image without a profile, or with one the canvas doesn't convert from (sRGB, cut short, of
-/// another color space, or of floating-point gray samples), is written as its 8-bit RGBA numbers
-/// without a profile, and so is a CMYK image, with its colors in RGB.
+/// Floating-point gray samples are written with their gray profile, and draw as the image does.
+#[test]
+fn floating_point_gray_is_written_with_its_profile() {
+    let linear = linear_gray();
+    let float = Image::from_f32(SIDE, SIDE, ChannelLayout::Gray, &[0.35; (SIDE * SIDE) as usize]).unwrap();
+    let d = page(tiff(&float, Some(&linear)));
+    let blob = written(&d);
+    let png = craft_image_codecs::decode_as(Format::Png, &blob.bytes).unwrap();
+    assert_eq!((png.icc.as_deref(), png.layout()), (Some(&linear[..]), ChannelLayout::Gray));
+    assert_eq!(canvas(&page(blob)), canvas(&d));
+    assert_ne!(canvas(&page(tiff(&float, None))), canvas(&d), "the profile changes the gray");
+}
+
+/// An image without a profile, or with one the canvas doesn't convert from (sRGB, cut short or of
+/// another color space), is written as its 8-bit RGBA numbers without a profile, and so is a CMYK
+/// image, with its colors in RGB.
 #[test]
 fn only_a_profile_the_canvas_converts_from_is_written() {
     let wide = wide_gamut();
@@ -126,13 +139,6 @@ fn only_a_profile_the_canvas_converts_from_is_written() {
         assert_eq!(png.data(), img.to_rgba8(), "{what}");
         assert_eq!(blob.bytes, written(&page(tiff(img, None))).bytes, "{what}: as without a profile");
     }
-
-    // The canvas draws floating-point gray samples as RGB numbers, whatever their profile.
-    let float = Image::from_f32(SIDE, SIDE, ChannelLayout::Gray, &[0.35; (SIDE * SIDE) as usize]).unwrap();
-    let d = page(tiff(&float, Some(&linear)));
-    let blob = written(&d);
-    assert_eq!(icc(&blob), None, "floating-point gray");
-    assert_eq!(canvas(&page(blob)), canvas(&d), "floating-point gray");
 
     let inks = Inks::new(SIDE, SIDE, [255, 0, 0, 0].repeat((SIDE * SIDE) as usize)).unwrap();
     let press = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();

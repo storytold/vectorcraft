@@ -250,6 +250,7 @@ impl Reader<'_> {
                 None => {}
             }
         }
+        // test-lint: allow clip-by-place the format keeps the clipping path first, and this sets its mark
         if clip && let Some(first) = children.first_mut() {
             let mut clip_path = match &first.kind {
                 // An image clips by its rectangle (and its own clip, a clip group of its own).

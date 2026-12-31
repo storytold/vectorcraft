@@ -16,6 +16,31 @@ use crate::tests::actual_text::{custom_pdf, stream};
 use crate::tests::live_text::{SOURCE_SERIF, outlines, renamed, texts, uninstalled_serif};
 use crate::*;
 
+/// Type set in the font its file carries overprints as the file sets it. On a page with a shading that can't be
+/// read, all objects knock out, and that type does too.
+#[test]
+fn type_in_a_file_font_knocks_out_where_the_overprint_cant_be_read() {
+    let program = uninstalled_serif();
+    let widths = ["500"; 26].join(" ");
+    let font = format!(
+        "<< /Type /Font /Subtype /TrueType /BaseFont /SourceSerif9-Regular /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R /FirstChar 65 \
+         /LastChar 90 /Widths [{widths}] >>"
+    );
+    let descriptor = "<< /Type /FontDescriptor /FontName /SourceSerif9-Regular /Flags 32 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 \
+                      /Ascent 1000 /Descent -300 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>";
+    let extra = [descriptor.as_bytes().to_vec(), stream(&format!("/Length1 {}", program.len()), &program)];
+    let resources = "/ExtGState << /On << /OP true /op true >> >> /Shading << /Sh0 << /ShadingType 99 >> >>";
+    // The type is read as overprinting in both: the shading comes after it.
+    for (content, overprints) in [("/On gs (WAVE) Tj", true), ("/On gs (WAVE) Tj /Sh0 sh", false)] {
+        let r = import_with_report(&custom_pdf(content, font.as_bytes(), resources, &extra), &ImportOptions::default()).unwrap();
+        let lines = texts(&r.document);
+        assert_eq!(lines.iter().map(TextObject::plain_text).collect::<Vec<_>>(), ["WAVE"], "{content}");
+        assert!(lines[0].file_fonts.is_some(), "{content}: set in the file's font");
+        let runs: Vec<bool> = lines[0].runs.iter().map(|run| run.style.overprint_fill).collect();
+        assert_eq!(runs, [overprints], "{content}: {:?}", r.warnings);
+    }
+}
+
 /// Lines of (x, y from the top, size, text): kerned pairs, a long line, two sizes.
 const LINES: &[(f32, f32, f32, &str)] =
     &[(20.0, 40.0, 24.0, "AVATAR Toyota"), (20.0, 80.0, 11.0, "Wavy quartz jumps over 12 lazy dogs."), (20.0, 120.0, 30.0, "Ky Wo")];

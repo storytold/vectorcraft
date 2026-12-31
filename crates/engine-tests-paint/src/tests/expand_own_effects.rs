@@ -350,6 +350,92 @@ fn release_keeps_knockout_only_for_a_blend_without_a_visible_3d_effect() {
     }
 }
 
+/// A blend of two squares at 50% opacity that overlap, the second in a group with an image, which
+/// Extrude & Bevel builds nothing from, with that effect and Knockout Group On. It is selected.
+fn blend_without_solids() -> (Session, NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let squares = [rect(&mut s, 20, 28, 24, 24), rect(&mut s, 28, 36, 24, 24)];
+    select(&mut s, &squares);
+    s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 255, 0, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let data = vectorcraft_format::base64_encode(png.get_ref());
+    s.execute("file.place", &json!({"name": "green.png", "dataBase64": data, "at": [80, 80], "link": false})).unwrap();
+    let picture = s.doc().unwrap().selection.objects[0];
+    assert!(matches!(node(&s, picture).kind, NodeKind::Image(_)));
+    select(&mut s, &[squares[1], picture]);
+    let key = id_of(&s.execute("object.group", &json!({})).unwrap());
+    select(&mut s, &[squares[0], key]);
+    let id = id_of(&s.execute("object.blend.make", &json!({"steps": 1})).unwrap());
+    s.edit("Extrude", |d, _| {
+        let blend = d.node_mut(id).unwrap();
+        blend.knockout = Knockout::On;
+        blend.appearance.effects.push(vectorcraft_render::effects::new_effect("threeD.extrude", &json!({})).unwrap());
+        Ok(())
+    })
+    .unwrap();
+    select(&mut s, &[id]);
+    (s, id)
+}
+
+/// A blend whose 3D effect builds nothing draws its flat steps, which knock each other out, and so do
+/// the groups that Expand and Release make of it: they keep Knockout Group On.
+#[test]
+fn a_blend_whose_3d_effect_builds_nothing_keeps_its_knockout_group() {
+    for command in ["object.blend.expand", "object.blend.release"] {
+        let (mut s, id) = blend_without_solids();
+        let (doc, before, steps) = (s.doc().unwrap().doc.clone(), render(&s), undo_steps(&s));
+        s.execute(command, &json!({})).unwrap();
+        assert_eq!(undo_steps(&s), steps + 1, "{command} is one step");
+        let group = node(&s, id);
+        assert!(matches!(group.kind, NodeKind::Group { .. }), "{command} makes a group");
+        assert_eq!(group.knockout, Knockout::On, "{command}");
+        // Release leaves the keys without the step between them.
+        if command != "object.blend.release" {
+            let off = apart(&before, &render(&s));
+            assert!(off <= 2, "{command} changes the drawing by {off}");
+            // The steps do overlap: without the knockout the group draws something else.
+            s.execute("transparency.set", &json!({"ids": [id.0], "knockout": "off"})).unwrap();
+            assert!(apart(&before, &render(&s)) > 30, "{command}: the steps overlap");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc().unwrap().doc.layers == doc.layers, "{command}: Undo brings back the blend");
+    }
+    let (mut s, _) = blend_without_solids();
+    let before = render(&s);
+    s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
+    let off = apart(&before, &render(&s));
+    assert!(off <= 10, "object.expand changes the drawing by {off}");
+}
+
+/// A Transform beside the 3D effect that builds nothing reshapes the blend: its steps are then drawn without
+/// a knockout, and the groups that Expand and Release make of it have Knockout Group Off.
+#[test]
+fn a_reshaped_blend_whose_3d_effect_builds_nothing_turns_its_knockout_group_off() {
+    for setting in [Knockout::On, Knockout::Off] {
+        for command in ["object.blend.expand", "object.blend.release"] {
+            let (mut s, id) = blend_without_solids();
+            s.edit("Move", |d, _| {
+                let blend = d.node_mut(id).unwrap();
+                blend.knockout = setting;
+                blend.appearance.effects.insert(0, vectorcraft_render::effects::new_effect("distort.transform", &json!({"moveV": 8})).unwrap());
+                Ok(())
+            })
+            .unwrap();
+            let before = render(&s);
+            s.execute(command, &json!({})).unwrap();
+            assert_eq!(node(&s, id).knockout, Knockout::Off, "{command} with {setting:?}");
+            // Release leaves the keys without the step between them.
+            if command == "object.blend.expand" {
+                let off = apart(&before, &render(&s));
+                assert!(off <= 2, "{command} with {setting:?} changes the drawing by {off}");
+            }
+        }
+    }
+}
+
 /// A live object without a 3D effect, or with a hidden one, keeps a neutral or Off Knockout Group
 /// through Expand outside a knockout group. On stays On for a blend and becomes Off for an envelope
 /// or a repeat.

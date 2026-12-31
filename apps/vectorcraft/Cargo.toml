@@ -37,7 +37,6 @@ craft = { workspace = true, features = ["ui", "ui-app", "settings", "automation"
 craft-nightly = { workspace = true }
 eframe = { workspace = true, features = ["clipboard", "default_fonts", "wayland", "x11"] }
 egui = { workspace = true }
-egui_extras = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
 
@@ -145,6 +144,11 @@ craft = { workspace = true, features = ["wayland", "tablet-egui", "tablet-waylan
 # so Automatic draws on that one. Both are already in the build through winit.
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+
+# `mallopt`, which limits glibc's memory arenas (src/linux_malloc.rs). MIT OR Apache-2.0, already in
+# the build through std's own dependencies and winit.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
 
 # The display's color profile over D-Bus (src/display_profile.rs). MIT, already in the build through
 # accesskit. Pinned exactly: review the diff before bumping.

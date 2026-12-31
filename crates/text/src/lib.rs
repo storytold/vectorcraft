@@ -18,6 +18,7 @@ mod composer;
 mod context_alternates;
 mod coverage;
 pub mod craft_fonts;
+mod drawn_fonts;
 pub mod edit;
 pub mod embed;
 mod features;
@@ -57,6 +58,7 @@ pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, FOLDER_FONTS, INTERFACE_FACES, 
 pub use craft_fonts::{SERVED_FONTS, ServedFace};
 /// The shared craft-fonts manifest reader, also used by the web font loader.
 pub use craft_fonts_build::parse_manifest as parse_font_manifest;
+pub use drawn_fonts::{FontName, WrittenType};
 pub use features::{
     EXTRA_FEATURES, FILE_DISCRETIONARY_LIGATURE, FILE_LIGATURE, FILE_NO_LIGATURE, LIGATURE_TRACKING_LIMITS, MAX_FEATURE_VALUE, MAX_STYLE_FEATURES,
     OtFeatures, explicit_ligatures, ligatures_suppressed_by,
@@ -90,7 +92,7 @@ pub use kept::{KeptLayoutsFrame, LayoutSharing, LayoutStamp, keep_layout, share_
 use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 pub use layout::{
     decorations, drawn, fit_first_line, fit_lines, fit_source_lines, in_file_fonts, layout, layout_and_ink, layout_for_proof, layout_with, scaled,
-    take_source_composer, uses_shaped_frame,
+    take_source_composer, uses_shaped_frame, wraps_by_box,
 };
 pub use shape::{
     aki_space, cased_chars, cased_text, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_cjk, is_east_asian_character,
@@ -241,6 +243,10 @@ pub struct PositionedGlyph {
     /// In font units, `xf * pivot` is the drawn pen before the font's glyph offsets.
     /// A horizontal cluster carries that pen around its cell center when it turns.
     pub pivot: Point,
+    /// In font units, how far the font's pair kerning lifts the pen of a character that Character
+    /// Rotation turns: `xf * unturned` puts the point this far below [`Self::pivot`] on the baseline.
+    /// 0 without rotation, where the pen leaves the lift out.
+    pub pair_rise: f64,
     /// Character Rotation center in font units, including the prospective center at zero rotation.
     pub turn_center: Point,
     /// A ligature (one glyph that alone stands for several characters, grapheme clusters, of the
@@ -460,6 +466,19 @@ pub struct ListMarker {
     pub text: String,
 }
 
+/// The part of a Ruby reading that is over its base text on one line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RubyReading {
+    /// The bytes of the whole reading's base text ([`vectorcraft_doc::RubySpan`]).
+    pub base: std::ops::Range<usize>,
+    /// The run of the first base glyph on the line, whose font sets this part.
+    pub run: usize,
+    /// The byte of the base glyph whose style sets this part.
+    pub byte: usize,
+    /// The characters of this part.
+    pub text: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct TextLayout {
     /// Lines retain inline/block coordinates; glyph geometry is in physical text space.
@@ -472,6 +491,8 @@ pub struct TextLayout {
     /// they are not characters of the text (their `len` is 0 and their `run` is the base text's
     /// run, for the fill and stroke). Empty when the type has no ruby.
     pub ruby: Vec<PositionedGlyph>,
+    /// Nonempty parts of laid out Ruby readings. A line of base text can have none.
+    pub ruby_readings: Vec<RubyReading>,
     pub lines: Vec<LineInfo>,
     /// Ink/advance bounds in text space.
     pub bounds: Rect,
@@ -517,6 +538,7 @@ impl Default for TextLayout {
             line_xf: Affine::IDENTITY,
             glyphs: Vec::new(),
             ruby: Vec::new(),
+            ruby_readings: Vec::new(),
             lines: Vec::new(),
             bounds: Rect::ZERO,
             run_ink_bounds: Vec::new(),

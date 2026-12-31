@@ -135,6 +135,19 @@ fn an_automatic_save_overtaken_by_another_document_is_cancelled_not_resumed() {
 }
 
 #[test]
+fn canceling_an_automatic_save_during_comparison_clears_saving() {
+    let (d, _, _, mut app) = held_behind("cancel-clears-saving");
+    let uid = app.session.documents()[0].uid;
+
+    assert!(io::save::checking(&app, uid));
+    assert!(autosave::saving(&app, uid));
+    io::save::cancel_unasked(&mut app, uid);
+    let _ = std::fs::remove_dir_all(d);
+
+    assert!(!autosave::saving(&app, uid));
+}
+
+#[test]
 fn turning_the_preference_off_cancels_a_waiting_automatic_save() {
     let (d, path, before, mut app) = held_behind("off");
     let a = app.session.documents()[0].uid;
@@ -587,6 +600,54 @@ fn a_refused_write_is_reported_once_and_the_document_is_skipped_until_file_save(
     assert_eq!(again, 0, "it isn't reported again: the document is skipped");
     assert!(dirty(&app), "the document keeps its changes");
     assert!(std::fs::read(&path).map(|b| b == before).unwrap_or(true), "the file is as it was");
+}
+
+/// An automatic save that would replace a file beside the document's own that the document was read from with losses is
+/// refused without a question about it, and the timer then skips the document. File › Save asks.
+#[test]
+fn an_automatic_save_does_not_ask_about_a_file_read_from_with_losses() {
+    let d = dir("lossy-beside");
+    let path = d.join("a.vectorcraft").to_string_lossy().to_string();
+    let mut app = app();
+    app.services.exists = Some(std::sync::Arc::new(|p: &str| std::path::Path::new(p).exists()));
+    app.run("file.new", json!({"width": 100, "height": 100, "artboards": 2})).unwrap();
+    rect(&mut app);
+    app.run("file.saveAs", json!({"path": path, "options": {"separateArtboards": true}})).unwrap();
+    background::wait_all(&mut app);
+    let _ = io::save::wait_for_contents(&app);
+    let files = || {
+        let mut files: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().path().to_string_lossy().into_owned()).collect();
+        files.sort();
+        files.into_iter().map(|file| (std::fs::read(&file).unwrap(), file)).collect::<Vec<_>>()
+    };
+    let before = files();
+    let source = before.iter().map(|(_, file)| file).find(|file| **file != path).expect("a file per artboard").clone();
+    let st = app.session.doc_mut().unwrap();
+    st.imported_from = Some(source.clone());
+    st.import_losses = vec!["hidden layers".into()];
+    rect(&mut app);
+    // As if the files beside the document's own came from another program, so a save asks about each of them.
+    app.saves.written_beside.clear();
+    app.session.prefs.save_to_file_automatically = true;
+    app.session.prefs.save_to_file_interval = 1;
+    tick(&mut app, 0.0);
+    for now in [60.0, 120.0] {
+        tick(&mut app, now);
+        assert_eq!(crate::dialogs::confirm::open_replace_files(&app), None);
+        assert!(files() == before && dirty(&app), "nothing is written");
+        while let Some(top) = super::picks::open_dialogs(&app).pop() {
+            assert_eq!(now, 60.0, "the refusal is reported once");
+            super::picks::cancel_dialog(&mut app, top.id);
+        }
+    }
+    let _ = app.run("file.save", json!({}));
+    io::save::wait_for_checks(&mut app);
+    background::wait_all(&mut app);
+    let mut asked = crate::dialogs::confirm::open_replace_files(&app).expect("File › Save asks");
+    asked.sort();
+    let beside: Vec<_> = before.iter().map(|(_, file)| file.clone()).filter(|file| *file != path).collect();
+    assert_eq!(asked, beside);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Writes refused, then allowed again (`writes`).

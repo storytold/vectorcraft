@@ -2174,7 +2174,7 @@ fn a_different_trace_area_searches_installed_fonts_again() {
     let handed = super::handed(&mut s, "type.retypeScan", None);
     assert!(handed.is_none(), "a different trace area discards the font search too");
     let (pieces, ..) = super::super::retype_pieces_in(&s.doc().unwrap().doc, &roots, Some(128), Some(*last)).unwrap();
-    let (shapes, letters) = super::super::fonts::rank_paths(&pieces);
+    let (shapes, letters) = super::super::fonts::rank_paths_in(&pieces, Some(*last));
     assert_eq!(letters.len(), 1);
     let db = FontDb::with_font_dirs(vec![slanted_dir("letters-new-area", &[("Retype Slant e", "e", SLANT)]).0]);
     let (_, found) = super::super::fonts::rank_fonts(&db, vec![], &shapes, &letters, None, true, handed).unwrap();

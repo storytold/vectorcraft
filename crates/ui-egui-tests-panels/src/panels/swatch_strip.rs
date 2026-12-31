@@ -103,6 +103,27 @@ mod tests {
     }
 
     #[test]
+    fn the_strip_cancels_interrupted_secondary_presses() {
+        use egui::{Event, PointerButton};
+
+        for cancel in [Event::PointerGone, Event::WindowFocused(false)] {
+            let mut panel = Panel::new(app(), show);
+            let before = paints(&panel);
+            let at = panel.rect("Strip Green").center();
+            let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+            panel.frame_with(vec![Event::PointerMoved(at), button(true)]);
+            panel.frame_with(vec![cancel.clone(), Event::WindowFocused(true), Event::PointerMoved(at), button(false)]);
+            panel.frame();
+            assert_eq!(paints(&panel), before, "{cancel:?} cancels the press");
+
+            panel.frame_with(vec![Event::PointerMoved(at), button(true)]);
+            panel.frame_with(vec![button(false), Event::PointerGone]);
+            panel.frame();
+            assert_eq!(swatch_of(&paints(&panel).1).as_deref(), Some("Strip Green"), "the release comes before the pointer leaves");
+        }
+    }
+
+    #[test]
     fn a_right_click_counts_for_the_swatch_pressed_when_the_list_reorders_under_it() {
         let mut panel = Panel::new(app(), show);
         let from = panel.rect("Strip Red").center();

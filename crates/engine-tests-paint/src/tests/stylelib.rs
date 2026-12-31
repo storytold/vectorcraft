@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use craft_geom::{Point, Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_color::{Paint, Swatch};
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{GraphicStyle, Node, NodeId, PatternDef};
 
 use crate::*;
@@ -442,6 +442,232 @@ fn pattern(name: &str) -> Paint {
     Paint::Pattern { pattern: name.into(), xf: Default::default() }
 }
 
+/// A style whose pattern tile is painted with a global swatch: the document it was loaded from has the style already, and
+/// another document takes the tile in the colors it shows, linked to no swatch of its own.
+#[test]
+fn a_style_with_a_linked_pattern_tile_is_reused_and_comes_in_unlinked() {
+    let mut s = session();
+    add_pattern(&mut s, "Dots", 4.0);
+    run(&mut s, "swatch.new", json!({"name": "Ink One", "color": "#cc3300", "global": true}));
+    let ink = doc(&s).tint_paint("Ink One", 1.0).unwrap();
+    s.edit("Ink", |d, _| {
+        Arc::make_mut(&mut d.patterns[0].art[0]).appearance.set_fill(ink.clone());
+        Ok(())
+    })
+    .unwrap();
+    let id = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+    run(&mut s, "paint.setFill", json!({"swatch": "Dots"}));
+    run(&mut s, "graphicStyle.new", json!({"name": "Dotted", "id": id.0}));
+    let data = run(&mut s, "document.serialize", json!({}))["dataBase64"].clone();
+    let library = run(&mut s, "graphicStyle.loadLibrary", json!({"dataBase64": data, "name": "Kit.vectorcraft"}))["library"].clone();
+
+    let before = doc(&s).clone();
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library, "name": "Dotted"}));
+    assert_eq!((&r["added"], &r["existing"]), (&json!([]), &json!(["Dotted"])));
+    assert_eq!(*doc(&s), before, "the document's own style and tile are used");
+
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    run(&mut s, "swatch.new", json!({"name": "Ink One", "color": "#0033cc", "global": true}));
+    run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library, "name": "Dotted"}));
+    let tile = doc(&s).pattern("Dots").unwrap().art[0].appearance.fill_paint();
+    assert_eq!(tile, Paint::solid(ink.color().unwrap()));
+}
+
+/// A gradient between two spot inks, which are added to the document's swatches.
+fn two_ink_gradient(s: &mut Session) -> Paint {
+    let inks = [("Warm Ink", Color::rgb(1.0, 0.2, 0.0)), ("Cool Ink", Color::rgb(0.2, 0.6, 1.0))];
+    s.edit("Spot inks", |d, _| {
+        for (name, color) in inks {
+            d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+        }
+        Ok(())
+    })
+    .unwrap();
+    let stops = inks
+        .into_iter()
+        .zip([0.0, 1.0])
+        .map(|((name, color), offset)| GradientStop { swatch: Some(name.into()), ..GradientStop::new(offset, color) })
+        .collect();
+    Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))))
+}
+
+/// The stops of gradient paint `p`.
+fn stops(p: &Paint) -> Vec<GradientStop> {
+    let Paint::Gradient(g) = p else { panic!("a gradient") };
+    g.gradient.stops.clone()
+}
+
+/// A gradient between two spot inks in a style's own fill, or in the art of the brush it strokes with, keeps the colors
+/// of the inks printed over each other, without the links, in a library file and in a library loaded from the document.
+/// The document finds its own fill and its own brush in the library again.
+#[test]
+fn a_style_library_fill_and_brush_keep_the_overlap_of_two_spot_inks() {
+    use vectorcraft_color::cms;
+    for mode in ["rgb", "cmyk"] {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": mode}));
+        let paint = two_ink_gradient(&mut s);
+        let art = rect(&mut s, 0.0, 0.0, 40.0, 10.0);
+        run(&mut s, "brush.new", json!({"type": "art", "name": "Slab", "ids": [art.0]}));
+        let filled = rect(&mut s, 0.0, 20.0, 40.0, 40.0);
+        let inked = rect(&mut s, 0.0, 80.0, 40.0, 40.0);
+        run(&mut s, "brush.apply", json!({"ids": [inked.0], "name": "Slab"}));
+        s.edit("Gradient", |d, _| {
+            d.node_mut(filled).unwrap().appearance.set_fill(paint.clone());
+            let mut brushes = vectorcraft_brush::library(d);
+            brushes.iter_mut().find(|b| b.name == "Slab").unwrap().art_mut()[0].appearance.set_fill(paint.clone());
+            vectorcraft_brush::store(d, &brushes);
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "graphicStyle.new", json!({"name": "Filled", "id": filled.0}));
+        run(&mut s, "graphicStyle.new", json!({"name": "Inked", "id": inked.0}));
+        let d = doc(&s);
+        let colors = cms::for_document(d.color_profiles.rgb.as_deref(), d.color_profiles.cmyk.as_deref());
+        let mut shown = cms::with_active(colors, || vectorcraft_doc::inks::shown_paint(d, &paint).into_owned());
+        vectorcraft_doc::style_libs::unlink_paint(&mut shown);
+        let expected = stops(&shown);
+        assert!(expected.len() > stops(&paint).len(), "{mode}");
+
+        let file = run(&mut s, "graphicStyle.saveLibrary", json!({"names": ["Filled", "Inked"], "name": "Kit"}))["data"].clone();
+        let document = run(&mut s, "document.serialize", json!({}))["dataBase64"].clone();
+        for source in [json!({"data": file, "name": "Kit.vcstyles"}), json!({"dataBase64": document, "name": "Inks.vectorcraft"})] {
+            let name = source["name"].clone();
+            let library = run(&mut s, "graphicStyle.loadLibrary", source)["library"].clone();
+            let (_, lib) = cmd::stylelib::library(&s, library.as_str().unwrap()).unwrap();
+            assert_eq!(stops(&lib.style("Filled").unwrap().appearance.fill_paint()), expected, "{mode}, {name}: the fill");
+            let brush = lib.brushes.iter().find(|b| b["name"] == "Slab").unwrap_or_else(|| panic!("{mode}, {name}: the brush"));
+            let brush = vectorcraft_brush::Brush::from_json(brush.clone()).unwrap();
+            assert_eq!(stops(&brush.art()[0].appearance.fill_paint()), expected, "{mode}, {name}: the brush");
+            let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library, "names": ["Filled", "Inked"]}));
+            assert_eq!((&r["added"], &r["existing"]), (&json!([]), &json!(["Filled", "Inked"])), "{mode}, {name}");
+        }
+    }
+}
+
+/// A style whose fill or stroke is linked to a swatch is not added again from a library saved from the document or
+/// loaded from it, and keeps its links. After the swatch changes color, the style in the library is another one.
+#[test]
+fn a_style_linked_to_swatches_is_reused_with_its_links() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Ink One", "color": "#cc3300", "global": true}));
+    let id = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+    let tint = doc(&s).tint_paint("Ink One", 0.5).unwrap();
+    let ink = doc(&s).tint_paint("Ink One", 1.0).unwrap();
+    s.edit("Ink", |d, _| {
+        let look = &mut d.node_mut(id).unwrap().appearance;
+        look.set_fill(tint.clone());
+        look.set_stroke(ink.clone());
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "graphicStyle.new", json!({"name": "Inked", "id": id.0}));
+    let file = run(&mut s, "graphicStyle.saveLibrary", json!({"names": ["Inked"], "name": "Kit"}))["data"].clone();
+    let document = run(&mut s, "document.serialize", json!({}))["dataBase64"].clone();
+    let before = doc(&s).clone();
+    let steps = undo_len(&s);
+    let sources = [json!({"data": file, "name": "Kit.vcstyles"}), json!({"dataBase64": document, "name": "Inks.vectorcraft"})];
+    let libraries = sources.map(|source| run(&mut s, "graphicStyle.loadLibrary", source)["library"].clone());
+    for library in &libraries {
+        let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library, "name": "Inked"}));
+        assert_eq!((&r["added"], &r["existing"]), (&json!([]), &json!(["Inked"])), "{library}");
+        assert_eq!(*doc(&s), before, "{library}: the document's own style is used");
+        assert_eq!(undo_len(&s), steps, "{library}");
+    }
+    let style = doc(&s).graphic_style("Inked").unwrap();
+    assert_eq!((style.appearance.fill_paint(), style.appearance.stroke_paint()), (tint, ink));
+
+    run(&mut s, "swatch.edit", json!({"name": "Ink One", "color": "#0033cc"}));
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": libraries[0], "name": "Inked"}));
+    assert_eq!((&r["added"], &r["existing"]), (&json!(["Inked 2"]), &json!([])));
+}
+
+/// In a CMYK document with a profile of its own, a style's gradient between two spot inks is saved in the inks of that
+/// profile, also while a document without one is in front. The document finds the style again.
+#[test]
+fn a_saved_style_mixes_two_spot_inks_with_the_documents_own_cmyk_profile() {
+    use vectorcraft_color::cms;
+    // The commands make each document's profiles active in the whole process.
+    if !crate::tests::in_own_process("tests::stylelib::a_saved_style_mixes_two_spot_inks_with_the_documents_own_cmyk_profile") {
+        return;
+    }
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
+    run(&mut s, "edit.assignProfile", json!({"cmyk": cms::FOGRA51_CMYK}));
+    let paint = two_ink_gradient(&mut s);
+    let id = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+    s.edit("Gradient", |d, _| {
+        d.node_mut(id).unwrap().appearance.set_fill(paint.clone());
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "graphicStyle.new", json!({"name": "Filled", "id": id.0}));
+    let mixed = |s: &Session, colors| {
+        let mut shown = cms::with_active(colors, || vectorcraft_doc::inks::shown_paint(doc(s), &paint).into_owned());
+        vectorcraft_doc::style_libs::unlink_paint(&mut shown);
+        stops(&shown)
+    };
+    let expected = mixed(&s, cmd::colormgmt::doc_cms(doc(&s)));
+    assert_ne!(expected, mixed(&s, cms::working()), "the profiles mix the inks differently");
+
+    // Another session brings a document without profiles to the front.
+    let mut other = Session::new();
+    let mut working_in_front = || run(&mut other, "file.new", json!({"width": 100, "height": 100}));
+    working_in_front();
+    let file = run(&mut s, "graphicStyle.saveLibrary", json!({"names": ["Filled"], "name": "Kit"}))["data"].clone();
+    working_in_front();
+    let library = run(&mut s, "graphicStyle.loadLibrary", json!({"data": file, "name": "Kit.vcstyles"}))["library"].clone();
+    let (_, lib) = cmd::stylelib::library(&s, library.as_str().unwrap()).unwrap();
+    assert_eq!(stops(&lib.style("Filled").unwrap().appearance.fill_paint()), expected);
+    working_in_front();
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library, "name": "Filled"}));
+    assert_eq!((&r["added"], &r["existing"]), (&json!([]), &json!(["Filled"])));
+}
+
+/// A pattern tile with a gradient between two spot inks keeps, in a library loaded from its document, the colors of the
+/// inks printed over each other, without the links. The document finds its own tile again; another one takes the
+/// library's.
+#[test]
+fn a_style_library_tile_keeps_the_overlap_of_two_spot_inks() {
+    let mut s = session();
+    add_pattern(&mut s, "Dots", 4.0);
+    let paint = two_ink_gradient(&mut s);
+    s.edit("Tile", |d, _| {
+        Arc::make_mut(&mut d.patterns[0].art[0]).appearance.set_fill(paint.clone());
+        Ok(())
+    })
+    .unwrap();
+    let id = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+    run(&mut s, "paint.setFill", json!({"swatch": "Dots"}));
+    run(&mut s, "graphicStyle.new", json!({"name": "Dotted", "id": id.0}));
+    let data = run(&mut s, "document.serialize", json!({}))["dataBase64"].clone();
+    let loaded = run(&mut s, "graphicStyle.loadLibrary", json!({"dataBase64": data, "name": "Inks.vectorcraft"}));
+    let library = loaded["library"].as_str().unwrap();
+    let (_, lib) = cmd::stylelib::library(&s, library).unwrap();
+    let tile = lib.patterns[0].art[0].appearance.fill_paint();
+    let shown = stops(&tile);
+    assert!(shown.len() > stops(&paint).len());
+    assert_eq!(shown.iter().filter_map(|stop| stop.swatch.as_deref()).collect::<Vec<_>>(), [""; 0], "no links");
+    let mut expected = vectorcraft_doc::inks::shown_paint(doc(&s), &paint).into_owned();
+    vectorcraft_doc::style_libs::unlink_paint(&mut expected);
+    assert_eq!(tile, expected);
+
+    let before = doc(&s).clone();
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library, "name": "Dotted"}));
+    assert_eq!((&r["added"], &r["existing"]), (&json!([]), &json!(["Dotted"])));
+    assert_eq!(*doc(&s), before);
+
+    run(&mut s, "graphicStyle.delete", json!({"name": "Dotted"}));
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library, "name": "Dotted"}));
+    assert_eq!(r["added"], json!(["Dotted"]));
+    assert_eq!(doc(&s).patterns, before.patterns);
+    assert_eq!(doc(&s).graphic_style("Dotted").unwrap().appearance.fill_paint(), pattern("Dots"));
+
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library, "name": "Dotted"}));
+    assert_eq!(doc(&s).pattern("Dots").unwrap().art[0].appearance.fill_paint(), tile);
+}
+
 #[test]
 fn save_and_load_round_trip_with_patterns_and_unlinked_swatches() {
     let mut s = session();
@@ -523,6 +749,55 @@ fn a_plain_library_gives_its_new_pattern_fresh_ids_and_reuses_it_on_repeat() {
     assert!(doc(&target).pattern("Dots 2").is_none());
     assert_eq!(doc(&target).pattern("Dots").unwrap().art[0].id, existing_tile);
     assert!(doc(&target).node(existing).is_some());
+}
+
+/// The connector in a library pattern's tile stays attached to a square in a clip group of the tile
+/// and to one beside it. The pattern matches the library's wherever each keeps the clipping path.
+#[test]
+fn a_library_pattern_keeps_its_connector_attached_and_is_reused_on_repeat() {
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_doc::connector::{Binding, Connector, Port, Route};
+
+    let mut source = session();
+    source
+        .edit("Pattern", |d, _| {
+            let mut square = |x: f64| {
+                let look = vectorcraft_doc::Appearance::default_art();
+                Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 4.0, 4.0)), look)
+            };
+            let (a, b, mut clip) = (square(0.0), square(10.0), square(0.0));
+            clip.set_clipping_path(true);
+            let line = Route::Straight.path(Point::new(4.0, 2.0), Point::new(10.0, 2.0), Default::default(), Default::default());
+            let mut wire = Node::path(d.alloc_id(), line, vectorcraft_doc::Appearance::default_art());
+            wire.extras_mut().connector = Some(Connector {
+                route: Route::Straight,
+                start: Some(Binding { object: a.id, port: Port::Right }),
+                end: Some(Binding { object: b.id, port: Port::Left }),
+                keep_copied_route: false,
+            });
+            let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(a), Arc::new(clip)], clip: true });
+            d.patterns.push(PatternDef::new("Joints", [clipped, b, wire].into_iter().map(Arc::new).collect()));
+            d.swatches.push(Swatch { name: "Joints".into(), paint: pattern("Joints"), global: false, spot: false });
+            Ok(())
+        })
+        .unwrap();
+    let shape = rect(&mut source, 0.0, 0.0, 40.0, 40.0);
+    run(&mut source, "paint.setFill", json!({"ids": [shape.0], "swatch": "Joints"}));
+    run(&mut source, "graphicStyle.new", json!({"name": "Joined", "id": shape.0}));
+    let saved = run(&mut source, "graphicStyle.saveLibrary", json!({"names": ["Joined"]}));
+
+    let mut target = session();
+    let loaded = run(&mut target, "graphicStyle.loadLibrary", json!({"data": saved["data"], "name": "joints.vcstyles"}));
+    let added = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": loaded["library"]}));
+    assert_eq!(added["added"], json!(["Joined"]));
+    let art = &doc(&target).pattern("Joints").unwrap().art;
+    let clip = art[0].clipping_path().unwrap().id;
+    let square = art[0].children().unwrap().iter().find(|c| c.id != clip).unwrap().id;
+    let connector = art[2].extras().connector.expect("a connector");
+    assert_eq!([connector.start, connector.end].map(|end| end.map(|end| end.object)), [Some(square), Some(art[1].id)]);
+
+    let repeat = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": loaded["library"]}));
+    assert_eq!((&repeat["added"], &repeat["existing"]), (&json!([]), &json!(["Joined"])));
 }
 
 #[test]

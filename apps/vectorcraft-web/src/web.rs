@@ -177,7 +177,6 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                 let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, language, Some(Arc::new(crate::fonts::BrowserFetcher)));
                 vectorcraft_ui_egui::panels::properties::install_tool_draft_input(ctx);
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
-                egui_extras::install_image_loaders(ctx);
                 let files = {
                     let ctx = ctx.clone();
                     let files = BrowserFiles::new(move || ctx.request_repaint());
@@ -209,7 +208,9 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                         if let Err(e) = crate::api::install() {
                             log::error!("vectorcraft-web: couldn't install window.vectorcraft: {}", js_err(e));
                         }
-                        VectorcraftApp::new(Session::new(), services).with_control(control_rx)
+                        let mut session = Session::new();
+                        session.use_print_region(&craft::i18n::Region::system());
+                        VectorcraftApp::new(session, services).with_control(control_rx)
                     }
                 };
                 app.adopt_context(ctx);

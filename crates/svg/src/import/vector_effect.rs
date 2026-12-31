@@ -28,7 +28,6 @@ pub(super) fn is_non_scaling(css: &Styles, n: XNode) -> bool {
 /// Record the ids of the shapes with a non-scaling stroke (made up for those without one) in
 /// `found`, and warn about those shown where usvg drops ids: their strokes scale like others.
 pub(super) fn find(svg: &str, xml: &roxmltree::Document, css: &Styles, edits: &mut Edits, found: &mut Found) {
-    let content = xml.root_element().range().start;
     let links: HashSet<&str> =
         xml.descendants().filter(|n| n.tag_name().name() == "use").filter_map(href).filter_map(|h| h.trim().strip_prefix('#')).collect();
     // Each id is looked up once, not again for each shape in its element.
@@ -49,20 +48,15 @@ pub(super) fn find(svg: &str, xml: &roxmltree::Document, css: &Styles, edits: &m
                 found.warnings.push(w);
             }
             found.non_scaling_lost.insert(String::new());
-            if n.range().start >= content {
-                found.non_scaling_lost.insert(edits.id(svg, n));
-            } else if let Some(id) = n.attribute("id") {
-                found.non_scaling_lost.insert(id.to_string());
-            }
+            found.non_scaling_lost.insert(edits.id(svg, n));
         }
         if !placed {
             found.non_scaling.insert(edits.id(svg, n));
         }
     }
-    // A shape without an id in the usvg tree is then a copy, or in an entity, which the quotes of an id
-    // could end.
+    // A shape without an id in the usvg tree is then a copy.
     if !found.non_scaling_lost.is_empty() {
-        for n in xml.descendants().filter(|n| n.is_element() && n.range().start >= content && SHAPES.contains(&n.tag_name().name())) {
+        for n in xml.descendants().filter(|n| n.is_element() && SHAPES.contains(&n.tag_name().name())) {
             edits.id(svg, n);
         }
     }

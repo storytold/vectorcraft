@@ -2,48 +2,148 @@
 
 use std::collections::BTreeMap;
 
-use craft_geom::Point;
+use craft_geom::{Affine, Point, Rect, Vec2};
 
-use super::PixelSpace;
+use super::{ArtBounds, PixelSpace};
 
 /// The tallest field line De-Interlace reads across (document units): one pixel at the lowest
 /// document raster resolution, 1 ppi.
 pub(super) const MAX_LINE: f64 = 72.0;
 
+/// The color of a pixel, the line its center lies in, and whether the bounds of the art hold its center.
+type Sampled = ([u8; 4], f64, bool);
+
+/// The color that a line taken out copies, the fraction of its pixel that the art covers, and whether
+/// the line of pixels it comes from has its middle inside the bounds of the art.
+type Source = ([u8; 4], f64, bool);
+
+/// The bounds of the art in the document, for points in the frame that De-Interlace's lines lie in.
+struct Bounds {
+    /// That frame → the document.
+    to_doc: Affine,
+    bounds: Rect,
+    /// [`ArtBounds::soft`].
+    soft: bool,
+    /// Half the width and height of a pixel's box in document units.
+    half: Vec2,
+    /// How far outside the bounds a point on their edge can lie for its rounding error.
+    slack: f64,
+}
+
+impl Bounds {
+    fn hold(&self, q: Point) -> bool {
+        let (p, b) = (self.to_doc * q, self.bounds.inflate(self.slack, self.slack));
+        p.x >= b.x0 && p.x <= b.x1 && p.y >= b.y0 && p.y <= b.y1
+    }
+
+    /// Whether a pixel with its center at `q` covers part of the bounds.
+    fn touch(&self, q: Point) -> bool {
+        let x = (self.half.x - self.slack).max(0.0);
+        let y = (self.half.y - self.slack).max(0.0);
+        let (p, b) = (self.to_doc * q, self.bounds.inflate(x, y));
+        p.x >= b.x0 && p.x <= b.x1 && p.y >= b.y0 && p.y <= b.y1
+    }
+
+    /// The fraction of the pixel at `q` that the art covers: the share of its box inside the bounds, with
+    /// slack for fully covered pixels. With hard edges it is all of the pixel or none, by its center.
+    fn cover(&self, q: Point) -> f64 {
+        if !self.soft {
+            return f64::from(u8::from(self.hold(q)));
+        }
+        let (p, b) = (self.to_doc * q, self.bounds);
+        let share = |low: f64, high: f64, half: f64| {
+            if low <= -half + self.slack && high >= half - self.slack {
+                return 1.0;
+            }
+            let overlap = high.min(half) - low.max(-half);
+            if overlap > 0.0 { overlap / (2.0 * half) } else { 0.0 }
+        };
+        share(b.x0 - p.x, b.x1 - p.x, self.half.x) * share(b.y0 - p.y, b.y1 - p.y, self.half.y)
+    }
+
+    /// The point of the bounds nearest to `q`.
+    fn nearest(&self, q: Point) -> Point {
+        let (p, b) = (self.to_doc * q, self.bounds);
+        self.to_doc.inverse() * Point::new(p.x.max(b.x0).min(b.x1), p.y.max(b.y0).min(b.y1))
+    }
+}
+
 /// De-Interlace: the odd (or, with `even`, the even) fields of the image are made again from the
 /// others. The fields are the lines of the document's raster grid (each [`PixelSpace::line`]
 /// tall, numbered from 1 at the top of the page): a line taken out becomes a copy of the line
 /// above it (the one below at the top), or with `interpolate` the average of the two.
-pub(super) fn deinterlace(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, even: bool, interpolate: bool) {
+///
+/// With `object`, the pixels' own transform into the document and the bounds of the art there, the
+/// picture ends at those bounds however wide the border of the raster around them is: no line is read
+/// from outside them, and nothing is painted there but the soft pixels at the edge of the art. A row of
+/// pixels with its middle outside the bounds is copied only when the other field line has none inside.
+pub(super) fn deinterlace(
+    px: &mut [[u8; 4]],
+    (w, h): (usize, usize),
+    space: &PixelSpace,
+    object: Option<(Affine, ArtBounds)>,
+    even: bool,
+    interpolate: bool,
+) {
     let line = space.line;
     let to_px = space.to_doc.inverse();
     if !(line.is_finite() && line > 0.0 && to_px.is_finite() && space.to_doc.is_finite()) {
         return;
     }
     let src = px.to_vec();
-    // The line a pixel centre at `y` lies in. One on the edge of two lines lies in the lower one,
+    // The line a pixel center at `y` lies in. One on the edge of two lines lies in the lower one,
     // whatever its rounding error.
     let line_at = |y: f64| (y / line + 1e-6).floor();
-    // The pixel holding document point `q`, and the line its centre lies in.
-    let at = |q: Point| {
+    let object = object.map(|(to_doc, art)| {
+        let [a, b, c, d, ..] = to_doc.as_coeffs().map(f64::abs);
+        let half = Vec2::new(0.5 * (a + c), 0.5 * (b + d));
+        Bounds { to_doc: to_doc * to_px, bounds: art.rect, soft: art.soft, half, slack: 1e-6 * line }
+    });
+    let held = |q: Point| object.as_ref().is_none_or(|o| o.hold(q));
+    let cover = |q: Point| object.as_ref().map_or(1.0, |o| o.cover(q));
+    let middle = |k: f64| (k + 0.5) * line;
+    // Whether the bounds hold the height `y` at the place along the lines nearest to `q`.
+    let holds_row = |q: Point, y: f64| object.as_ref().is_none_or(|o| o.hold(Point::new(o.nearest(q).x, y)));
+    // Whether line `k` holds anything for `q`. One that the bounds cut off before its middle does not,
+    // whatever the size of the pixels.
+    let eligible = |q: Point, k| holds_row(q, middle(k));
+    let at = |q: Point| -> Option<(Sampled, Point)> {
         let p = to_px * q;
         if !(p.x >= 0.0 && p.y >= 0.0 && p.x < w as f64 && p.y < h as f64) {
             return None;
         }
-        let centre = space.to_doc * Point::new(p.x.floor() + 0.5, p.y.floor() + 0.5);
-        Some((*src.get(p.y as usize * w + p.x as usize)?, line_at(centre.y)))
+        let center = space.to_doc * Point::new(p.x.floor() + 0.5, p.y.floor() + 0.5);
+        if object.as_ref().is_some_and(|o| !o.touch(center)) {
+            return None;
+        }
+        let color = *src.get(p.y as usize * w + p.x as usize)?;
+        Some(((color, line_at(center.y), held(center)), center))
     };
-    // What line `k` holds at `q`. On turned lines the pixel at `q` can have its centre in the next
-    // line, or `q` can lie outside the picture, so the pixels at the middle of line `k` are tried
-    // after it. Pixels taller than a line skip lines, so the pixel at `q` stands for a line with no
-    // pixel centre in it.
+    // Prefer centers inside the art at the requested column. Check nearby columns when the line
+    // misses that column's pixel center. A pixel taller than a line can stand in for a skipped line.
     let skips = space.px > line * (1.0 + 1e-9);
     let sample = |q: Point, k: f64| {
-        let middle = (k + 0.5) * line;
-        let beside = 0.5 * space.px;
+        if !eligible(q, k) {
+            return None;
+        }
         let first = at(q);
-        let others = [0.0, -beside, beside].into_iter().filter_map(|dx| at(Point::new(q.x + dx, middle)));
-        first.into_iter().chain(others).find(|(_, held)| *held == k).or(first.filter(|_| skips)).map(|(v, _)| v)
+        let on_line = |&((_, line, _), _): &(Sampled, Point)| line == k;
+        let held_on_line = |&((_, line, held), _): &(Sampled, Point)| line == k && held;
+        // Compute coverage only for the selected source pixel.
+        let with_cover = |((color, _, _), center): (Sampled, Point)| -> Source { (color, cover(center), holds_row(center, center.y)) };
+        if let Some(pixel) = first.filter(held_on_line) {
+            return Some(with_cover(pixel));
+        }
+        let middle = middle(k);
+        let centered = at(Point::new(q.x, middle));
+        let beside = 0.5 * space.px;
+        centered
+            .filter(held_on_line)
+            .or_else(|| first.filter(on_line))
+            .or_else(|| centered.filter(on_line))
+            .or_else(|| [-beside, beside].into_iter().filter_map(|dx| at(Point::new(q.x + dx, middle))).find(on_line))
+            .or_else(|| first.filter(|_| skips))
+            .map(with_cover)
     };
     let average = |above: Option<[u8; 4]>, below: Option<[u8; 4]>| match (interpolate, above, below) {
         (true, Some(a), Some(b)) => Some([0, 1, 2, 3].map(|c| (u16::from(a[c]) + u16::from(b[c])).div_ceil(2) as u8)),
@@ -68,8 +168,27 @@ pub(super) fn deinterlace(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
         if !k.is_finite() || ((k as i64).rem_euclid(2) == 1) != even {
             continue;
         }
-        let (above, below) = (sample(Point::new(q.x, q.y - line), k - 1.0), sample(Point::new(q.x, q.y + line), k + 1.0));
-        if let Some(v) = average(above, below) {
+        // Sample a soft edge in its own column and cap its coverage. Empty pixels outside stay empty.
+        if out[3] == 0 && !held(q) {
+            continue;
+        }
+        let target_cover = cover(q);
+        let cap_sample = |(v, source_cover, _): Source| {
+            if source_cover <= 0.0 {
+                return v;
+            }
+            let share = target_cover / source_cover;
+            let v = if share > 1.0 + 1e-9 { grown(v, share.min(MOST_GROWTH)) } else { v };
+            if target_cover >= 1.0 {
+                return v;
+            }
+            let cap = (f64::from(v[3]) * share.min(1.0)).round() as u8;
+            covering(v, out[3].max(cap))
+        };
+        let above = sample(Point::new(q.x, q.y - line), k - 1.0);
+        let below = sample(Point::new(q.x, q.y + line), k + 1.0);
+        let (above, below) = inner_sources(above, below);
+        if let Some(v) = average(above.map(cap_sample), below.map(cap_sample)) {
             *out = v;
         } else if out[3] > 0 {
             // Nothing is painted where the picture is empty.
@@ -90,6 +209,9 @@ pub(super) fn deinterlace(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
     }
     for (i, color) in src.iter().enumerate().take(w.saturating_mul(h)).filter(|(_, v)| v[3] > 0) {
         let (at, k) = place(i);
+        if !eligible(at, k) {
+            continue;
+        }
         for above in [true, false] {
             if let Some(line) = kept.get_mut(&(k as i64, above)) {
                 line.add(Covered { across: if above { -at.y } else { at.y }, at, color: *color });
@@ -106,6 +228,25 @@ pub(super) fn deinterlace(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
             *out = covering(v, out[3]);
         }
     }
+}
+
+/// The sources of a line, without one from outside the bounds of the art when the other is from inside.
+fn inner_sources(above: Option<Source>, below: Option<Source>) -> (Option<Source>, Option<Source>) {
+    let inside = |s: &Source| s.2;
+    if above.as_ref().is_some_and(inside) == below.as_ref().is_some_and(inside) {
+        return (above, below);
+    }
+    (above.filter(inside), below.filter(inside))
+}
+
+/// The most that [`grown`] raises a coverage. The bounds of art at least a pixel wide and tall hold a
+/// quarter or more of each pixel whose center is in them; they can hold any share of the others.
+const MOST_GROWTH: f64 = 4.0;
+
+/// The premultiplied color `v` covering `share` (1 or more) times as much of its pixel, up to all of it.
+fn grown(v: [u8; 4], share: f64) -> [u8; 4] {
+    let share = share.min(255.0 / f64::from(v[3].max(1)));
+    v.map(|c| (f64::from(c) * share).round() as u8)
 }
 
 /// A pixel of a [`KeptLine`] that holds paint.

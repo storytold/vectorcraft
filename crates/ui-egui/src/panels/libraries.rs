@@ -335,10 +335,20 @@ enum Grab {
 
 /// The kind and `library.add` params of what `drag` holds, to add to library `library`: a color
 /// (not one of that library's own; a spot colour with its swatch's name), or a gradient or pattern
-/// swatch, by its name.
-fn swatch_add(drag: &PanelDrag, library: &str) -> Option<(ItemKind, Value)> {
-    let PanelDrag::Paint { paint, params, library: from, .. } = drag else { return None };
+/// swatch, by its name in the document the drag came from.
+fn swatch_add(drag: &PanelDrag, library: &str, active_document: Option<(u64, u64)>) -> Option<(ItemKind, Value)> {
+    let PanelDrag::Paint { paint, params, library: from, rows, .. } = drag else { return None };
     let swatch = || params.get("swatch").and_then(Value::as_str);
+    let add_swatch = |kind| {
+        let mut add = json!({"kind": kind_param(kind), "swatch": swatch()?});
+        if let Some(rows) = rows
+            && active_document.is_none_or(|(document, _)| document != rows.document)
+        {
+            add["sourceDocument"] = json!(rows.document);
+            add["sourceReverts"] = json!(rows.reverts);
+        }
+        Some((kind, add))
+    };
     match paint {
         Paint::Solid { color, .. } if from.as_ref().is_none_or(|own| own.0 != library) => {
             // A spot swatch's name (and tint) come along, so the library keeps the ink.
@@ -351,8 +361,8 @@ fn swatch_add(drag: &PanelDrag, library: &str) -> Option<(ItemKind, Value)> {
             }
             Some((ItemKind::Color, add))
         }
-        Paint::Gradient(_) => swatch().map(|s| (ItemKind::Gradient, json!({ "kind": "fillGradient", "swatch": s }))),
-        Paint::Pattern { .. } => swatch().map(|s| (ItemKind::Pattern, json!({ "kind": "fillPattern", "swatch": s }))),
+        Paint::Gradient(_) => add_swatch(ItemKind::Gradient),
+        Paint::Pattern { .. } => add_swatch(ItemKind::Pattern),
         _ => None,
     }
 }
@@ -411,7 +421,7 @@ impl Membership {
                 let ids: Vec<u64> = art.iter().map(|id| id.0).collect();
                 Some(Grab::New(kind, json!({ "kind": kind_param(kind), "ids": ids })))
             }
-            PanelDrag::Paint { .. } => swatch_add(drag, library).map(|(kind, add)| Grab::New(kind, add)),
+            PanelDrag::Paint { .. } => swatch_add(drag, library, self.active_document).map(|(kind, add)| Grab::New(kind, add)),
             _ => None,
         }
     }
@@ -1008,7 +1018,7 @@ impl<'a> View<'a> {
         let row = ListRow::new(name.to_string());
         match (kind, self.look(kind, key)) {
             (ItemKind::CharStyle | ItemKind::ParaStyle, _) => {
-                let icon = if kind == ItemKind::ParaStyle { "pilcrow" } else { "type" };
+                let icon = if kind == ItemKind::ParaStyle { "pilcrow" } else { "dc-char-styles-panel" };
                 row.icon(IconSpec::svg(IconId::new(icon))).tooltip(tl!("Click to apply to the selected type"))
             }
             (_, Some(Look::Color(color))) => {
@@ -1328,7 +1338,7 @@ fn header(ui: &mut Ui, libraries: &Libraries, current: &str, list_view: &mut boo
 fn footer(ui: &mut Ui, has_doc: bool, acts: &RefCell<Vec<Act>>) {
     let out = FooterBar::actions([
         FooterAction::new(IconId::new("plus"), tl!("Add Content")).enabled(has_doc).popup(PopupKind::Menu),
-        FooterAction::new(IconId::new("group"), tl!("New Group")),
+        FooterAction::new(IconId::new("dc-group"), tl!("New Group")),
     ])
     .show_footer(ui);
     if out.picked == Some(1) {

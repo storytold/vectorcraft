@@ -7,6 +7,18 @@ use vectorcraft_color::{Color, Paint};
 
 use super::*;
 
+#[test]
+fn the_last_nonempty_subpath_decides_whether_paths_end_closed() {
+    use craft_geom::{PathData, SubPath, shapes};
+
+    let closed = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let empty = PathData::single(SubPath::new(vec![], false));
+    let open = shapes::line(Point::new(0.0, 0.0), Point::new(10.0, 0.0));
+    assert!(ends_closed([&closed, &empty].into_iter()));
+    assert!(!ends_closed([&closed, &open].into_iter()));
+    assert!(!ends_closed(std::iter::empty()));
+}
+
 /// A captured trimming setting takes precedence and is restored across nested scopes.
 #[test]
 fn scoped_trimming_overrides_the_process_setting() {
@@ -359,7 +371,7 @@ fn an_implicit_fill_edge_splits_a_profiled_corner_probe() {
     let probe = Line::new((-4.0, -5.0), (-1.0, -5.0));
     let side = Some((&path, FillRule::NonZero, false));
     with_trim_inner_lobes(true, || {
-        assert!(corner_outline_hit_segment(&st, &corner, probe, side, |_| true));
+        assert!(corner_outline_hit_segment(&st, (&corner, 10.0), probe, side, |_| true));
     });
 }
 

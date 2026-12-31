@@ -64,6 +64,11 @@ pub fn scripted(app: &mut VectorcraftApp) -> Picker {
     scripted_files(app, ScriptedFiles::held())
 }
 
+/// [`scripted`] whose save panels found no file at the name they answer, so they asked about none.
+pub fn scripted_unasked(app: &mut VectorcraftApp) -> Picker {
+    scripted_files(app, ScriptedFiles::held().saving_unasked())
+}
+
 /// [`scripted`] with picks that report whether they are sheets on the window (macOS).
 pub fn scripted_sheets(app: &mut VectorcraftApp, on: bool) -> Picker {
     scripted_files(app, ScriptedFiles::held().sheets(on))

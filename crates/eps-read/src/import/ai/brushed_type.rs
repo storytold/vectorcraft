@@ -184,7 +184,9 @@ pub(super) fn flowed_frames(doc: &Document, wanted: &BTreeSet<NodeId>) -> HashMa
         let Some((nodes, texts)) = ids.iter().map(frame).collect::<Option<(Vec<_>, Vec<_>)>>() else { continue };
         let Some(left) = flow_left(room, &texts) else { continue };
         room = left;
-        let slices = thread::distribute(db, &texts, &thread::story(&texts), &thread::story_paras(&texts, &[]));
+        let story = thread::story(&texts);
+        let mut slices = thread::distribute(db, &texts, &thread::runs_to_fit(&story, &texts), &thread::story_paras(&texts, &[]));
+        thread::place_paints(&mut slices, &story, &texts, texts.iter().map(|t| t.xf));
         for (node, slice) in nodes.into_iter().zip(slices).filter(|(n, _)| wanted.contains(&n.id)) {
             let mut frame = node.clone();
             let NodeKind::Text(text) = &mut frame.kind else { continue };

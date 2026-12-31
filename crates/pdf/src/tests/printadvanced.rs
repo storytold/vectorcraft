@@ -6,8 +6,9 @@ use std::sync::Arc;
 use craft::pdf::syntax::Pdf;
 use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
+use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, PatternBrush, store};
 use vectorcraft_color::cms::{self, Cms, ColorSettings, DEVICE_CMYK, GENERIC_CMYK, Intent};
-use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, ColorMode, Document, Node};
 
 use crate::*;
@@ -221,7 +222,6 @@ fn overprints_stay_device_cmyk_with_the_document_profile_as_the_output_intent() 
 /// one in the art of a brush does.
 #[test]
 fn the_overprints_that_print_keep_a_job_in_device_cmyk() {
-    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, store};
     let art = overprinted().layers[0].children().unwrap()[1].clone();
     let mut d = in_cmyk(doc(&[(Color::cmyk(1.0, 0.0, 0.0, 0.0), false)]));
     assert!(!d.has_overprint());
@@ -257,6 +257,234 @@ fn the_overprints_that_print_keep_a_job_in_device_cmyk() {
     assert!(!d.has_overprint(), "the art of brushes isn't looked at");
     let brushed = job_text(&d, DocumentColors::Profile, false, json!({}));
     assert!(brushed.contains("/OPM 1") && brushed.contains("/OutputIntents") && !brushed.contains("/ICCBased"));
+    assert!(device(&d), "the art of the brush");
+}
+
+/// A yellow square whose fill overprints with `overprint` and has the blend mode `blend`.
+fn brush_tile(overprint: bool, blend: BlendMode) -> Node {
+    let mut look = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), Paint::None, 0.0);
+    let fill = look.fill_mut().unwrap();
+    (fill.overprint, fill.blend) = (overprint, blend);
+    Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)
+}
+
+/// A CMYK document with `brushes`, whose `paths` have a stroke of `paint` with the brush "Over".
+fn brushed_print_doc(brushes: &[Brush], paint: &Paint, paths: Vec<craft_geom::PathData>) -> Document {
+    let mut d = in_cmyk(doc(&[(Color::cmyk(1.0, 0.0, 0.0, 0.0), false)]));
+    store(&mut d, brushes);
+    for path in paths {
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.paint) = (Some("Over".into()), paint.clone());
+        let (l, n) = (d.layers[0].id, Node::path(d.alloc_id(), path, look));
+        d.insert(Some(l), 1, n).unwrap();
+    }
+    d
+}
+
+/// Whether a job of `d` prints the document's own process numbers: as flattening asks before anything is
+/// drawn, and as the job does.
+fn answers(d: &Document) -> [bool; 2] {
+    let asked = prints_process_numbers(d, &settings(json!({})), Some(DocumentColors::Profile));
+    [asked, job_text(d, DocumentColors::Profile, false, json!({})).contains("/OutputIntents")]
+}
+
+#[test]
+fn flattening_gets_the_answer_of_a_job_with_overprinting_brush_art() {
+    let art = |blend| BrushKind::Art(ArtBrush { art: brush_tile(true, blend), ..Default::default() });
+    let ends = || {
+        let end = Some(brush_tile(true, BlendMode::Normal));
+        BrushKind::Pattern(PatternBrush { side: brush_tile(false, BlendMode::Normal), end, ..Default::default() })
+    };
+    let line = || shapes::line((10.0, 30.0).into(), (90.0, 30.0).into());
+    let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let brushed_doc = |kind, paint: &Paint, paths| brushed_print_doc(&[Brush { name: "Over".into(), kind }], paint, paths);
+    let brushed_answers = |kind, paint: &Paint, paths| answers(&brushed_doc(kind, paint, paths));
+    assert_eq!(brushed_answers(art(BlendMode::Normal), &black, vec![line()]), [true; 2]);
+    assert_eq!(brushed_answers(art(BlendMode::Multiply), &black, vec![line()]), [false; 2], "the fill only blends");
+    assert_eq!(brushed_answers(art(BlendMode::Normal), &black, vec![]), [false; 2], "no stroke draws with the brush");
+    assert_eq!(brushed_answers(art(BlendMode::Normal), &Paint::None, vec![line()]), [false; 2], "the stroke has no paint");
+    let closed = || shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+    assert_eq!(brushed_answers(ends(), &black, vec![closed()]), [false; 2], "a closed path has no end tile");
+    assert_eq!(brushed_answers(ends(), &black, vec![line(), closed()]), [true; 2], "an open path of the same brush has one");
+    assert_eq!(brushed_answers(ends(), &black, vec![closed(), line()]), [true; 2], "in either order");
+
+    let mut hidden = in_cmyk(overprinted());
+    let children = Arc::make_mut(&mut hidden.layers[0]).children_mut().unwrap();
+    Arc::make_mut(&mut children[1]).visible = false;
+    assert!(hidden.has_overprint(), "the document still has the hidden overprint flag");
+    assert_eq!(answers(&hidden), [false; 2], "the overprinting object is hidden");
+
+    let mut grouped = brushed_doc(art(BlendMode::Normal), &black, vec![line()]);
+    let group_id = grouped.alloc_id();
+    let children = Arc::make_mut(&mut grouped.layers[0]).children_mut().unwrap();
+    let mut group = Node::group(group_id, vec![children.remove(1)]);
+    group.visible = false;
+    children.push(Arc::new(group));
+    assert_eq!(answers(&grouped), [false; 2], "the brush is used only inside a hidden group");
+
+    let mut dashed = brushed_doc(ends(), &black, vec![closed()]);
+    let children = Arc::make_mut(&mut dashed.layers[0]).children_mut().unwrap();
+    let stroke = Arc::make_mut(&mut children[1]).appearance.stroke_mut().unwrap();
+    stroke.dash = Some(vectorcraft_doc::Dash { pattern: vec![5.0, 5.0], ..Default::default() });
+    assert_eq!(answers(&dashed), [false; 2], "a closed path with a stored dash has no end tile");
+}
+
+/// Under Tints a white stroke turns the overprinting art of its brush white, which Discard White Overprint
+/// knocks out.
+#[test]
+fn flattening_gets_the_answer_of_a_job_with_brush_art_in_the_color_of_its_stroke() {
+    let brush = |colorization| {
+        let art = ArtBrush { art: brush_tile(true, BlendMode::Normal), colorization, ..Default::default() };
+        [Brush { name: "Over".into(), kind: BrushKind::Art(art) }]
+    };
+    let line = |y: f64| shapes::line((10.0, y).into(), (90.0, y).into());
+    let white = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    let d = brushed_print_doc(&brush(Colorization::None), &white, vec![line(30.0)]);
+    assert_eq!(answers(&d), [true; 2], "the art keeps its yellow");
+    let mut d = brushed_print_doc(&brush(Colorization::Tints), &white, vec![line(30.0), line(60.0)]);
+    assert_eq!(answers(&d), [false; 2], "the art is white on both strokes");
+    for (black, other) in [(1, 2), (2, 1)] {
+        let children = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+        for (row, k) in [(black, 1.0), (other, 0.0)] {
+            Arc::make_mut(&mut children[row]).appearance.stroke_mut().unwrap().paint = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, k));
+        }
+        assert_eq!(answers(&d), [true; 2], "stroke {black} of the same brush is black");
+    }
+}
+
+/// An instance can give the overprinting art of its symbol another color: Discard White Overprint goes by the color that
+/// prints, in a symbol inside another one too.
+#[test]
+fn flattening_gets_the_answer_of_a_job_with_symbol_art_in_the_colors_of_its_instance() {
+    use vectorcraft_doc::{NodeId, NodeKind, Symbol, SymbolOverride};
+
+    let [white, cyan] = [0.0, 1.0].map(|c| Paint::solid(Color::cmyk(c, 0.0, 0.0, 0.0)));
+    let instance = |symbol: &str, fill: Option<&Paint>, stain: Option<&Paint>| {
+        let mut n = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY });
+        n.extras_mut().symbol_overrides.extend(fill.map(|fill| SymbolOverride { fill: Some(fill.clone()), ..Default::default() }));
+        if let Some(stain) = stain {
+            n.appearance.set_fill(stain.clone());
+        }
+        n
+    };
+    let symbol_doc = |own: &Paint, instances: Vec<Node>| {
+        let mut art = brush_tile(true, BlendMode::Normal);
+        art.appearance.set_fill(own.clone());
+        let mut d = in_cmyk(doc(&[(Color::cmyk(1.0, 0.0, 0.0, 0.0), false)]));
+        d.symbols.push(Symbol { dynamic: true, name: "Over".into(), art: Arc::new(art) });
+        d.symbols.push(Symbol { dynamic: true, name: "Outer".into(), art: Arc::new(instance("Over", Some(&cyan), None)) });
+        for mut n in instances {
+            n.id = d.alloc_id();
+            d.insert(d.default_layer(), 1, n).unwrap();
+        }
+        d
+    };
+    let printed = |own: &Paint, instances: Vec<Node>| answers(&symbol_doc(own, instances));
+    let plain = || instance("Over", None, None);
+    let painted = |paint: &Paint| instance("Over", Some(paint), None);
+    assert_eq!(printed(&white, vec![plain()]), [false; 2], "white art");
+    assert_eq!(printed(&white, vec![painted(&cyan)]), [true; 2], "white art that the instance paints cyan");
+    assert_eq!(printed(&white, vec![plain(), painted(&cyan)]), [true; 2], "beside a white instance");
+    assert_eq!(printed(&white, vec![painted(&cyan), plain()]), [true; 2], "in either order");
+    assert_eq!(printed(&white, vec![instance("Outer", None, None)]), [true; 2], "in another symbol");
+    assert_eq!(printed(&cyan, vec![plain()]), [true; 2], "cyan art");
+    assert_eq!(printed(&cyan, vec![painted(&white)]), [false; 2], "cyan art that the instance paints white");
+    let mut clear = painted(&cyan);
+    clear.extras_mut().symbol_overrides[0].opacity = Some(0.0);
+    assert_eq!(printed(&white, vec![clear]), [true; 2], "the job marks cyan at 0% opacity too");
+
+    // A stain mixes in RGB, which the job warns about.
+    let stained = symbol_doc(&white, vec![instance("Over", None, Some(&cyan))]);
+    assert!(prints_process_numbers(&stained, &settings(json!({})), Some(DocumentColors::Profile)), "white art with a cyan stain");
+    let opts = PrintOptions { settings: settings(json!({})), uncompressed: true, colors: DocumentColors::Profile, ..Default::default() };
+    assert!(String::from_utf8_lossy(&print(&stained, &opts).unwrap().bytes).contains("/OutputIntents"));
+}
+
+#[test]
+fn flattening_gets_the_answer_of_a_job_with_hidden_rows_and_nested_brush_names() {
+    use vectorcraft_doc::{NodeKind, StrokeLayer, TextKind, TextObject};
+
+    let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    for type_path in [false, true] {
+        let mut d = in_cmyk(doc(&[(Color::cmyk(1.0, 0.0, 0.0, 0.0), false)]));
+        let mut look = Appearance::basic(black.clone(), black.clone(), 1.0);
+        let fill = look.fill_mut().unwrap();
+        (fill.overprint, fill.visible) = (true, false);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.overprint, stroke.visible) = (true, false);
+        let id = d.alloc_id();
+        let frame = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+        let n = if type_path {
+            let style = vectorcraft_doc::CharStyle { fill: black.clone(), ..Default::default() };
+            let mut text = TextObject::point(craft_geom::Point::ZERO, "A", style);
+            text.kind = TextKind::Area { frame };
+            text.type_path_paint = Some(Box::new(look));
+            Node::new(id, NodeKind::Text(Box::new(text)))
+        } else {
+            Node::path(id, frame, look)
+        };
+        d.insert(d.default_layer(), 1, n).unwrap();
+        assert!(d.has_overprint(), "the hidden rows keep their overprint flags");
+        assert_eq!(answers(&d), [false; 2], "both overprinting rows are hidden (type path: {type_path})");
+    }
+
+    let mut outer = brush_tile(false, BlendMode::Normal);
+    let mut stroke = StrokeLayer::new(black.clone(), 1.0);
+    stroke.brush = Some("Inner".into());
+    outer.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+    let art = |name: &str, art| Brush { name: name.into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) };
+    let brushes = [art("Over", outer), art("Inner", brush_tile(true, BlendMode::Normal))];
+    let line = shapes::line((10.0, 30.0).into(), (90.0, 30.0).into());
+    let mut d = brushed_print_doc(&brushes, &black, vec![line]);
+    assert_eq!(answers(&d), [false; 2], "the tile draws its own stroke as a plain stroke");
+    let children = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+    Arc::make_mut(&mut children[1]).appearance.stroke_mut().unwrap().brush = Some("Inner".into());
+    assert_eq!(answers(&d), [true; 2], "the same brush overprints when the document stroke uses it directly");
+}
+
+/// Paint that is set to overprint and puts nothing down is not marked: a paint of None, a fill or stroke at
+/// 0%, a stroke without a width, a white that Discard White Overprint knocks out, and the members of a
+/// compound path, which its own fills and strokes paint.
+#[test]
+fn flattening_gets_the_answer_of_a_job_with_overprinting_rows_that_paint_nothing() {
+    let black = || Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let answers_with = |change: &dyn Fn(&mut Node)| {
+        let mut d = in_cmyk(overprinted());
+        let children = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+        change(Arc::make_mut(&mut children[1]));
+        assert!(d.has_overprint(), "the document still has the overprint flag");
+        answers(&d)
+    };
+    let fill = |paint: Paint| move |n: &mut Node| n.appearance.fill_mut().unwrap().paint = paint.clone();
+    let stroke = |width: f64| {
+        move |n: &mut Node| {
+            n.appearance = Appearance::basic(Paint::None, black(), width).into();
+            n.appearance.stroke_mut().unwrap().overprint = true;
+        }
+    };
+    let compound = |overprint: bool| {
+        move |n: &mut Node| {
+            let mut own = n.appearance.clone();
+            own.fill_mut().unwrap().overprint = overprint;
+            let children = vec![Arc::new(Node { id: vectorcraft_doc::NodeId(900), ..n.clone() })];
+            n.kind = vectorcraft_doc::NodeKind::Compound { children, rule: craft_geom::FillRule::NonZero };
+            n.appearance = own;
+        }
+    };
+    assert_eq!(answers_with(&fill(black())), [true; 2]);
+    assert_eq!(answers_with(&fill(Paint::None)), [false; 2], "a fill of None");
+    assert_eq!(answers_with(&fill(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)))), [false; 2], "a discarded white");
+    assert_eq!(answers_with(&stroke(2.0)), [true; 2]);
+    assert_eq!(answers_with(&stroke(0.0)), [false; 2], "a stroke without a width");
+    assert_eq!(answers_with(&|n| n.appearance.fill_mut().unwrap().opacity = 0.0), [false; 2], "a clear fill");
+    let clear_stroke = |n: &mut Node| {
+        stroke(2.0)(n);
+        n.appearance.stroke_mut().unwrap().opacity = 0.0;
+    };
+    assert_eq!(answers_with(&clear_stroke), [false; 2], "a clear stroke");
+    assert_eq!(answers_with(&compound(true)), [true; 2]);
+    assert_eq!(answers_with(&compound(false)), [false; 2], "only a member of the compound path is set to overprint");
 }
 
 #[test]

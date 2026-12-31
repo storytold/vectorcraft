@@ -93,10 +93,11 @@ pub(super) fn survives(id: &str, params: &[serde_json::Value]) {
 
 #[test]
 fn smudge_stick_smudges_the_dark_and_lightens_the_light() {
-    assert_eq!(fx("artistic.smudgeStick", json!({})), PixelFx::SmudgeStick { stroke: 2.0, highlight: 0.0, intensity: 10.0 });
+    let basis = Affine::IDENTITY;
+    assert_eq!(fx("artistic.smudgeStick", json!({})), PixelFx::SmudgeStick { stroke: 2.0, highlight: 0.0, intensity: 10.0, basis });
     assert_eq!(
         fx("artistic.smudgeStick", json!({"strokeLength": 1e308, "highlightArea": -5, "intensity": "x"})),
-        PixelFx::SmudgeStick { stroke: 10.0, highlight: 0.0, intensity: 10.0 }
+        PixelFx::SmudgeStick { stroke: 10.0, highlight: 0.0, intensity: 10.0, basis }
     );
     // Fine stripes of dark tones over two thirds, a light tone on the right, and a half
     // transparent bottom.

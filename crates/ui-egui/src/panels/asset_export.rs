@@ -2,7 +2,8 @@
 //! names. Art dragged in off the canvas becomes assets, one per object (with Alt held, one asset
 //! of them all), and so does the selection with the + button. Clicking selects assets (Shift or
 //! Cmd adds), double-clicking one renames it and the bin removes the selected ones. Below are the
-//! export settings: the format rows shared with Export for Screens (one set per document), and
+//! export settings, shared with Export for Screens (one set per document): Use Artboard Size, which
+//! writes each picture at the size of the artboard its art is on, and the format rows. Below them is
 //! Export, which writes the selected assets (else all of them) into a picked folder (on the
 //! desktop with Background Export on, on the background thread); the web downloads them. The
 //! screen button opens Export for Screens on its Assets tab.
@@ -12,8 +13,8 @@
 //! mesh format (USDA, USDZ, glTF or OBJ), and Export writes them as mesh files beside the pictures.
 //!
 //! The panel menu also holds Format Settings… (Export for Screens showing the first row's format
-//! settings), and Create Sub-folders and Open Location after Export, the dialog's two checkboxes,
-//! which Export follows. Create Sub-folders sorts the pictures into a folder per format row, or per
+//! settings), Use Artboard Size, and Create Sub-folders and Open Location after Export, the dialog's
+//! two checkboxes, which Export follows. Create Sub-folders sorts the pictures into a folder per format row, or per
 //! format or item when Export for Screens remembers that choice; 3D assets' mesh files go in the
 //! folder itself.
 //!
@@ -371,14 +372,25 @@ fn text_of(fields: &Map<String, Value>, key: &str) -> String {
     fields.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
-/// The shared export format rows of `saved` (the settings Export for Screens opens on), off when the panel would export
-/// 3D assets alone (`ids`, the selected assets, else all of them). Returns the change asked for.
+/// Is Use Artboard Size on in `saved` (off by default)?
+fn artboard_size(saved: &Map<String, Value>) -> bool {
+    saved.get("artboardSize").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// Use Artboard Size and the format rows of `saved` (the settings Export for Screens opens on), off when the panel would
+/// export 3D assets alone (`ids`, the selected assets, else all of them). Returns the change asked for.
 fn settings(ui: &mut Ui, st: &DocState, saved: &Map<String, Value>, ids: &[u64]) -> Option<Settings> {
     let (rows, preset) = screen_saved_rows(saved);
     let preset = preset.unwrap_or_default().to_string();
     let mut fields =
         Map::from_iter([("formats".to_string(), json!(&rows)), ("preset".to_string(), json!(preset)), ("__settings".to_string(), json!(""))]);
-    screen_formats::rows(ui, &mut fields, None, only_3d(&st.doc, ids).then(only_3d_reason));
+    let off = only_3d(&st.doc, ids).then(only_3d_reason);
+    // Above the rows, so that a short panel shows it without scrolling.
+    let artboard_size = screen_formats::artboard_size_check(ui, artboard_size(saved), off);
+    screen_formats::rows(ui, &mut fields, None, off);
+    if let Some(on) = artboard_size {
+        return Some(Settings::Set(json!({ "artboardSize": on })));
+    }
     let (shown, picked) = (text_of(&fields, "__settings"), text_of(&fields, "preset"));
     let formats = fields.remove("formats").unwrap_or(Value::Null);
     if !shown.is_empty() {
@@ -543,7 +555,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                         Stack::new().fill_width().pad(Pad::Control).pad_edges(PadEdges::Inline).show(ui, |ui, _| {
                             Notice::new(Tone::Neutral, tl!("Drag art here, or select it and click +. Hold Alt for one asset of several objects."))
                                 .title(tl!("No assets"))
-                                .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("share-2"))))
+                                .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("dc-asset-export-panel"))))
                                 .layout(NoticeLayout::Centred)
                                 .show(ui);
                         });
@@ -754,6 +766,7 @@ fn shared_settings(app: &VectorcraftApp) -> Value {
     let saved = app.session.screen_export_settings();
     let mut settings: Map<String, Value> =
         SCREEN_SETTINGS_KEYS.iter().filter_map(|k| Some((k.to_string(), saved.get(*k).filter(|v| !v.is_null())?.clone()))).collect();
+    settings.insert("artboardSize".into(), json!(artboard_size(&saved)));
     let (rows, preset) = screen_saved_rows(&saved);
     if let Some(folders) = saved.get("folders").filter(|v| !v.is_null()) {
         settings.insert("folders".into(), folders.clone());
@@ -790,6 +803,7 @@ struct Facts {
     /// The selected assets, else all of them, are 3D assets alone.
     only_3d: bool,
     subfolders: bool,
+    artboard_size: bool,
     open_location: bool,
     /// The format Format Settings opens on.
     format: &'static str,
@@ -816,6 +830,7 @@ impl Facts {
             has_selected: held_selection(app, st.uid).iter().any(|id| st.doc.asset(*id).is_some()),
             only_3d: only_3d(&st.doc, &selected(app)),
             subfolders: subfolders_on(saved),
+            artboard_size: artboard_size(saved),
             open_location: open_location(saved),
             format: screen_formats::settings_format(&screen_saved_rows(saved).0),
             saved: known && rows.iter().any(|p| p["name"] == applied.as_str() && p["builtIn"] == false),
@@ -823,6 +838,16 @@ impl Facts {
             applied,
         })
     }
+}
+
+/// The checkboxes of the panel and its menu as `ui.inspect` lists them, `{artboardSize, subfolders, openLocation}`; null
+/// without a document.
+pub(crate) fn inspected(app: &VectorcraftApp) -> Value {
+    if app.session.active().is_none() {
+        return Value::Null;
+    }
+    let saved = &app.session.screen_export_settings();
+    json!({"artboardSize": artboard_size(saved), "subfolders": subfolders_on(saved), "openLocation": open_location(saved)})
 }
 
 /// The command of panel row `name` (`ui.assetExport.<name>`) with `params`.
@@ -843,6 +868,7 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
         row("exportForScreens", Value::Null),
         row("formatSettings", Value::Null),
         PanelRow::Separator,
+        row("artboardSize", Value::Null),
         row("subfolders", Value::Null),
     ];
     // The web downloads the files: there is no location to open.
@@ -872,6 +898,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
             (Some(f), "selectAll") => CommandState::new().enabled(f.has_assets),
             (Some(f), "remove") => CommandState::new().enabled(f.has_selected),
             (Some(f), "formatSettings") => CommandState::new().enabled(!f.only_3d),
+            (Some(f), "artboardSize") => CommandState::new().enabled(!f.only_3d).checked(f.artboard_size),
             (Some(f), "subfolders") => CommandState::new().checked(f.subfolders),
             (Some(f), "openLocation") => CommandState::new().checked(f.open_location),
             (Some(f), "applyPreset") => CommandState::new().checked(match command.params["name"].as_str() {
@@ -904,6 +931,7 @@ fn menu_label(row: &str) -> &'static str {
         "remove" => "Remove Selected Assets",
         "exportForScreens" => "Export for Screens…",
         "formatSettings" => "Format Settings…",
+        "artboardSize" => "Use Artboard Size",
         "subfolders" => "Create Sub-folders",
         "openLocation" => "Open Location after Export",
         "savePresetAs" => "Save As Preset…",
@@ -947,6 +975,8 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
             format_settings(app, &targets, f.format);
             Ok(())
         }
+        "artboardSize" if f.only_3d => Err(only_3d_reason().to_string()),
+        "artboardSize" => app.run("assets.settings.set", json!({ "artboardSize": !f.artboard_size })).map(|_| ()),
         "subfolders" => app.run("assets.settings.set", json!({ "subfolders": !f.subfolders })).map(|_| ()),
         "openLocation" => app.run("assets.settings.set", json!({ "openLocation": !f.open_location })).map(|_| ()),
         "applyPreset" => match (params["name"].as_str(), params.get("toggle").map_or(Some(false), Value::as_bool)) {

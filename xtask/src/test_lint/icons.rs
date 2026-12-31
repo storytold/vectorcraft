@@ -11,6 +11,8 @@
 //! - Each icon that these name is a drawing of the app or of the framework, and no two commands name the
 //!   same one. Each command has at most one row in `ICONS`. Each drawing in `COMMAND_DRAWINGS` is named
 //!   by `ICONS` or `SLOT_ICONS` and differs from the others. Drawings for other buttons belong in `icon_data.rs`.
+//! - The ink of each drawing in [`DRAWINGS`] stays inside its box of 24 units and is at least 20 units long on its
+//!   longer side, or the drawing is listed in `SMALL` of `icons/ink.rs`.
 //!
 //! The source scan can miss menu rows with computed command IDs and effects with IDs it cannot read.
 //! It does not check framework icon names held in variables.
@@ -30,6 +32,8 @@ use super::{
     Lines, calls_at, contains, impl_self_type, in_regions, is_assignment, is_ident, is_test_file, literals_in, macro_args, matching, parallel,
     read_all, skip_turbofish, skip_ws, split_args, statement_end, test_regions, tests_in, words,
 };
+
+mod ink;
 
 /// The interface's own reader of a params doc.
 #[path = "../../../crates/ui-egui/src/shortcut_editor/params_doc.rs"]
@@ -137,7 +141,8 @@ const WORD_BUTTONS: &[Words] = &[
     Words { why: WIDE, file: "panels/properties/tool_section.rs", labels: &[r#"tl!("Tool Options…")"#] },
 ];
 
-/// `cargo xtask icons`: fails when a button has no icon, or an icon is missing, unused or shared.
+/// `cargo xtask icons`: fails when a button has no icon, or an icon is missing, unused, shared, too small or larger
+/// than its box.
 pub fn run(root: &Path) -> Result<(), String> {
     let files = crate::repo_files(root)?;
     let declares = |path: &&String| is_source(path);
@@ -155,9 +160,11 @@ pub fn run(root: &Path) -> Result<(), String> {
         text: &text,
         words: WORD_BUTTONS,
     };
-    let Checked { commands, hits } = check(&input)?;
+    let Checked { commands, mut hits } = check(&input)?;
+    hits.extend(ink::hits(&drawings, ink::SMALL));
     if hits.is_empty() {
         println!("icons: the {commands} command buttons a toolbar can hold, the panels and the bars have their icons");
+        println!("icons: the {} drawings of {DRAWINGS} fill their box", drawings.len());
         return Ok(());
     }
     Err(format!("icons: {} problem(s):\n  {}", hits.len(), hits.join("\n  ")))

@@ -14,12 +14,13 @@ use vectorcraft_eps_read::ai_editing::{DYNAMIC_KEY, MAX_OVERRIDES_BYTES, OVERRID
 use super::copies::{SHORT_TEXT, long_text};
 use super::gradient_art::holds_gradient_art;
 use super::styles::members;
+use super::texts::TextDoc;
 use super::{MAX_NEST, Writer, Xy};
 use crate::ai_editing::AiVersion;
 use crate::import::MAX_SYMBOLS;
 use crate::{ps, symbol_guides};
 
-pub(in crate::ai_editing) const SYMBOL_ART: &str = "symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their own, instances of symbols with pattern paint, instances in pattern tiles or in art cut to a clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols whose 9-slice guides are left out, that have such guides and freeform gradients, or that hold type, live objects, effects that change their shape, instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art, instances that scale their symbol or the part between its 9-slice guides more than 100 times, instances that stretch symbols painted with freeform gradients or turn them by other than quarter turns, instances on the layers of a large canvas, instances in copies of art without room for their changes or their symbol's name, and instances of symbols past 4,096 are written as their art in the editing data for other apps";
+pub(in crate::ai_editing) const SYMBOL_ART: &str = "symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their own, instances of symbols with pattern paint, instances in pattern tiles, in the brush art of overprinting strokes or in art cut to a clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols whose 9-slice guides are left out, that have such guides and freeform gradients, or that hold type, live objects, effects that change their shape, instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art, instances that scale their symbol or the part between its 9-slice guides more than 100 times, instances that stretch symbols painted with freeform gradients or turn them by other than quarter turns, instances on the layers of a large canvas, instances in copies of art without room for their changes or their symbol's name, and instances of symbols past 4,096 are written as their art in the editing data for other apps";
 pub(in crate::ai_editing) const SYMBOL_GUIDES: &str = "the 9-slice guides of symbols whose art has no width, no height, brushed strokes, strokes written as outlines that change its size or live effects that change its shape are left out of the editing data for other apps";
 pub(in crate::ai_editing) const SYMBOL_CHANGES: &str =
     "the changes of dynamic symbol instances are kept in dictionary entries of their own, which other apps leave out";
@@ -284,11 +285,11 @@ pub(super) fn names_same_parts(live: &Node, art: &Node, overrides: &[SymbolOverr
 /// its change.
 type MovedPaths = Vec<(usize, Vec<u32>)>;
 
-/// The paths of the changes `overrides` to `art` that name another place once a clipping path is
-/// written first, each with the index of its change, or `None` when the targets of the changes don't
-/// remain safe after import. `held`: symbol space → the art as its definition holds it
-/// ([`symbol_guides::definition_xf`]). `typed`: the type that the definition holds as type with an art
-/// style ([`Writer::keep_definition_type`]). `version`: the data's.
+/// Returns the index and new path of each override whose target moves when a clipping path is
+/// written first. Returns `None` when an override cannot be preserved after import.
+/// The transform `held` maps symbol space to the definition's space
+/// ([`symbol_guides::definition_xf`]). The set `typed` identifies text written with an art style
+/// ([`Writer::keep_definition_type`]). The text document supplies the styles used by each run.
 fn changes_kept(
     art: &Node,
     overrides: &[SymbolOverride],
@@ -296,6 +297,7 @@ fn changes_kept(
     omissions: &mut HashMap<*const Node, OmissionFacts>,
     held: Affine,
     version: AiVersion,
+    texts: &TextDoc,
 ) -> Option<MovedPaths> {
     // A tint goes on every paint in its object, and the definition can hold some of those as other art.
     if overrides.iter().any(|o| o.tint.is_some()) {
@@ -332,7 +334,7 @@ fn changes_kept(
             let grouped = outlined_type(n, typed);
             let repainted = o.fill.is_some() || o.stroke.is_some() || vectorcraft_doc::symbol_overrides::part(art, &o.path).is_none();
             let stroked = o.stroke.as_ref().is_some_and(|p| !p.is_none());
-            if (grouped && repainted) || (stroked && !super::texts::keeps_given_stroke(t, held)) {
+            if (grouped && repainted) || (stroked && !texts.keeps_given_stroke(t, held)) {
                 return None;
             }
         }
@@ -580,7 +582,7 @@ impl Writer<'_> {
             return None;
         }
         let typed = self.symbol_type.get(&sym.name);
-        let moved = changes_kept(&art, overrides, typed, &mut self.symbol_omissions, to_held, self.version)?;
+        let moved = changes_kept(&art, overrides, typed, &mut self.symbol_omissions, to_held, self.version, &self.texts)?;
         Some((art, moved))
     }
 
@@ -979,12 +981,13 @@ impl Writer<'_> {
         // The art's effects are its own, not those of a drawn look that first places it, and its
         // text wrap options are its own, not left out with the drawn art that first places it. Nor is
         // it art of the pattern's tile whose opacity mask first places it.
-        // It isn't a copy, whatever copy of art first places it.
+        // It isn't a copy, whatever copy of art first places it, nor in the art of a brush stroke.
         let placed_in = (
             std::mem::take(&mut self.in_look),
             std::mem::take(&mut self.drawn),
             std::mem::take(&mut self.pattern_mask_art),
             std::mem::take(&mut self.copied),
+            std::mem::take(&mut self.brush_marks),
         );
         self.defining_symbols.push(name.to_string());
         // The objects of this definition and of those it defines first.
@@ -994,7 +997,7 @@ impl Writer<'_> {
             self.defining_symbols.pop();
             self.keep_since(before);
             self.warn(SYMBOL_COUNT);
-            (self.in_look, self.drawn, self.pattern_mask_art, self.copied) = placed_in;
+            (self.in_look, self.drawn, self.pattern_mask_art, self.copied, self.brush_marks) = placed_in;
             return false;
         }
         // The group that holds the art is an object of the definition ([`Self::take_objects`]);
@@ -1010,7 +1013,7 @@ impl Writer<'_> {
             let short = self.shortfall(art_start, short);
             self.short_symbols.insert(name.to_string(), short);
             self.keep_since(before);
-            (self.in_look, self.drawn, self.pattern_mask_art, self.copied) = placed_in;
+            (self.in_look, self.drawn, self.pattern_mask_art, self.copied, self.brush_marks) = placed_in;
             return false;
         }
         #[cfg(test)]
@@ -1133,7 +1136,7 @@ impl Writer<'_> {
             (self.texts.links, self.texts.canvas_scale),
         ) = saved;
         self.doc = page_doc;
-        (self.in_look, self.drawn, self.pattern_mask_art, self.copied) = placed_in;
+        (self.in_look, self.drawn, self.pattern_mask_art, self.copied, self.brush_marks) = placed_in;
         let art = std::mem::replace(&mut self.body, art);
         let own_type = std::mem::replace(&mut self.definition_type, type_around);
         self.defining_symbols.pop();

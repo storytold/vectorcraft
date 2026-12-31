@@ -407,18 +407,22 @@ const MEMBER_KEYS: &[(&str, &str, &[&str])] = &[
     ("object.setLiveShape", "items", &["id", "corners"]),
     ("addon.pathtools.cornerSet", "items", &["id", "anchors"]),
     ("addon.pathtools.cornerRemove", "items", &["id", "anchors"]),
-    ("path.moveAnchors", "with", &["id", "anchors", "select", "outline"]),
+    ("path.moveAnchors", "with", &["id", "anchors", "splits", "onEdges", "select", "outline"]),
     ("path.moveAnchors", "meshPoints", &["id", "index", "points"]),
-    ("object.nudge", "with", &["id", "anchors", "segments", "select", "outline"]),
+    ("object.nudge", "with", &["id", "anchors", "segments", "splits", "onEdges", "select", "outline"]),
     ("object.nudge", "meshPoints", &["id", "index", "points"]),
+    ("paint.setFill", "meshPoints", &["id", "index", "points"]),
+    ("paint.lastColor", "meshPoints", &["id", "index", "points"]),
+    ("paint.sampleColor", "meshPoints", &["id", "index", "points"]),
+    ("transparency.set", "meshPoints", &["id", "index", "points"]),
     ("path.setHandle", "with", &["id", "subpath", "anchor", "which"]),
-    ("path.setHandle", "follow", &["id", "anchors"]),
-    ("path.moveHandles", "follow", &["id", "anchors"]),
+    ("path.setHandle", "follow", &["id", "anchors", "onEdges"]),
+    ("path.moveHandles", "follow", &["id", "anchors", "onEdges"]),
     ("path.removeAnchor", "with", &["id", "anchors"]),
-    ("path.insertAnchor", "with", &["id", "subpath", "segment", "reversed", "t"]),
+    ("path.insertAnchor", "with", &["id", "subpath", "segment", "reversed", "t", "matchCurve"]),
     ("path.editSegment", "with", &["id", "subpath", "segment", "reversed"]),
     ("path.reshapeSegment", "with", &["id", "subpath", "segment", "reversed"]),
-    ("path.reshapeSegment", "follow", &["id", "anchors"]),
+    ("path.reshapeSegment", "follow", &["id", "anchors", "onEdges"]),
 ];
 
 /// Each object in the arrays [`MEMBER_KEYS`] names for command `id` has only the keys it lists, or
@@ -674,6 +678,13 @@ fn check_effect_types(id: &str, effect: &str, params: &Value) -> Result<()> {
     {
         return Err(bad(id, "`style` must be roman or japanese"));
     }
+    // Transform's stacking order is below or above.
+    if effect == "distort.transform"
+        && let Some(order) = given.get("stackOrder")
+        && !matches!(order.as_str(), Some("below" | "above"))
+    {
+        return Err(bad(id, "`stackOrder` must be below or above"));
+    }
     Ok(())
 }
 
@@ -715,6 +726,7 @@ pub(crate) fn undefaulted_type(effect: &str, key: &str) -> Option<Value> {
 /// [`Color::from_hex`]: vectorcraft_color::Color::from_hex
 fn is_effect_color(v: &Value) -> bool {
     match v {
+        // test-lint: allow hex-alpha the effects take `#rrggbbaa`, keep the text as given and draw it without the alpha
         Value::String(s) => vectorcraft_color::Color::from_hex(s).is_some(),
         Value::Array(a) => a.len() >= 3 && a.iter().take(3).all(|n| n.as_f64().is_some_and(|n| (n as f32).is_finite())),
         Value::Object(_) => serde_json::from_value::<vectorcraft_color::Color>(v.clone()).is_ok_and(|c| color_is_finite(&c)),
@@ -1185,9 +1197,28 @@ fn check_export_options(id: &str, params: &Value) -> Result<()> {
     check_option_keys(id, "", given, &keys, why_not, &trees)
 }
 
+/// The `acknowledgeLoss` of a save, which can list files, or of an export to the file at its `path`
+/// ([`super::fileio::check_acknowledge_loss`]). The exports that name their files themselves and those
+/// of a font check theirs as they run.
+fn check_loss_answer(id: &str, params: &Value) -> Result<()> {
+    let lists = match id {
+        "document.save" | "file.saveAs" | "file.saveCopy" | "file.saveAsTemplate" => true,
+        "document.export"
+        | "document.exportSelection"
+        | "document.exportPdf"
+        | "document.exportEps"
+        | "document.exportDxf"
+        | "document.exportForOffice"
+        | "cut.export"
+        | "file.print" => false,
+        _ => return Ok(()),
+    };
+    super::fileio::check_acknowledge_loss(params, id, lists)
+}
+
 /// [`check_object`], [`check_keys`], [`check_file_values`], [`check_exclusive_keys`] and [`check_member_keys`] for an engine command, the steps of a `command.batch` or an
-/// `action.batch` included, [`check_effect_params`] for the effect `effect.apply` adds and
-/// [`check_export_options`] for an export. A command the engine doesn't have passes: running it reports that.
+/// `action.batch` included, [`check_effect_params`] for the effect `effect.apply` adds, and
+/// [`check_export_options`] and [`check_loss_answer`] for a save or an export. A command the engine doesn't have passes: running it reports that.
 /// A batch step with a plug-in command's id gets [`check_object`] even so: an earlier step may install its plug-in.
 pub fn check_params(id: &str, params: &Value) -> Result<()> {
     check_params_in(id, params, false)
@@ -1252,6 +1283,7 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         super::effectcmd::check_texture_type(id, texture)?;
     }
     check_export_options(id, params)?;
+    check_loss_answer(id, params)?;
     // Ungroup's switch is checked before `ids` selects anything and before a batch's first step.
     if id == "object.ungroup" {
         super::switch_or(params, "includeClipGroups", false, id)?;
@@ -1265,7 +1297,8 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         super::switch_or(params, "selectShapesOnly", false, id)?;
     }
     if UNCHECKED.contains(&id) {
-        return check_file_values(id, spec.params, params);
+        check_file_values(id, spec.params, params)?;
+        return check_member_keys(id, params);
     }
     check_keys(id, spec.params, params)?;
     check_file_values(id, spec.params, params)?;

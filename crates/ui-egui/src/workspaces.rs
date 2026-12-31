@@ -522,8 +522,8 @@ pub fn switch(app: &mut VectorcraftApp, key: &str) -> Result<String, String> {
     }
     let w = ui.workspaces.edited.get(&id).cloned().unwrap_or_else(|| saved_record(&ui.workspaces, &id));
     apply_record(ui, &w);
-    crate::panel_docking::reconcile(&mut ui.dock_workspace);
-    close_stale_flyout(ui);
+    crate::panel_docking::reconcile_switched(app);
+    close_stale_flyout(&mut app.ui);
     if id != current {
         crate::panel_docking::end_float_growth(app);
     }
@@ -548,12 +548,13 @@ pub fn reset(app: &mut VectorcraftApp) -> String {
     let _ = ui.workspaces.set.reset(Arc::make_mut(&mut ui.dock_workspace));
     ui.workspaces.forget(&id);
     let w = saved_record(&ui.workspaces, &id);
-    // The toolbars made with New Toolbar stay in the workspace they were made in.
+    // The toolbars made with New Toolbar stay in the workspace they were made in, and one deleted since it was saved
+    // does not come back: the saved layout may still hold its panel, which `reconcile_switched` hides.
     let toolbars = std::mem::take(&mut ui.custom_toolbars);
     apply_record(ui, &w);
     ui.custom_toolbars = toolbars;
-    crate::panel_docking::reconcile(&mut ui.dock_workspace);
-    close_stale_flyout(ui);
+    crate::panel_docking::reconcile_switched(app);
+    close_stale_flyout(&mut app.ui);
     crate::panel_docking::end_float_growth(app);
     sync_units(app);
     crate::panel_docking::show_panels(app);
@@ -1365,6 +1366,97 @@ mod tests {
         assert!(!app.ui.control_bar && !app.ui.view.rulers && !app.ui.toolbar_advanced);
         assert_eq!(app.ui.open_panel, None);
         assert_eq!(app.ui.brightness, crate::theme::Brightness::Light);
+    }
+
+    /// The panels of a new toolbar `name` and of the Pen group torn off it, both open.
+    fn toolbar_with_strip(app: &mut VectorcraftApp, name: &str) -> [String; 2] {
+        app.run("window.toolbar.new", json!({"name": name})).unwrap();
+        app.run("toolbar.addTool", json!({"tool": "pen", "toolbar": name})).unwrap();
+        app.run("toolbar.addTool", json!({"tool": "curvature", "toolbar": name, "slot": 0, "place": "group"})).unwrap();
+        app.run("window.floatTools", json!({"tool": "pen", "floating": true, "toolbar": name})).unwrap();
+        let bar = crate::toolbar::Owner::Toolbar(crate::custom_toolbars::find(&app.ui, name).unwrap().id);
+        [bar.panel(), crate::toolbar::strip_id(&bar, "pen")]
+    }
+
+    /// A workspace saved with a toolbar that was deleted afterward comes back without the toolbar's panel and without the
+    /// group torn off it, whether it is reset or switched to; a toolbar that was only hidden shows again.
+    #[test]
+    fn a_workspace_comes_back_without_the_panels_of_a_deleted_toolbar() {
+        for by_reset in [true, false] {
+            let mut app = app();
+            let [mine, kept] = ["Mine", "Kept"].map(|name| toolbar_with_strip(&mut app, name));
+            let open = |app: &VectorcraftApp, panels: &[String; 2]| {
+                let layout = crate::panel_docking::layout_of(&app.ui);
+                panels.each_ref().map(|panel| layout.contains(panel))
+            };
+            app.run("window.workspace.new", json!({"name": "Drawing"})).unwrap();
+            assert_eq!((open(&app, &mine), open(&app, &kept)), ([true; 2], [true; 2]), "reset {by_reset}");
+            app.run("window.toolbar.delete", json!({"name": "Mine"})).unwrap();
+            app.run("window.toolbar.custom", json!({"name": "Kept", "show": false})).unwrap();
+            assert_eq!((open(&app, &mine), open(&app, &kept)), ([false; 2], [false; 2]), "reset {by_reset}");
+            let saved = find(&app.ui, "Drawing").unwrap().layout.layout();
+            assert!(mine.iter().chain(&kept).filter(|panel| saved.contains(panel)).count() == 4, "the saved layout holds every panel");
+
+            if by_reset {
+                reset(&mut app);
+            } else {
+                // Saving under another name leaves Drawing with its saved layout and the toolbars it has now.
+                save_as(&mut app.ui, "Other").unwrap();
+                switch(&mut app, "Drawing").unwrap();
+            }
+
+            assert_eq!(current_name(&app.ui), "Drawing");
+            assert_eq!(app.ui.custom_toolbars.iter().map(|bar| bar.name.as_str()).collect::<Vec<_>>(), ["Kept"], "reset {by_reset}");
+            assert_eq!((open(&app, &mine), open(&app, &kept)), ([false; 2], [true; 2]), "reset {by_reset}");
+        }
+    }
+
+    /// Reset keeps a new toolbar and a copy of it hidden after a saved toolbar is deleted: neither takes its place.
+    #[test]
+    fn reset_keeps_a_new_toolbar_hidden_after_a_saved_toolbar_is_deleted() {
+        for saved_open in [true, false] {
+            let mut app = app();
+            app.run("window.toolbar.new", json!({"name": "A"})).unwrap();
+            let old_id = crate::custom_toolbars::find(&app.ui, "A").unwrap().id;
+            if !saved_open {
+                app.run("window.toolbar.custom", json!({"name": "A", "show": false})).unwrap();
+            }
+            save_as(&mut app.ui, "Drawing").unwrap();
+            app.run("window.toolbar.delete", json!({"name": "A"})).unwrap();
+            app.run("window.toolbar.new", json!({"name": "B"})).unwrap();
+            app.run("window.toolbar.duplicate", json!({"name": "B"})).unwrap();
+            for name in ["B", "B Copy"] {
+                app.run("window.toolbar.custom", json!({"name": name, "show": false})).unwrap();
+            }
+
+            reset(&mut app);
+
+            for name in ["B", "B Copy"] {
+                let bar = crate::custom_toolbars::find(&app.ui, name).unwrap();
+                assert_ne!(bar.id, old_id, "{name}, saved open: {saved_open}");
+                assert!(!crate::custom_toolbars::is_on(&app.ui, bar), "{name}, saved open: {saved_open}");
+            }
+        }
+    }
+
+    /// The Tools panel's toolbar is the same in every workspace, so a group taken out of it in one workspace closes the
+    /// strip torn off it in another; the strip of a group that is still there stays.
+    #[test]
+    fn switching_closes_a_tools_strip_whose_group_was_removed_elsewhere() {
+        let mut app = app();
+        let strips = ["areaType", "pen"].map(|first| crate::toolbar::strip_id(&crate::toolbar::Owner::Tools, first));
+        let open = |app: &VectorcraftApp| strips.each_ref().map(|strip| crate::panel_docking::layout_of(&app.ui).contains(strip));
+        for tool in ["areaType", "pen"] {
+            app.run("window.floatTools", json!({"tool": tool, "floating": true})).unwrap();
+        }
+        app.run("window.workspace.new", json!({"name": "Drawing"})).unwrap();
+        assert_eq!(open(&app), [true, true]);
+        switch(&mut app, "Essentials").unwrap();
+        app.run("toolbar.removeTool", json!({"tool": "areaType", "group": true})).unwrap();
+
+        switch(&mut app, "Drawing").unwrap();
+
+        assert_eq!(open(&app), [false, true]);
     }
 
     /// Painting lays the Tools panel out in two columns and Window › Toolbars › Double Column reads

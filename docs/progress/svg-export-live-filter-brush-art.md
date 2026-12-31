@@ -1,0 +1,1 @@
+SVG export measures the region of a live SVG filter given in percentages of the object's box against the brush art that the object draws, as the canvas does. It was measured against the box of the plain stroke, so a brush wider than its stroke was cut off, and a narrower one had a region that was too large.

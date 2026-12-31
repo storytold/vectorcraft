@@ -146,11 +146,9 @@ fn a_link_follows_its_graphic_until_the_graphic_is_deleted() {
     assert!(files(&dir).is_empty());
 }
 
-/// A move to a library that has the same art already leaves the links on the graphic there.
-#[test]
-fn a_move_onto_the_same_graphic_keeps_the_link() {
-    let dir = TempDir::new("library-linked-merge");
-    let (mut s, g) = placed(&dir);
+/// Merge two linked graphics with the same art into one graphic in Client.
+fn merged_links(dir: &TempDir) -> (Session, String, [usize; 2]) {
+    let (mut s, g) = placed(dir);
     run(&mut s, "library.create", json!({"name": "Client"}));
     let items = json!([{"kind": "graphic", "item": g}]);
     let copy = run(&mut s, "library.copyItems", json!({"library": "Brand", "items": items, "to": "Client"}));
@@ -164,14 +162,58 @@ fn a_move_onto_the_same_graphic_keeps_the_link() {
     let front = s.active_index().unwrap();
     run(&mut s, "file.new", json!({"width": 100, "height": 100}));
     run(&mut s, "library.use", json!({"library": "Brand", "kind": "graphic", "item": g, "place": "linked"}));
-    assert_eq!(files(&dir).len(), 2);
+    assert_eq!(files(dir).len(), 2);
     let second = s.active_index().unwrap();
     run(&mut s, "library.moveItems", json!({"library": "Brand", "items": [{"kind": "graphic", "item": g}], "to": "Client"}));
+    (s, there, [front, second])
+}
+
+/// A move to a library that has the same art already leaves the links on the graphic there.
+#[test]
+fn a_move_onto_the_same_graphic_keeps_the_link() {
+    let dir = TempDir::new("library-linked-merge");
+    let (mut s, there, documents) = merged_links(&dir);
     widen(&mut s, "Client", &there);
-    for document in [front, second] {
+    for document in documents {
         s.set_active(document);
         assert_eq!(status(&mut s), "modified");
     }
+}
+
+/// A save updates writable linked files and reports a warning for each failed write.
+#[test]
+fn a_save_updates_writable_linked_files_and_warns_for_each_failure() {
+    let dir = TempDir::new("library-linked-one-write-fails");
+    let (mut s, there, _) = merged_links(&dir);
+    let library = library_file(&dir, "Client");
+    let linked = library["graphics"][0]["linkedFiles"].as_array().unwrap();
+    assert_eq!(linked.len(), 2);
+    let path = |at: usize| dir.join("Linked Graphics").join(linked[at].as_str().unwrap());
+    let (refused, writable) = (path(0), path(1));
+    let old_art = std::fs::read(&writable).unwrap();
+    std::fs::remove_file(&refused).unwrap();
+    std::fs::create_dir(&refused).unwrap();
+
+    let saved = widen(&mut s, "Client", &there);
+    let warnings = saved["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{saved}");
+    assert!(warnings[0].as_str().unwrap().contains(linked[0].as_str().unwrap()), "{saved}");
+    let library = library_file(&dir, "Client");
+    let art = vectorcraft_format::base64_decode(library["graphics"][0]["data"].as_str().unwrap()).unwrap();
+    assert_ne!(art, old_art);
+    assert_eq!(std::fs::read(&writable).unwrap(), art);
+
+    std::fs::remove_file(&writable).unwrap();
+    std::fs::create_dir(&writable).unwrap();
+    // A second call adds another rectangle even though the graphic's bounds stay the same.
+    let saved = widen(&mut s, "Client", &there);
+    let warnings = saved["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2, "{saved}");
+    for file in linked {
+        assert!(warnings.iter().any(|warning| warning.as_str().unwrap().contains(file.as_str().unwrap())), "{saved}");
+    }
+    let updated_library = library_file(&dir, "Client");
+    assert_ne!(updated_library["graphics"][0]["data"], library["graphics"][0]["data"]);
 }
 
 /// A save that can't write the linked file says so, and the next save writes it although nothing changed.
@@ -429,6 +471,43 @@ fn edit_original_follows_a_move_in_another_session() {
     assert!(std::fs::read_to_string(dir.join("Client.vclibrary")).unwrap().contains("linkedFiles"));
 }
 
+/// While the library's file can't be read, Edit Original opens the graphic as this window has it, with a
+/// warning, and saving a change to it is an error that leaves the file alone.
+#[test]
+fn edit_original_warns_when_the_library_file_cannot_be_read() {
+    let dir = TempDir::new("library-linked-original-unread");
+    let (mut s, _) = placed(&dir);
+    let file = files(&dir).remove(0).to_string_lossy().to_string();
+    let library = dir.join("Brand.vclibrary");
+    std::fs::write(&library, b"not a library").unwrap();
+    let warning = edit_original(&mut s, &file).unwrap();
+    assert!(warning.contains("can't be read"), "{warning}");
+    assert_eq!(objects(&s), 1);
+    run(&mut s, "shape.rectangle", json!({"x": 100, "y": 0, "width": 20, "height": 20}));
+    let open = s.documents().len();
+    assert_eq!(edit_original(&mut s, &file), Some(warning));
+    assert_eq!((s.documents().len(), objects(&s)), (open, 2));
+    assert!(s.execute("document.save", &json!({})).is_err());
+    assert_eq!(std::fs::read(&library).unwrap(), b"not a library");
+}
+
+/// Edit Original brings the open graphic forward without a warning when its library file is gone.
+#[test]
+fn edit_original_reuses_the_open_graphic_when_its_library_file_is_gone() {
+    let dir = TempDir::new("library-linked-original-gone");
+    let (mut s, g) = placed(&dir);
+    let file = files(&dir).remove(0).to_string_lossy().to_string();
+    let drawing = s.active_index().unwrap();
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    let edited = s.active_index().unwrap();
+    let open = s.documents().len();
+    std::fs::remove_file(dir.join("Brand.vclibrary")).unwrap();
+    s.set_active(drawing);
+
+    assert_eq!(edit_original(&mut s, &file), None);
+    assert_eq!((s.documents().len(), s.active_index()), (open, Some(edited)));
+}
+
 /// Edit Original finds the graphic in a library made since this window read the libraries. A linked file that no
 /// library names is an error, and any other file is not a linked graphic.
 #[test]
@@ -440,6 +519,8 @@ fn edit_original_finds_a_library_made_in_another_session() {
     run(&mut s, "library.create", json!({"name": "Client"}));
     run(&mut s, "library.moveItems", json!({"library": "Brand", "items": [{"kind": "graphic", "item": g}], "to": "Client"}));
     let art = std::fs::read(&file).unwrap();
+    // A copy of that library's file, listed before it, is not the one.
+    std::fs::copy(dir.join("Client.vclibrary"), dir.join("Able.vclibrary")).unwrap();
 
     assert_eq!(edit_original(&mut other, &file), None);
     run(&mut other, "shape.rectangle", json!({"x": 100, "y": 0, "width": 20, "height": 20}));

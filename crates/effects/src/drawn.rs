@@ -52,6 +52,68 @@ pub(crate) fn item_path(n: &Node) -> Option<BezPath> {
     }
 }
 
+/// Take `count` off `left`, down to 0; `false` when it is less.
+fn take(left: &mut usize, count: usize) -> bool {
+    let rest = left.checked_sub(count);
+    *left = rest.unwrap_or(0);
+    rest.is_some()
+}
+
+/// Is `look` true for a step between the blend keys `keys`? A step takes its shape and its colors
+/// each from the nearer key or from between the two, and easing and a color shift can put either
+/// nearer one key at another step. So the first and the last step are looked at for each way the
+/// steps between two keys are nearer them: a blend inside a key makes its most steps at the largest
+/// or the smallest copy. Where the steps are placed and where their contours start are left out. The
+/// objects and anchors of the keys come off `left`, which `look` is given too, once, and again for each
+/// step looked at. `true` when `left` runs out.
+pub fn any_blend_step(keys: &[Arc<Node>], spec: &BlendSpec, left: &mut usize, look: &mut dyn FnMut(&Node, &mut usize) -> bool) -> bool {
+    if keys.len() < 2 {
+        return false;
+    }
+    let sizes: Vec<usize> = keys
+        .iter()
+        .map(|key| {
+            let mut size = key.count_with_masks();
+            key.walk(&mut |n| size += n.path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>()));
+            size
+        })
+        .collect();
+    if !take(left, sizes.iter().sum()) {
+        return true;
+    }
+    // Steps are eased only along a line they can be placed on, as when the blend is drawn.
+    let eased = spec.eases_along_spine() && blend::blend_layout_line(keys, spec).is_some_and(|line| blend::Spine::has_length(&line));
+    // Keys nearer than the distance between steps have none.
+    for ((pair, sizes), count) in keys.windows(2).zip(sizes.windows(2)).zip(blend::blend_steps(keys, spec)) {
+        let [a, b] = pair else { continue };
+        let mut ends: Vec<[(f64, f64); 2]> = vec![];
+        for i in 1..=count {
+            let u = i as f64 / (count + 1) as f64;
+            let step = (if eased { spec.ease.apply(u) } else { u }, spec.color_position(u));
+            let nearer = |(shape, colors): (f64, f64)| (shape < 0.5, colors < 0.5);
+            match ends.iter_mut().find(|[first, _]| nearer(*first) == nearer(step)) {
+                Some([_, last]) => *last = step,
+                None => ends.push([step, step]),
+            }
+        }
+        let steps: Vec<(f64, f64)> =
+            ends.into_iter().flat_map(|[first, last]| std::iter::once(first).chain((last != first).then_some(last))).collect();
+        if steps.is_empty() {
+            continue;
+        }
+        // Measuring the keys for steps drawn as rings costs far more than looking at the steps.
+        let measured = if spec.rings { MAX_LOOKED_AT / 20 } else { 0 };
+        if !take(left, sizes.iter().sum::<usize>().saturating_mul(steps.len()).saturating_add(measured)) {
+            return true;
+        }
+        let between = blend::Lerp::new(a, b, (None, None)).with_rings(spec.rings);
+        if steps.into_iter().any(|(shape, colors)| look(&between.at_eased(shape, colors), left)) {
+            return true;
+        }
+    }
+    false
+}
+
 struct Drawn<'a> {
     doc: &'a Document,
     clear_counts: bool,
@@ -77,9 +139,7 @@ impl<'a> Drawn<'a> {
 
     /// Take `count` objects off those left to look at; `false` when there are fewer.
     fn take(&mut self, count: usize) -> bool {
-        let left = self.left.checked_sub(count);
-        *self.left = left.unwrap_or(0);
-        left.is_some()
+        take(self.left, count)
     }
 
     /// Take the objects and anchors of `art`, masks included, off what is left to look at, up to
@@ -183,60 +243,18 @@ impl<'a> Drawn<'a> {
         }
     }
 
-    /// Do steps between the blend keys `keys` draw? They can where no key does: steps between hidden
-    /// keys are visible, and a key can give them its paint and the other its opacity. A step takes
-    /// its shape and its colors each from the nearer key or from between the two, and easing and a
-    /// color shift can put either nearer one key at another step. So the first and the last step are
-    /// looked at for each way the steps between two keys are nearer them: a blend inside a key makes
-    /// its most steps at the largest or the smallest copy. Where the steps are placed and where
-    /// their contours start are left out. The objects and anchors of the keys count as looked at once,
-    /// and again for each step looked at.
+    /// Do steps between the blend keys `keys` draw ([`any_blend_step`])? They can where no key does:
+    /// steps between hidden keys are visible, and a key can give them its paint and the other its opacity.
     fn steps_draw(&mut self, keys: &[Arc<Node>], spec: &BlendSpec) -> bool {
-        if keys.len() < 2 {
-            return false;
-        }
-        let sizes: Vec<usize> = keys
-            .iter()
-            .map(|key| {
-                let mut size = key.count_with_masks();
-                key.walk(&mut |n| size += n.path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>()));
-                size
-            })
-            .collect();
-        if !self.take(sizes.iter().sum()) {
-            return true;
-        }
-        // Steps are eased only along a line they can be placed on, as when the blend is drawn.
-        let eased = spec.eases_along_spine() && blend::blend_layout_line(keys, spec).is_some_and(|line| blend::Spine::has_length(&line));
-        // Keys nearer than the distance between steps have none.
-        for ((pair, sizes), count) in keys.windows(2).zip(sizes.windows(2)).zip(blend::blend_steps(keys, spec)) {
-            let [a, b] = pair else { continue };
-            let mut ends: Vec<[(f64, f64); 2]> = vec![];
-            for i in 1..=count {
-                let u = i as f64 / (count + 1) as f64;
-                let step = (if eased { spec.ease.apply(u) } else { u }, spec.color_position(u));
-                let nearer = |(shape, colors): (f64, f64)| (shape < 0.5, colors < 0.5);
-                match ends.iter_mut().find(|[first, _]| nearer(*first) == nearer(step)) {
-                    Some([_, last]) => *last = step,
-                    None => ends.push([step, step]),
-                }
-            }
-            let steps: Vec<(f64, f64)> =
-                ends.into_iter().flat_map(|[first, last]| std::iter::once(first).chain((last != first).then_some(last))).collect();
-            if steps.is_empty() {
-                continue;
-            }
-            // Measuring the keys for steps drawn as rings costs far more than looking at the steps.
-            let measured = if spec.rings { MAX_LOOKED_AT / 20 } else { 0 };
-            if !self.take(sizes.iter().sum::<usize>().saturating_mul(steps.len()).saturating_add(measured)) {
-                return true;
-            }
-            let between = blend::Lerp::new(a, b, (None, None)).with_rings(spec.rings);
-            if steps.into_iter().any(|(shape, colors)| self.node(&between.at_eased(shape, colors), false)) {
-                return true;
-            }
-        }
-        false
+        let mut left = *self.left;
+        let draws = any_blend_step(keys, spec, &mut left, &mut |step, left| {
+            *self.left = *left;
+            let draws = self.node(step, false);
+            *left = *self.left;
+            draws
+        });
+        *self.left = left;
+        draws
     }
 
     /// Does `item`, a fill or stroke of `n`, draw?

@@ -761,13 +761,14 @@ struct Shown<'a, K: LibraryKind> {
     thumbs: K::Thumbs,
 }
 
-/// By the build of the rows (each names its library and item, whose look a library keeps) and what the thumbnails
-/// paint with.
+/// By the build of the rows (each names its library and item, whose look a library keeps), what the thumbnails
+/// paint with, and the color settings and plug-ins the pictures are drawn with.
 impl<K: LibraryKind> MemoProps for Shown<'_, K> {
     fn key(&self, key: &mut MemoKey) {
         self.build.key(key);
         self.rows.len().key(key);
         self.thumbs.key(key);
+        super::picture_key().key(key);
     }
 }
 

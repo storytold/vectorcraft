@@ -86,9 +86,9 @@ pub struct Host {
     pub script_tag: Cell<u32>,
     /// The run's name as its report gives it, which [`Host::name`] shortens for console lines.
     pub report_name: Arc<str>,
-    /// The source maps the named engine of the run kept from its earlier runs; `None` for a run
-    /// without one.
-    pub kept_maps: Option<Rc<RefCell<KeptMaps>>>,
+    /// The source maps the engine of the code running now kept from its earlier runs; `None` for a
+    /// realm that is not a named engine's.
+    pub kept_maps: RefCell<Option<Rc<RefCell<KeptMaps>>>>,
     /// When the run started, where the platform has a clock.
     pub started: Option<std::time::Instant>,
     /// The time since [`Host::started`] at which a `$.sleep` ends.
@@ -104,8 +104,9 @@ pub struct Host {
     pub dollar: dollar::RunState,
     /// The run's `args`, which `vc.args` gives, and their size as `vc.args` charges it.
     pub args: RefCell<(Data, u64)>,
-    /// The named engine the run is in; `None` for a new realm.
-    pub engine: Option<String>,
+    /// The named engine of the code running now: the run's own, or the one a call to an imported
+    /// function runs in ([`Host::enter_engine`]). `None` for a new realm.
+    pub engine: RefCell<Option<String>>,
     /// The script file the run was read from; `None` for a script given as text.
     pub file: Option<String>,
     /// For the run of a palette's handler, the palette's id and the event, until the palette takes
@@ -115,8 +116,21 @@ pub struct Host {
     pub actions: Vec<actions::Playable>,
     /// While a palette's `update()` gives a waiting event to its palette, the actions of the run
     /// that showed that palette, which `app.doScript` plays in place of [`Host::actions`]. A
-    /// palette's `paletteTake` sets them and its `palettePending` clears them.
-    pub palette_actions: RefCell<Option<Vec<actions::Playable>>>,
+    /// palette's `paletteTake` sets them and its `palettePending` clears them. An engine that an
+    /// imported function runs in starts with its caller's, which the caller has back after the call.
+    pub palette_actions: RefCell<Option<Rc<Vec<actions::Playable>>>>,
+}
+
+/// What [`Host::enter_engine`] put aside: the engine whose code ran before the call, the source
+/// maps of that code and the actions of the palette event it handles.
+pub struct EngineView {
+    engine: Option<String>,
+    kept_maps: Option<Rc<RefCell<KeptMaps>>>,
+    script_map: include::SourceMap,
+    eval_maps: Vec<include::SourceMap>,
+    module_maps: HashMap<usize, String>,
+    script_tag: u32,
+    palette_actions: Option<Rc<Vec<actions::Playable>>>,
 }
 
 /// The files a run wrote, as its report names them: at most [`MAX_WRITTEN`], each once, in the
@@ -279,13 +293,48 @@ impl Host {
     /// Gives the named engine of the run the source maps of the code the run compiled: its script
     /// and each file `$.evalFile` gave. A run that never started its script compiled nothing.
     pub fn keep_maps(&self) {
-        let (Some(kept), tag) = (&self.kept_maps, self.script_tag.get()) else { return };
+        let (Some(kept), tag) = (&*self.kept_maps.borrow(), self.script_tag.get()) else { return };
         if tag == vectorcraft_js::UNKNOWN_SOURCE {
             return;
         }
         let mut kept = kept.borrow_mut();
         kept.keep_code(self.disk.borrow().code());
         kept.keep(tag, std::mem::take(&mut *self.script_map.borrow_mut()), Some(self.report_name.clone()));
+        self.keep_eval_maps(&mut kept, tag);
+    }
+
+    /// Has the host functions act for the code of the named engine `engine`, whose earlier code has
+    /// the source maps `maps`, until [`Host::leave_engine`] gets what this gives.
+    pub fn enter_engine(&self, engine: &str, maps: Rc<RefCell<KeptMaps>>) -> EngineView {
+        EngineView {
+            engine: self.engine.replace(Some(engine.to_string())),
+            kept_maps: self.kept_maps.replace(Some(maps)),
+            script_map: self.script_map.take(),
+            eval_maps: self.eval_maps.take(),
+            module_maps: self.module_maps.take(),
+            script_tag: self.script_tag.replace(vectorcraft_js::UNKNOWN_SOURCE),
+            palette_actions: self.palette_actions.borrow().clone(),
+        }
+    }
+
+    /// Ends what [`Host::enter_engine`] began. The engine keeps the source maps of the files
+    /// `$.evalFile` gave its code meanwhile.
+    pub fn leave_engine(&self, view: EngineView) {
+        let tag = self.script_tag.replace(view.script_tag);
+        if let Some(kept) = self.kept_maps.replace(view.kept_maps)
+            && tag != vectorcraft_js::UNKNOWN_SOURCE
+        {
+            self.keep_eval_maps(&mut kept.borrow_mut(), tag);
+        }
+        self.engine.replace(view.engine);
+        self.script_map.replace(view.script_map);
+        self.eval_maps.replace(view.eval_maps);
+        self.module_maps.replace(view.module_maps);
+        self.palette_actions.replace(view.palette_actions);
+    }
+
+    /// Gives `kept` the source maps of the files `$.evalFile` gave the code whose script has `tag`.
+    fn keep_eval_maps(&self, kept: &mut KeptMaps, tag: u32) {
         for (n, map) in std::mem::take(&mut *self.eval_maps.borrow_mut()).into_iter().enumerate() {
             match u32::try_from(n + 1).ok().and_then(|n| tag.checked_add(n)).filter(|t| *t != vectorcraft_js::UNKNOWN_SOURCE) {
                 Some(t) => kept.keep(t, map, None),
@@ -316,7 +365,8 @@ impl Host {
             Some(0) => self.script_map.try_borrow().ok().map(|m| named(&m, Some(&self.report_name))),
             Some(n) => self.eval_maps.try_borrow().ok().and_then(|maps| maps.get(n as usize - 1).map(|m| named(m, None))),
             None => {
-                self.kept_maps.as_ref().and_then(|k| k.try_borrow().ok()).and_then(|k| k.get(tag).map(|kept| named(&kept.map, kept.script.as_ref())))
+                let kept = self.kept_maps.borrow();
+                kept.as_ref().and_then(|k| k.try_borrow().ok()).and_then(|k| k.get(tag).map(|kept| named(&kept.map, kept.script.as_ref())))
             }
         };
         placed.unwrap_or_else(|| ("[unknown]".to_string(), 0))
@@ -339,7 +389,8 @@ impl Host {
             Some(0) => name(&self.script_map.borrow()),
             Some(n) => self.eval_maps.borrow().get(n as usize - 1).map(name).unwrap_or_default(),
             None => {
-                let kept = self.kept_maps.as_ref().map(|k| k.borrow());
+                let maps = self.kept_maps.borrow();
+                let kept = maps.as_ref().map(|k| k.borrow());
                 kept.as_ref().and_then(|k| k.get(tag)).map(|k| name(&k.map)).unwrap_or_default()
             }
         }
