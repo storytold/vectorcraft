@@ -331,7 +331,8 @@ impl<'a> Printed<'a> {
                     let still = n.appearance.effects.is_empty();
                     let areas = areas.filter(|_| still);
                     // Type outside the clipping path draws nothing.
-                    let clipped = self.written_bounds(n).filter(|_| *clip && still).map(|bounds| PrintAreas::Clip(bounds, areas));
+                    let bounds = if *clip && still { self.written_bounds(n) } else { None };
+                    let clipped = bounds.map(|bounds| PrintAreas::Clip(bounds, areas));
                     self.lost_type_in(children, clipped.as_ref().or(areas), pair, lost);
                 }
                 NodeKind::SymbolInstance { .. } if !same && pair.is_some() => self.replaced(n, areas, pair, lost),
