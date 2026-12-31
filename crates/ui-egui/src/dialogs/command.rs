@@ -85,8 +85,8 @@ struct Open {
     filled_for: Option<String>,
     /// The uid of the document whose objects the dialog edits and its revert count when the dialog opened.
     doc: Option<(u64, u64)>,
-    /// The document checked for File > Revert, with its revert count when the dialog opened: `doc`, or the active
-    /// document for a dialog that previews.
+    /// The document that must be the active one and is checked for File > Revert, with its revert count when the
+    /// dialog opened: `doc`, or the active document for a dialog that previews.
     reverts_of: Option<(u64, u64)>,
     /// The document's history restore count when Repeat Options or a Repeater geometry save dialog opened.
     history_restores: Option<u64>,
@@ -407,9 +407,9 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
 }
 
 /// OK: runs the command on the dialog's values (keeping a preview as the one undo step) and closes the dialog; an
-/// error keeps it open with the reason under its rows. A dialog opened on one document's objects (`__doc`, its uid)
-/// closes without applying its values once another document is the active one. That dialog, and a dialog that
-/// previews, stays open and runs nothing once File > Revert replaced the content of the document it opened on.
+/// error keeps it open with the reason under its rows. A dialog opened on one document's objects (`__doc`, its uid),
+/// and a dialog that previews, closes without applying its values once another document is the active one. Either
+/// stays open and runs nothing once File > Revert replaced the content of the document it opened on.
 /// Repeat Options and Repeater geometry save dialogs refuse to run after a history restore. Repeater geometry save
 /// dialogs also refuse to run after a rollback. Repeat Options also refuses to run after a change to the selected
 /// repeats or their kinds.
@@ -531,8 +531,10 @@ fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
     }
 }
 
+/// Whether the document the dialog opened on (`__doc`, or the active one for a dialog that previews) is the active
+/// one. True for a dialog of neither kind.
 fn on_document(app: &VectorcraftApp, open: &Open) -> bool {
-    open.doc.is_none_or(|(uid, _)| app.session.active().is_some_and(|st| st.uid == uid))
+    open.reverts_of.is_none_or(|(uid, _)| app.session.active().is_some_and(|st| st.uid == uid))
 }
 
 /// Whether the active document is the one the dialog opened on (`__doc`, or the active one for a dialog that
@@ -1013,7 +1015,7 @@ fn previews(command: &str) -> bool {
 /// Does Repeat Options preview, whichever fields the dialog opened with? The first selected repeat decides, as it
 /// decides the dialog's fields ([`crate::panels::pattern_options::repeat_fields`]). A Grid, Radial or Mirror repeat
 /// does. The public page for the grid options lists a Preview checkbox; the one for radial and mirror repeats is
-/// VectorCraft's own. A Repeater does not: its options are in Repeater Style.
+/// VectorCraft's own. A Repeater does not: it has a dialog of its own (`repeater_options`).
 fn first_selected_previews(app: &VectorcraftApp) -> bool {
     let first = vectorcraft_engine::cmd::selected_repeats(&app.session).first().copied();
     let Some(NodeKind::Repeat(spec)) = first.and_then(|id| app.session.active()?.doc.node(id)).map(|node| &node.kind) else { return false };

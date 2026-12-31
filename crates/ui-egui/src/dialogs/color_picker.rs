@@ -2101,8 +2101,7 @@ fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &
         params.remove("tint");
         params.remove("none");
         params.insert("color".to_string(), color_json(&c));
-        app.run("actionStudio.setParams", json!({ "id": entry, "params": Value::Object(params) }))?;
-        return Ok(());
+        return crate::panels::action_studio::set_color(app, entry, Value::Object(params));
     }
     let (cmd, params) = paint_command(app, &open.target, c);
     preview.commit(app, cmd, params)?;

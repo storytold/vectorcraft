@@ -222,8 +222,9 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   `font-folder-tests` step of `cargo xtask ci` runs without `VECTORCRAFT_EMBED_FONTS`, in CI's
   `font-tests` job. The text library tests read the build's font folder, and the CLI test checks
   that a missing folder is reported in JSON and on stderr.
-- Web (wasm32) builds embed only BIZ UDPGothic Regular (4.7 MB for the uncompressed file) and a few
-  characters of Noto Sans CJK SC for the language names (see Localisation below), to stay well under
+- Of the craft-fonts faces, web (wasm32) builds embed only BIZ UDPGothic Regular (4.7 MB for the
+  uncompressed file) and a few characters of Noto Sans CJK SC for the language names (see
+  Localisation below), to stay well under
   static hosts' per-file limits (Cloudflare Pages: 25 MiB). Shippori Mincho, which this repo used to
   embed everywhere, was 8.7 MB, so the web build is still smaller than before.
 - Document text: the Japanese faces join the font database after the bundled fonts (Mincho first),
@@ -911,11 +912,11 @@ The rule follows the imports of the file and takes a scope from the closure of `
 
 ### Files read and written directly
 
-`cargo xtask test-lint` also fails when code that ships in `crates/engine`, `crates/text`, `crates/ui-dialogs` or `crates/ui-egui` asks the file system about a path that nothing checked. It looks for calls of the functions of `std::fs`, for `File::open`, `File::create`, `File::create_new`, `File::options` and `OpenOptions::new`, and for `exists()`, `try_exists()`, `canonicalize()`, `read_dir()`, `read_link()` and `symlink_metadata()` of a path. In a command, read and write with the functions of `crates/engine/src/cmd/fileio/access.rs`, such as `fileio::read_file` and `fileio::write_file`, or call `file_access::check_read` or `file_access::check_write` before the first such call, `metadata` included. Read and write the app's own folders inside `file_access::unconfined`.
+`cargo xtask test-lint` also fails when code that ships in `crates/engine`, `crates/text`, `crates/ui-dialogs` or `crates/ui-egui` asks the file system about a path that nothing checked. It looks for calls of the functions of `std::fs`, for `File::open`, `File::create`, `File::create_new`, `File::options` and `OpenOptions::new`, and for `exists()`, `try_exists()`, `canonicalize()`, `read_dir()`, `read_link()` and `symlink_metadata()` of a path. In a command, read and write with the functions of `crates/engine/src/cmd/fileio/access.rs`, such as `fileio::read_file` and `fileio::write_file`, or call `file_access::check_read` or `file_access::check_write` before the first such call, `metadata` included. Read and write the app's own folders inside `file_access::unconfined`. A write there needs a check for writing too, because the file access of a script still limits it: call `fileio::write_file`, `fileio::create_dir` or `file_access::check_write_unrecorded` inside `unconfined`.
 
-`DIRECT` in `xtask/src/test_lint/direct_files.rs` lists the calls that need no check, by function, with their number and the reason. When a call goes, lower its number or take the function off the list; the lint fails until the list matches. `OWN_FILES` lists the files that use only the app's own folders. Unlike the other rules, this one reads the whole of these crates on every run, not only the changed lines.
+`DIRECT` in `xtask/src/test_lint/direct_files.rs` lists the calls that need no check, by function, with their number and the reason. `DIRECT_WRITES` in the same file does so for the calls that change what is on the disk, such as `create_dir_all` and `remove_file`, and a row of `DIRECT` does not allow one. When a call goes, lower its number or take the function off the list; the lint fails until the list matches. `OWN_FILES` lists the files that use only the app's own folders. Unlike the other rules, this one reads the whole of these crates on every run, not only the changed lines.
 
-A call that changes the disk, such as `std::fs::write` or `File::create`, needs a check for writing. Otherwise the rule accepts any check that comes earlier in the same function and in the same builds, so see for yourself that it checks the path that is opened and that a refusal stops the function. The rule does not tell whether `OpenOptions` or `File::options` opens a file for writing, so a write opened that way passes after a check for reading. It does not find `is_file()`, `is_dir()` and `metadata()` of a path, a function imported by name (`use std::fs::read;`), or a call through a library.
+A call that changes the disk, such as `std::fs::write` or `File::create`, needs a check for writing, also where the function is passed on as a value (`map(std::fs::create_dir_all)`). Otherwise the rule accepts any check that comes earlier in the same function and in the same builds, so see for yourself that it checks the path that is opened and that a refusal stops the function. The rule does not tell whether `OpenOptions` or `File::options` opens a file for writing, so a write opened that way passes after a check for reading. It does not find `is_file()`, `is_dir()` and `metadata()` of a path, a function imported by name (`use std::fs::read;`), or a call through a library.
 
 ### Random values
 
@@ -957,6 +958,12 @@ A document opens without a value that this version cannot read, and a warning sa
 - `dropped-notes` reports `vectorcraft_format::load(…)` in the commands of `crates/engine`, which gives the document without the notes. Use `load_file` and give its `depth_notes` on. The rule does not check what becomes of the notes.
 
 When nothing the user can see is lost, or another command warned already, write `// test-lint: allow <rule> <reason>` on the line above.
+
+### Art that replaces an object in an envelope
+
+An envelope maps its contents from their box, so art with other bounds than the object it replaces gets another place and size, and so does the other art in the envelope. `Document::keep_envelope_sources` runs an edit and gives the envelopes around the replaced objects the box they had.
+
+`kept-box` reads the commands of `crates/engine`. It reports `s.edit(…)`, `s.edit_keeping_template_sources(…)` and `s.edit_with_placed_backdrops(…)` in a function whose name has the word `expand`, `outline`, `outlines`, `rasterize` or `flatten`, when neither the function nor a function of the same file that the edit calls uses `keep_envelope_sources`, `keep_envelope_sources_each` or `keep_envelope_source`. The rule does not check which objects are given, and it does not find a command with another kind of name. When the edit leaves the bounds of the object as they are, or a function in another file keeps the box, write `// test-lint: allow kept-box <reason>` on the line above.
 
 ### Messages with a count
 
@@ -1064,6 +1071,18 @@ The app stores a status message in English, and the status bar translates it whe
 `links.update`, `links.relink` and `links.embed` read and decode files, which freezes the window for a large file or a slow drive. In the interface, `placing::update`, `placing::relink`, `placing::relink_one` and `placing::embed` (`crates/ui-egui/src/placing.rs`) read the files on another thread first and then run the command.
 
 `link-on-ui` reads the code of `crates/ui-egui` that ships. It reports a `run` or an `execute` of one of these commands outside the arguments of a `placing::` call. It does not report an id that is not a literal. In a function that one of the shared functions runs, write `// test-lint: allow link-on-ui <reason>` on the line above the call.
+
+### Clickable areas without a name
+
+A screen reader finds no role and no name on the bare response of `ui.interact(rect, id, Sense::click())`. Use a component of `craft::ui`, such as `IconButton` or `choice::Swatch`, which sets both, or call `widget_info` on the response with the role and the translated name.
+
+`unnamed-area` reads the code of `crates/ui-egui` and `crates/ui-dialogs` that ships. It reports unnamed areas from `interact`, `interact_opt`, `allocate_response`, `allocate_rect`, `allocate_exact_size`, `allocate_at_least` and `allocate_painter` when they take clicks, drags or keyboard focus. The rule follows a sense through at most four locals. After `response.interact(Sense::click())`, a hover area counts only if it came from one of these calls.
+
+The rule accepts `widget_info`, `labelled_by` and `accessible_name` on the response, or a `set_label` call on the node that the closure in `accesskit_node_builder` gets. `labelled_by`, `accessible_name` and `set_label` give the area only a name. Set the role too. The rule does not check the role or the name itself. The rule does not check that the naming call runs on every path of the function.
+
+Keep an id from `next_auto_id` or `auto_id_with` in a local because the rule counts each call as another id. After `id = id.with("a")` the local holds another id too.
+
+The rule skips a sense supplied by the caller and a response that the function returns, stores or passes on. It does not follow a response from a block, an `if` or a `match`. A hit on an unchanged line also fails the lint when the base did not have it. Removing `widget_info` can cause such a hit. When another control has the same action and a name, write `// test-lint: allow unnamed-area <reason>` on the line above the call.
 
 ### Command params of the wrong type
 

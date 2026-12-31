@@ -461,8 +461,12 @@ fn results(app: &mut VectorcraftApp, ui: &mut Ui, document: u64, report: &Value,
         }
     }
     for check in rows.checks.iter().filter(|c| c["notChecked"].as_u64().unwrap_or(0) > 0) {
-        let _ = check;
-        Text::new(tl!("Resolution inside resource art or placed documents is not checked.").to_owned()).shade(Shade::Muted).show(ui);
+        let note = if check["kind"] == "links" {
+            tl!("Some linked files have not been compared with the document yet.")
+        } else {
+            tl!("Resolution inside resource art or placed documents is not checked.")
+        };
+        Text::new(note.to_owned()).shade(Shade::Muted).show(ui);
     }
     for warning in report["outputWarnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         Text::new(crate::i18n::msg(warning)).tone(Tone::Warn).show(ui);

@@ -423,19 +423,33 @@ pub(super) const EM_CENTER: f64 = 0.38;
 /// A quarter turn clockwise (y down), exact: line space → text space for vertical type.
 pub(super) const QUARTER_TURN: Affine = Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
 
+/// Whether Unicode stands `ch` upright in vertical type (Vertical_Orientation U or Tu). Format
+/// controls draw nothing and take no cell.
+fn unicode_upright(ch: char) -> bool {
+    use icu_properties::{CodePointMapData, props::VerticalOrientation};
+    let orientation = CodePointMapData::<VerticalOrientation>::new().get(ch);
+    matches!(orientation, VerticalOrientation::Upright | VerticalOrientation::TransformedUpright) && !crate::justify::is_format_control(ch)
+}
+
 /// Does the glyph stand upright in vertical type? CJK characters and symbols do (their vertical
-/// forms come from the font's `vert` feature); Latin letters, digits and other characters lie on
-/// their side. Brackets, the long vowel mark and similar marks that need a vertical form lie on
-/// their side when the font has none (Unicode's Vertical_Orientation Tr).
-/// Fullwidth !/? instead keep the nominal glyph upright (Tu fallback, UAX #50 §3.1):
-/// <https://www.unicode.org/reports/tr50/#vo>.
+/// forms come from the font's `vert` feature), and so does every other character Unicode stands
+/// upright ([`unicode_upright`]); Latin letters, digits and other characters lie on their side, and
+/// so do inline graphics. Brackets, the long vowel mark and similar marks that need a vertical form
+/// lie on their side when the font has none (Unicode's Vertical_Orientation Tr). Fullwidth !/?, the
+/// ideographic comma and full stop and the like instead keep the nominal glyph upright (Tu
+/// fallback, UAX #50 §3.1): <https://www.unicode.org/reports/tr50/#vo>.
 ///
 /// Standard Vertical Roman Alignment (Character panel menu): a marked Latin letter, digit or other
 /// character outside the classes above stands upright instead of lying on its side, except spaces
 /// and control characters (they keep their width down the column) and the glyphs of a
-/// tate-chu-yoko block, which stays across the column.
+/// tate-chu-yoko block, which stays across the column. Format controls take no cell except a
+/// soft hyphen drawn at a line break, which may stand upright.
 /// <https://helpx.adobe.com/illustrator/using/formatting-asian-characters.html>
 pub(super) fn stands_upright(g: &SGlyph) -> bool {
+    if g.inline.is_none() && unicode_upright(g.ch) {
+        return true;
+    }
+    // Characters that stand upright though Unicode turns them, among others.
     let c = g.ch as u32;
     let upright = matches!(c,
         0x00A7 | 0x00A9 | 0x00AE | 0x00B1 | 0x00BC..=0x00BE | 0x00D7 | 0x00F7
@@ -447,12 +461,16 @@ pub(super) fn stands_upright(g: &SGlyph) -> bool {
         | 0xE000..=0xFAFF | 0xFE10..=0xFE1F | 0xFE30..=0xFE4F | 0xFE50..=0xFE6F | 0xFF00..=0xFFE7
         | 0x1F000..=0x1FAFF | 0x20000..=0x3FFFF);
     if !upright {
-        return g.vertical_roman && g.tcy.is_none() && g.inline.is_none() && !g.ch.is_whitespace() && !g.ch.is_control();
+        return g.vertical_roman
+            && g.tcy.is_none()
+            && g.inline.is_none()
+            && !g.ch.is_whitespace()
+            && !g.ch.is_control()
+            && (g.is_soft_hyphen() || !crate::justify::is_format_control(g.ch));
     }
     let needs_vertical_form = matches!(c,
-        0x3001 | 0x3002 | 0x3008..=0x3011 | 0x3013..=0x301F | 0x3030 | 0x30A0 | 0x30FC
-        | 0xFE50..=0xFE52 | 0xFE59..=0xFE5E | 0xFF08 | 0xFF09 | 0xFF0C | 0xFF0E | 0xFF1A | 0xFF1B
-        | 0xFF3B | 0xFF3D | 0xFF3F | 0xFF5B..=0xFF60 | 0xFFE3);
+        0x3008..=0x3011 | 0x3014..=0x301F | 0x3030 | 0x30A0 | 0x30FC
+        | 0xFE59..=0xFE5E | 0xFF08 | 0xFF09 | 0xFF1A | 0xFF1B | 0xFF3B | 0xFF3D | 0xFF3F | 0xFF5B..=0xFF60 | 0xFFE3);
     // Without a vertical alternate the shaped glyph is the nominal one.
     !needs_vertical_form || g.gid != g.face.glyph_for(g.ch)
 }
