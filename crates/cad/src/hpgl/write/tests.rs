@@ -3141,6 +3141,35 @@ fn masks_with_live_art_are_emptied_for_a_plot() {
     assert_eq!([mask(&out.layers[0]), mask(&out.symbols[0].art)], [emptied, emptied], "on a layer and in a symbol");
 }
 
+/// A mask of a plain path is emptied when a geometry effect is on the path, its fill or its stroke, and stays
+/// when that effect is hidden.
+#[test]
+fn a_mask_with_a_geometry_effect_on_a_fill_or_stroke_is_emptied_for_a_plot() {
+    for place in ["the object", "the fill", "the stroke"] {
+        for visible in [true, false] {
+            let d = doc_with(|d| {
+                let mut art = filled(d, rect(0.0, 0.0, 30.0, 30.0), Color::WHITE);
+                art.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0).into();
+                let effects = match place {
+                    "the object" => &mut art.appearance.effects,
+                    "the fill" => &mut art.appearance.fill_mut().unwrap().effects,
+                    _ => &mut art.appearance.stroke_mut().unwrap().effects,
+                };
+                effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({ "copies": 3 }), visible });
+                let mut n = filled(d, rect(20.0, 20.0, 40.0, 40.0), Color::BLACK);
+                n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+                vec![n]
+            });
+            let out = left_out::document_without_made_masks(&d);
+            let members = out.as_ref().map(|out| {
+                let n = &out.layers[0].children().unwrap()[0];
+                n.extras().mask.as_ref().unwrap().art.children().map(Vec::len)
+            });
+            assert_eq!(members, visible.then_some(Some(0)), "{place}, visible: {visible}");
+        }
+    }
+}
+
 /// A Pathfinder group whose effect would take in more copies of a distorted Repeater, in the art of an
 /// instance, than one export may make is plotted without its effect, with a warning.
 #[test]

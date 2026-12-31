@@ -5073,8 +5073,8 @@ fn replacing_a_placed_document_in_an_envelope_keeps_its_look() {
     }
 }
 
-/// Break Link on a placed document in an envelope that is in the art of a symbol, a pattern or an opacity mask
-/// leaves the box that the envelope maps from: the frame of a file placed at the bounds of its art, which
+/// Embed on a placed document in an envelope that is in the art of a symbol, a graph design, a pattern or an opacity
+/// mask leaves the box that the envelope maps from: the frame of a file placed at the bounds of its art, which
 /// has the stroke of that art in it.
 #[test]
 fn embedding_a_placed_document_in_a_stored_envelope_keeps_the_box_of_the_envelope() {
@@ -5087,7 +5087,7 @@ fn embedding_a_placed_document_in_a_stored_envelope_keeps_the_box_of_the_envelop
     d.raise_next_id(1000);
     let src = dir.file("bar.vectorcraft");
     write(&src, &vectorcraft_format::save_file(&d));
-    for stored in ["symbol", "pattern", "opacity mask"] {
+    for stored in ["symbol", "graph design", "pattern", "opacity mask"] {
         let mut s = session();
         let r = s.execute("file.place", &json!({"path": src, "crop": "bounding", "at": [200, 150]})).unwrap();
         let id = NodeId(r["ids"][0].as_u64().unwrap());
@@ -5100,6 +5100,7 @@ fn embedding_a_placed_document_in_a_stored_envelope_keeps_the_box_of_the_envelop
         d.remove(envelope).unwrap();
         match stored {
             "symbol" => d.symbols.push(vectorcraft_doc::Symbol { name: "Stored".into(), art: Arc::new(art), dynamic: false }),
+            "graph design" => d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Stored".into(), art: Arc::new(art) }),
             "pattern" => d.patterns.push(vectorcraft_doc::PatternDef::new("Stored", vec![Arc::new(art)])),
             _ => {
                 let mut owner = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
