@@ -2788,13 +2788,11 @@ const STATION_MERGE: f64 = 2.0 * ANCHOR_STATION_TOL * (1.0 - 1e-12);
 /// clustering keeps the inward margin.
 const REFINE_DEDUP: f64 = 2.0 * ANCHOR_STATION_TOL;
 
-/// The fractions along two open contours where both need an anchor: the union of their own, clustered
-/// so a cluster never holds two anchors of the same key; `None` where either contour has no length
-/// or no safe station list exists.
-fn common_stations(a: &SubPath, b: &SubPath) -> Option<Vec<f64>> {
+/// The fractions where both contours need an anchor: the union of `fa` and `fb`, clustered so a
+/// cluster never holds two anchors of the same contour; `None` where no safe station list exists.
+fn station_list(fa: &[f64], fb: &[f64]) -> Option<Vec<f64>> {
     const MERGE: f64 = STATION_MERGE;
-    let mut tagged: Vec<(f64, bool)> =
-        anchor_fractions(a)?.into_iter().map(|f| (f, false)).chain(anchor_fractions(b)?.into_iter().map(|f| (f, true))).collect();
+    let mut tagged: Vec<(f64, bool)> = fa.iter().map(|&f| (f, false)).chain(fb.iter().map(|&f| (f, true))).collect();
     tagged.sort_by(|x, y| x.0.total_cmp(&y.0));
     let mut stations = Vec::new();
     let mut i = 0;
@@ -2819,20 +2817,37 @@ fn common_stations(a: &SubPath, b: &SubPath) -> Option<Vec<f64>> {
     Some(stations)
 }
 
-/// The station list two open contours of different anchor counts align to, when they can: both have
-/// more than one anchor, room to grow to the union within the contour budget, and a safe union of
-/// their anchor fractions ([`common_stations`]). [`PairGrowth`] counts the refinement growth only for
-/// such pairs, so it must agree with [`pair_open_anchors`].
-fn open_pair_stations(p: &SubPath, q: &SubPath) -> Option<Vec<f64>> {
-    let (m, n) = (p.anchors.len(), q.anchors.len());
-    (m > 1 && n > 1 && m != n && m + n <= contours::MAX_ANCHORS && point_of(p).is_none() && point_of(q).is_none())
-        .then(|| common_stations(p, q))
-        .flatten()
+/// The fractions along two open contours where both need an anchor: the union of their own, clustered
+/// so a cluster never holds two anchors of the same key; `None` where either contour has no length
+/// or no safe station list exists.
+fn common_stations(a: &SubPath, b: &SubPath) -> Option<Vec<f64>> {
+    station_list(&anchor_fractions(a)?, &anchor_fractions(b)?)
+}
+
+/// The most stations [`common_stations`] can find for `p` and `q` over the ways preparation may turn
+/// them: turning a contour mirrors its anchor fractions. `None` when neither turning aligns them (or
+/// either has no length).
+fn open_station_union(p: &SubPath, q: &SubPath) -> Option<usize> {
+    let (fp, fq) = (anchor_fractions(p)?, anchor_fractions(q)?);
+    let turned = |f: &[f64], turn: bool| {
+        let mut out: Vec<f64> = f.iter().map(|&x| if turn { 1.0 - x } else { x }).collect();
+        out.sort_by(f64::total_cmp);
+        out
+    };
+    let mut most = None;
+    for &tp in &[false, true] {
+        for &tq in &[false, true] {
+            if let Some(stations) = station_list(&turned(&fp, tp), &turned(&fq, tq)) {
+                most = Some(most.map_or(stations.len(), |m: usize| m.max(stations.len())));
+            }
+        }
+    }
+    most
 }
 
 /// Whether a station-aligned pair is refined rather than left to the plain control-point blend: a
-/// true corner takes the plain blend, which rounds it. A point key never reaches here, as
-/// [`open_pair_stations`] and [`pair_open_anchors`] exclude points first.
+/// true corner takes the plain blend, which rounds it. Turning a contour does not change its turns,
+/// so this holds whichever way preparation turns the keys.
 fn refines_aligned(p: &SubPath, q: &SubPath) -> bool {
     !(0..p.anchors.len()).any(|i| turns_at(p, i)) && !(0..q.anchors.len()).any(|i| turns_at(q, i))
 }
@@ -2849,34 +2864,32 @@ const REFINE_ROUNDS: usize = 5;
 const REFINE_GROWTH: usize = 32;
 
 /// The most anchors a step between two open contours can hold. Equal counts never align, so the
-/// step keeps that count. Different counts that align by station hold the refined station union
-/// ([`REFINE_GROWTH`] rounds, always within the contour budget) for a pair whose steps take the
-/// arc-length Hermite, or the station union itself for a pair that takes the plain blend — a true
-/// corner. Any other pair grows to the larger count. [`most_step_anchors`] and [`PairGrowth`]
-/// share it, so the clipboard budget and the sharing estimate agree.
+/// step keeps that count. A curved pair with no corner takes the arc-length Hermite and holds the
+/// refined station union ([`REFINE_GROWTH`] rounds, always within the contour budget); a pair that
+/// takes the plain control-point blend — a true corner, or straight segments — holds the station
+/// union. Any other pair grows to the larger count. [`most_step_anchors`] and [`PairGrowth`] share
+/// it, so the clipboard budget and the sharing estimate agree.
 ///
-/// A pair that is one curve split at another anchor count is not singled out: preparation may still
-/// reverse one key (a picked start, or the chord check in [`open_key_turns`]), after which the pair
-/// no longer compares equal anchor by anchor and [`pair_open_anchors`] refines it. An estimate that
-/// cannot see the starts must charge the refined bound for it.
+/// Preparation may turn a key (a picked start, or the chord check in [`open_key_turns`]) before
+/// pairing, and turning mirrors its anchor fractions. The refined bound does not depend on that;
+/// the station-union bound takes the largest union over the ways the keys may be turned.
 fn open_step_anchors(p: &SubPath, q: &SubPath) -> usize {
     let (m, n) = (p.anchors.len(), q.anchors.len());
     let longer = m.max(n);
-    if m == n {
+    // Equal counts never align, and a point or a pair past the contour budget grows or pads to the
+    // larger count instead.
+    if m == n || m <= 1 || n <= 1 || m + n > contours::MAX_ANCHORS {
         return longer;
     }
-    let Some(stations) = open_pair_stations(p, q) else {
-        return longer;
-    };
-    // Only a pair whose steps take the arc-length Hermite grows past its station union; a corner
-    // takes the plain blend instead.
-    let refines = (has_curve(p) || has_curve(q)) && refines_aligned(p, q);
-    if !refines {
-        return stations.len();
+    if (has_curve(p) || has_curve(q)) && refines_aligned(p, q) {
+        // The union holds at most `m + n - 2` stations, so its `m + n - 3` intervals each split at
+        // most [`REFINE_GROWTH`] times over the rounds.
+        return REFINE_GROWTH.saturating_mul(m + n - 3).saturating_add(1).min(contours::MAX_ANCHORS).max(longer);
     }
-    // The union holds at most `m + n - 2` stations, so its `m + n - 3` intervals each split at most
-    // [`REFINE_GROWTH`] times over the rounds.
-    REFINE_GROWTH.saturating_mul(m + n - 3).saturating_add(1).min(contours::MAX_ANCHORS).max(longer)
+    match open_station_union(p, q) {
+        Some(union) => union.max(longer).min(contours::MAX_ANCHORS),
+        None => longer,
+    }
 }
 
 /// The diagonal of `sp`'s control hull: the scale its reconstruction error is measured against.
@@ -15167,12 +15180,24 @@ mod tests {
         let (a, b) = (key(&sa), key(&sb));
         let most = most_step_anchors(&a, &b);
         let union = common_stations(&sa.subpaths[0], &sb.subpaths[0]).expect("the corner pair aligns").len();
-        assert_eq!(most, union, "the corner pair's bound is not its station union: {most} vs {union}");
+        assert!(most >= union, "the corner pair's bound is below its station union: {most} vs {union}");
         assert!(most < REFINE_GROWTH * (3 + 4 - 3) + 1, "the corner pair was refined to {most}");
         let pair = PathPair::new(&sa, &sb, (None, None));
         for t in [0.1, 0.5, 0.9] {
             let step = &pair.at(t).subpaths[0];
             assert!(step.anchors.len() <= most, "the step at {t} holds {} anchors, {most} counted", step.anchors.len());
+        }
+        // Turning a key mirrors its anchor fractions, so the union can grow: three anchors at
+        // (0, .2, 1) turn to (0, .8, 1), and with four at (0, .2, .5, 1) the pair holds five.
+        let ta = PathData::single(SubPath::polyline(&[at((0.0, 0.0)), at((1.0, 0.0)), at((1.0, 4.0))], false));
+        let tb = PathData::single(SubPath::polyline(&[at((10.0, 0.0)), at((12.0, 0.0)), at((15.0, 0.0)), at((20.0, 0.0))], false));
+        let (a, b) = (key(&ta), key(&tb));
+        let most = most_step_anchors(&a, &b);
+        assert!(most >= 5, "the turned corner pair's bound is {most}");
+        let pair = PathPair::new(&ta, &tb, (Some(2), Some(0)));
+        for t in [0.1, 0.5, 0.9] {
+            let step = &pair.at(t).subpaths[0];
+            assert!(step.anchors.len() <= most, "the turned step at {t} holds {} anchors, {most} counted", step.anchors.len());
         }
     }
 
@@ -23994,7 +24019,6 @@ mod tests {
         assert!(growth.anchors <= REFINE_GROWTH * (2 + 3 - 3) + 1, "the growth passes the refinement limit: {}", growth.anchors);
     }
 
-    /// A pair that is one curve split at another anchor count takes the plain blend, so its growth
     /// A pair that is one curve split at another anchor count takes the plain blend as drawn, but
     /// preparation may reverse one key (a picked start), after which it refines: an estimate that
     /// cannot see the starts must charge the refined bound (#12166 review).
