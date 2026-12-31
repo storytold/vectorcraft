@@ -278,6 +278,9 @@ struct FreeClick {
     /// Seconds passed since the joining release, counted by [`Tool::tick`]; once the double-click
     /// time has passed, the join commits on its own.
     waited: f64,
+    /// The first host tick can include time from before the release (for example a long pointer
+    /// rest followed by a click in one UI pass), so only later ticks count toward the timeout.
+    skip_first_tick: bool,
 }
 
 #[derive(Default)]
@@ -927,7 +930,7 @@ impl Tool for GradientTool {
                     }
                     if self.free_click.is_none() && actions.iter().any(|a| matches!(a, Action::Exec(cmd, _) if cmd == "paint.freeform.connectPoints"))
                     {
-                        self.free_click = Some(FreeClick { at: ev.pos, presses: 0, waited: 0.0 });
+                        self.free_click = Some(FreeClick { at: ev.pos, presses: 0, waited: 0.0, skip_first_tick: true });
                         out.push(Action::Begin("Gradient".into()));
                     }
                     out.extend(actions);
@@ -983,6 +986,10 @@ impl Tool for GradientTool {
         let Some(click) = self.free_click.as_mut().filter(|_| self.free.is_none() && self.gesture.is_none()) else {
             return vec![];
         };
+        if click.skip_first_tick {
+            click.skip_first_tick = false;
+            return vec![];
+        }
         click.waited += dt;
         if click.waited < MULTI_CLICK_TIME {
             return vec![];

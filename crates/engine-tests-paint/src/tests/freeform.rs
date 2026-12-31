@@ -1266,6 +1266,42 @@ fn a_joining_click_commits_after_the_double_click_time() {
     assert_eq!(points(&s, id).lines, vec![vec![a, b]]);
 }
 
+/// A first tick after a joining release can include a pause before that release, so it must not
+/// consume the double-click window before the next click arrives.
+#[test]
+fn a_pause_before_the_joining_release_does_not_consume_the_double_click_window() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
+    let add = |s: &mut Session, at: [f64; 2]| -> usize { run(s, "paint.freeform.addPoint", json!({"at": at}))["index"].as_u64().unwrap() as usize };
+    let (a, b) = (add(&mut s, [120.0, 120.0]), add(&mut s, [180.0, 120.0]));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": a}));
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let click = |s: &mut Session, at: Point| {
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
+    };
+    let (a_at, b_at) = (points(&s, id).points[a].at, points(&s, id).points[b].at);
+    let undo_before = s.doc().unwrap().history.undo.len();
+    click(&mut s, a_at);
+    click(&mut s, b_at);
+    assert_eq!(points(&s, id).lines, vec![vec![a, b]]);
+    assert!(s.in_interaction(), "the join waits for the double-click decision");
+
+    s.tool_tick(0.25, v).unwrap();
+    assert!(s.in_interaction(), "the first tick is ignored because it can include the pre-release pause");
+    s.tool_tick(0.12, v).unwrap();
+    s.tool_tick(0.12, v).unwrap();
+    assert!(s.in_interaction(), "less than the double-click time has passed since the first tick");
+
+    click(&mut s, b_at);
+    s.pointer(&PointerEvent::new(PointerKind::DoubleClick, b_at.x, b_at.y), v).unwrap();
+    assert_eq!(points(&s, id).lines, Vec::<Vec<usize>>::new(), "the double-click cancels the held join");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_before, "the cancelled join adds no undo step");
+    assert!(!s.in_interaction(), "the cancelled join leaves no interaction open");
+}
+
 /// Leaving the canvas after a joining click commits the join.
 #[test]
 fn leaving_the_canvas_after_a_joining_click_keeps_the_join() {
