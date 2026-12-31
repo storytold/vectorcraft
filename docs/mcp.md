@@ -15766,8 +15766,10 @@ shifts and `fixedTileCount`; `matchShape` also hides the Rotation row), `spaceX`
 `angle`, and `fixedTileCount`, `verticalFirst`, `resizeChangesCount` and the four flips after it.
 The rows the panel dims are dimmed here too, and take no value while they are: `scaleMin` and `scaleMax` while `scaling` is `none`,
 `toneRotation` while `rotateByTone` is off, `angle` in Along Path with the Default shape, and `resizeChangesCount` for a
-Repeater that has a template. The shape and the template are those the Repeater had when the dialog opened. In one
-`ui.dialog.set`, put `scaling` before the scale limits and `rotateByTone` before `toneRotation`.
+Repeater that has a template. The shape and the template are those the Repeater had when the dialog opened.
+`ui.dialog.set` sets the fields in the order given and refuses the whole call when a field is dimmed at its turn. To turn a
+setting on, put `scaling` before the scale limits and `rotateByTone` before `toneRotation`. To turn it off, put the limits
+before `scaling` and `toneRotation` before `rotateByTone`.
 Use `object.repeater.options` for scripted settings on a Repeater.
 
 With `pattern.options {moveTileWithArt: true}` (Move Tile with Art), a move of all of the tile art in pattern editing
