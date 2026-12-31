@@ -5185,9 +5185,10 @@ fn placed_targets(st: &crate::DocState, path: &str) -> PlacedTargets {
 /// Placed documents of the document saved at `path` (document `saved` of `s`) in the other open
 /// documents, in the layers, symbols, graph designs, patterns, opacity masks and the art of the
 /// stored brushes: refresh all matching placements ([`placed_targets`]) in a single Update Links
-/// step per document. → a warning with the reason for each document where placements keep what they
-/// showed: it refuses the step, or the file no longer has the artboard they show. A file that is gone,
-/// or that the document's opener may not read, gives none.
+/// step per document. Placements of a missing artboard keep what they showed while the others update.
+/// If the document refuses the update, all its placements keep what they showed. Returns one warning
+/// per distinct reason per document. A missing file, or one outside the folders the caller, or else the
+/// document's opener, may read ([`caller_roots`]), gives no warning.
 pub(crate) fn refresh_placed(s: &mut Session, saved: u64, path: &str) -> Vec<String> {
     let path = absolute_path(path);
     let targets: Vec<_> = s
@@ -5208,16 +5209,22 @@ pub(crate) fn refresh_placed(s: &mut Session, saved: u64, path: &str) -> Vec<Str
     // tools.
     let back = s.active;
     for (i, found) in targets {
+        let roots = caller_roots(&s.documents()[i]);
         s.active = Some(i);
         s.sync_front_profiles();
         let mut reasons = vec![];
-        let refreshed = if found.found_elsewhere {
-            let roots = caller_roots(&s.documents()[i]);
-            let matched = Some(Arc::new(found.links));
-            crate::file_access::confine(roots.as_ref(), || update_where(s, Some(found.ids), None, matched, None, &mut reasons))
-        } else {
-            update_where(s, None, Some(&path), None, None, &mut reasons)
-        };
+        let refreshed = crate::file_access::confine(roots.as_ref(), || {
+            if crate::file_access::check_read(&path).is_err() {
+                return Ok(());
+            }
+            if found.found_elsewhere {
+                let matched = Some(Arc::new(found.links));
+                update_where(s, Some(found.ids), None, matched, None, &mut reasons)
+            } else {
+                update_where(s, None, Some(&path), None, None, &mut reasons)
+            }
+            .map(drop)
+        });
         reasons.extend(refreshed.err().map(update_files::reason));
         let title = s.documents()[i].title();
         let mut told = std::collections::HashSet::new();

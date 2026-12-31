@@ -2411,6 +2411,36 @@ fn on_screen_a_file_kept_read_for_another_document_is_tried_again_only_after_the
     }
 }
 
+#[test]
+fn nested_preview_bytes_change_the_canvas_read_state_even_with_a_kept_read() {
+    use vectorcraft_doc::placed_document::{full_bytes, full_bytes_cached, read, read_cached};
+
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let can_read = |on: bool| LATER_BACK.store(on, std::sync::atomic::Ordering::SeqCst);
+    let inner_key = "later-back-nested-kept";
+    let outer_key = "outer-nested-kept";
+    let d = doc_with(outer_key, format!("places {inner_key}").as_bytes());
+    let NodeKind::PlacedDocument(outer) = &d.node(NodeId(50)).unwrap().kind else { panic!("expected a placed document") };
+    let inner = placed_node(2, inner_key, 40.0, 20.0, Affine::IDENTITY);
+    let NodeKind::PlacedDocument(inner) = inner.kind else { panic!("expected a placed document") };
+    let inner = inner.within(outer, None);
+    let kept = read(&inner, &Arc::new(inner_key.as_bytes().to_vec())).unwrap();
+    let preview = white_preview();
+
+    can_read(false);
+    placed_document::read_for_effect(outer, &d.images[outer_key]);
+    assert_eq!(later_reads(inner_key).len(), 1);
+    assert!(full_bytes_cached(&inner, &preview).is_none());
+    let before = placed_document::reads_state(outer);
+
+    can_read(true);
+    assert!(full_bytes(&inner, &preview).is_some());
+    assert!(Arc::ptr_eq(&read_cached(&inner).unwrap(), &kept));
+    assert_ne!(placed_document::reads_state(outer), before, "the canvas must redraw even though the read stayed the same");
+    assert_eq!(later_reads(inner_key).len(), 2, "checking the canvas state does not read files");
+}
+
 /// On screen, a file whose art can place images, shown in an image that a Transform effect places, is read
 /// again once its read is let go, since its bitmap is made without the image around it. While the read is
 /// kept, the file is drawn exactly and nothing is asked for.

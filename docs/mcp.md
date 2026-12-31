@@ -23697,11 +23697,12 @@ PDF shows the same page and box of the new file. File › Package copies a place
 its editing data, or an EPS file read from the native document it carries, Package also copies the files its art
 places into the same folder. That file finds them by name,
 and Package warns when one is copied under another name: the copy then shows the file of that name, or its preview.
-Saving a VectorCraft document or template in the app updates the open documents that place it. When one of them can't take
-the update, for example because the larger file would reach past its canvas or the artboard it shows is gone, the file is
-saved and the placements there keep what they showed. The `warnings` of the save's reply name the document and the
-reason. For a save that replies before the file is written, the status bar shows them, unless another command or
-background job has set a message there meanwhile. `links.embed` (the Links panel's Break Link)
+Saving a VectorCraft document or template in the app updates the open documents that place it. Placements of an artboard
+that is gone keep what they showed, and the others in the document update. If a document refuses the update, for example
+because the larger file would reach past its canvas, all its placements keep what they showed. The save's reply lists one
+warning per distinct reason per document in `warnings`. A missing file or one the opener may not read gives no warning.
+For a background save, the status bar shows the warnings when the save ends if no other message was set meanwhile.
+`links.embed` (the Links panel's Break Link)
 turns one into the editable copy placing without link gives, its symbols, patterns, swatches and images joining
 the document; so does `object.expand`. The copy of a document cropped to its artboard or page is clipped to it
 everywhere. The copy of a document placed at the bounds of its art is clipped to the placed document's frame in a

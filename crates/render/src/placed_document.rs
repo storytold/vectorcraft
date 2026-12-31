@@ -1775,6 +1775,8 @@ struct FileReads {
     /// The reads of those nested files, or of the saved preview of a file that could not be read,
     /// each gone once it is let go.
     nested: Vec<Weak<ReadDocument>>,
+    /// The keys of the nested files of which only the preview is stored.
+    nested_previews: Vec<String>,
     /// The keys of those of the files that could not be read, or are past the limits on them.
     unread: Vec<String>,
     /// Whether a file could not be read, other than one past the limits.
@@ -1898,16 +1900,20 @@ fn note_known_unread(p: &PlacedDocument) {
 }
 
 /// What effects and live objects make art of `p` from now: a number that changes once its file, or
-/// one placed in it, is read or let go of, or once the bytes of its file, which a document that
-/// stores only its preview needs to show it, are read again or let go of.
-fn reads_state(p: &PlacedDocument) -> u64 {
+/// one placed in it, is read or let go of, or once the bytes of such a file, needed to show it where
+/// only its preview is stored, are read again or let go of.
+pub(crate) fn reads_state(p: &PlacedDocument) -> u64 {
     let mut h = DefaultHasher::new();
     let address = |read: Arc<ReadDocument>| Arc::as_ptr(&read) as usize;
+    let bytes_of = |key: &str| vectorcraft_doc::placed_document::bytes_read_again(key).map(|bytes| Arc::as_ptr(&bytes) as usize);
     vectorcraft_doc::placed_document::read_cached(p).map(address).hash(&mut h);
-    vectorcraft_doc::placed_document::bytes_read_again(&p.key).map(|bytes| Arc::as_ptr(&bytes) as usize).hash(&mut h);
+    bytes_of(&p.key).hash(&mut h);
+    let mut previews = vec![];
     if let Some(known) = lock(&FILE_READS).get(&unread_key(p)) {
         known.nested.iter().for_each(|read| read.upgrade().map(address).hash(&mut h));
+        previews.clone_from(&known.nested_previews);
     }
+    previews.iter().for_each(|key| bytes_of(key).hash(&mut h));
     h.finish()
 }
 
@@ -1923,6 +1929,7 @@ fn read_file(p: &PlacedDocument, blob: &ImageBlob, background: bool) {
     use vectorcraft_doc::placed_document::{full_bytes, full_bytes_cached, read, read_saved_preview};
     let given_up = background && lock(&FILE_READS).get(&unread_key(p)).is_some_and(|k| k.times >= MOST_READS);
     let (mut whole, mut nested, mut unread, mut files) = (None, vec![], vec![], 0);
+    let mut nested_previews = vec![];
     let mut seen = HashSet::from([p.key.clone()]);
     let mut left = VecDeque::from([(p.clone(), blob.clone(), depth())]);
     // Those in pattern tiles are read after all others.
@@ -1937,6 +1944,9 @@ fn read_file(p: &PlacedDocument, blob: &ImageBlob, background: bool) {
         // Used last, it stays read when there is no room for all the files placed in it.
         let _ = read_of_file(p);
         let past_limits = !outer && (at >= MAX_DEPTH || files >= MAX_PLACED_READS);
+        if !outer && !past_limits && blob.is_proxy() {
+            nested_previews.push(q.key.clone());
+        }
         let file = if (outer && given_up) || past_limits {
             None
         } else if background {
@@ -1993,6 +2003,7 @@ fn read_file(p: &PlacedDocument, blob: &ImageBlob, background: bool) {
             false => k.times,
         };
         (k.whole, k.nested, k.unread, k.failed) = (whole.unwrap_or_default(), nested, unread, failed);
+        k.nested_previews = nested_previews;
     }
 }
 

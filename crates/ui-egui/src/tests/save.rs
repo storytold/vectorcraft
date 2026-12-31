@@ -32,14 +32,42 @@ fn revert_shows_warnings_from_the_reloaded_file() {
 /// updated to show it.
 #[test]
 fn a_save_shows_which_document_refused_the_new_version_of_a_placed_file() {
-    use vectorcraft_doc::{NodeKind, links::Preserve};
-
     let folder = vectorcraft_testkit::TempDir::new("save-refused");
     let path = folder.join("badge.vectorcraft").to_string_lossy().to_string();
     let mut app = app();
+    let title = prepare_save_with_refused_placement(&mut app, &path);
+
+    let reply = app.run("file.save", json!({})).unwrap();
+    let warnings = io::notes_of(&reply);
+    assert_eq!(warnings.len(), 1, "{reply}");
+    assert!(warnings[0].contains(&title), "{reply}");
+    assert!(app.ui.status.contains(&warnings[0]), "{}", app.ui.status);
+}
+
+#[test]
+fn a_background_save_shows_its_placement_warning_when_it_finishes() {
+    let folder = vectorcraft_testkit::TempDir::new("background-save-refused");
+    let path = folder.join("badge.vectorcraft").to_string_lossy().to_string();
+    let mut app = app_writing_in_line();
+    let title = prepare_save_with_refused_placement(&mut app, &path);
+    let warning = format!("the open document “{title}” could not be updated to show this version of the file");
+    app.status("");
+
+    let reply = app.run("file.save", json!({})).unwrap();
+    assert_eq!(reply["background"], true, "{reply}");
+    assert!(!app.ui.status.contains(&warning), "{}", app.ui.status);
+    crate::background::wait_all(&mut app);
+    assert!(app.ui.status.contains(&warning), "{}", app.ui.status);
+}
+
+/// Prepare a source save that would make its placement reach past the canvas.
+fn prepare_save_with_refused_placement(app: &mut VectorcraftApp, path: &str) -> String {
+    use vectorcraft_doc::{NodeKind, links::Preserve};
+
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    rect(&mut app);
+    rect(app);
     app.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(app);
     let source = app.session.active_index().unwrap();
     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
     let id = app.run("file.place", json!({"path": path, "link": true})).unwrap()["ids"][0].as_u64().unwrap();
@@ -54,11 +82,7 @@ fn a_save_shows_which_document_refused_the_new_version_of_a_placed_file() {
 
     app.session.set_active(source);
     app.run("artboard.setProps", json!({"index": 0, "width": 1200, "height": 800})).unwrap();
-    let reply = app.run("file.save", json!({})).unwrap();
-    let warnings = io::notes_of(&reply);
-    assert_eq!(warnings.len(), 1, "{reply}");
-    assert!(warnings[0].contains(&title), "{reply}");
-    assert!(app.ui.status.contains(&warnings[0]), "{}", app.ui.status);
+    title
 }
 
 #[test]

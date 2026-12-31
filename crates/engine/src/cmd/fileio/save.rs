@@ -1894,10 +1894,11 @@ impl SaveJob {
         false
     }
 
-    /// [`SaveJob::finish`] for document `uid` of `s`, if it is still open; a file that became
-    /// its own also ends its Data Recovery copy if no unsaved edits remain. → a warning for each other
-    /// open document that places the file and could not be updated to show it, for the reply
-    /// ([`add_save_warnings`]).
+    /// Finish the save for document `uid` if it is still open. End its Data Recovery copy once
+    /// its own file is saved and no unsaved edits remain. Refresh placements in other documents.
+    /// A missing artboard keeps its old placements while the others update. If a document refuses
+    /// the update, all its placements keep what they showed. Return one warning per distinct reason
+    /// per document for [`add_save_warnings`]. A missing file or one the opener may not read gives none.
     pub fn complete(self, s: &mut Session, uid: u64) -> Vec<String> {
         let saved = self.plan.retargets() && self.plan.path.is_some();
         if saved && self.plan.format.id == "vectorcraft" {
