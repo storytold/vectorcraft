@@ -4143,44 +4143,6 @@ pub(crate) fn svg_tiny_source_art(d: &Document, hidden: bool) -> super::clipboar
     gather(&bare, used.nodes, true)
 }
 
-/// `d` without the opacity masks that an SVG Tiny 1.2 file leaves out ([`svg_tiny_source_art`]), its
-/// placed documents still placed. The masks in the art of placed files stay. `hidden`: the file keeps
-/// hidden layers and objects.
-pub(crate) fn without_svg_tiny_masks(d: &Document, hidden: bool) -> Document {
-    use super::clipboard::Clipboard;
-
-    let layers: Vec<Node> = d.layers.iter().map(|n| (**n).clone()).collect();
-    let baked = symbols_in_baked_art(d, &layers, hidden);
-    let resources = |doc: &mut Document, images: &mut Vec<Node>| {
-        for s in &mut doc.symbols {
-            s.art = vectorcraft_doc::symbol_overrides::root_shown(&s.art);
-            drop_masks_outside_images(d, hidden, baked.contains(&s.name), Arc::make_mut(&mut s.art), images);
-        }
-        let designs = doc.graph_designs.iter_mut().map(|g| &mut g.art);
-        for n in designs.chain(doc.patterns.iter_mut().flat_map(|p| &mut p.art)) {
-            drop_masks_outside_images(d, hidden, false, Arc::make_mut(n), images);
-        }
-    };
-    let mut bare = d.clone();
-    let mut images = vec![];
-    for l in &mut bare.layers {
-        drop_masks_outside_images(d, hidden, false, Arc::make_mut(l), &mut images);
-    }
-    resources(&mut bare, &mut vec![]);
-    // Only definitions that the remaining layer art reaches can supply raster candidates.
-    let used = Clipboard::gather(&bare, bare.layers.iter().map(|n| (**n).clone()).collect());
-    let mut reached = d.clone();
-    reached.symbols = used.symbols;
-    reached.patterns = used.patterns;
-    reached.graph_designs = used.graph_designs;
-    resources(&mut reached, &mut images);
-    let drawn = Clipboard::gather(d, images);
-    restore_definitions(&mut bare.symbols, drawn.symbols, |s| &s.name);
-    restore_definitions(&mut bare.patterns, drawn.patterns, |p| &p.name);
-    restore_definitions(&mut bare.graph_designs, drawn.graph_designs, |g| &g.name);
-    bare
-}
-
 /// Put each of `drawn` in the place of the definition in `all` that its name means.
 fn restore_definitions<T>(all: &mut [T], drawn: Vec<T>, name: fn(&T) -> &str) {
     // A name means the first definition that has it, so that one goes into the map last.

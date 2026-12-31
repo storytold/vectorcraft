@@ -314,6 +314,42 @@ fn joined_letters_in_mixed_text_measure_as_they_show() {
     check(&format!("{setup} {} {} sub abs 0.01 lt", right("A\\310\\3111"), right("1")));
     let alone = "(A) stringwidth pop (\\310) stringwidth pop add (\\311) stringwidth pop add (1) stringwidth pop add";
     check(&format!("{setup} {alone} (A\\310\\3111) stringwidth pop sub abs 0.1 gt"));
+    // The outline of the number, the last one, lies where the joined letters end.
+    let right = |text: &str| format!("newpath 10 20 moveto ({text}) true charpath pathbbox pop exch pop exch pop");
+    let (whole, number) = (right("A\\310\\3111"), right("1"));
+    check(&format!("{setup} {whole} {number} sub (A\\310\\311) stringwidth pop sub abs 0.01 lt"));
+}
+
+/// The extra movement of a code of both directions is put after the character drawn at its right end, so its
+/// own characters stay together.
+#[test]
+fn a_code_of_both_directions_is_tracked_after_its_rightmost_character() {
+    let r = helvetica_with("dup 200 /uni004105D00031 put", "10 20 moveto (\\310) [90] xshow");
+    let t = texts(&r);
+    let [t] = t.as_slice() else { panic!("{t:#?}") };
+    assert_eq!(t.plain_text(), "A\u{5D0}1");
+    let tracked: Vec<_> = t.runs.iter().filter(|run| run.style.tracking != 0.0).map(|run| run.text.as_str()).collect();
+    assert_eq!(tracked, ["\u{5D0}"]);
+}
+
+/// A letter and the combining mark after it in one code are tracked together, whichever of them is drawn at
+/// the code's right end, and the next code starts where the file puts it.
+#[test]
+fn a_mark_in_a_code_is_tracked_with_its_letter() {
+    let cases = [
+        ("dup 200 /uni00410301 put dup 201 /B put", ["A\u{301}", "B"].as_slice(), 'A', 'B'),
+        ("dup 200 /uni05D005B7 put dup 201 /uni05D1 put", &["\u{5D1}", "\u{5D0}\u{5B7}"], '\u{5D0}', '\u{5D1}'),
+        // The second code has the letter with the mark at its right end.
+        ("dup 200 /uni05D0 put dup 201 /uni0061030105D1 put", &["a\u{301}", "\u{5D1}", "\u{5D0}"], '\u{5D0}', '\u{5D1}'),
+    ];
+    for (names, runs, first, second) in cases {
+        let t = texts(&helvetica_with(names, "10 20 moveto (\\310\\311) [30 40] xshow"));
+        let [t] = t.as_slice() else { panic!("{t:#?}") };
+        assert_eq!(t.runs.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(), runs);
+        let drawn = drawn_at(t);
+        let x = |c: char| drawn.iter().find(|(d, _)| *d == c).unwrap().1;
+        assert!((x(second) - x(first) - 30.0).abs() < 0.05, "{drawn:?}");
+    }
 }
 
 /// Start a stretch at a mark that tracking cannot reach in either writing direction.

@@ -110,7 +110,7 @@ impl GridHandles {
         }
         let frame = match frame {
             Some(f) => aabb(f.corners())?,
-            None => n.geometric_bounds_with(&doc.symbol_boxes())?,
+            None => n.geometric_bounds_with(doc.node_boxes().of(n))?,
         };
         let gap = HANDLE_GAP / zoom;
         let (rows, cols) = (rows.clamp(1, 500), cols.clamp(1, 500));

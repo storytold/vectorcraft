@@ -1903,6 +1903,69 @@ fn many_images_count_as_overlapping_without_comparing_them() {
     assert!(images_overlap(&apart(MAX_COMPARED_IMAGES + 1)));
 }
 
+fn instance(symbol: &str) -> Node {
+    Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY })
+}
+
+/// Symbols in symbols are written until the picture's symbol instances hold the most objects they may.
+/// Each instance past that is left out, with one warning. One that does not fit takes nothing from what
+/// a later, smaller one has left, which keeps the color a Repeater sampled for it.
+#[test]
+fn symbols_in_symbols_past_the_object_limit_are_left_out_with_a_warning() {
+    use crate::scene::{Op, SYMBOLS_LEFT_OUT, Scene, keeps_look};
+    let mut recolored = instance("S0");
+    recolored.extras_mut().repeater_color = Some(Box::new(blue()));
+    let mut d = doc_with(100.0, 100.0, vec![instance("S2"), recolored]);
+    let square = path(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), red(), Paint::None, 0.0);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S0".into(), art: Arc::new(square) });
+    for (name, below) in [("S1", "S0"), ("S2", "S1")] {
+        let art = Node::group(d.alloc_id(), (0..10).map(|_| Arc::new(instance(below))).collect());
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    }
+    // The groups of `S2` and its ten `S1` hold 11 objects each, and each square is one.
+    let all = 11 + 10 * 11 + 10 * 10 + 1;
+    for clips in [true, false] {
+        let run = |used: u64| {
+            let (ops, warnings) = Scene::new(&d, d.artboards[0].rect, clips).with_symbol_nodes(used).run();
+            let fills = |color: [u8; 3]| ops.iter().filter(|op| matches!(op, Op::Fill { rgb, .. } if *rgb == color)).count();
+            (fills([255, 0, 0]), fills([0, 0, 255]), warnings)
+        };
+        assert_eq!(run(0), (100, 1, vec![]), "clips {clips}");
+        assert_eq!(run(vectorcraft_doc::MAX_SYMBOL_NODES - all), (100, 1, vec![]), "clips {clips}");
+        // One object short, the blue square is left out. With 30, the first `S1` and eight of its
+        // squares fit. With 20, no `S1` fits, and the blue square does.
+        for (left, reds, blues) in [(all - 1, 100, 0), (30, 8, 0), (20, 0, 1), (0, 0, 0)] {
+            let expected = (reds, blues, vec![SYMBOLS_LEFT_OUT.to_string()]);
+            assert_eq!(run(vectorcraft_doc::MAX_SYMBOL_NODES - left), expected, "room for {left}, clips {clips}");
+        }
+    }
+    assert!(!keeps_look(SYMBOLS_LEFT_OUT));
+}
+
+/// A gradient square across the guides of a 9-sliced symbol is a clip group for each cell in a format
+/// that clips, and one object in the others: each counts what it writes.
+#[test]
+fn a_sliced_symbol_counts_the_objects_it_is_written_as() {
+    use crate::scene::{SYMBOLS_LEFT_OUT, Scene};
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let square = path(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), gradient, Paint::None, 0.0);
+    let xf = Affine::scale_non_uniform(2.0, 1.5);
+    let mut d = doc_with(200.0, 150.0, vec![Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "S".into(), xf })]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(square) });
+    d.set_symbol_nine_slice("S", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let map = d.symbol_slice_map("S", xf).unwrap();
+    let art = &d.symbols[0].art;
+    let (clipped, whole) = (map.most_placed(art, &d), map.most_placed_unclipped(art, &d));
+    assert!(clipped > whole, "{clipped} objects with clips, {whole} without");
+    for (clips, most) in [(true, clipped), (false, whole)] {
+        for (left, short) in [(most, false), (most - 1, true)] {
+            let scene = Scene::new(&d, d.artboards[0].rect, clips).with_symbol_nodes(vectorcraft_doc::MAX_SYMBOL_NODES - left);
+            let (_, warnings) = scene.run();
+            assert_eq!(warnings.iter().any(|w| w == SYMBOLS_LEFT_OUT), short, "room for {left} of {most}, clips {clips}: {warnings:?}");
+        }
+    }
+}
+
 /// Art in symbols nested past the writer's limit is left out, and a brush stroke at the limit is
 /// written plain: both are reported as visible differences. One level less is written whole.
 #[test]
@@ -2872,6 +2935,57 @@ fn pattern_tiles_written_again_charge_their_gradients_once() {
     let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).with_gradient_pixels(tiles * 64).run();
     assert_eq!(images(&ops), tiles, "{warnings:?}");
     assert!(!warnings.iter().any(|w| w.contains("64,000,000 pixels")), "{warnings:?}");
+}
+
+/// The objects of the symbol instances in the discarded pass go back to the limit too.
+#[test]
+fn pattern_tiles_written_again_charge_their_symbols_once() {
+    let grad = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let placed = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "S0".into(), xf: Affine::translate((15.0, 15.0)) });
+    let tile = Rect::new(0.0, 0.0, 30.0, 30.0);
+    // Only tiles whose art stays inside them are tried as merged shapes first.
+    assert!(placed.visual_bounds().is_some_and(|b| tile.contains_rect(b)));
+    let mut def = PatternDef::new("symbols", vec![Arc::new(placed)]);
+    def.tile = tile;
+    let area = Rect::new(30.0, 30.0, 150.0, 150.0);
+    let mut d = doc_with(180.0, 180.0, vec![path(shapes::rectangle(area), pattern("symbols"), Paint::None, 0.0)]);
+    d.patterns.push(def);
+    let art = path(shapes::rectangle(Rect::new(-4.0, -4.0, 4.0, 4.0)), grad, Paint::None, 0.0);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S0".into(), art: Arc::new(art) });
+    let tiles = d.pattern("symbols").unwrap().instances_in(Affine::IDENTITY, area).len();
+    assert!(tiles >= 16, "{tiles} tiles");
+    // Room for the one object of every tile's instance, once.
+    let used = vectorcraft_doc::MAX_SYMBOL_NODES - tiles as u64;
+    let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).with_symbol_nodes(used).run();
+    assert_eq!(ops.iter().filter(|o| matches!(o, crate::scene::Op::Image { .. })).count(), tiles, "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w == crate::scene::SYMBOLS_LEFT_OUT), "{warnings:?}");
+}
+
+/// Tiles tried as one shape include those whose art lies off the page. When their symbols take the room
+/// of a tile on the page, the tiles are written again without them, and every tile on the page has its art.
+#[test]
+fn symbols_off_the_page_take_no_room_from_the_tiles_on_it() {
+    use crate::scene::{Op, SYMBOLS_LEFT_OUT, Scene};
+    let placed = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "S0".into(), xf: Affine::translate((15.0, 15.0)) });
+    let mut def = PatternDef::new("symbols", vec![Arc::new(placed)]);
+    def.tile = Rect::new(0.0, 0.0, 30.0, 30.0);
+    // The tiles start at x -25, 5, 35 and 65. The art of the first ends 6 points left of the page.
+    let page = Rect::new(0.0, 0.0, 94.0, 29.0);
+    let xf = Affine::translate((-25.0, 0.0));
+    let paint = Paint::Pattern { pattern: "symbols".into(), xf };
+    let mut d = doc_with(94.0, 29.0, vec![path(shapes::rectangle(page), paint, Paint::None, 0.0)]);
+    assert_eq!(def.offsets_placed(xf, page).len(), 4);
+    d.patterns.push(def);
+    let art = path(shapes::rectangle(Rect::new(-4.0, -4.0, 4.0, 4.0)), red(), Paint::None, 0.0);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S0".into(), art: Arc::new(art) });
+    // How many fills there are, and whether an instance was left out: one shape with room for all four.
+    for (left, fills, short) in [(4, 1, false), (3, 3, false), (2, 2, true)] {
+        let used = vectorcraft_doc::MAX_SYMBOL_NODES - left;
+        let (ops, warnings) = Scene::new(&d, d.artboards[0].rect, true).with_symbol_nodes(used).run();
+        let written = ops.iter().filter(|op| matches!(op, Op::Fill { rgb: [255, 0, 0], .. })).count();
+        let warned = warnings.iter().any(|w| w == SYMBOLS_LEFT_OUT);
+        assert_eq!((written, warned), (fills, short), "room for {left}: {warnings:?}");
+    }
 }
 
 /// The discarded pass also charges tiles whose art lies off the page. When the second pass leaves
