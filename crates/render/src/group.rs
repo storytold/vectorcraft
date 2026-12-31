@@ -558,6 +558,10 @@ impl Renderer {
         let Some(members) = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. })) else {
             return symbols.shown_art_blends(n);
         };
+        // The brush art of its own strokes.
+        if symbols.shown_art_blends(n) {
+            return true;
+        }
         members.iter().any(|m| {
             m.visible
                 && !m.isolate

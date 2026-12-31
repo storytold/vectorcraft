@@ -5,7 +5,7 @@ use crate::*;
 use craft_geom::shapes;
 use vectorcraft_color::blend::{blend_rgb, composite};
 use vectorcraft_color::{BlendMode as Blend, Color, Paint};
-use vectorcraft_doc::{Appearance, Knockout, Node, OpacityMask};
+use vectorcraft_doc::{Appearance, AppearanceItem, Knockout, Node, OpacityMask, StrokeLayer};
 
 /// The backdrop colour (a full-page rectangle) and the blended child's colour.
 const B: [f32; 3] = [0.8, 0.6, 0.2];
@@ -563,6 +563,57 @@ fn a_group_around_a_brushed_stroke_blends_as_the_brush_art_does() {
             group(d, pieces, 1.0, Blend::Normal, false)
         };
         assert_blends_as_drawn_directly(what, &show, &direct);
+    }
+}
+
+/// The strokes that a group paints its members with blend with the art below a group around it as strokes of
+/// the members do: by their own blend mode, and by the art of their brush, also when a translucent stroke
+/// paints several members.
+#[test]
+fn a_group_around_a_group_with_a_stroke_of_its_own_blends_as_that_stroke_does() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    let with_stroke = |d: &mut Document, members: Vec<Node>, stroke: &StrokeLayer| {
+        let mut g = group(d, members, 1.0, Blend::Normal, false);
+        g.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], ..Default::default() }.into();
+        g
+    };
+    let square = |d: &mut Document| rect(d, Rect::new(20.0, 20.0, 80.0, 80.0), S);
+    let wide = |blend: Blend| StrokeLayer { blend, ..StrokeLayer::new(Paint::solid(Color::rgb(S[0], S[1], S[2])), 20.0) };
+    let show = |d: &mut Document, blend: Blend| {
+        let member = square(d);
+        with_stroke(d, vec![member], &wide(blend))
+    };
+    let direct = |d: &mut Document, blend: Blend| {
+        let (member, mut line) = (square(d), square(d));
+        line.appearance = Appearance { items: vec![AppearanceItem::Stroke(wide(blend))], ..Default::default() }.into();
+        group(d, vec![member, line], 1.0, Blend::Normal, false)
+    };
+    assert_blends_as_drawn_directly("a blend mode", &show, &direct);
+
+    let lines = |d: &mut Document, blend: Blend| {
+        let mut art = rect(d, Rect::new(0.0, 0.0, 20.0, 20.0), S);
+        art.blend = blend;
+        let kind = BrushKind::Scatter(Scatter { art, spacing: (150.0, 150.0), ..Default::default() });
+        store(d, &[Brush { name: "Brush".into(), kind }]);
+        let (upper, mut lower) = (brushed_line(d), brushed_line(d));
+        lower.transform(Affine::translate((0.0, 30.0)), false);
+        vec![upper, lower]
+    };
+    for opacity in [1.0, 0.5] {
+        let show = |d: &mut Document, blend: Blend| {
+            let mut members = lines(d, blend);
+            let Some(AppearanceItem::Stroke(mut stroke)) = members[0].appearance.items.last().cloned() else { panic!("a stroke") };
+            stroke.opacity = opacity;
+            for member in &mut members {
+                member.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+            }
+            with_stroke(d, members, &stroke)
+        };
+        let direct = |d: &mut Document, blend: Blend| {
+            let members = lines(d, blend);
+            group(d, members, opacity, Blend::Normal, false)
+        };
+        assert_blends_as_drawn_directly(&format!("brush art at {opacity}"), &show, &direct);
     }
 }
 
