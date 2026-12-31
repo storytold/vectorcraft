@@ -761,6 +761,27 @@ fn a_solid_of_a_path_without_an_area_keeps_the_stroke_s_band() {
     }
 }
 
+#[test]
+fn only_a_stroke_that_keeps_its_band_gets_a_gap_limit() {
+    let corners = [(0.0, 0.0), (11.5, 0.0), (11.5, 100.0), (0.0, 100.0)].map(Point::from);
+    let stem = PathData::single(SubPath::polyline(&corners, true));
+    let mut with_line = stem.clone();
+    with_line.subpaths.push(SubPath::polyline(&[Point::new(50.0, 0.0), Point::new(51.0, 0.0)], false));
+    let stroke = AppearanceItem::Stroke(StrokeLayer { join: LineJoin::Round, ..StrokeLayer::new(black(), 10.0) });
+    let shapes = [Profile::new(stem, FillRule::EvenOdd, vec![stroke.clone()]), Profile::new(with_line, FillRule::EvenOdd, vec![stroke])];
+    let p = crate::merged_params(EXTRUDE, &json!({"depth": 20.0, "bevel": "classic"}));
+    let (mut parts, _) = solid_parts(&shapes, union_bounds(&shapes).unwrap());
+    let band = parts[1].2.clone();
+
+    trace_strokes(EXTRUDE, &p, &shapes, &mut parts);
+
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].2, shapes[0].path);
+    assert_eq!(parts[0].6, 0.0);
+    assert_eq!(parts[1].2, band);
+    assert!(parts[1].6 > 0.0);
+}
+
 /// Parts of a path that run along each other cancel in the area inside it, so its strokes keep
 /// their bands: squares that share a side, a square drawn twice and a line that comes back along
 /// itself. Shapes that only cross lose no edge.

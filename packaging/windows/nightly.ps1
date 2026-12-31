@@ -66,7 +66,9 @@ function Copy-NightlyNotices([string] $RepositoryRoot, [string] $FontRepository,
     if (-not (Test-Path -LiteralPath $fonts -PathType Container)) { throw 'CRAFT_FONTS_DIR has no fonts directory for the bundled notices' }
     Copy-CraftFontLicenses $fonts $Destination
   }
-  # The archive is flat, and craft-fonts can have a family of the same name.
+  # The archive is flat, and the launcher installs it only with the notice names it knows.
+  Add-NoticeLicenses $RepositoryRoot (Join-Path $Destination 'NOTICE')
+  # craft-fonts can have a family of the same name.
   Copy-BundledFontLicenses $RepositoryRoot (Join-Path $Destination 'OFL-bundled-')
 }
 
