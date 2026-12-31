@@ -79,7 +79,8 @@ pub struct CharStyle {
     #[serde(default)]
     pub rotation: f64,
     pub fill: Paint,
-    /// Character fill opacity, independent of the text object's opacity.
+    /// Character fill opacity from 0 to 1, independent of the text object's opacity. A file without it
+    /// opens with 1.
     #[serde(default = "opaque", skip_serializing_if = "crate::skip::is_one")]
     pub fill_opacity: f32,
     /// The original character fill paint for a blend key on a separation plate.
@@ -96,7 +97,8 @@ pub struct CharStyle {
     pub stroke_source_inks: crate::PaintSources,
     #[serde(default)]
     pub stroke: Paint,
-    /// Character stroke opacity, independent of the text object's opacity.
+    /// Character stroke opacity from 0 to 1, independent of the text object's opacity. A file without it
+    /// opens with 1.
     #[serde(default = "opaque", skip_serializing_if = "crate::skip::is_one")]
     pub stroke_opacity: f32,
     #[serde(default)]
@@ -879,7 +881,8 @@ impl CharStyle {
     /// are kept to [`WARICHU_LINES`], [`WARICHU_SCALE`] and [`WARICHU_BREAK_CHARS`]; a gap or scale that is not a number becomes its default. The gap is kept to 0 to
     /// [`crate::MAX_COORD`], as the baseline shift is, since a scaled type object holds it in its
     /// own units. The Adjust Horizontal and Vertical Diacritic Positions are kept within
-    /// [`MAX_DIACRITIC_POSITION`] either way, and one that is not a number becomes 0. A contour
+    /// [`MAX_DIACRITIC_POSITION`] either way, and one that is not a number becomes 0. The fill and
+    /// stroke opacity are kept from 0 to 1, and one that is not a number becomes 1. A contour
     /// gradient's distance past [`ContourGradient::MAX_DISTANCE`] becomes that distance.
     pub fn keep_dimensions_in_range(&mut self) {
         let default = Self::default();

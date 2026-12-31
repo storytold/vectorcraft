@@ -633,7 +633,8 @@ pub(in crate::ai_editing) fn before_fitting(t: &TextObject) -> Cow<'_, TextObjec
 
 /// Are the runs of `t` characters (no inline graphics, and none of the characters a story ends its
 /// paragraphs and lines with, `\r` and `\x03`) filled and stroked with solid colors, patterns,
-/// gradients the data holds or nothing ([`held_color`])?
+/// gradients the data holds or nothing ([`held_color`]), with a fill opacity and a stroke opacity of
+/// 1 where they paint?
 fn runs_held(t: &TextObject) -> bool {
     t.runs.iter().all(|r| {
         r.inline.is_none()
