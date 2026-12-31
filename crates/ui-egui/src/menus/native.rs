@@ -81,7 +81,8 @@ fn read(app: &mut VectorcraftApp, ctx: &egui::Context) -> MenuBar {
 /// set included, as the in-window bar's rows show it. It is also the item's key equivalent. The model's own shortcuts
 /// (Window rows, Settings' first page) are read again here: the model built before the window's first keymap has none.
 /// While the Type tool types, an item has no shortcut that the user gave to one of the tool's own commands: AppKit would
-/// take the key for the item before the tool reads it.
+/// take the key for the item before the tool reads it. Whether an item is on comes from `checks` when it has the answer
+/// for the item's command ([`refreshed_checks`]), and everything else is read from the app.
 fn stated(app: &VectorcraftApp, checks: &mut Checks) -> MenuBar {
     fn walk(app: &VectorcraftApp, lang: crate::i18n::Lang, chord: &dyn Fn(&CommandRef) -> Option<Chord>, checks: &mut Checks, nodes: &mut [Node]) {
         for node in nodes {
@@ -187,9 +188,29 @@ mod tests {
         assert!(!can_group(&empty), "nothing is selected to group");
     }
 
-    /// Save dims when a save completes after the frame rebuilt the menu model.
+    /// A preview keeps the model, which was built from the document before it: the menus ask about the previewed objects.
     #[test]
-    fn the_system_menu_sees_a_save_completed_after_the_model_rebuild() {
+    fn a_menu_read_after_a_preview_asks_about_the_objects_again() {
+        let (asked, rebuilds) = with_steady_menus(|| {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+            let ctx = crate::testing::ui_context();
+            app.session.begin_interaction("Move").unwrap();
+            crate::menus::model::refresh(&mut app, &ctx);
+            let rebuilds = app.menus.rebuilds;
+            app.session.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+            crate::menus::state::WHY_OFF_ASKED.with_borrow_mut(Vec::clear);
+            read(&mut app, &ctx);
+            (crate::menus::state::WHY_OFF_ASKED.take(), app.menus.rebuilds - rebuilds)
+        });
+        assert_eq!(rebuilds, 0, "the model is as it was before the preview");
+        assert_eq!(asked.iter().filter(|a| *a == "object.group").count(), 1);
+    }
+
+    /// Save dims when the menus are read after a save that completed since the frame rebuilt the menu model.
+    #[test]
+    fn a_menu_read_after_a_save_asks_save_again() {
         let bar = with_steady_menus(|| {
             let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
             app.run("file.new", json!({})).unwrap();
