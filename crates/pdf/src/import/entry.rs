@@ -154,6 +154,11 @@ pub(crate) const MASKS_SHOW_BELOW: &str = "art with a soft mask stays in a form 
 pub(crate) const MASK_HIDES_BELOW: &str = "the file draws more objects than can be imported: \
      in a knockout group, the art under the clear parts of some images and image masks is hidden";
 
+/// Warning: [`MAX_OBJECTS`] left no room for the group of an element of a knockout group whose opacity or soft
+/// mask is part of its shape.
+pub(super) const SHAPE_HIDES_BELOW: &str = "the file draws more objects than can be imported: \
+     in a knockout group, some see-through art hides all of the art below it, some of which it should show";
+
 /// Warning: the limits of an import left no room for a copy of a soft mask on each of two objects that
 /// overlap.
 pub(super) const MASK_SHARED: &str = "the file draws too many objects through soft masks, or too long ones, to mask each one alone: \

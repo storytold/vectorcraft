@@ -1541,6 +1541,11 @@ impl Builder<'_> {
         self.actual.waiting.mask.as_ref().unwrap_or(&self.mask).as_ref()
     }
 
+    /// Is a knockout group open now, or after the changes that wait ([`Self::waits`])?
+    pub(super) fn in_or_next_in_knockout(&self) -> bool {
+        self.open_groups.in_knockout() || self.actual.waiting.groups.as_ref().is_some_and(OpenGroups::in_knockout)
+    }
+
     /// Place the glyphs of the open span that wait, and make the changes among them ([`Change`]), in the
     /// order the file has them: the span ends, something else is drawn within it, or it holds too much
     /// ([`Self::span_glyph`], [`Self::waits`]). The first ones placed take the replacement

@@ -3,9 +3,9 @@ use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matc
 use super::entry::{
     AI_VIEW, ALPHA_KEY, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_BLENDS_APART, GROUP_SHOWS_BELOW, GROUP_TAKEN_APART,
     HIDDEN_ART_MOVED, LAYERS_CLIPPED_TOGETHER, MASK_HIDES_BELOW, MASK_SHARED, MASKS_SHOW_BELOW, MAX_NESTED, OBJECT_MEMORY, OUTLINE_MEMORY,
-    OUTLINED_TEXT_NOTE, OVERLAPPING_GLYPHS_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, SPAN_LETTERS_SHOW_BELOW,
-    SPAN_OUTLINES_OVER_LETTERS, SPAN_STROKES_OVER_FILLS, STROKES_KNOCK_OUT, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS,
-    UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, UNTOLD_OVERLAPS_NOTE, WITHHELD_ART_PRINTS, max_objects,
+    OUTLINED_TEXT_NOTE, OVERLAPPING_GLYPHS_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, SHAPE_HIDES_BELOW,
+    SPAN_LETTERS_SHOW_BELOW, SPAN_OUTLINES_OVER_LETTERS, SPAN_STROKES_OVER_FILLS, STROKES_KNOCK_OUT, TEXT_LINE_OUTLINES, TEXT_OUTLINES,
+    TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, UNTOLD_OVERLAPS_NOTE, WITHHELD_ART_PRINTS, max_objects,
 };
 use super::layer_clips::{Part, SharedClip};
 use super::overlap::{MAX_OVERLAP_WORK, outlines_cover_later_glyphs, paint_over_each_other, paint_over_without_strokes, strokes_cover_later_glyphs};
@@ -200,6 +200,8 @@ impl<'p> Builder<'p> {
             open_groups: Default::default(),
             plain_groups: HashMap::new(),
             stencil_masks: HashSet::new(),
+            alpha_is_shape: false,
+            alpha_shapes: HashSet::new(),
             whole_blends: HashSet::new(),
             scan: Scan::default(),
             scans_repeatable: true,
@@ -397,6 +399,8 @@ impl<'p> Builder<'p> {
         self.open_groups = Default::default();
         self.plain_groups.clear();
         self.whole_clips.clear();
+        self.alpha_is_shape = false;
+        self.alpha_shapes.clear();
         self.whole_blends.clear();
         self.blend = BlendMode::Normal;
         self.fill_overprint = (false, 0);
@@ -717,10 +721,18 @@ impl<'p> Builder<'p> {
         if self.blend != BlendMode::Normal {
             n.blend = self.blend;
         }
+        self.note_alpha_shape(n.id);
         if self.mask.is_some() {
             self.push_masked(n);
         } else {
             self.emit(Arc::new(n), None);
+        }
+    }
+
+    /// Keep the object `id`, drawn now, as one of [`Self::alpha_shapes`] if it is one.
+    fn note_alpha_shape(&mut self, id: NodeId) {
+        if self.alpha_is_shape && self.open_groups.in_knockout() {
+            self.alpha_shapes.insert(id);
         }
     }
 
@@ -956,6 +968,7 @@ impl<'p> Builder<'p> {
                     Ok([one]) => self.masked_group(vec![one], m),
                     Err(all) => self.masked_group(all, m),
                 };
+                self.note_alpha_shape(node.id);
                 self.emit(Arc::new(node), None);
             }
         }
@@ -1552,6 +1565,18 @@ impl<'p> Builder<'p> {
                 // nothing of its own and is drawn straight in another one, they do that as elements of the
                 // outer one.
                 let own = opacity < 0.999 || blend != BlendMode::Normal || mask.is_some() || isolate;
+                // With alpha as shape, the opacity and the mask of the form are part of its shape. The document
+                // tells those apart from an opacity inside the form only when nothing in it is see-through, or
+                // when its one object has them in its shape too. An object with them in its shape stays apart
+                // from a form with an opacity or a mask that are not.
+                let alpha = (opacity < 0.999 || mask.is_some()) && self.open_groups.in_knockout();
+                let is_lone_shape = |art: &[Arc<Node>]| matches!(art, [only] if self.alpha_shapes.contains(&only.id));
+                let lone_shape = is_lone_shape(&children);
+                let shaped =
+                    alpha && f.alpha_is_shape && (is_lone_shape(clip_chain(&children).1) || !children.iter().any(|n| self.is_see_through(n, 0)));
+                if alpha && !shaped && lone_shape {
+                    children = children.into_iter().map(|n| self.shape_element(n)).collect();
+                }
                 let (_, art) = clip_chain(&children);
                 let outer = knockout && !own && self.open_groups.draws_elements() && art.len() == 1 && several(art, &self.stencil_masks);
                 let knockout = knockout && !outer;
@@ -1651,7 +1676,11 @@ impl<'p> Builder<'p> {
                         // Further in, a form can still become a knockout group ([`Self::knock_out_groups`]).
                         self.note_masks_apart(&children, mask.is_some(), isolate, !self.open_groups.draws_elements());
                         open_blended_glyphs(&mut children);
-                        inside = take_lone_opacity(&mut children);
+                        // On the group, an opacity that is part of a shape would lessen nothing.
+                        let (_, art) = clip_chain(&children);
+                        if !matches!(art, [only] if self.alpha_shapes.contains(&only.id)) {
+                            inside = take_lone_opacity(&mut children);
+                        }
                     }
                     let mut g = Node::group(self.id(), children);
                     (g.opacity, g.blend, g.isolate) = (opacity * inside, blend, isolate);
@@ -1663,6 +1692,7 @@ impl<'p> Builder<'p> {
                     g.extras_mut().mask = mask.and_then(|m| self.fresh_mask(m)).map(Box::new);
                     Some(g)
                 };
+                self.alpha_shapes.extend(node.as_ref().filter(|_| shaped).map(|n| n.id));
                 clips.into_iter().rev().fold(node, |inner, mut clip| {
                     clip.children_mut()?.push(Arc::new(inner?));
                     Some(clip)
@@ -2192,8 +2222,11 @@ impl<'p> Builder<'p> {
                 continue;
             }
             if self.plain_groups.remove(&n.id).is_some() {
-                self.warn(GROUP_TAKEN_APART);
                 let art = Arc::make_mut(&mut n).children_mut().map(std::mem::take).unwrap_or_default();
+                // Objects with their opacity in their shape show through each other as elements too.
+                if !art.iter().all(|c| self.alpha_shapes.contains(&c.id)) {
+                    self.warn(GROUP_TAKEN_APART);
+                }
                 out.extend(self.knockout_elements(art, depth));
                 continue;
             }
@@ -2321,6 +2354,27 @@ impl<'p> Builder<'p> {
         Some(Arc::new(c))
     }
 
+    /// The element of a knockout group that `n` makes when its opacity and its soft mask are part of its
+    /// shape ([`Self::alpha_shapes`]); any other object, and one that is opaque, as it is. An element leaves
+    /// the art below it where its shape is less than 1 (ISO 32000-1, 11.4.6 and 11.6.4.3), and in the
+    /// document an opacity within an element does that where the element's own does not ([`lift_opacity`]).
+    /// So the object goes in a group that does not knock out, one more object, and the group takes its blend
+    /// mode. Without room for the group, the object stays as it is, with a warning.
+    fn shape_element(&mut self, mut n: Arc<Node>) -> Arc<Node> {
+        if !self.alpha_shapes.contains(&n.id) || !self.is_see_through(&n, 0) {
+            return n;
+        }
+        let Some(left) = self.objects_left.checked_sub(1) else {
+            self.warn(SHAPE_HIDES_BELOW);
+            return n;
+        };
+        self.objects_left = left;
+        let blend = if n.blend == BlendMode::Normal { n.blend } else { std::mem::replace(&mut Arc::make_mut(&mut n).blend, BlendMode::Normal) };
+        let mut g = Node::group(self.id(), vec![n]);
+        (g.blend, g.knockout) = (blend, Knockout::Off);
+        Arc::new(g)
+    }
+
     /// The element of a knockout group that `n` makes when it is an area filled with a pattern through
     /// an image mask ([`Self::fill_stencil`]) or an image with a color key, an explicit mask or a soft mask
     /// under `/AIS` ([`Self::placed_image_mask`]); any other object as it is. Such a mask bounds the shape of
@@ -2328,7 +2382,8 @@ impl<'p> Builder<'p> {
     /// lessen what it knocks out. So the area goes in a group that does not knock out, one more object, and
     /// the group takes its opacity and blend mode. A group with a soft mask round one such area is that
     /// group already. Without room for the object, the area stays as it is, with a warning.
-    fn stencil_element(&mut self, mut n: Arc<Node>) -> Arc<Node> {
+    fn stencil_element(&mut self, n: Arc<Node>) -> Arc<Node> {
+        let mut n = self.shape_element(n);
         // Leaves the area opaque, and gives the opacity and the blend mode it had.
         let take = |area: &mut Node| {
             lift_opacity(area);
@@ -2657,7 +2712,7 @@ impl<'p> Builder<'p> {
         }
         let mut below = Painted::default();
         self.any_painted_object(n.children().map_or(&[][..], Vec::as_slice), None, 0, false, &mut |c, r| {
-            let mixes = below.meets(r) && contains_stencil_element(c, &self.stencil_masks, 0);
+            let mixes = below.meets(r) && contains_stencil_element(c, &self.stencil_masks, &self.alpha_shapes, 0);
             below.add(r);
             mixes
         })
@@ -3578,12 +3633,14 @@ impl<'p> Builder<'p> {
         };
         let outer_scope = std::mem::replace(&mut self.image_scope, scope);
         let text_object = self.shown.object;
+        let alpha_is_shape = self.alpha_is_shape;
         self.nested += 1;
         read(self);
         let art = self.close_frames();
         self.give_back_type(open_type);
         self.nested -= 1;
         self.shown.object = text_object;
+        self.alpha_is_shape = alpha_is_shape;
         self.image_scope = outer_scope;
         (self.stack, self.root_groups, self.blend, self.mask, self.page, self.type3_run, self.clip_pair) =
             (saved.stack, saved.root_groups, saved.blend, saved.mask, saved.page, saved.type3_run, saved.clip_pair);
@@ -4850,10 +4907,11 @@ fn art_of(n: &mut Node) -> &mut [Arc<Node>] {
 
 /// Moves the opacity that all the fills and strokes of `n` share to the object. An element of a PDF
 /// knockout group knocks out all of the area it paints, whatever its constant alpha (ISO 32000-1,
-/// 11.6.4.4; `/AIS`, which makes that alpha a shape, is not followed here). An object's opacity does not
-/// lessen what it knocks out, and that of its fills, strokes and contents does. Different opacities stay
-/// where they are, and so do those of a path that isolates its blending: it was drawn in a group of its
-/// own ([`isolates_inside`]), where its fill shows through its stroke.
+/// 11.6.4.4), unless `/AIS` makes that alpha a shape: such an object is in a group of its own by then
+/// ([`Builder::shape_element`]). An object's opacity does not lessen what it knocks out, and that of its
+/// fills, strokes and contents does. Different opacities stay where they are, and so do those of a path that
+/// isolates its blending: it was drawn in a group of its own ([`isolates_inside`]), where its fill shows
+/// through its stroke.
 fn lift_opacity(n: &mut Node) {
     if n.isolate && n.appearance.items.len() > 1 {
         return;
@@ -5016,13 +5074,19 @@ fn stencil(n: &Node, masks: &HashSet<NodeId>) -> bool {
     n.extras().mask.as_ref().is_some_and(|m| masks.contains(&m.art.id))
 }
 
-/// Does `n` wrap a stencil-masked object, possibly inside retained clip groups?
-fn contains_stencil_element(n: &Node, stencils: &HashSet<NodeId>, depth: usize) -> bool {
+/// Does `n` wrap a stencil-masked object, or a see-through one of `shapes` ([`Builder::shape_element`]),
+/// possibly inside retained clip groups?
+fn contains_stencil_element(n: &Node, stencils: &HashSet<NodeId>, shapes: &HashSet<NodeId>, depth: usize) -> bool {
     if let NodeKind::Group { children, clip: true } = &n.kind {
         return depth < vectorcraft_doc::MAX_DEPTH
-            && children.iter().skip(1).filter(|c| c.visible).any(|c| stencil(c, stencils) || contains_stencil_element(c, stencils, depth + 1));
+            && children
+                .iter()
+                .skip(1)
+                .filter(|c| c.visible)
+                .any(|c| stencil(c, stencils) || contains_stencil_element(c, stencils, shapes, depth + 1));
     }
-    matches!(n.children().map(Vec::as_slice), Some([only]) if stencil(only, stencils))
+    let shape = |only: &Node| n.knockout == Knockout::Off && shapes.contains(&only.id);
+    matches!(n.children().map(Vec::as_slice), Some([only]) if stencil(only, stencils) || shape(only))
 }
 
 /// The clip group `id` of `path` round `art`, one element of a knockout group. It takes the opacity and

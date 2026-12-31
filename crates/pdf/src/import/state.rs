@@ -53,11 +53,14 @@ pub(super) struct Frame {
     /// Where the first `measured` of `children` paint ([`Builder::art_below`]).
     pub(super) painted: Painted,
     pub(super) measured: usize,
+    /// The opacity and the soft mask of the transparency group are part of its shape
+    /// ([`Builder::alpha_is_shape`]).
+    pub(super) alpha_is_shape: bool,
 }
 
 impl Frame {
     pub(super) fn new(kind: FrameKind) -> Self {
-        Self { kind, children: vec![], group: None, child_groups: vec![], painted: Painted::default(), measured: 0 }
+        Self { kind, children: vec![], group: None, child_groups: vec![], painted: Painted::default(), measured: 0, alpha_is_shape: false }
     }
 }
 
@@ -1039,8 +1042,16 @@ pub(super) struct Builder<'p> {
     pub(super) plain_groups: HashMap<NodeId, Vec<Option<usize>>>,
     /// The art of the opacity masks that bound the shape of what is painted: the image mask of an area
     /// filled with a pattern ([`Builder::fill_stencil`]), and the color key, the explicit mask or, under
-    /// `/AIS`, the soft mask of an image ([`Builder::placed_image_mask`]). Any other soft mask is an opacity.
+    /// `/AIS`, the soft mask of an image ([`Builder::placed_image_mask`]). Any other soft mask is an opacity,
+    /// but for the objects of [`Self::alpha_shapes`].
     pub(super) stencil_masks: HashSet<NodeId>,
+    /// What the graphics state gives for `/AIS`: whether the constant alpha and the soft mask of what is
+    /// drawn next are part of its shape and not of its opacity (ISO 32000-1, 11.6.4.3).
+    pub(super) alpha_is_shape: bool,
+    /// The objects and groups drawn in a knockout group with [`Self::alpha_is_shape`]: where they are
+    /// see-through, they leave as much of the art below them in the group
+    /// ([`Builder::shape_element`]).
+    pub(super) alpha_shapes: HashSet<NodeId>,
     /// The knockout groups that stay one element of the knockout group round them for their blend mode
     /// ([`Builder::keep_mixed_blends`]).
     pub(super) whole_blends: HashSet<NodeId>,
