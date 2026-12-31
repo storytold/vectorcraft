@@ -370,6 +370,32 @@ fn the_scan_reads_collections_and_loads_fonts_only_when_used() {
 }
 
 #[test]
+fn an_unread_second_collection_face_keeps_an_alias_search_incomplete() {
+    use crate::test_fonts::{VARIABLE_FAMILY, named_copy, variable_font, variable_font_named};
+
+    let dir = font_dir("collection-alias");
+    let path = dir.join("aliases.ttc");
+    let version = "Version 1.000";
+    let name = "VaritestSans---Normal";
+    let unrelated = variable_font_named("Other Variable", "OtherVariable-Regular", version).unwrap();
+    std::fs::write(&path, collection(&[unrelated, variable_font().unwrap()])).unwrap();
+    let db = FontDb::with_font_dirs(vec![path]);
+    assert_eq!(db.add_font(named_copy(true, ("Collection Alias A", "Regular", version, "VaritestSansNormal")).unwrap()), 1);
+    assert_eq!(db.add_font(named_copy(false, ("Collection Alias B", "Regular", version, "VaritestSans--Normal")).unwrap()), 1);
+
+    // The catalog lists the second face as Regular. Its default instance also answers to Normal.
+    let candidates = db.postscript_candidates(name);
+    assert_eq!(candidates.faces().len(), 2);
+    assert!(!candidates.is_complete(&db));
+    assert_eq!(db.face(VARIABLE_FAMILY, "Regular").unwrap().face_index(), 1);
+    let loaded = db.postscript_candidates(name);
+    assert_eq!(loaded.faces().len(), 3);
+    assert_eq!(loaded.faces()[2].face_index(), 1);
+    assert!(loaded.is_complete(&db));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn fonts_without_outlines_the_engine_draws_are_left_out() {
     let dir = font_dir("outlines");
     // The Bold's TrueType outlines under another tag, as in fonts that keep their outlines in

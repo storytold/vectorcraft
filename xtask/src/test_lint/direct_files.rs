@@ -205,7 +205,7 @@ const DIRECT: &[Direct<'_>] = &[
     ),
     ("crates/text/src/fontdb/face.rs", &[("file_stamp", 1)], "a file of the font catalog"),
     ("crates/text/src/fontdb/installed.rs", &[("file_len", 1)], "a file of the font catalog"),
-    ("crates/text/src/fontdb/lookup.rs", &[("system_fallback_matching", 1)], "a file of the font catalog"),
+    ("crates/text/src/fontdb/lookup.rs", &[("search_installed", 1)], "a file of the font catalog"),
     ("crates/text/src/fontdb/scan.rs", &[("file_face_names_counted", 1)], "a file that the caller found in a font folder"),
     ("crates/text/src/fontdb/type1.rs", &[("installed_type1_fonts", 4), ("read_font", 2)], "the font folders, each compared with its real path"),
     ("crates/text/src/suitcase.rs", &[("fork_len", 1), ("is_suitcase", 1), ("read_fork_within", 1)], "a file that the caller found in a font folder"),
