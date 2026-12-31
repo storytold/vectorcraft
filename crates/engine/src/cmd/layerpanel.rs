@@ -603,6 +603,7 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     let hidden: Vec<NodeId> = d.layers.iter().filter(|l| l.id != into && !l.visible && !l.is_template()).map(|l| l.id).collect();
     refuse_on_locked_artboard(d, &hidden, C)?;
     let ((), wrap_dropped) = with_dropped(|| {
+        // test-lint: allow kept-box no envelope holds a layer
         s.edit("Flatten Artwork", |d, sel| {
             // Hidden layers are discarded with their guides.
             d.remove_many(&hidden)?;

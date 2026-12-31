@@ -7062,6 +7062,23 @@ fn a_tile_sized_to_its_art_fits_a_graph_whose_design_is_measured() {
     }
 }
 
+/// A tile with Size Tile to Art on that has another rectangle than its graph, as one from a file can, keeps it once the
+/// columns take the proportions of a design whose type is measured in other fonts.
+#[test]
+fn a_tile_that_does_not_fit_its_graph_stays_when_a_design_is_measured() {
+    let (mut s, id) = graph_of_narrow_tags("column");
+    s.execute("graph.column", &json!({"id": id.0, "design": "Tag", "columnType": "uniform"})).unwrap();
+    put_graph_in(&mut s, id, "pattern");
+    s.execute("pattern.options", &json!({"name": "Chart", "sizeTileToArt": true})).unwrap();
+    let pattern = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).pattern_mut("Chart").unwrap();
+    pattern.tile = pattern.tile.inflate(5.0, 5.0);
+    let was = pattern.clone();
+    measure_in_fonts_now(&mut s);
+    let now = s.doc().unwrap().doc.pattern("Chart").unwrap();
+    assert_ne!(now.art, was.art, "CONTROL: the graph is drawn again");
+    assert_eq!(now.tile, was.tile);
+}
+
 /// With Size Tile to Art on, a tile that shows a graph only in a symbol, directly or through another symbol, fits the
 /// symbol once the graph fits a design whose type is measured in other fonts, and once the design is deleted. So does the
 /// tile that canceling pattern editing brings back.

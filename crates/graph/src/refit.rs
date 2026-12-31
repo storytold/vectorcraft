@@ -21,31 +21,21 @@ const TOLERANCE: f64 = 1e-6;
 /// and 0.00001 points at the edge of an infinite one, so a change by hand is never taken for rounding.
 const ROUNDING: f64 = 1e-14;
 
-/// The stored art whose graphs [`refit_designs`] changed.
-#[derive(Debug, Default)]
-pub struct Refitted {
-    /// The symbols, each by its name, with the art it had.
-    pub symbols: Vec<(String, Arc<Node>)>,
-    /// The names of the patterns.
-    pub patterns: BTreeSet<String>,
-    /// Whether the tile that canceling pattern editing brings back changed.
-    pub original: bool,
-}
-
 /// Fit the columns, markers and legend swatches of the graphs of `d` to their designs again. `d` is `before` with its
 /// type measured in other fonts, which gives a design another frame ([`GraphDesign::frame`]) when its backmost object, or
 /// its only one, holds type. Only a mark that is in `before` as its design draws it there is drawn again, in the layers,
 /// opacity masks, symbols and pattern tiles, the tile that canceling pattern editing brings back included. A mark that was
 /// edited, or fitted to the design in other fonts than those of `before`, stays as it is, and so do the marks of a graph
 /// that some were deleted from or added to, and all other art of a graph. A new mark keeps the ids of the old one unless
-/// its objects refer to one another. The tiles of patterns stay as they are. → `None` when no mark changed.
-pub fn refit_designs(before: &Document, d: &mut Document) -> Option<Refitted> {
+/// its objects refer to one another. The tiles of patterns stay as they are. → the names of the symbols that changed,
+/// each with the art it had, or `None` when no mark changed.
+pub fn refit_designs(before: &Document, d: &mut Document) -> Option<Vec<(String, Arc<Node>)>> {
     let names = reframed(before, d);
     if names.is_empty() {
         return None;
     }
     let mut fit = Refit { was: before.clone(), names, blank: blank() };
-    let mut stored = Refitted::default();
+    let mut symbols = vec![];
     let mut changed = false;
     for i in 0..d.layers.len() {
         let Some((was, now)) = before.layers.get(i).zip(d.layers.get(i).cloned()) else { continue };
@@ -62,7 +52,7 @@ pub fn refit_designs(before: &Document, d: &mut Document) -> Option<Refitted> {
             && let Some(slot) = d.symbols.get_mut(i)
         {
             slot.art = art;
-            stored.symbols.push((slot.name.clone(), now));
+            symbols.push((slot.name.clone(), now));
             changed = true;
         }
     }
@@ -72,7 +62,6 @@ pub fn refit_designs(before: &Document, d: &mut Document) -> Option<Refitted> {
             && let Some(slot) = d.patterns.get_mut(i)
         {
             slot.art = art;
-            stored.patterns.insert(slot.name.clone());
             changed = true;
         }
     }
@@ -82,10 +71,9 @@ pub fn refit_designs(before: &Document, d: &mut Document) -> Option<Refitted> {
         && let Some(slot) = d.pattern_edit.as_mut().and_then(|e| e.original.as_mut())
     {
         slot.art = art;
-        stored.original = true;
         changed = true;
     }
-    changed.then_some(stored)
+    changed.then_some(symbols)
 }
 
 /// The designs of `d` whose frame is another one than in `before`, for markers or for columns, which leave out the

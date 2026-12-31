@@ -406,7 +406,7 @@ impl Renderer {
             if let vectorcraft_color::Paint::Gradient(gradient) = fill
                 && gradient.contour().is_some()
             {
-                self.draw_contour(ctx, f, gradient, path, FillRule::NonZero, (true, false));
+                self.draw_contour(ctx, f, gradient, path, FillRule::NonZero, (true, false, false));
             } else {
                 let mut draw = |r: &mut Self, ctx: &mut RenderContext, f: &Frame| {
                     ctx.set_transform(f.view * t.xf);
@@ -775,7 +775,7 @@ impl Renderer {
                         if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
                             && g.contour().is_some()
                         {
-                            r.draw_contour(ctx, f, g, all, FillRule::NonZero, (true, false));
+                            r.draw_contour(ctx, f, g, all, FillRule::NonZero, (true, false, false));
                         } else if paint::set_fill_paint(ctx, &fl.paint, tb, f, r) {
                             r.fill_shown(ctx, f, Cow::Borrowed(all), Outline::Fill(FillRule::NonZero));
                         }
