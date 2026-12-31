@@ -658,7 +658,7 @@ fn right_to_left_brackets_are_typed_as_they_read_and_drawn_as_in_the_file() {
         surface.finish();
         page.finish();
 
-        // The document holds the kept font.
+        // The document holds the font that its type is drawn in.
         let report = import(&pdf.finish().unwrap());
         let text = texts(&report.document);
         assert_eq!(text.iter().map(TextObject::plain_text).collect::<Vec<_>>(), [typed], "{drawn} named {named}");

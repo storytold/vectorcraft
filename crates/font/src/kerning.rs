@@ -410,6 +410,13 @@ mod tests {
         })
     }
 
+    /// The glyph is the one that text layout draws from right to left, for either sign of a pair.
+    #[test]
+    fn a_sign_takes_the_glyph_of_its_mirror_image() {
+        let ids = BTreeMap::from([('≤', 1), ('≥', 2), ('(', 3), ('A', 4)]);
+        assert_eq!(['≤', '≥', ')', '(', 'A', ']'].map(|ch| mirrored_glyph(&ids, ch)), [Some(2), Some(1), Some(3), Some(3), Some(4), None]);
+    }
+
     #[test]
     fn an_individual_pair_leaves_the_lists_of_its_classes() -> Result<(), String> {
         assert_eq!(classes().pairs_without(&BTreeSet::new())?, [(vec!['A', 'Á'], vec!['V', 'W'], -80)]);

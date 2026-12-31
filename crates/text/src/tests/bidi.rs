@@ -571,14 +571,6 @@ fn a_line_is_compared_with_its_brackets_as_they_are_typed() {
 }
 
 #[test]
-fn a_character_and_its_mirror_name_each_other() {
-    for (left, right) in [('(', ')'), ('«', '»'), ('≤', '≥'), ('⊢', '⊣'), ('∼', '∽')] {
-        assert_eq!((mirrored_char(left), mirrored_char(right)), (Some(right), Some(left)));
-    }
-    assert_eq!(mirrored_char('a'), None);
-}
-
-#[test]
 fn the_first_strong_character_tells_how_a_unit_orders() {
     for (text, told) in [("(ab ש)", Some('a')), ("12 ש", Some('ש')), (" 12", Some('1')), ("--", Some('-')), ("\u{2029}", Some(' ')), ("", None)] {
         assert_eq!(direction_char(text), told, "{text:?}");
@@ -602,6 +594,16 @@ fn letter_forms_are_those_of_every_position() {
     assert_eq!(letter_forms(&latin, 'b'), [latin.glyph_for('b')]);
     assert!(letter_forms(&latin, '\u{0628}').is_empty(), "the font lacks it");
     assert!(joins_letters('\u{0628}') && !joins_letters('ש') && !joins_letters('b'));
+}
+
+/// Either character of a pair gives the other one.
+#[test]
+fn both_characters_of_a_mirrored_pair_give_the_other() {
+    for (first, second) in [('(', ')'), ('«', '»'), ('≤', '≥'), ('≪', '≫'), ('∈', '∋'), ('⊂', '⊃'), ('⟨', '⟩'), ('∼', '∽'), ('（', '）')]
+    {
+        assert_eq!((crate::mirrored_char(first), crate::mirrored_char(second)), (Some(second), Some(first)));
+    }
+    assert_eq!(crate::mirrored_char('A'), None);
 }
 
 /// Set right to left, a bracket is drawn with the glyph of the one that mirrors it, so a font that has only

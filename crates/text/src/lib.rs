@@ -1411,8 +1411,13 @@ pub fn drawn_order(text: &str, direction: Option<vectorcraft_doc::ParaDirection>
 /// `c` with that one's glyph where it is set right to left and the font has it. `None` for a character
 /// without such a pair.
 pub fn mirrored_char(c: char) -> Option<char> {
-    use icu_properties::{CodePointMapData, props::BidiMirroringGlyph};
-    CodePointMapData::<BidiMirroringGlyph>::new().get(c).mirroring_glyph
+    // `get_mirrored` finds the first character of every pair, and of some pairs, such as `≤` and `≥`, not the
+    // second one. Each pair is kept both ways here. They are all in the Basic Multilingual Plane.
+    static MIRRORED: std::sync::LazyLock<std::collections::HashMap<char, char>> = std::sync::LazyLock::new(|| {
+        let pairs = ('\0'..='\u{FFFF}').filter_map(|c| Some((c, unicode_bidi_mirroring::get_mirrored(c)?)));
+        pairs.flat_map(|(c, mirror)| [(c, mirror), (mirror, c)]).collect()
+    });
+    MIRRORED.get(&c).copied()
 }
 
 /// Whether layout treats this character as a space it can leave out at the end of a line.
