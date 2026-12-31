@@ -1202,6 +1202,40 @@ fn a_brush_given_the_tile_it_has_stays_as_it_is() {
     assert_eq!(densities(&s), was);
 }
 
+/// Brush Options stores art whose Transform effect has Random off with the values that the random one in the
+/// brush draws with. The art that the brush was made of, whose set still has Random on, changes nothing.
+#[test]
+fn brush_options_store_random_off_with_the_same_values() {
+    let mut s = session();
+    let random = json!({"random": true, "moveH": 40, "rotate": 30});
+    let square = s.execute("shape.rectangle", &json!({"x": 40, "y": 100, "width": 60, "height": 20})).unwrap()["id"].clone();
+    let set = sparse_set(&mut s);
+    for (name, id) in [("Square", square), ("Sprayed", json!(set.0))] {
+        s.execute("effect.apply", &json!({"ids": [id], "item": null, "effect": "distort.transform", "params": random})).unwrap();
+        s.execute("brush.new", &json!({"type": "art", "name": name, "ids": [id]})).unwrap();
+    }
+    let art_of = |s: &Session, name: &str| Node::clone(vectorcraft_brush::find(&s.doc().unwrap().doc, name).unwrap().art()[0]);
+    let options = |s: &mut Session, name: &str, art: &Value| {
+        s.execute("brush.options", &json!({"name": name, "params": {"art": art}})).unwrap();
+    };
+
+    let was = art_of(&s, "Square");
+    let fixed = vectorcraft_doc::random_transform::settled_to_compare(&[was.clone().into()], &|_| false);
+    assert_ne!(*fixed[0], was);
+    let undo = undo_len(&s);
+    options(&mut s, "Square", &serde_json::to_value(&*fixed[0]).unwrap());
+    assert_eq!(undo_len(&s), undo + 1);
+    assert_eq!(art_of(&s, "Square"), *fixed[0]);
+
+    let was = art_of(&s, "Sprayed");
+    let source = s.execute("brush.selectionArt", &json!({"ids": [set.0]})).unwrap()["art"].clone();
+    let is_random = |art: &Value| art.to_string().contains(r#""random":true"#);
+    assert_eq!((is_random(&source), is_random(&serde_json::to_value(&was).unwrap())), (true, false));
+    options(&mut s, "Sprayed", &source);
+    assert_eq!(undo_len(&s), undo + 1);
+    assert_eq!(art_of(&s, "Sprayed"), was);
+}
+
 /// A brush given a pattern whose set has another density than the one in the tile it has takes the set of that
 /// pattern, though both tiles look the same.
 #[test]

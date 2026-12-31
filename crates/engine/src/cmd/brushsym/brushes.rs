@@ -345,15 +345,23 @@ fn keep_same_art(d: &Document, b: &mut Brush, was: &Brush) {
         if had.contains(&&*art) {
             continue;
         }
-        let one = |n: &Node| [Arc::new(n.clone())];
         let densities = d.set_densities_in([&*art]);
-        let same = had
-            .iter()
-            .find(|had| crate::cmd::clipboard::resources::same_definition(&one(had), &one(art)) && d.has_set_densities([(**had, &*art)], &densities));
+        let same = had.iter().find(|had| same_brush_art(had, art) && d.has_set_densities([(**had, &*art)], &densities));
         if let Some(same) = same {
             *art = Node::clone(same);
         }
     }
+}
+
+/// Is `had`, the art of a brush, what the brush would store for `art`, whatever ids the objects of each have? Both
+/// draw the same, and their effects have the same settings once the symbol sets of `art` have the values that
+/// [`own_symbol_sets`] gives them. A Transform effect with Random off is not the same as a random one that draws
+/// with its values.
+fn same_brush_art(had: &Node, art: &Node) -> bool {
+    use crate::cmd::clipboard::resources::{same_but_ids, same_definition, same_wrapped_now};
+    let [had, art] = [had, art].map(|n| [Arc::new(n.clone())]);
+    let same_settings = |art: &[Arc<Node>]| same_but_ids(&had, art) || same_wrapped_now(&had, art, same_but_ids);
+    same_definition(&had, &art) && (same_settings(&art) || same_settings(&vectorcraft_doc::with_settled_symbol_sets(&art)))
 }
 
 /// Stores `lib` in `d` and applies `renames` to its strokes and its current brush.

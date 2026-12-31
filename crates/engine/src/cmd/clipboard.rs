@@ -20,7 +20,7 @@ mod table;
 mod type_paste;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{PathData, Rect};
@@ -609,6 +609,16 @@ pub(crate) fn copied_whole(node: &Node, selection: &Selection) -> bool {
     total_selected == 0 || total_selected == total_segs
 }
 
+/// An id above `other` and the ids of the objects in `nodes`, those in opacity masks included: a layer that takes
+/// it leaves them theirs ([`Document::fix_next_id`]).
+fn id_above(nodes: &[Node], other: u64) -> NodeId {
+    let (mut top, mut masks) = (other, HashSet::new());
+    for n in nodes {
+        vectorcraft_doc::swatches::walk_with_masks_once(n, &mut masks, &mut |c| top = top.max(c.id.0));
+    }
+    NodeId(top.saturating_add(1))
+}
+
 /// Union of the visual bounds of `nodes`, with symbol instances measured by the symbols of `d`.
 fn visual_bounds_in(d: &Document, nodes: &[Node]) -> Option<Rect> {
     let symbols = d.symbol_boxes();
@@ -1034,11 +1044,8 @@ impl Clipboard {
         }
         // The layer's id is above every copied object's, so the document saves and reopens as
         // a native file, and above those of the stored symbol sets, which keep theirs then.
-        let mut top = self.stored_set_densities.keys().map(|id| id.0).max().unwrap_or(0);
-        for n in &self.nodes {
-            n.walk(&mut |c| top = top.max(c.id.0));
-        }
-        let mut layer = Node::layer(NodeId(top.saturating_add(1)), "Clipboard", vectorcraft_doc::LayerColor::Preset(0));
+        let stored = self.stored_set_densities.keys().map(|id| id.0).max().unwrap_or(0);
+        let mut layer = Node::layer(id_above(&self.nodes, stored), "Clipboard", vectorcraft_doc::LayerColor::Preset(0));
         if let Some(ch) = layer.children_mut() {
             *ch = self.nodes.iter().cloned().map(Arc::new).collect();
         }
@@ -1213,9 +1220,16 @@ impl Clipboard {
     fn set_densities_from(&self, d: &Document, brushes: &[Brush]) -> [BTreeMap<NodeId, Value>; 2] {
         let mut placed = d.layers.first().map(|layer| d.set_densities_of(std::slice::from_ref(&**layer))).unwrap_or_default();
         // `d` has one record for both, which keeps the old id of a stored set that got a new one. An object on the
-        // layer can have that id.
-        let is_set = |id: NodeId| d.node(id).is_none_or(vectorcraft_doc::is_symbol_set);
-        placed.retain(|id, _| self.set_densities.contains_key(id) || (!self.stored_set_densities.contains_key(id) && is_set(*id)));
+        // layer, or in an opacity mask there, can have that id.
+        let mut others = BTreeSet::new();
+        if let Some(layer) = d.layers.first().filter(|_| !placed.is_empty()) {
+            vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| {
+                if placed.contains_key(&n.id) && !vectorcraft_doc::is_symbol_set(n) {
+                    others.insert(n.id);
+                }
+            });
+        }
+        placed.retain(|id, _| self.set_densities.contains_key(id) || (!self.stored_set_densities.contains_key(id) && !others.contains(id)));
         let symbols = d.symbols.iter().map(|s| &*s.art);
         let patterns = d.patterns.iter().flat_map(|p| p.art.iter().map(|art| &**art));
         let designs = d.graph_designs.iter().map(|g| &*g.art);

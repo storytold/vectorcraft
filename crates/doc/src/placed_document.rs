@@ -3605,7 +3605,7 @@ pub(crate) fn move_brush_spaces(n: &mut Node, a: Affine, sc: &crate::Scaling) {
 }
 
 /// Mutable access to the same strokes as [`brushed_strokes`], including strokes without brushes.
-fn strokes_mut(n: &mut Node) -> impl Iterator<Item = &mut crate::StrokeLayer> {
+pub fn strokes_mut(n: &mut Node) -> impl Iterator<Item = &mut crate::StrokeLayer> {
     let type_path = match &mut n.kind {
         NodeKind::Text(text) => text.type_path_paint.as_deref_mut(),
         _ => None,
@@ -3689,7 +3689,8 @@ enum Resource {
 }
 
 /// Calls `f` with each name by which `n`, its members and their opacity masks refer to a resource of
-/// the document, to change it.
+/// the document, to change it. The paints that a graph keeps for its marks and labels and the
+/// appearances that a Shaper group keeps for its faces and edges count too.
 fn map_resources(n: &mut Node, f: &mut dyn FnMut(&mut String, Resource)) {
     each_mut(n, &mut |n| {
         let mut paint = |p: &mut Paint| {
@@ -3700,6 +3701,15 @@ fn map_resources(n: &mut Node, f: &mut dyn FnMut(&mut String, Resource)) {
         crate::swatches::node_paints_mut(n).for_each(&mut paint);
         if let Some(extras) = n.extras_if_any() {
             extras.symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten().for_each(&mut paint);
+            if let Some(graph) = extras.graph.as_deref_mut() {
+                crate::swatches::graph_paints_mut(graph).for_each(&mut paint);
+            }
+            for look in extras.shaper.iter_mut().flat_map(|spec| spec.looks_mut()) {
+                look.items.iter_mut().map(AppearanceItem::paint_mut).for_each(&mut paint);
+            }
+            for look in extras.shaper.iter_mut().flat_map(|spec| spec.looks_mut()) {
+                look.map_material_texture_keys(|key| f(key, Resource::Image));
+            }
         }
         for key in strokes_mut(n).filter(|stroke| stroke.brush.is_some()).filter_map(|stroke| stroke.brush_placement.as_mut()) {
             let mut name = key.to_string();
@@ -5225,7 +5235,17 @@ impl Document {
     /// [`Self::placed_prefix`] of the art that `read` gives the placed documents of `key`, which this
     /// document need not have mounted: what the names would then start with.
     pub fn placed_prefix_of(&self, key: &str, read: &ReadDocument) -> String {
-        self.known_prefix(key).unwrap_or_else(|| self.free_prefix(key, &read.doc, &self.placed_names()))
+        self.known_prefix(key)
+            .unwrap_or_else(|| if self.has_names_under(key) { self.free_prefix(key, &read.doc, &self.placed_names()) } else { prefix(key) })
+    }
+
+    /// Does the name of a symbol, pattern or image start as those of a file placed under `key` do? When
+    /// none does, [`Self::free_prefix`] is [`prefix`].
+    fn has_names_under(&self, key: &str) -> bool {
+        let start = format!("{RESOURCE_PREFIX}{key}");
+        let mut names = self.symbols.iter().map(|s| &s.name).chain(self.patterns.iter().map(|p| &p.name));
+        let from = (Bound::Included(start.as_str()), Bound::Unbounded);
+        self.images.range::<str, _>(from).next().is_some_and(|(k, _)| k.starts_with(&start)) || names.any(|name| name.starts_with(&start))
     }
 
     /// [`Self::placed_prefix`] of placed documents of `key` that this document or the output document
@@ -5241,15 +5261,11 @@ impl Document {
         if let Some(prefix) = self.known_prefix(key) {
             return prefix;
         }
-        let start = format!("{RESOURCE_PREFIX}{key}");
-        let names = self.placed_names();
-        let from = (Bound::Included(start.as_str()), Bound::Unbounded);
-        let named = names.range::<str, _>(from).next().is_some_and(|name| name.starts_with(&start));
         // Without such names, the read is not needed.
-        if !named && !self.images.range::<str, _>(from).next().is_some_and(|(k, _)| k.starts_with(&start)) {
+        if !self.has_names_under(key) {
             return prefix(key);
         }
-        self.shown_read(key, placement).0.map_or_else(|| prefix(key), |read| self.free_prefix(key, &read.doc, &names))
+        self.shown_read(key, placement).0.map_or_else(|| prefix(key), |read| self.free_prefix(key, &read.doc, &self.placed_names()))
     }
 
     /// The names of the symbols and patterns that start with [`RESOURCE_PREFIX`].
@@ -8465,6 +8481,36 @@ pub(crate) mod tests {
         let m = Document::color_mask_of(&n).unwrap();
         assert_eq!((im.key.as_str(), m.key.as_str(), m.from.as_str()), ("p:own", "p:masked", "p:own"));
         assert!(m.made_for(im));
+    }
+
+    /// The paints that a graph of a placed file keeps for its series, and the paints, textures and brushes
+    /// that a Shaper group keeps for its faces and edges, name the resources of the file.
+    #[test]
+    fn stored_looks_of_graphs_and_shaper_groups_take_the_prefixed_names() {
+        use crate::pattern::pattern_paint;
+        use crate::shaper::{EdgeEdit, ShaperSpec};
+
+        let mut look = crate::Appearance::basic(pattern_paint("Tile"), Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Nib".into());
+        let params = serde_json::json!({"material": {"maps": {"baseColor": {"key": "texture"}}}});
+        look.effects.push(crate::Effect { id: "threeD.extrude".into(), params, visible: true });
+        let edge = EdgeEdit { source: 0, sides: [vec![0], vec![]], anchor: craft_geom::Point::ZERO, erase: false, paint: Some(look) };
+        let mut shaper = Node::group(NodeId(1), vec![]);
+        shaper.extras_mut().shaper = Some(Box::new(ShaperSpec { edges: vec![edge], ..Default::default() }));
+        let mut graph = Node::group(NodeId(2), vec![]);
+        let series_paints = vec![crate::graph::SeriesPaint { fill: Some(pattern_paint("Bars")), ..Default::default() }];
+        graph.extras_mut().graph = Some(Box::new(crate::graph::GraphSpec { series_paints, ..Default::default() }));
+
+        let mut art = Node::group(NodeId(3), vec![Arc::new(shaper), Arc::new(graph)]);
+        rename_resources(&mut art, "p:", BrushNames::Placement("file"));
+        let [shaper, graph] = art.children().unwrap().as_slice() else { panic!("two members") };
+        let look = shaper.extras().shaper.as_ref().unwrap().looks().next().unwrap();
+        let named = |p: &Paint| if let Paint::Pattern { pattern, .. } = p { pattern.clone() } else { String::new() };
+        assert_eq!(named(&look.fill().unwrap().paint), "p:Tile");
+        assert_eq!(look.material_texture_keys().collect::<Vec<_>>(), ["p:texture"]);
+        let stroke = look.stroke().unwrap();
+        assert_eq!((stroke.brush.as_deref(), stroke.brush_placement.as_deref()), (Some("Nib"), Some("file")));
+        assert_eq!(crate::swatches::graph_paints(graph).map(named).collect::<Vec<_>>(), ["p:Bars"]);
     }
 
     #[test]
