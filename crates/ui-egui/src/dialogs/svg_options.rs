@@ -331,7 +331,7 @@ pub(crate) fn browser_preview(app: &mut VectorcraftApp, p: &Value) -> Result<Val
     let services = &mut app.services;
     let (path, warnings) = app.session.with_layout_now(|session| {
         let st = session.active().ok_or("no document")?;
-        let stem = fileio::file_stem(&st.doc.title);
+        let stem = st.title_file_stem();
         let edges = session.prefs.warn_type_over_artboard_edge;
         let (doc, enc) = checking_type_edges(edges, || encode_page(st, &svg, selection, fileio::selection_doc))?;
         let dir = super::preview_folders::temp_folder_under(PREVIEW_ROOT)?;
@@ -500,6 +500,19 @@ mod tests {
         assert_eq!(text(&written, 0), text(&written, 1), "the preview is the file OK writes");
         opened.extend(open_urls(&mut app));
         assert_eq!(opened.len(), 1);
+    }
+
+    /// The browser preview's file takes the whole name of a document without a file, made a valid
+    /// file name.
+    #[test]
+    fn show_in_browser_keeps_every_part_of_a_name_with_a_dot() {
+        for (title, file) in [("project.v2", "/project.v2.svg"), ("project.v2?", "/project.v2-.svg")] {
+            let (mut app, _) = browsing();
+            std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).title = title.into();
+            start(&mut app, Mode::Export, "/tmp/out.svg", false);
+            let r = show_in_browser(&mut app, Mode::Export, false).unwrap_or_else(|e| panic!("{e}"));
+            assert!(r["path"].as_str().unwrap().ends_with(file), "{r}");
+        }
     }
 
     /// A range the document has no artboard for is refused, as OK refuses it: nothing is written

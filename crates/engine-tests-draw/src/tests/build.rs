@@ -8837,7 +8837,7 @@ fn live_paint_bucket_stroke_drag_no_op_keeps_history() {
     let green = Paint::solid(Color::from_hex("#00ff00").unwrap());
     let all = edges_in(&s, g, Rect::new(-1.0, -1.0, 101.0, 51.0));
     paint_parts(&mut s, &all, &green, &[]);
-    paint_parts(&mut s, &all, &green, &[]);
+    paint_parts(&mut s, &all, &Paint::solid(Color::from_hex("#0000ff").unwrap()), &[]);
     s.execute("edit.undo", &json!({})).unwrap();
     let before = s.doc().unwrap().doc.clone();
     let (undo, redo) = (s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len());

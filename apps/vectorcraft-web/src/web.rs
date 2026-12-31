@@ -150,7 +150,6 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
             web_options(),
             Box::new(move |cc| {
                 let ctx = &cc.egui_ctx;
-                crate::fonts::spawn_background_fonts(ctx.clone());
                 let loss = GraphicsLoss::default();
                 watch_canvas(&page, &loss, ctx);
                 if let Some(rs) = &cc.wgpu_render_state {
@@ -160,6 +159,7 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                 }
                 host.pasted.borrow_mut().ctx = Some(ctx.clone());
                 *host.ctx.borrow_mut() = Some(ctx.clone());
+                crate::fonts::spawn_background_fonts(host.ctx.clone());
                 if let Some(bridge) = &host.bridge {
                     bridge.set_context(ctx.clone());
                 }
@@ -483,6 +483,9 @@ impl eframe::App for WebShell {
             self.restart(&why);
         }
         let Some(app) = &mut self.app else { return };
+        if crate::fonts::take_document_font_refresh() {
+            app.note_document_fonts_changed();
+        }
         app.tick(ctx);
         embed::logic(ctx, || app.close_decision());
         // A hidden tab runs no UI pass, but its control requests and the host's files still

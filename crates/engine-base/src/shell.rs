@@ -73,11 +73,29 @@ impl Shell {
             Self::Windows => format!("\"{word}\""),
         }
     }
+
+    /// `words` as a command line.
+    pub fn line(self, words: &[String]) -> String {
+        let quoted: Vec<String> = words.iter().map(|word| self.quoted(word)).collect();
+        // PowerShell runs a quoted program only after `&`, and prints its name otherwise.
+        let call = self == Self::Windows && quoted.first().is_some_and(|program| program.starts_with(['"', '\'']));
+        format!("{}{}", if call { "& " } else { "" }, quoted.join(" "))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each path is one word, and PowerShell runs a quoted program instead of printing it.
+    #[test]
+    fn a_program_with_a_space_in_its_path_runs() {
+        let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
+        let command = words(&["/My Apps/vectorcraft-cli", "mcp"]);
+        assert_eq!(Shell::Posix.line(&command), "'/My Apps/vectorcraft-cli' mcp");
+        assert_eq!(Shell::Windows.line(&command), r#"& "/My Apps/vectorcraft-cli" mcp"#);
+        assert_eq!(Shell::Windows.line(&words(&["flatpak", "run"])), "flatpak run");
+    }
 
     #[test]
     fn flatpak_grants_folders_outside_the_document_portal() {

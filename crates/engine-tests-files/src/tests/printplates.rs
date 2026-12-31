@@ -49,7 +49,12 @@ fn black() -> Value {
 /// per point, and the answer. `flattener` flattens each plate of "postscript" and the composite page
 /// of "flattened pdf"; "pdf" keeps its transparency.
 fn plate(s: &mut Session, format: &str, ink: &str, flattener: &str) -> (Rendered, Value) {
-    let inks = INKS.map(|name| json!({"name": name, "print": name == ink}));
+    plate_among(s, &INKS, format, ink, flattener)
+}
+
+/// [`plate`] of a document with these `inks`.
+fn plate_among(s: &mut Session, inks: &[&str], format: &str, ink: &str, flattener: &str) -> (Rendered, Value) {
+    let inks: Vec<Value> = inks.iter().map(|name| json!({"name": name, "print": *name == ink})).collect();
     let settings = json!({"media": "custom", "width": 200, "height": 200, "autoRotate": false, "output": {"mode": "separations", "inks": inks}});
     let mut p = json!({"format": if format == "postscript" { "postscript" } else { "pdf" }, "settings": settings});
     match format {
@@ -1594,4 +1599,585 @@ fn spot_art_multiplied_over_an_ink_of_its_own_color_keeps_that_ink() {
     square(&mut s, 60.0, 100.0, red_ink());
     run(&mut s, "transparency.set", json!({"blend": "Multiply"}));
     check_composite(&mut s, &[((40, 40), &[("Yellow", 100)]), ((90, 90), &[("Yellow", 100), ("Red Ink", 100)]), ((140, 140), &[("Red Ink", 100)])]);
+}
+
+/// The inks of [`two_inks`].
+const TWO_INKS: [&str; 6] = ["Cyan", "Magenta", "Yellow", "Black", "Red Ink", "Blue Ink"];
+
+/// A 200 × 200 document in `mode` with the spot inks Red Ink and Blue Ink.
+fn two_inks(mode: &str) -> Session {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": mode}));
+    let inks = if mode == "cmyk" {
+        [json!({"c": 0, "m": 90, "y": 80, "k": 0}), json!({"c": 90, "m": 60, "y": 0, "k": 20})]
+    } else {
+        [json!("#d0202a"), json!("#1a2a60")]
+    };
+    for (name, color) in ["Red Ink", "Blue Ink"].into_iter().zip(inks) {
+        run(&mut s, "swatch.new", json!({"name": name, "color": color, "spot": true}));
+    }
+    s
+}
+
+/// The document as the canvas shows it, at one pixel per point.
+fn canvas(s: &Session) -> Rendered {
+    Renderer::new().render_region(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true)
+}
+
+/// The two stops of a gradient from Red Ink to `to`.
+fn red_to(to: Value) -> Value {
+    json!([{"offset": 0, "swatch": "Red Ink"}, to])
+}
+
+/// Checks that running `expand` with `p` on the selection leaves the plates and, within `levels`, the
+/// colors on the canvas as they are, and gives its answer.
+fn check_expanded(s: &mut Session, what: &str, (expand, p): (&str, Value), levels: i32) -> Value {
+    const AT: [(u32, u32); 6] = [(30, 100), (60, 95), (99, 60), (110, 130), (140, 105), (170, 90)];
+    let look = |s: &mut Session| -> (Vec<[i32; 6]>, Vec<[u8; 4]>) {
+        let plates = TWO_INKS.map(|ink| {
+            let drawn = plate_among(s, &TWO_INKS, "pdf", ink, "medium").0;
+            AT.map(|at| ink_at(&drawn, at))
+        });
+        let shown = canvas(s);
+        (plates.to_vec(), AT.map(|(x, y)| shown.pixel(x, y)).to_vec())
+    };
+    let (plates, colors) = look(s);
+    let reply = run(s, expand, p);
+    let (after, shown) = look(s);
+    for (ink, (before, after)) in TWO_INKS.iter().zip(plates.iter().zip(&after)) {
+        assert!(before.iter().zip(after).all(|(a, b)| (a - b).abs() <= 3), "{what}: the {ink} plate has {after:?}, not {before:?}");
+    }
+    for (at, (a, b)) in AT.iter().zip(colors.iter().zip(&shown)) {
+        assert!(a.iter().zip(b).all(|(a, b)| (i32::from(*a) - i32::from(*b)).abs() <= levels), "{what} at {at:?}: {b:?}, not {a:?}");
+    }
+    reply
+}
+
+/// Expand leaves a gradient's inks on their plates and its colors on the canvas: tints of one ink, two
+/// inks over each other, and an ink beside process colors, in shapes and in a mesh.
+#[test]
+fn an_expanded_gradient_prints_on_its_own_plates() {
+    let blue = || json!({"offset": 1, "swatch": "Blue Ink"});
+    for mode in ["rgb", "cmyk"] {
+        let process = if mode == "cmyk" { json!({"c": 80, "m": 0, "y": 30, "k": 0}) } else { json!("#1090d0") };
+        let gradients = [
+            ("a tint", json!({"stops": red_to(json!({"offset": 1, "swatch": "Red Ink", "tint": 10}))})),
+            ("white, midpoint moved", json!({"stops": [{"offset": 0, "swatch": "Red Ink", "midpoint": 30}, {"offset": 1, "color": {"gray": 0}}]})),
+            ("two inks", json!({"stops": red_to(blue())})),
+            ("two inks, radial", json!({"kind": "radial", "stops": red_to(blue())})),
+            ("two inks, fading", json!({"stops": red_to(json!({"offset": 1, "swatch": "Blue Ink", "opacity": 20}))})),
+            (
+                "two inks and process",
+                json!({"stops": [{"offset": 0, "swatch": "Red Ink"}, {"offset": 0.5, "swatch": "Blue Ink"}, {"offset": 1, "color": process}]}),
+            ),
+            ("process", json!({"stops": red_to(json!({"offset": 1, "color": process}))})),
+            ("process, diamond", json!({"kind": "diamond", "stops": red_to(json!({"offset": 1, "color": process}))})),
+            ("two inks, conic", json!({"kind": "conic", "stops": red_to(blue())})),
+            ("two inks, diamond", json!({"kind": "diamond", "stops": red_to(blue())})),
+            ("two inks, repeated", json!({"stops": red_to(blue()), "spread": "reflect", "repeats": 2})),
+            (
+                "a hard edge",
+                json!({"stops": [{"offset": 0, "swatch": "Red Ink"}, {"offset": 0.55, "swatch": "Red Ink", "tint": 40}, {"offset": 0.55, "swatch": "Blue Ink"}, {"offset": 1, "color": {"gray": 0}}]}),
+            ),
+            (
+                "opaque before the first stop",
+                json!({"stops": [{"offset": 0.4, "swatch": "Red Ink"}, {"offset": 0.4, "swatch": "Red Ink", "opacity": 20}, {"offset": 1, "swatch": "Red Ink", "opacity": 20}]}),
+            ),
+            (
+                "opaque past the last stop",
+                json!({"stops": [{"offset": 0, "swatch": "Red Ink", "opacity": 20}, {"offset": 0.6, "swatch": "Red Ink", "opacity": 20}, {"offset": 0.6, "swatch": "Red Ink"}]}),
+            ),
+        ];
+        for (name, gradient) in gradients {
+            // See-through shapes lie side by side: these are 2 pt wide, so no pixel lies on an edge between two.
+            let steps = if name.starts_with("opaque") { 80 } else { 255 };
+            for to in ["objects", "mesh"] {
+                let mut s = two_inks(mode);
+                square(&mut s, 20.0, 160.0, json!({"gradient": gradient}));
+                let what = format!("{mode}, {name}, {to}");
+                let reply = check_expanded(&mut s, &what, ("object.expand", json!({"gradient": to, "steps": steps})), 4);
+                assert!(reply["warning"].is_null(), "{what}: {reply}");
+            }
+        }
+    }
+}
+
+/// A selected line with a 120 pt stroke whose gradient of `stops` runs `along` or `across` it.
+fn gradient_stroke(s: &mut Session, mode: &str, stops: Value) -> u64 {
+    let id = run(s, "path.create", json!({"d": "M20 100H180"}))["id"].as_u64().unwrap();
+    run(s, "paint.setFill", json!({"none": true}));
+    run(s, "paint.setStroke", json!({"gradient": {"kind": "linear", "stops": stops}}));
+    run(s, "stroke.set", json!({"weight": 120}));
+    run(s, "paint.editGradient", json!({"ids": [id], "stroke": true, "strokeMode": mode}));
+    id
+}
+
+/// So do the meshes of a gradient that runs along or across a stroke.
+#[test]
+fn an_outlined_stroke_gradient_prints_on_its_own_plates() {
+    for mode in ["along", "across"] {
+        let mut s = two_inks("rgb");
+        gradient_stroke(&mut s, mode, red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+        check_expanded(&mut s, mode, ("object.path.outlineStroke", json!({})), 6);
+    }
+}
+
+/// One step reports an ink confined to an unsampled interval and keeps an ink in an ordinary ramp.
+#[test]
+fn a_step_reports_an_unsampled_spot_ink() {
+    let white = json!({"offset": 1, "color": "#ffffff"});
+    let hard = json!([
+        {"offset": 0, "swatch": "Red Ink"}, {"offset": 0.1, "swatch": "Red Ink"},
+        {"offset": 0.1, "color": "#ffffff"}, white.clone()
+    ]);
+    for (stops, lost) in [(hard, true), (red_to(white), false)] {
+        let mut s = two_inks("rgb");
+        square(&mut s, 20.0, 160.0, json!({"gradient": {"stops": stops}}));
+        let reply = run(&mut s, "object.expand", json!({"steps": 1}));
+        if lost {
+            assert!(reply["warning"].as_str().is_some_and(|w| w.contains("became process colors")), "{reply}");
+        } else {
+            assert!(reply["warning"].is_null(), "{reply}");
+        }
+    }
+}
+
+/// Expand tells of no ink of a stop outside the object, and of no change in a Perceptual gradient of one color.
+#[test]
+fn expand_says_nothing_about_inks_that_do_not_change_in_the_object() {
+    let hard = json!([
+        {"offset": 0, "swatch": "Red Ink"}, {"offset": 0.5, "swatch": "Red Ink"},
+        {"offset": 0.5, "swatch": "Blue Ink"}, {"offset": 1, "swatch": "Blue Ink"}
+    ]);
+    let red = red_to(json!({"offset": 1, "swatch": "Red Ink"}));
+    for (what, gradient, start) in [("hard", json!({"stops": hard}), -460.0), ("even", json!({"method": "perceptual", "stops": red}), 20.0)] {
+        for to in ["objects", "mesh"] {
+            let mut s = two_inks("rgb");
+            let id = square(&mut s, 20.0, 160.0, json!({"gradient": gradient}));
+            // The gradient runs from `start` to the right side of the square.
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            for item in &mut doc.node_mut(NodeId(id)).unwrap().appearance.items {
+                if let AppearanceItem::Fill(fill) = item
+                    && let Paint::Gradient(g) = &mut fill.paint
+                {
+                    let mut geom = g.resolve(Rect::new(20.0, 20.0, 180.0, 180.0));
+                    (geom.start, geom.end) = ((start, 100.0).into(), (180.0, 100.0).into());
+                    g.geom = Some(geom);
+                }
+            }
+            let reply = run(&mut s, "object.expand", json!({"gradient": to, "steps": 4}));
+            assert!(reply["warning"].is_null(), "{what}, {to}: {reply}");
+        }
+    }
+}
+
+/// Expanding a stretched pattern reports the inks lost when its gradient stroke becomes meshes.
+#[test]
+fn a_stretched_pattern_reports_the_inks_lost_in_its_tile_stroke() {
+    for (matrix, lost) in [([1, 0, 0, 1, 0, 0], false), ([2, 0, 0, 1, 0, 0], true)] {
+        let mut s = two_inks("rgb");
+        let stroke = gradient_stroke(&mut s, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+        run(&mut s, "object.pattern.make", json!({"ids": [stroke], "name": "Ink Tile", "edit": false}));
+        square(&mut s, 20.0, 160.0, json!({"pattern": "Ink Tile", "patternMatrix": matrix}));
+        let reply = run(&mut s, "object.expand", json!({"object": false, "stroke": false}));
+        assert_eq!(reply["warning"].as_str().is_some_and(|w| w.contains("became process colors")), lost, "{reply}");
+    }
+}
+
+/// A step that prints an ink and process colors is a fill Expand leaves alone, and an ink that the
+/// expanded art can't keep gives a warning.
+#[test]
+fn expand_says_what_it_does_to_the_inks_of_a_gradient() {
+    let process = json!({"offset": 1, "color": "#1090d0"});
+    let mut s = two_inks("rgb");
+    square(&mut s, 20.0, 160.0, json!({"gradient": {"stops": red_to(process.clone())}}));
+    assert!(run(&mut s, "object.expand", json!({"steps": 5}))["warning"].is_null());
+    assert_eq!(run(&mut s, "object.expand.info", json!({}))["gradient"], false, "the steps are flat colors");
+    for (gradient, to, want) in [
+        (json!({"kind": "freeform", "stops": red_to(process.clone())}), "mesh", "became process colors"),
+        (json!({"method": "hue-clockwise", "stops": red_to(process.clone())}), "objects", "became process colors"),
+        (json!({"stops": [{"offset": 0, "swatch": "[Registration]"}, process.clone()]}), "objects", "became process colors"),
+        (json!({"kind": "radial", "stops": red_to(process.clone())}), "mesh", "look a little different"),
+        (json!({"stops": red_to(process.clone())}), "along", "look a little different"),
+        (json!({"method": "perceptual", "stops": red_to(json!({"offset": 1, "color": "#ffffff"}))}), "objects", "look a little different"),
+        // On screen, CMYK tints of an ink with black aren't straight mixes of its color and white.
+        (json!({"stops": [{"offset": 0, "swatch": "Dark Ink"}, {"offset": 1, "color": "#ffffff"}]}), "objects", "look a little different"),
+        // Two Lab inks mix in Lab on screen, and their parts multiply.
+        (json!({"stops": [{"offset": 0, "swatch": "Lab Violet"}, {"offset": 1, "swatch": "Lab Pink"}]}), "objects", "look a little different"),
+        (json!({"stops": [{"offset": 0, "swatch": "Lab Violet"}, {"offset": 1, "swatch": "Lab Pink"}]}), "mesh", "look a little different"),
+    ] {
+        let mut s = two_inks("rgb");
+        run(&mut s, "swatch.new", json!({"name": "Lab Violet", "color": {"l": 50, "a": 50, "b": -30}, "spot": true}));
+        run(&mut s, "swatch.new", json!({"name": "Lab Pink", "color": {"l": 50, "a": 65, "b": 20}, "spot": true}));
+        run(&mut s, "swatch.new", json!({"name": "Dark Ink", "color": {"c": 80, "m": 20, "y": 90, "k": 30}, "spot": true}));
+        square(&mut s, 20.0, 160.0, json!({"gradient": gradient}));
+        if to == "along" {
+            run(&mut s, "paint.setStroke", json!({"gradient": gradient}));
+            run(&mut s, "paint.setFill", json!({"none": true}));
+            run(&mut s, "paint.editGradient", json!({"stroke": true, "strokeMode": to}));
+        }
+        let (command, p) = if to == "along" { ("object.path.outlineStroke", json!({})) } else { ("object.expand", json!({"gradient": to})) };
+        let reply = run(&mut s, command, p);
+        assert!(reply["warning"].as_str().is_some_and(|w| w.contains(want)), "{gradient}: {reply}");
+    }
+    // Flatten Transparency outlines strokes too, and so does Expand Appearance with a brush that is missing.
+    for (command, p, want) in [
+        ("object.flattenTransparency", json!({"strokesToOutlines": true}), "became process colors"),
+        ("effect.expandAppearance", json!({}), "look a little different"),
+    ] {
+        let mut s = two_inks("rgb");
+        let id = gradient_stroke(&mut s, "along", red_to(process.clone()));
+        if command == "effect.expandAppearance" {
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            for item in &mut doc.node_mut(NodeId(id)).unwrap().appearance.items {
+                if let AppearanceItem::Stroke(stroke) = item {
+                    stroke.brush = Some("Missing".into());
+                }
+            }
+        }
+        let reply = run(&mut s, command, p);
+        assert!(reply["warning"].as_str().is_some_and(|w| w.contains(want)), "{command}: {reply}");
+    }
+    // The strokes of see-through art are outlined to flatten it.
+    let mut s = two_inks("rgb");
+    let id = gradient_stroke(&mut s, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+    run(&mut s, "transparency.set", json!({"ids": [id], "opacity": 50}));
+    let reply = run(&mut s, "object.flattenTransparency", json!({}));
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("process colors")), "{reply}");
+}
+
+/// Places the document of `source`, saved as `path`, linked and centered at (`x`, 100) of `s`, at half its height.
+/// The placed document stays selected.
+fn place_stretched(s: &mut Session, source: &mut Session, path: &str, x: f64) -> u64 {
+    save(source, path);
+    let id = run(s, "file.place", json!({"path": path, "at": [x, 100]}))["ids"][0].as_u64().unwrap();
+    run(s, "object.scale", json!({"sx": 100, "sy": 50}));
+    id
+}
+
+/// The strokes of an unevenly scaled placed document are outlined where it becomes objects, and what that does to
+/// the inks of a gradient along them gives the warning too.
+#[test]
+fn a_stretched_placed_document_that_becomes_objects_says_what_happens_to_its_inks() {
+    let dir = Folder::new("stretched-gradient-strokes-as-objects");
+    for (name, to, warns) in
+        [("process", json!({"offset": 1, "color": "#1090d0"}), true), ("inks", json!({"offset": 1, "swatch": "Blue Ink"}), false)]
+    {
+        let path = dir.file(&format!("{name}.vectorcraft"));
+        for command in ["object.expand", "file.place"] {
+            let (mut s, mut source) = (two_inks("rgb"), two_inks("rgb"));
+            gradient_stroke(&mut source, "along", red_to(to.clone()));
+            place_stretched(&mut s, &mut source, &path, 100.0);
+            let p =
+                if command == "file.place" { json!({"path": path, "link": false, "replace": true}) } else { json!({"fill": false, "stroke": false}) };
+            let reply = run(&mut s, command, p);
+            let mut placed = 0;
+            s.doc().unwrap().doc.walk(|n| placed += usize::from(matches!(n.kind, NodeKind::PlacedDocument(_))));
+            assert_eq!(placed, 0, "{command}, {name}: {reply}");
+            assert_eq!(reply.to_string().contains("look a little different"), warns, "{command}, {name}: {reply}");
+        }
+    }
+}
+
+/// Flatten Transparency leaves an opaque stroke with two inks along it as it is, and makes one set of meshes in
+/// its colors with Convert All Strokes to Outlines, as a PDF file without transparency does. So does the stroke of
+/// an unevenly scaled placed document.
+#[test]
+fn a_flattened_gradient_stroke_becomes_one_set_of_meshes_in_its_colors() {
+    let drawn = |doc: &Document| {
+        let origin = doc.artboards[0].rect.origin();
+        Renderer::new().render_region(doc, Rect::from_origin_size(origin, (200.0, 200.0)), 1.0, true)
+    };
+    let dir = Folder::new("placed-gradient-stroke");
+    for (mode, placed) in [("rgb", false), ("cmyk", false), ("rgb", true), ("cmyk", true)] {
+        let mut s = two_inks(mode);
+        let mut id = gradient_stroke(&mut s, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+        if placed {
+            // An uneven scale turns the strokes of a placed file into outlines.
+            let src = dir.file(&format!("{mode}.vectorcraft"));
+            save(&mut s, &src);
+            s = two_inks(mode);
+            id = run(&mut s, "file.place", json!({"path": src, "at": [100, 100]}))["ids"][0].as_u64().unwrap();
+            run(&mut s, "object.scale", json!({"sx": 50, "sy": 100}));
+        }
+        let mode = if placed { format!("{mode}, placed") } else { mode.to_owned() };
+        run(&mut s, "object.flattenTransparency", json!({}));
+        let kind = s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind.clone();
+        assert!(matches!(kind, NodeKind::Path { .. } | NodeKind::PlacedDocument(_)), "{mode}: the opaque stroke stays");
+        let before = drawn(&s.doc().unwrap().doc);
+        let settings = json!({"compatibility": "1.3", "preserveEditing": false, "flattener": {"strokesToOutlines": true}});
+        let file = run(&mut s, "document.exportPdf", settings);
+        let warnings = file["warnings"].to_string();
+        assert!(warnings.contains("became process colors") && !warnings.contains("transparen"), "{mode}: {warnings}");
+        let file = vectorcraft_format::base64_decode(file["dataBase64"].as_str().unwrap()).unwrap();
+        let file = crate::cmd::fileio::page_document(&file, 0, &Default::default()).unwrap().0;
+        let reply = run(&mut s, "object.flattenTransparency", json!({"ids": [id], "strokesToOutlines": true}));
+        assert!(reply["warning"].as_str().is_some_and(|w| w.contains("became process colors")), "{mode}: {reply}");
+        let flat = Document::clone(&s.doc().unwrap().doc);
+        assert!(!matches!(flat.node(NodeId(id)).map(|n| &n.kind), Some(NodeKind::PlacedDocument(_))), "{mode}: the file stays");
+        for (what, doc) in [("the command", flat), ("the file", file)] {
+            for layer in &doc.layers {
+                layer.walk(&mut |n| {
+                    let plain = n.blend == vectorcraft_color::BlendMode::Normal && n.opacity >= 1.0 && n.extras().mask.is_none();
+                    assert!(plain && !matches!(n.kind, NodeKind::Image(_)), "{mode}, {what}: {n:?}");
+                });
+            }
+            let after = drawn(&doc);
+            for x in [30, 60, 99, 110, 140, 170] {
+                let (a, b) = (before.pixel(x, 100), after.pixel(x, 100));
+                let off = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+                assert!(off <= 8, "{mode}, {what} at {x}: {b:?}, not {a:?}");
+            }
+        }
+    }
+}
+
+/// An overprinting gradient leaves the ink below it in place when it is expanded too, and past a hard
+/// edge none of the ink that ends there is left.
+#[test]
+fn an_expanded_overprinting_gradient_leaves_the_ink_below_it() {
+    let stops = json!([{"offset": 0, "swatch": "Red Ink"}, {"offset": 0.5, "swatch": "Red Ink"}, {"offset": 0.5, "swatch": "Blue Ink"}, {"offset": 1, "swatch": "Blue Ink"}]);
+    // Both inks have faded out at the end of the last one.
+    let faded = json!([{"offset": 0, "swatch": "Red Ink"}, {"offset": 0.4, "swatch": "Blue Ink"}, {"offset": 0.8, "color": {"gray": 0}}, {"offset": 1, "color": {"gray": 0}}]);
+    for stops in [stops, red_to(json!({"offset": 1, "swatch": "Blue Ink"})), faded] {
+        let mut s = two_inks("cmyk");
+        square(&mut s, 0.0, 200.0, json!({"color": {"c": 0, "m": 0, "y": 60, "k": 0}}));
+        let id = square(&mut s, 20.0, 160.0, json!({"gradient": {"stops": stops}}));
+        run(&mut s, "object.setOverprint", json!({"ids": [id], "fill": true}));
+        // The 80 steps are 2 pt wide, so no pixel lies on an edge between two.
+        check_expanded(&mut s, &format!("{stops}"), ("object.expand", json!({"steps": 80})), 8);
+    }
+}
+
+/// The default steps are narrower than a pixel. Those of an overprinting gradient in one ink go on a little under the
+/// next ones, so the art below doesn't show through at their edges, and the plates still have the tints.
+#[test]
+fn the_narrow_steps_of_an_overprinting_gradient_hide_the_art_below_them() {
+    let tint = |tint: i32| red_to(json!({"offset": 1, "swatch": "Red Ink", "tint": tint}));
+    for (kind, mode) in ["linear", "radial", "diamond", "conic"].into_iter().flat_map(|kind| ["rgb", "cmyk"].map(|mode| (kind, mode))) {
+        let mut s = two_inks(mode);
+        let below = if mode == "cmyk" { json!({"c": 0, "m": 0, "y": 0, "k": 100}) } else { json!("#000000") };
+        square(&mut s, 0.0, 200.0, json!({"color": below}));
+        let id = square(&mut s, 20.0, 160.0, json!({"gradient": {"kind": kind, "stops": tint(20)}}));
+        run(&mut s, "object.setOverprint", json!({"ids": [id], "fill": true}));
+        let postscript = |s: &mut Session| {
+            let plate = plate_among(s, &TWO_INKS, "postscript", "Red Ink", "medium").0;
+            [30, 60, 120, 150, 170].map(|x| ink_at(&plate, (x, 96)))
+        };
+        let before = postscript(&mut s);
+        check_expanded(&mut s, &format!("{mode}, {kind}"), ("object.expand", json!({})), 4);
+        let after = postscript(&mut s);
+        let off = before.iter().zip(after).map(|(a, b)| (a - b).abs()).max().unwrap();
+        assert!(off <= 3, "{mode}, {kind}: {after:?}, not {before:?}");
+    }
+}
+
+/// An export that outlines a stroke tells when it shows other colors than the canvas, as a Lab ink does that fades.
+#[test]
+fn an_export_says_when_an_outlined_stroke_looks_different() {
+    for (command, more) in [("document.exportPdf", json!({"compatibility": "1.3", "preserveEditing": false})), ("document.exportEps", json!({}))] {
+        for (x, opacity, warns) in [(300, 100, false), (0, 100, true), (0, 50, true), (300, 50, false)] {
+            let mut s = two_inks("rgb");
+            run(&mut s, "swatch.new", json!({"name": "Lab Violet", "color": {"l": 50, "a": 50, "b": -80}, "spot": true}));
+            run(&mut s, "artboard.new", json!({"x": 300, "y": 0, "width": 200, "height": 200}));
+            let id = gradient_stroke(&mut s, "along", json!([{"offset": 0, "swatch": "Lab Violet"}, {"offset": 1, "color": "#ffffff"}]));
+            run(&mut s, "object.move", json!({"ids": [id], "dx": x, "dy": 0}));
+            run(&mut s, "transparency.set", json!({"ids": [id], "opacity": opacity}));
+            let mut p = more.clone();
+            p["artboard"] = json!(0);
+            p["flattener"] = json!({"strokesToOutlines": true});
+            let warnings = run(&mut s, command, p)["warnings"].to_string();
+            assert_eq!(warnings.contains("look a little different"), warns, "{command}, {x}, {opacity}%: {warnings}");
+        }
+    }
+}
+
+/// A flattened PDF reports the opaque stroke's lost inks separately from any spot loss in transparent art.
+#[test]
+fn pdf_distinguishes_outlined_stroke_inks_from_transparent_art_inks() {
+    for spot in [false, true] {
+        let mut s = two_inks("cmyk");
+        gradient_stroke(&mut s, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+        square(&mut s, 5.0, 25.0, if spot { red_ink() } else { black() });
+        let id = square(&mut s, 10.0, 25.0, json!({"color": {"c": 100, "m": 0, "y": 0, "k": 0}}));
+        run(&mut s, "transparency.set", json!({"ids": [id], "opacity": 50}));
+        let settings = json!({
+            "compatibility": "1.3", "preserveEditing": false, "flattener": {"strokesToOutlines": true},
+            "output": {"conversion": "destination", "destination": vectorcraft_color::cms::SRGB},
+        });
+        let warnings = run(&mut s, "document.exportPdf", settings)["warnings"].to_string();
+        assert!(warnings.contains("transparency is flattened"), "{warnings}");
+        assert!(warnings.contains("Spot colors became process colors"), "{warnings}");
+        assert_eq!(warnings.contains(SPOTS_IN_PROCESS), spot, "{warnings}");
+    }
+}
+
+/// An export tells of the spot inks that outlined strokes lose only for strokes on its pages.
+#[test]
+fn an_export_says_nothing_about_the_inks_of_a_stroke_outside_its_artboard() {
+    let dir = Folder::new("gradient-strokes-beside-the-artboard");
+    for (command, more) in [("document.exportPdf", json!({"compatibility": "1.3", "preserveEditing": false})), ("document.exportEps", json!({}))] {
+        for (x, warns) in [(300, false), (0, true)] {
+            let mut s = two_inks("rgb");
+            run(&mut s, "artboard.new", json!({"x": 300, "y": 0, "width": 200, "height": 200}));
+            let id = gradient_stroke(&mut s, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+            run(&mut s, "object.move", json!({"ids": [id], "dx": x, "dy": 0}));
+            let mut p = more.clone();
+            p["artboard"] = json!(0);
+            p["flattener"] = json!({"strokesToOutlines": true});
+            let warnings = run(&mut s, command, p)["warnings"].to_string();
+            // Nothing here is transparent.
+            assert_eq!(warnings.contains("Spot colors became process colors"), warns, "{command}, {x}: {warnings}");
+            assert!(!warnings.contains("transparent art"), "{command}, {x}: {warnings}");
+        }
+        // The stroke is in a see-through group with a rectangle on the exported artboard.
+        for (x, warns) in [(300, false), (0, true)] {
+            let mut s = two_inks("rgb");
+            run(&mut s, "artboard.new", json!({"x": 300, "y": 0, "width": 200, "height": 200}));
+            let plain = square(&mut s, 20.0, 60.0, json!({"color": "#808080"}));
+            let id = gradient_stroke(&mut s, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+            run(&mut s, "object.move", json!({"ids": [id], "dx": x, "dy": 0}));
+            let group = run(&mut s, "object.group", json!({"ids": [plain, id]}))["id"].clone();
+            run(&mut s, "transparency.set", json!({"ids": [group], "opacity": 50}));
+            let mut p = more.clone();
+            p["artboard"] = json!(0);
+            let warnings = run(&mut s, command, p)["warnings"].to_string();
+            assert_eq!(warnings.contains("process colors"), warns, "{command}, group, {x}: {warnings}");
+        }
+        // The stroke is in an unevenly scaled placed document that reaches from the artboard to beside it, with a
+        // rectangle on the artboard.
+        for (dx, warns) in [(50, false), (-50, true)] {
+            let (mut s, mut source) = (two_inks("rgb"), two_inks("rgb"));
+            square(&mut source, 20.0, 60.0, json!({"color": "#808080"}));
+            let id = gradient_stroke(&mut source, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+            run(&mut source, "object.scale", json!({"sx": 40, "sy": 40}));
+            run(&mut source, "object.move", json!({"ids": [id], "dx": dx, "dy": 0}));
+            place_stretched(&mut s, &mut source, &dir.file(&format!("{dx}.vectorcraft")), 200.0);
+            let mut p = more.clone();
+            p["artboard"] = json!(0);
+            p["flattener"] = json!({"strokesToOutlines": true});
+            let warnings = run(&mut s, command, p)["warnings"].to_string();
+            assert_eq!(warnings.contains("Spot colors became process colors"), warns, "{command}, placed, {dx}: {warnings}");
+        }
+    }
+}
+
+/// A stroke in the opacity mask of an object in a placed document gives an ink-loss warning only on the pages where
+/// that object shows, not wherever the document does.
+#[test]
+fn an_export_says_nothing_about_the_inks_in_a_mask_of_an_object_outside_its_artboard() {
+    let dir = Folder::new("masks-beside-the-artboard");
+    for (dx, warns) in [(50.0, false), (-50.0, true)] {
+        let (mut s, mut source) = (two_inks("rgb"), two_inks("rgb"));
+        square(&mut source, 20.0, 60.0, json!({"color": "#808080"}));
+        let masked = square(&mut source, 70.0, 60.0, json!({"color": "#404040"}));
+        run(&mut source, "object.move", json!({"ids": [masked], "dx": dx, "dy": 0}));
+        let id = gradient_stroke(&mut source, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+        run(&mut source, "object.scale", json!({"sx": 40, "sy": 40}));
+        run(&mut source, "object.move", json!({"ids": [id], "dx": dx, "dy": 0}));
+        let d = std::sync::Arc::make_mut(&mut source.doc_mut().unwrap().doc);
+        let art = d.remove(NodeId(id)).unwrap();
+        d.node_mut(NodeId(masked)).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new((*art).clone(), true)));
+        place_stretched(&mut s, &mut source, &dir.file(&format!("{dx}.vectorcraft")), 200.0);
+        let p = json!({"artboard": 0, "compatibility": "1.3", "preserveEditing": false, "flattener": {"strokesToOutlines": true}});
+        let warnings = run(&mut s, "document.exportPdf", p)["warnings"].to_string();
+        assert_eq!(warnings.contains("Spot colors became process colors"), warns, "{dx}: {warnings}");
+    }
+}
+
+/// A print job tells of the spot inks that an outlined stroke loses only when the stroke is on a printed artboard.
+#[test]
+fn a_print_job_says_nothing_about_the_inks_of_a_stroke_on_another_artboard() {
+    for (range, warns) in [("1", false), ("2", true)] {
+        let mut s = two_inks("rgb");
+        run(&mut s, "artboard.new", json!({"x": 300, "y": 0, "width": 200, "height": 200}));
+        square(&mut s, 20.0, 60.0, json!({"color": "#808080"}));
+        let id = gradient_stroke(&mut s, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+        run(&mut s, "object.move", json!({"ids": [id], "dx": 300, "dy": 0}));
+        run(&mut s, "transparency.set", json!({"ids": [id], "opacity": 50}));
+        let v = run(&mut s, "file.print", json!({"format": "postscript", "settings": {"artboards": "range", "range": range}}));
+        let warnings = v["warnings"].to_string();
+        assert_eq!(warnings.contains("Spot colors became process colors"), warns, "{range}: {warnings}");
+    }
+}
+
+/// A clipping opacity mask keeps ink-loss warnings off the pages where it hides the stroke.
+#[test]
+fn an_export_says_nothing_about_the_inks_of_a_masked_stroke() {
+    for (x, warns) in [(300.0, false), (175.0, true)] {
+        let mut s = two_inks("rgb");
+        run(&mut s, "artboard.new", json!({"x": 300, "y": 0, "width": 200, "height": 200}));
+        let mask = square(&mut s, 40.0, 100.0, json!({"color": "#ffffff"}));
+        run(&mut s, "object.move", json!({"ids": [mask], "dx": x - 40.0, "dy": 0}));
+        let id = gradient_stroke(&mut s, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+        run(&mut s, "object.move", json!({"ids": [id], "dx": 150, "dy": 0}));
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let art = d.remove(NodeId(mask)).unwrap();
+        d.node_mut(NodeId(id)).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new((*art).clone(), true)));
+        let p = json!({"artboard": 0, "compatibility": "1.3", "preserveEditing": false, "flattener": {"strokesToOutlines": true}});
+        let warnings = run(&mut s, "document.exportPdf", p)["warnings"].to_string();
+        assert_eq!(warnings.contains("Spot colors became process colors"), warns, "{x}: {warnings}");
+    }
+}
+
+/// Expand keeps the colors of a gradient of a global process swatch where they aren't tints of it, as in
+/// a Perceptual gradient and for a Lab color that fades on screen.
+#[test]
+fn an_expanded_gradient_of_a_process_swatch_keeps_its_colors() {
+    let stops = |swatch: &str| json!([{"offset": 0, "swatch": swatch}, {"offset": 1, "color": "#ffffff"}]);
+    let moved = json!([{"offset": 0, "swatch": "Lab Leaf", "midpoint": 30}, {"offset": 1, "color": "#ffffff"}]);
+    let tinted = json!([{"offset": 0, "swatch": "Lab Leaf"}, {"offset": 0.5, "swatch": "Lab Leaf", "tint": 50}, {"offset": 1, "color": "#ffffff"}]);
+    let gradients = [
+        json!({"stops": stops("Leaf"), "method": "perceptual"}),
+        json!({"stops": stops("Lab Leaf"), "method": "perceptual"}),
+        json!({"stops": stops("Leaf")}),
+        json!({"stops": stops("Lab Leaf")}),
+        json!({"stops": moved}),
+        json!({"stops": tinted}),
+        json!({"stops": [{"offset": 0, "swatch": "Lab Leaf"}, {"offset": 1, "color": "#1090d0"}]}),
+    ];
+    for (mode, gradient) in ["rgb", "cmyk"].into_iter().flat_map(|mode| gradients.iter().map(move |g| (mode, g))) {
+        for to in ["objects", "mesh"] {
+            // The steps between two Lab colors are mixed in Lab, in a gradient without swatches too.
+            if to == "objects" && mode == "rgb" && gradient["stops"][1]["tint"] == 50 {
+                continue;
+            }
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": mode}));
+            run(&mut s, "swatch.new", json!({"name": "Leaf", "color": "#1a6030", "global": true}));
+            run(&mut s, "swatch.new", json!({"name": "Lab Leaf", "color": {"l": 35, "a": -45, "b": 30}, "global": true}));
+            square(&mut s, 20.0, 160.0, json!({"gradient": gradient}));
+            let before = canvas(&s);
+            let reply = run(&mut s, "object.expand", json!({"gradient": to}));
+            let (after, what) = (canvas(&s), format!("{mode}, {gradient}, {to}"));
+            assert!(reply["warning"].is_null(), "{what}: {reply}");
+            for x in [30, 60, 99, 110, 140, 170] {
+                let (a, b) = (before.pixel(x, 100), after.pixel(x, 100));
+                let off = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+                assert!(off <= 8, "{what} at {x}: {b:?}, not {a:?}");
+            }
+        }
+    }
+}
+
+/// Where an overprinting gradient has no ink, a PostScript plate keeps what is below, the same ink
+/// included, also after Expand.
+#[test]
+fn an_expanded_gradient_without_ink_leaves_the_same_ink_below_it_in_postscript() {
+    let mut s = two_inks("cmyk");
+    square(&mut s, 0.0, 200.0, red_ink());
+    let white = |offset: f32| json!({"offset": offset, "color": {"c": 0, "m": 0, "y": 0, "k": 0}});
+    let id = square(&mut s, 20.0, 160.0, json!({"gradient": {"stops": [{"offset": 0, "swatch": "Red Ink", "tint": 50}, white(0.5), white(1.0)]}}));
+    run(&mut s, "object.setOverprint", json!({"ids": [id], "fill": true}));
+    let ink = |s: &mut Session| {
+        let plate = plate_among(s, &TWO_INKS, "postscript", "Red Ink", "medium").0;
+        [30, 60, 120, 150, 170].map(|x| ink_at(&plate, (x, 100)))
+    };
+    let before = ink(&mut s);
+    assert!(before[0] < 60 && before[2..].iter().all(|v| *v >= 98), "{before:?}");
+    run(&mut s, "object.expand", json!({"steps": 80}));
+    let after = ink(&mut s);
+    assert!(before.iter().zip(after).all(|(a, b)| (a - b).abs() <= 3), "{after:?}, not {before:?}");
+    // The steps without ink are flat colors too.
+    assert_eq!(run(&mut s, "object.expand.info", json!({}))["gradient"], false);
 }

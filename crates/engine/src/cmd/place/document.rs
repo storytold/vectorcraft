@@ -33,6 +33,7 @@ use vectorcraft_doc::source::{Source as FileSource, SourceError, need_memory};
 use vectorcraft_doc::source_icc::{InkSource, note_inks, watch_inks};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
+use vectorcraft_flatten::gradient_inks::noting_inks;
 use vectorcraft_flatten::placed::group;
 use vectorcraft_pdf::CropTo;
 use vectorcraft_render::placed_document::{copy_preview_colors, note_preview_colors, preview_shows};
@@ -43,6 +44,7 @@ use super::super::fileio;
 use super::super::library::layers::{FLOWS_BETWEEN_LAYERS, join_layers};
 use super::super::links::{AlternatePaths, LinkBase, OutputSearch};
 use super::super::{EngineError, NodeId, Result, bad};
+use super::PdfArtUse;
 use crate::file_access::ScopeHandle;
 
 /// The largest file placed without a look at the free memory, and the largest in the web app (bytes)
@@ -152,6 +154,8 @@ pub(crate) struct DocumentArt {
     /// Whether a PDF or `.ai` page was read from the file's editing data (its page only a
     /// placeholder, or its PDF part unreadable) instead of from the page.
     pub editing_data: bool,
+    /// Whether the editing copy was read for text size recovery.
+    pub(super) recovered_type_sizes: bool,
     /// Uncropped layers used as alternate link sources during output recovery.
     pub source_layers: Vec<Arc<Node>>,
     /// Whether, once the art is on one layer, its type can flow around a wrap object that was on another
@@ -183,16 +187,15 @@ pub(crate) fn document_art<'a>(
     page_box: PageBox,
     cmd: &str,
 ) -> Result<DocumentArt> {
-    opened_document_art(name, (bytes.into(), None, false), Some(LinkBase::file(path)), page, bounding, page_box, cmd)
+    opened_document_art(name, (bytes.into(), None, PdfArtUse::Preview), Some(LinkBase::file(path)), page, bounding, page_box, cmd)
 }
 
 /// [`document_art`] of `source` and, for a PDF already read, `opened`: the PDF `source` as
 /// [`vectorcraft_pdf::open_pdf`] read it without a password, so its page is read without reading
-/// the file again. `linked_pages` means the linked-pages command already checked the file's editing
-/// attachment once, before reading its pages.
+/// the file again. `usage` controls editing data checks and text size recovery for PDF pages.
 fn opened_document_art(
     name: &str,
-    (source, opened, linked_pages): (fileio::FileBytes<'_>, Option<&vectorcraft_pdf::Opened>, bool),
+    (source, opened, usage): (fileio::FileBytes<'_>, Option<&vectorcraft_pdf::Opened>, PdfArtUse),
     base: Option<LinkBase<'_>>,
     page: u32,
     bounding: bool,
@@ -211,7 +214,7 @@ fn opened_document_art(
     }
     if pdf {
         let o = fileio::LoadOptions { crop: crop_to(page_box), ..Default::default() };
-        return super::pdf_art(name, (source, opened, !linked_pages), base, page as usize, o, bounding, cmd);
+        return super::pdf_art(name, (source, opened, usage), base, page as usize, o, bounding, cmd);
     }
     // A VectorCraft document, or an EPS or PostScript file: the document our EPS files carry, else
     // what its PostScript draws.
@@ -341,7 +344,17 @@ fn loaded_art(
     let frame = frame.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{file}` has no art to place")))?;
     let source_layers = if keeps_layers { layers } else { vec![] };
     let clip = (!bounding).then_some(board);
-    Ok(DocumentArt { doc: l.doc, nodes, clip, frame, warnings: l.warnings, editing_data: false, source_layers, flows_between_layers })
+    Ok(DocumentArt {
+        doc: l.doc,
+        nodes,
+        clip,
+        frame,
+        warnings: l.warnings,
+        editing_data: false,
+        recovered_type_sizes: false,
+        source_layers,
+        flows_between_layers,
+    })
 }
 
 /// The most placed documents read inside one another while their links are resolved.
@@ -745,7 +758,8 @@ fn read_source(
     let (read, inks) = watch_inks(|| -> Result<(Source, usize)> {
         // Primed reads are the same as reads through the loader.
         let (art, inks) = watch_inks(|| -> Result<_> {
-            let mut a = opened_document_art(name, (file, opened, shared.is_some()), Some(LinkBase::file(path)), page, bounding, page_box, cmd)?;
+            let usage = if shared.is_some() { PdfArtUse::LinkedPages } else { PdfArtUse::Preview };
+            let mut a = opened_document_art(name, (file, opened, usage), Some(LinkBase::file(path)), page, bounding, page_box, cmd)?;
             let warnings = a.take_warnings();
             let spots = a.doc.images.values().any(ImageBlob::is_psd_separated);
             let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
@@ -1575,7 +1589,7 @@ fn lacks_linked_files(p: &PlacedDocument, blob: &ImageBlob, left: &mut usize) ->
     }
     let _drawing = Drawing::enter()?;
     // The stored bytes alone, with no linked file read.
-    let opened = opened_document_art(p.link.name(), ((&blob.bytes).into(), None, false), None, p.page(), p.bounding, p.page_box, "draw");
+    let opened = opened_document_art(p.link.name(), ((&blob.bytes).into(), None, PdfArtUse::Preview), None, p.page(), p.bounding, p.page_box, "draw");
     let mut opened = opened.ok()?;
     // The art of a read has no template sublayers of its layers, only those of its groups.
     let mut nodes = std::mem::take(&mut opened.nodes);
@@ -2082,10 +2096,12 @@ fn load_placed_file(
     #[cfg(test)]
     OUTPUT_LOADS.with_borrow_mut(|keys| keys.push(p.key.clone()));
     // Inspect the saved bytes directly. The canvas loader may have already followed other files.
-    let mut opened = opened_document_art(name, ((&bytes).into(), None, false), None, p.page(), p.bounding, p.page_box, "draw").ok()?;
+    let editable = matches!(art, super::super::links::OutputArt::Editable { .. });
+    let usage = if editable { PdfArtUse::Editable } else { PdfArtUse::Preview };
+    let mut opened = opened_document_art(name, ((&bytes).into(), None, usage), None, p.page(), p.bounding, p.page_box, "draw").ok()?;
     opened.doc.layers.push(Arc::new(group(std::mem::take(&mut opened.nodes), opened.clip)));
     // Files linked only in the template sublayers that drawing leaves out are not looked for.
-    if !matches!(art, super::super::links::OutputArt::Editable { .. }) {
+    if !editable {
         opened.doc = match opened.doc.without_template_sublayers() {
             Cow::Borrowed(_) => opened.doc,
             Cow::Owned(drawn) => drawn,
@@ -2095,7 +2111,7 @@ fn load_placed_file(
         opened.doc.images.values().any(|blob| {
             blob.is_proxy() || (matches!(art, super::super::links::OutputArt::AllWithReadableLinks(_)) && !blob.plate_files().is_empty())
         });
-    if !preview.is_proxy() && !needs_images {
+    if !preview.is_proxy() && !needs_images && !opened.recovered_type_sizes {
         let mut nested = false;
         super::super::links::with_brush_art(&opened.doc).visit_stored_where(
             |n, mask, symbol_root| art.includes(n, mask, symbol_root),
@@ -2367,8 +2383,15 @@ fn expand_copies(
     let blob = d.images.get(&p.key).ok_or_else(|| bad(cmd, format!("object {} has lost its file's contents: relink it", first.0)))?;
     let bytes = vectorcraft_doc::placed_document::full_bytes(p, blob)
         .ok_or_else(|| bad(cmd, format!("{} can't be read, or changed since it was read: relink or update it first", p.link.path)))?;
-    let DocumentArt { doc: mut src, mut nodes, clip, frame, flows_between_layers, .. } =
-        document_art(p.link.name(), &bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, cmd)?;
+    let DocumentArt { doc: mut src, mut nodes, clip, frame, flows_between_layers, .. } = opened_document_art(
+        p.link.name(),
+        ((&bytes).into(), None, PdfArtUse::Editable),
+        Some(LinkBase::file(Some(&p.link.path))),
+        p.page(),
+        p.bounding,
+        p.page_box,
+        cmd,
+    )?;
     drop(bytes);
     if flows_between_layers && !passes.warnings.iter().any(|w| w == FLOWS_BETWEEN_LAYERS) {
         passes.warnings.push(FLOWS_BETWEEN_LAYERS.to_owned());
@@ -2413,8 +2436,10 @@ fn expand_copies(
         let art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() });
         // The group, its clipping path and the art as read.
         let planned = 1 + usize::from(clip.is_some()) + fitted_objects;
-        let (mut art, strokes_kept) = vectorcraft_flatten::placed::place_art(d, id, art, placements[at])?;
+        let (made, inks) = noting_inks(|| vectorcraft_flatten::placed::place_art(d, id, art, placements[at]));
+        let (mut art, strokes_kept) = made?;
         vectorcraft_flatten::placed::note_strokes_kept(&mut passes.warnings, strokes_kept);
+        inks.add_to(&mut passes.warnings);
         // Stretched strokes are outlines now, and paths whose effects can't follow the placement are the
         // art of the effects.
         charge(id, art.count_with_masks().saturating_sub(planned))?;

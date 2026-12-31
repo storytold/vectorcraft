@@ -1,7 +1,7 @@
 //! What the dialogs and panels of this crate use of the app's `graphics`.
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,6 +53,46 @@ thread_local! {
 /// Starts a frame of the interface, for [`ShownPictures`].
 pub fn begin_frame() {
     FRAME.with(|f| f.set(f.get().wrapping_add(1)));
+}
+
+/// The most drawing owners to keep noted. Past this limit, the next sweep drops every kept drawing with its ID so the
+/// IDs of views that never show again do not pile up.
+const MOST_DRAWING_OWNERS: usize = 1024;
+
+/// The IDs of components in a context that paint pictures of documents.
+#[derive(Clone, Default)]
+struct Drawings(HashSet<egui::Id>);
+
+/// Where a context keeps its [`Drawings`].
+fn drawings_slot() -> egui::Id {
+    egui::Id::unique("document-picture-drawings")
+}
+
+/// Notes that the component `shown` paints pictures of a document from a framework store, for [`forget_drawings`]. The
+/// body that shows the component calls this each time it runs.
+pub fn note_drawing(ctx: &egui::Context, shown: egui::Id) {
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<Drawings>(drawings_slot()).0.insert(shown);
+    });
+}
+
+/// Runs [`forget_drawings`] when more than [`MOST_DRAWING_OWNERS`] owners are noted and does nothing otherwise.
+/// Call between frames.
+pub fn bound_drawings(ctx: &egui::Context) {
+    let noted = ctx.data_mut(|data| data.get_temp_mut_or_default::<Drawings>(drawings_slot()).0.len());
+    if noted > MOST_DRAWING_OWNERS {
+        forget_drawings(ctx);
+    }
+}
+
+/// Drops the kept drawings of the components noted with [`note_drawing`], so that each is drawn again when it next
+/// shows. The kept drawing of a component that is hidden, or that showed another document, holds the pictures it
+/// painted also after their store dropped them.
+pub fn forget_drawings(ctx: &egui::Context) {
+    let drawings = ctx.data_mut(|data| data.remove_temp::<Drawings>(drawings_slot())).unwrap_or_default();
+    for shown in drawings.0 {
+        craft::ui::runtime::invalidate_owner(ctx, shown);
+    }
 }
 
 /// Pictures by key. Past `MOST` of them, those that neither this frame nor the one before showed are dropped: a texture
@@ -233,6 +273,25 @@ pub fn render_region(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sweep keeps owners at the limit, counts duplicate IDs once, and drops all owners above the limit.
+    #[test]
+    fn drawing_owner_sweep_drops_all_only_above_the_limit() {
+        let ctx = egui::Context::default();
+        let owners: HashSet<_> = (0..MOST_DRAWING_OWNERS).map(egui::Id::unique).collect();
+        for &owner in &owners {
+            note_drawing(&ctx, owner);
+        }
+        note_drawing(&ctx, egui::Id::unique(0_usize));
+
+        bound_drawings(&ctx);
+        let drawings = ctx.data(|data| data.get_temp::<Drawings>(drawings_slot())).unwrap();
+        assert_eq!(drawings.0, owners);
+
+        note_drawing(&ctx, egui::Id::unique(MOST_DRAWING_OWNERS));
+        bound_drawings(&ctx);
+        assert!(ctx.data(|data| data.get_temp::<Drawings>(drawings_slot())).is_none());
+    }
 
     /// Past the limit, a picture stays while this frame or the one before showed it, also when more than the limit are
     /// shown at once, and goes after that.

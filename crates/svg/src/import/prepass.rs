@@ -342,10 +342,12 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
             rest.get(..digits)?.parse().ok()
         })
     }
+    // Most values are too short to name one, and a search costs more than its length.
+    let names = |s: &&str| s.len() > MADE_UP_ID.len();
     let mut taken = HashSet::new();
     for n in xml.descendants() {
-        taken.extend(n.attributes().flat_map(|a| numbers(a.value())));
-        taken.extend(n.text().filter(|_| n.is_text()).into_iter().flat_map(numbers));
+        taken.extend(n.attributes().map(|a| a.value()).filter(names).flat_map(numbers));
+        taken.extend(n.text().filter(|_| n.is_text()).filter(names).into_iter().flat_map(numbers));
     }
     taken
 }

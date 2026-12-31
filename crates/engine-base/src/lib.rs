@@ -12,6 +12,7 @@ pub mod guard;
 mod locked_file;
 pub mod params;
 pub mod paths;
+pub mod session_files;
 pub mod shell;
 
 pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
