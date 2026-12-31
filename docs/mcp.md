@@ -27713,6 +27713,9 @@ handles scale by one factor along their own lines, as in `path.setHandle`; it ca
 `text_wrap` and `object.textWrap.make` wrap area type around the union of a group's visible member shapes.
 Overlapping shapes remain excluded from the text and genuine uncovered holes stay available to the text.
 Area type inside such a group flows around the wrap objects above it in the group and above the group.
+Guides keep no text away: neither a guide with a text wrap nor one in a group with a text wrap. The same goes for a
+compound path, a group or a live object that holds only guides. A guide keeps its text wrap options, and text flows
+around it again once the guide is released.
 When Auto Size changes the frame of that type, the type below the group is wrapped again. If that takes too much work
 for one edit, the type below keeps its shapes and the command's result has a `warning`, or a `previewWarning` beside
 the command's own `warning`. When `warning` holds the warnings of an applied preview, `warningDetails` lists each one on
@@ -27764,8 +27767,10 @@ reads the options of the Image Trace object and leaves those of the image. These
 An envelope, blend, Repeat, Repeater, Intertwine group, Live Paint group or compound path made of wrap objects takes
 their text wrap options when every shown object it is made of has the same ones, and area type wraps around it instead
 of them. When the options differ, or one of the objects has none, the new object has no text wrap and the objects in it
-keep theirs. Release gives the object's options to every shown object it gives back, with any change made to them since;
-when it has none, those objects have the ones they kept. `object.textWrap.release` on an object that has a text wrap
+keep theirs. Guides, and objects that hold only guides, do not count when there is artwork too: a compound path made of a
+shape with a text wrap and a guide without one has the text wrap of the shape. Release gives the object's options to every
+shown object it gives back, with any change made to them since; when it has none, those objects have the ones they kept. A
+guide among artwork keeps its own options, or none, when it is released, ungrouped, moved out or copied out. `object.textWrap.release` on an object that has a text wrap
 takes the options off the shown objects in it too, and off those in a live object or compound path among these. Hidden
 objects, the faces and edges of a Live Paint group, and what a plain group in it holds, keep their own options. An object moved out of it in the Layers panel,
 copied out of it, or put in a new group or live object outside it, takes its options, unless the object already has
@@ -27786,8 +27791,8 @@ to `object.expand`, to `effect.expandAppearance`, to `object.expandBrush`, to `b
 `object.path.outlineStroke`, to `type.createOutlines`, to `symbol.breakLink`, to `symbol.delete` when it expands the instances,
 and to `object.flattenTransparency` when it replaces a Repeat with its copies. The Expand commands and
 those named after them here also take a negative offset or an inverted wrap off the art they make, and off a group around it, when the pieces of that art or group have
-more than 800 anchors and subpaths together, too many to join. One piece alone needs no joining and keeps them. This does not apply to the pieces of a gradient mesh. A gradient mesh counts as its
-bounds, and the group that `object.mesh.expand` or `object.expand` makes of it by the outlines of its pieces, so the same applies
+more than 800 anchors and subpaths together, too many to join. One piece alone needs no joining and keeps them. A gradient mesh counts as its
+bounds, and the group that `object.mesh.expand` or `object.expand` makes of it by the outlines of its pieces, so the same limits apply
 there. While its pieces wrap type they meet, and without the options they overlap, as those of a mesh without a text wrap do.
 The same limits apply to the other Global Edit members that get the art of an expanded object. When the outline of a group with a text wrap counts such an object, the group loses its options first. A
 clip group does not count what it clips. `livePaint.make`, `livePaint.merge`, `livePaint.fill {ids}` and `object.isolate` or
@@ -27819,7 +27824,7 @@ of the layers, which is separate from the limit of the stored art. These rules a
 `object.ungroup`, `addon.cleanup.deepUngroup`, `addon.cleanup.releaseAll`, `layer.releaseToLayers` and `shaper.release`
 give the text wrap options of a group to the shown objects it held, so the lines of the type below stay where they were.
 The group's options replace those that a member has, because type uses the options of the outermost object; when the
-group has none, the members keep theirs. With Invert Wrap on, each object holds the type inside it, so two objects that
+group has none, the members keep theirs. A guide among artwork keeps its own. With Invert Wrap on, each object holds the type inside it, so two objects that
 lie apart leave the type no room. Type wraps around the clipping path of a clip group, so that path has the group's
 options and the art it clipped has none; when the path is hidden, the objects keep the options they have. The lines
 below can move in three more cases. With a negative offset and without Invert Wrap, type runs into the area of a whole
@@ -29587,8 +29592,9 @@ right-to-left paragraph the number reads left to right with its period at its le
 that its earlier frames carry into it at level 1 (`listCount`, only when it is not 0) and at the levels past it
 (`listLevelCounts`, level 2 first, only when one of them is not 0). Type that is in no thread counts from 1:
 after Remove Threading or Release Selection, in a frame converted to point type, and in every copy of a frame (pasted,
-duplicated, copied in the Layers panel, or taken out of a symbol or a placed file). A symbol made of a thread keeps the
-numbers in the symbol's art.
+duplicated, copied in the Layers panel, or taken out of a symbol or a placed file). A symbol, a pattern or an opacity
+mask made of a thread keeps the numbers in its art, also while `symbol.edit`, `object.pattern.edit` or
+`transparency.editOpacityMask` has that art on its editing layer and after edits there.
 
 `text.setFormat {startNumber: 1..999999999}` gives a numbered paragraph a number of its own, and
 `text.setFormat {restartNumbering: true}` gives it 1. Both are VectorCraft's own. The number goes to the first numbered
