@@ -737,8 +737,8 @@ fn write_atomic_stepping(
 }
 
 /// Checks the path after staging and checks the destination again just before writing it. `rename` puts
-/// the temporary file in place. It gets the check of `before_replace`, asks it right before that step,
-/// and returns its refusal.
+/// the temporary file in place. It gets both checks as one, asks it right before that step, and returns
+/// its refusal.
 fn write_atomic_staged(
     path: &Path,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
@@ -777,7 +777,8 @@ fn write_atomic_staged(
             #[cfg(not(windows))]
             let _ = keep_permissions(target, &tmp);
             let refused_by_check = std::cell::Cell::new(false);
-            let last_check = || before_replace.check().inspect_err(|_| refused_by_check.set(true));
+            // `path` too: on Windows `rename` takes a while before it asks.
+            let last_check = || check().and_then(|()| before_replace.check()).inspect_err(|_| refused_by_check.set(true));
             let Err(e) = rename(&tmp, target, &last_check) else { return sync_written_parent(target) };
             // The new content is in the file that the error names, and may not be in `tmp`.
             if names_kept_content(&e) {
@@ -3248,6 +3249,30 @@ mod tests {
         let in_system = std::fs::read_dir(std::env::temp_dir()).unwrap().filter_map(Result::ok);
         assert!(!in_system.into_iter().any(|e| e.file_name().to_string_lossy().starts_with(&staged)), "the system's folder keeps no staging file");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A link that leads to another file once the temporary file is ready to take its place replaces
+    /// neither file.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_changed_right_before_the_replacement_replaces_nothing() {
+        use std::os::unix::fs::symlink;
+
+        let d = vectorcraft_testkit::TempDir::new("atomic-late-link");
+        let (link, first, other) = (d.join("link.txt"), d.join("first.txt"), d.join("other.txt"));
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        symlink(&first, &link).unwrap();
+        let rename = |tmp: &Path, target: &Path, check: &dyn Fn() -> io::Result<()>| {
+            std::fs::remove_file(&link)?;
+            symlink(&other, &link)?;
+            check()?;
+            std::fs::rename(tmp, target)
+        };
+        let r = write_atomic_staged(&link, |f| f.write_all(b"new"), create_new, || Ok(()), || Ok(()), rename);
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("the link changed")), "{r:?}");
+        assert_eq!((std::fs::read(&first).unwrap(), std::fs::read(&other).unwrap()), (b"first".to_vec(), b"other".to_vec()));
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3, "no temporary file is left");
     }
 
     /// Off Unix the check runs again after the file is filled: a refusal at that point keeps the

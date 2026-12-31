@@ -174,13 +174,20 @@ pub(crate) fn before_engine_command(app: &mut VectorcraftApp, id: &str) {
 }
 
 /// When the file of document `uid` is another version than the document knows, waits for the saves
-/// and exports of the document in the background, one of which may have written it.
+/// and exports of the document in the background, one of which may have written it. The document in front
+/// is in front again afterwards, also when the queued work of another document asks something.
 #[cfg_attr(target_arch = "wasm32", expect(clippy::needless_pass_by_ref_mut, reason = "the web writes no files in the background"))]
 pub(crate) fn wait_for_own_write(app: &mut VectorcraftApp, uid: u64) {
     // The comparison can read the whole file.
     if app.background.writes_for(uid) && app.session.documents().iter().any(|st| st.uid == uid && st.own_file().is_some_and(|file| file.changed())) {
         #[cfg(not(target_arch = "wasm32"))]
-        super::background::wait_for_files_of(app, uid);
+        {
+            let front = app.session.active().map(|st| st.uid);
+            super::background::wait_for_files_of(app, uid);
+            if let Some(front) = front {
+                super::background::bring_to_front(app, front);
+            }
+        }
     }
 }
 
@@ -215,6 +222,29 @@ mod tests {
                 Err(e) => assert!(automated && e.contains(vectorcraft_engine::CHANGED_ON_DISK), "automated: {automated}, {e}"),
             }
         }
+    }
+
+    /// The wait for a document's writes starts the queued save of another document, which asks something and
+    /// comes to the front: the command goes on with the document it was given for.
+    #[test]
+    fn a_wait_for_a_documents_writes_keeps_it_in_front() {
+        use crate::background::{Kind, Waits, queue_for};
+
+        let folder = vectorcraft_testkit::TempDir::new("own-target-front");
+        let own = folder.join("own.svg");
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+        app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+        app.run("document.save", json!({"path": own.to_string_lossy()})).unwrap();
+        let uid = app.session.active().unwrap().uid;
+        app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+        let other = app.session.active().unwrap().uid;
+        crate::background::bring_to_front(&mut app, uid);
+        std::fs::write(&own, "another program's version").unwrap();
+        queue_for(&mut app, other, Waits::Document, Kind::Save, String::new(), |_| Ok(json!({"pending": "question"})));
+        queue_for(&mut app, uid, Waits::Document, Kind::Export, String::new(), |_| Ok(json!({})));
+        before_engine_command(&mut app, "document.save");
+        assert!(!app.background.writes_for(uid) && !app.background.writes_for(other), "the queued work has run");
+        assert_eq!(app.session.active().map(|st| st.uid), Some(uid));
     }
 
     /// The writer compares the file once more just before it replaces it, also when another program has put
