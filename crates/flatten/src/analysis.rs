@@ -1285,17 +1285,7 @@ impl Scratch {
                     return n.clone();
                 };
                 failed_bakes = Some(failures);
-                // A distorted Repeater expands to the group carrying its boundary's effects, which
-                // run before the Repeater's own.
-                let distortion = expanded.appearance.effects.clone();
-                let mut carried = carry(&self.doc, n, expanded, self.clipping);
-                if !distortion.is_empty() {
-                    carried.appearance.effects = distortion;
-                    effects::take_live_effects(&self.doc, &mut carried, n, self.clipping || n.is_clipping_path());
-                }
-                // As in [`instance_group`].
-                effects::settle_raised_copies(&mut carried);
-                Some(carried)
+                Some(carried_live_art(&self.doc, n, expanded, self.clipping))
             }
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
                 let brushed = n
@@ -3573,6 +3563,21 @@ pub fn carry_with_wrap(doc: &Document, from: &Node, mut to: Node, clipping: bool
     to.stand_in_for(from);
     effects::take_group_effects(doc, &mut to, from, || clipping || from.is_clipping_path());
     (to, dropped)
+}
+
+/// `expanded`, the group that live object `n` of `doc` is evaluated into, with what [`carry`] gives it. A
+/// distorted Repeater expands to the group carrying its boundary's effects, which run before the
+/// Repeater's own. `clipping` is that of [`carry`].
+pub(super) fn carried_live_art(doc: &Document, n: &Node, expanded: Node, clipping: bool) -> Node {
+    let distortion = expanded.appearance.effects.clone();
+    let mut carried = carry(doc, n, expanded, clipping);
+    if !distortion.is_empty() {
+        carried.appearance.effects = distortion;
+        effects::take_live_effects(doc, &mut carried, n, clipping || n.is_clipping_path());
+    }
+    // As in [`instance_group`].
+    effects::settle_raised_copies(&mut carried);
+    carried
 }
 
 /// The keys of `doc`'s images that have see-through pixels (an alpha channel that isn't opaque

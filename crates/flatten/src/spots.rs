@@ -28,6 +28,7 @@ use crate::options::FlattenOptions;
 
 mod definitions;
 mod mixes;
+pub(crate) mod opened;
 pub(crate) mod repainted;
 
 /// The most inks a DeviceN color space has in PDF and PostScript, which write an image with spot
