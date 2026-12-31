@@ -1407,6 +1407,12 @@ pub fn drawn_order(text: &str, direction: Option<vectorcraft_doc::ParaDirection>
     unicode_bidi::BidiInfo::reorder_visual(&bidi.reordered_levels_per_char(para, para.range.clone()))
 }
 
+/// The character that is drawn for bracket or sign `c` set right to left, such as `)` for `(`. `None` for
+/// a character that isn't mirrored.
+pub fn mirrored_char(c: char) -> Option<char> {
+    unicode_bidi_mirroring::get_mirrored(c)
+}
+
 /// Which characters of `visual`, text stored in visual order ([`logical_order`]), are set right to
 /// left: there, a bracket is typed as the one that mirrors the one drawn. Empty when nothing in it is
 /// right to left.

@@ -1,4 +1,5 @@
 use super::actual_text::{ActualGlyph, ActualLetter};
+use super::brackets::{as_drawn, turned_brackets};
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
     AI_VIEW, ALPHA_KEY, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_BLENDS_APART, GROUP_SHOWS_BELOW, GROUP_TAKEN_APART,
@@ -4424,6 +4425,8 @@ impl<'p> Builder<'p> {
         // vowel sign, an anusvara), which stays on its line (#5235).
         let horizontal = self.fonts.get(&key).is_some_and(|f| f.vertical.is_none());
         let upright = !horizontal && width.is_some_and(|w| w.abs() <= 1.0);
+        // Beside replacement text, the glyph keeps the character of the file's map, to compare the two.
+        let text = as_drawn(text, || (!authored && !upright).then(|| o.outline()));
         let mut info = self.font_name(key, o);
         // A font the file doesn't carry is drawn with a stand-in: its glyphs can't tell which
         // style of the installed family it is, so the name decides.
@@ -4698,13 +4701,13 @@ pub(super) fn glyph_run(
 /// The characters of one glyph in the order they are drawn: a PDF names a ligature's characters
 /// in logical order (lam then alef for لا), while a horizontal line of type is gathered glyph by
 /// glyph in visual order and only then put back in logical order. Right-to-left characters are
-/// turned round here so that putting the line back restores them.
+/// turned round here, and their brackets mirrored, so that putting the line back restores them.
 fn visual_glyph_text(text: String) -> String {
     if text.chars().nth(1).is_none() {
         return text;
     }
     let Some((order, _)) = vectorcraft_text::logical_order(&text) else { return text };
-    let chars: Vec<char> = text.chars().collect();
+    let chars = turned_brackets(&text);
     order.iter().filter_map(|&i| chars.get(i)).collect()
 }
 

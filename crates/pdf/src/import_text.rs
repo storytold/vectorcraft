@@ -3874,11 +3874,18 @@ fn is_style(s: &str) -> bool {
 }
 
 /// Hebrew or Arabic comes from a PDF in visual order (each glyph where it is drawn): put `t`'s text
-/// back in logical order, with the paragraph direction that shows it as drawn.
+/// back in logical order, with the paragraph direction that shows it as drawn and its brackets as they are
+/// typed.
 fn to_logical(t: &mut TextObject, authored: &[bool], slots: Option<&mut Vec<Option<Slot>>>, file_glyph_text: &HashMap<usize, String>) {
-    let Some((mut order, rtl)) = vectorcraft_text::logical_order(&t.plain_text()) else { return };
+    let plain = t.plain_text();
+    let Some((mut order, rtl)) = vectorcraft_text::logical_order(&plain) else { return };
     let mut chars: Vec<(char, usize)> = t.runs.iter().enumerate().flat_map(|(i, r)| r.text.chars().map(move |c| (c, i))).collect();
-    if authored.contains(&true) {
+    let type_brackets = |chars: &mut [(char, usize)], text: &str| {
+        chars.iter_mut().zip(crate::import::turned_brackets(text)).for_each(|((c, _), typed)| *c = typed);
+    };
+    if !authored.contains(&true) {
+        type_brackets(&mut chars, &plain);
+    } else {
         // Explicit spans are logical-order islands. Reconstruct each ordinary stretch on
         // either side independently; never reverse authored Arabic or its joiners again.
         order.clear();
@@ -3889,6 +3896,7 @@ fn to_logical(t: &mut TextObject, authored: &[bool], slots: Option<&mut Vec<Opti
             let text: String = chars.get(start..end).unwrap_or_default().iter().map(|(c, _)| c).collect();
             if !actual && let Some((local, _)) = vectorcraft_text::logical_order(&text) {
                 order.extend(local.into_iter().map(|i| start + i));
+                type_brackets(chars.get_mut(start..end).unwrap_or_default(), &text);
             } else {
                 order.extend(start..end);
             }

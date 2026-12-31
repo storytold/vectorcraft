@@ -537,6 +537,24 @@ fn visual_text_comes_back_in_logical_order() {
     }
 }
 
+/// Set right to left, a bracket is drawn with the glyph of the one that mirrors it, so a font that has only
+/// that one draws it. Set left to right, it takes another font.
+#[test]
+fn a_font_with_the_mirrored_bracket_draws_right_to_left_brackets() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let font = crate::test_fonts::remapped_source_sans("One Bracket", "OneBracket-Regular", &[('א', 'A'), ('a', 'a'), ('(', '(')]).unwrap();
+    assert_eq!(db.add_font(font), 1);
+    let face = db.face("One Bracket", "Regular").unwrap();
+    let bracket = |text: &str| {
+        let style = CharStyle { font_family: "One Bracket".into(), font_style: "Regular".into(), ..CharStyle::default() };
+        let laid = layout(&db, &TextObject::point(Point::ZERO, text, style));
+        let at = text.find(')').unwrap();
+        laid.glyphs.iter().find(|g| g.byte == at).map(|g| (g.font_id, g.gid)).unwrap()
+    };
+    assert_eq!(bracket("א)"), (face.id(), face.glyph_for('(')));
+    assert_ne!(bracket("a)").0, face.id());
+}
+
 /// Paragraph Direction is a paragraph attribute: in one text object a right-to-left paragraph
 /// reads and aligns (Auto) right to left while the next, left to right, starts on the left.
 #[test]
