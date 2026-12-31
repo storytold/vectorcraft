@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::{
     Appearance, AreaFit, CharStyle, Document, GraphDesign, GraphicStyle, InlineArt, Node, NodeId, NodeKind, OpacityMask, PatternDef, Symbol,
-    TextKind, TextObject, TextRun, TextWrap, WrapShape,
+    TextKind, TextObject, TextRun, TextStyleDef, TextWrap, WrapShape,
 };
 
 use crate::cmd::typecmd::MEASURED;
@@ -1300,32 +1300,34 @@ fn patterns_painted(s: &Session) -> Vec<String> {
     painted
 }
 
-/// The same for a tile that shows a symbol painted with the tile's own pattern.
+/// The same for a tile of type set in a character style that paints with the tile's own pattern. A document can hold
+/// that loop, and none of symbols and patterns that draw each other.
 #[test]
 fn a_loop_with_the_copied_rectangle_is_reused_before_a_fitted_one() {
     let accent = |name: &str, pattern: &str| {
-        let mut appearance = Appearance::default_art();
-        appearance.set_fill(vectorcraft_doc::pattern::pattern_paint(pattern));
-        let square = Node::path(NodeId(2000), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), appearance);
-        Symbol { name: name.into(), art: Arc::new(square), dynamic: false }
+        let fill = serde_json::to_value(vectorcraft_doc::pattern::pattern_paint(pattern)).unwrap();
+        TextStyleDef::new(name, serde_json::Map::from_iter([("fill".to_string(), fill)]))
     };
-    let shows = |symbol: &str| {
-        let instance = Node::new(NodeId(2002), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
-        Arc::new(Node::group(NodeId(2003), vec![node(2001, type_object(NARROW)), Arc::new(instance)]))
+    let set_in = |style: &str| {
+        let mut t = type_object(NARROW);
+        t.runs[0].style.style_name = Some(style.into());
+        node(2001, t)
     };
     let mut source = chart_tile_document();
-    source.symbols = vec![accent("Accent", "Chart tile")];
-    size_first_tile_to(&mut source, shows("Accent"), 0.0);
+    source.char_styles = vec![accent("Accent", "Chart tile")].into();
+    size_first_tile_to(&mut source, set_in("Accent"), 0.0);
     let fitted = source.patterns[0].clone();
-    size_first_tile_to(&mut source, shows("Accent"), 5.0);
-    let copied = PatternDef { name: "Chart tile 2".into(), art: vec![shows("Accent 2")], ..source.patterns[0].clone() };
+    size_first_tile_to(&mut source, set_in("Accent"), 5.0);
+    let copied = PatternDef { name: "Chart tile 2".into(), art: vec![set_in("Accent 2")], ..source.patterns[0].clone() };
     let mut s = session();
     let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     d.patterns = vec![fitted, copied];
-    d.symbols = vec![accent("Accent", "Chart tile"), accent("Accent 2", "Chart tile 2")];
+    d.char_styles = vec![accent("Accent", "Chart tile"), accent("Accent 2", "Chart tile 2")].into();
     lay_out_again(&mut s);
+    let styles = doc(&s).char_styles.clone();
     bring_chart_tile(&mut s, &source, "paste");
-    assert_eq!((doc(&s).patterns.len(), doc(&s).symbols.len()), (2, 2));
+    assert_eq!(doc(&s).patterns.len(), 2);
+    assert_eq!(doc(&s).char_styles, styles);
     assert_eq!(patterns_painted(&s), ["Chart tile 2"]);
 }
 
