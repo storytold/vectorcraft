@@ -1988,8 +1988,8 @@ impl Renderer {
             let mut used = self.symbol_nodes;
             let repainted = self.repaints_three_d(f, n, symbol);
             let art = f.source_symbol(symbol).filter(|_| repainted).map_or(&sym.art, |source| &source.art);
-            let placed = match f.doc.symbol_slice_map(symbol, xf) {
-                Some(m) => self.sliced_art(f.doc, art, &m, xf, n, &mut used),
+            let placed = match f.symbols.slice_map(symbol, xf) {
+                Some(m) => self.sliced_art(f.symbols, art, &m, xf, n, &mut used),
                 None => {
                     let count = art.count() as u64;
                     let placed = vectorcraft_doc::charge_symbol_art(&mut used, count, || (self.placed_art(art, xf, None, Some(n)), count));
