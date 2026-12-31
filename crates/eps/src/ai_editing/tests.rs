@@ -42607,7 +42607,7 @@ fn area_type(doc: &Document) -> Option<(String, Option<Rect>, usize)> {
 /// the reader works out again from the objects above it ([`crate::import`]'s
 /// `resolve_text_wrap`): a filled path with a negative offset and Invert Wrap, a locked path with
 /// only a stroke, a compound path, a group of two squares with a hidden member, an offset of
-/// -1000 pt, and an empty group and an open line with options, which wrap nothing.
+/// -1000 pt, a live blend, which wraps by its bounds, and an empty group and an open line with options, which wrap nothing.
 #[test]
 fn area_type_wrapped_by_plain_objects_stays_type() {
     type Make = fn(&mut Document) -> Vec<Node>;
@@ -42663,6 +42663,12 @@ fn area_type_wrapped_by_plain_objects_stays_type() {
             vec![wrapped(group(doc, vec![a, hidden, b], false), -2.0, false)]
         }),
         ("an offset of -1000 pt", |doc| vec![wrapped(square(doc, Rect::new(100.0, 40.0, 160.0, 120.0), Color::gray(0.5)), -1000.0, false)]),
+        ("a blend", |doc| {
+            let keys = [(60.0, 80.0), (220.0, 110.0)];
+            let keys = keys.map(|(x, y)| Arc::new(square(doc, Rect::new(x, y, x + 10.0, y + 10.0), Color::gray(0.5))));
+            let spec = BlendSpec { spacing: BlendSpacing::Distance(60.0), ..BlendSpec::default() };
+            vec![wrapped(blend_of(doc, keys.into(), spec), 4.5, false)]
+        }),
         ("an empty group and an open line", |doc| {
             let line = Node::path(
                 doc.alloc_id(),
@@ -42698,9 +42704,32 @@ fn area_type_wrapped_by_plain_objects_stays_type() {
     }
 }
 
+/// Area type wrapped by a blend with easing, which is written as its steps with a rectangle of its
+/// bounds, is written as type and reopens with the same characters and wrap shape.
+#[test]
+fn area_type_wrapped_by_a_blend_written_as_its_steps_stays_type() {
+    let doc = wrapped_body(300.0, 200.0, Rect::new(10.0, 10.0, 290.0, 190.0), |doc| {
+        let keys = [(60.0, 80.0), (220.0, 110.0)];
+        let keys = keys.map(|(x, y)| Arc::new(square(doc, Rect::new(x, y, x + 10.0, y + 10.0), Color::gray(0.5))));
+        let ease = BlendEase { kind: BlendEaseType::InOut, ramp: 0.5 };
+        let spec = BlendSpec { spacing: BlendSpacing::Distance(60.0), ease, ..BlendSpec::default() };
+        vec![wrapped(blend_of(doc, keys.into(), spec), 4.5, false)]
+    });
+    let before = area_type(&doc).unwrap();
+    assert_eq!(before.2, 1, "the blend wraps the type");
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::BLENDS), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert!(matches!(back.layers[0].children().unwrap()[1].kind, NodeKind::Group { clip: false, .. }));
+    let after = area_type(&back).expect("the type stays type");
+    assert_eq!((after.0, after.2), (before.0, before.2));
+    assert!(same_region(&area_wrap_region(&doc), &area_wrap_region(&back)));
+}
+
 /// Area type stays outlines when a wrap object above it is not written as itself, or its shapes
-/// are not the ones the objects above it give it: an object with an effect, a blend, a symbol
-/// instance, a path with a gradient, a compound path with a hidden member, a group holding type,
+/// are not the ones the objects above it give it: an object with an effect, a blend with a spine of
+/// its own, a compound shape, a blend with a compound shape or a half opaque gradient as a key object, a symbol instance, a path with a gradient, a compound path with a hidden member, a group holding type,
 /// a compound path of one subpath (read back as a path), an offset past 1000 pt, a clipping group,
 /// objects whose half opaque fill and stroke are written as a group of two (one that defines a
 /// knockout shape, one whose fill overprints and a group of such an object and another), a half opaque gradient fill or a stroke with dashes fitted to
@@ -42714,6 +42743,15 @@ fn area_type_wrapped_by_other_objects_stays_outlines() {
     }
     fn overprinted(mut n: Node) -> Node {
         n.appearance.fill_mut().unwrap().overprint = true;
+        n
+    }
+    /// A compound shape of the area where two squares overlap.
+    fn overlap(doc: &mut Document) -> Node {
+        let a = square(doc, Rect::new(40.0, 40.0, 100.0, 100.0), Color::gray(0.5));
+        let mut b = square(doc, Rect::new(80.0, 80.0, 140.0, 140.0), Color::gray(0.5));
+        b.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Intersect;
+        let mut n = group(doc, vec![a, b], false);
+        n.extras_mut().compound_shape = true;
         n
     }
     let cases: [(&str, Make); _] = [
@@ -42748,13 +42786,27 @@ fn area_type_wrapped_by_other_objects_stays_outlines() {
             let n = styled_rect(doc, "Shadowed", Rect::new(100.0, 40.0, 160.0, 120.0), solid(Color::gray(0.5)), Paint::None, vec![drop_shadow()]);
             vec![wrapped(n, 4.0, false)]
         }),
-        ("a blend", |doc| {
-            let keys = vec![
-                Arc::new(square(doc, Rect::new(60.0, 80.0, 70.0, 90.0), Color::gray(0.5))),
-                Arc::new(square(doc, Rect::new(220.0, 110.0, 230.0, 120.0), Color::gray(0.5))),
-            ];
-            let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Distance(60.0), ..Default::default() };
-            vec![wrapped(Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) }), 4.5, false)]
+        ("a blend with a spine of its own", |doc| {
+            let keys = [(60.0, 80.0), (220.0, 110.0)];
+            let keys = keys.map(|(x, y)| Arc::new(square(doc, Rect::new(x, y, x + 10.0, y + 10.0), Color::gray(0.5))));
+            let points = [(65.0, 85.0), (140.0, 30.0), (225.0, 115.0)].map(craft_geom::Point::from);
+            let spine = PathData::single(craft_geom::SubPath::polyline(&points, false));
+            let spec = BlendSpec { spacing: BlendSpacing::Distance(60.0), spine: Some(spine), ..BlendSpec::default() };
+            vec![wrapped(blend_of(doc, keys.into(), spec), 4.5, false)]
+        }),
+        ("a compound shape", |doc| vec![wrapped(overlap(doc), 4.0, false)]),
+        ("a blend with a compound shape as a key object", |doc| {
+            let first = overlap(doc);
+            let last = square(doc, Rect::new(220.0, 110.0, 230.0, 120.0), Color::gray(0.5));
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() };
+            vec![wrapped(blend_of(doc, vec![Arc::new(first), Arc::new(last)], spec), 4.5, false)]
+        }),
+        ("a blend with a half opaque gradient key object", |doc| {
+            let items = vec![clear_fill(gradient_paint(sunset(), None, None), 0.5, BlendMode::Normal)];
+            let first = painted(doc, shapes::rectangle(Rect::new(60.0, 80.0, 70.0, 90.0)), items);
+            let last = square(doc, Rect::new(220.0, 110.0, 230.0, 120.0), Color::gray(0.5));
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() };
+            vec![wrapped(blend_of(doc, vec![Arc::new(first), Arc::new(last)], spec), 4.5, false)]
         }),
         ("a symbol instance", |doc| {
             two_leaves(doc);
@@ -42970,8 +43022,8 @@ fn the_art_style_of_a_wrap_object_is_made_once_for_all_the_type_it_wraps() {
 
 /// Each frame of threaded area type is checked on its own: a thread whose first frame is wrapped
 /// by a path and a group and whose second by the group alone is written as type and reopens as the
-/// same thread with the same shapes in each frame; with a blend over the second frame, the whole
-/// thread is written as outlines.
+/// same thread with the same shapes in each frame; with a blend that has a spine of its own over the
+/// second frame, the whole thread is written as outlines.
 #[test]
 fn threaded_area_type_wrapped_by_plain_objects_stays_type() {
     use vectorcraft_doc::{TextKind, TextObject, TextRun};
@@ -42994,7 +43046,8 @@ fn threaded_area_type_wrapped_by_plain_objects_stays_type() {
                 Arc::new(square(&mut doc, Rect::new(250.0, 20.0, 260.0, 30.0), Color::gray(0.5))),
                 Arc::new(square(&mut doc, Rect::new(340.0, 60.0, 350.0, 70.0), Color::gray(0.5))),
             ];
-            let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Distance(30.0), ..Default::default() };
+            let spine = PathData::single(craft_geom::SubPath::polyline(&[(255.0, 25.0).into(), (345.0, 65.0).into()], false));
+            let spec = BlendSpec { spacing: BlendSpacing::Distance(30.0), spine: Some(spine), ..BlendSpec::default() };
             wrapped(Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) }), 2.0, false)
         } else {
             let a = square(&mut doc, Rect::new(250.0, 20.0, 290.0, 60.0), Color::gray(0.5));
