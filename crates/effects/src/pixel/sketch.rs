@@ -21,7 +21,7 @@ use craft_geom::{Point, Vec2};
 use super::brushstrokes::{LEFT, RIGHT};
 use super::pixelate::{Around, Place, cell, jittered, rand};
 use super::sketch_relief::{Field, paint, start};
-use super::texture::{Light, Texture, nearest_two, premultiply};
+use super::texture::{Texture, nearest_two, premultiply};
 use super::{PixelSpace, pick};
 
 const SALT_CHALK: u64 = 216;
@@ -463,9 +463,10 @@ pub(super) const CONTE_SOFT: f64 = 1.1;
 
 /// Conté Crayon: the dark areas drawn in a dense black crayon and the light areas in a pure white
 /// one on mid-gray paper. The paper's surface (`texture` scaled by `scaling` (0.5..2), its heights
-/// turned over when `invert`) is lit from `light`: the slopes facing it take more white and those
-/// behind them more black, the more so the higher `relief` (0..50). `foreground` and `background`
-/// (0..20) set how far the black and the white crayon reach into the midtones.
+/// turned over when `invert`) is lit from the direction `toward` (a unit vector in `space`): the
+/// slopes facing it take more white and those behind them more black, the more so the higher `relief`
+/// (0..50). `foreground` and `background` (0..20) set how far the black and the white crayon reach
+/// into the midtones.
 #[allow(clippy::too_many_arguments)] // the effect's seven options
 pub(super) fn conte_crayon(
     px: &mut [[u8; 4]],
@@ -477,7 +478,7 @@ pub(super) fn conte_crayon(
     texture: &Texture,
     scaling: f64,
     relief: f64,
-    light: Light,
+    toward: Vec2,
     invert: bool,
 ) {
     if !([foreground, background, scaling, relief].iter().all(|v| v.is_finite()) && scaling > 0.0) {
@@ -487,7 +488,6 @@ pub(super) fn conte_crayon(
     let tones = tones.blur(CONTE_SOFT / place.px);
     // The upper half of the range adds less: more would leave only the paper.
     let relief = relief.clamp(0.0, 25.0) + 0.2 * (relief.clamp(25.0, 50.0) - 25.0);
-    let toward = light.toward();
     let beside = Vec2::new(-toward.y, toward.x);
     let width = finest(&place);
     // The slope is measured across a point of the page, or across a pixel where pixels are larger.

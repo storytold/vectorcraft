@@ -136,6 +136,18 @@ fn a_layered_glyph_is_drawn_in_the_palette_and_the_text_color() {
     assert!(!drawn_cell(&mut app, 'F').0, "a letter without layers");
 }
 
+/// A glyph whose paint the app has no form for, a sweep gradient from red to blue, is drawn from its picture.
+#[test]
+fn a_glyph_painted_with_a_sweep_shows_its_colors() {
+    use vectorcraft_text::test_fonts::{COLR_SWEEP_CHAR, colr_family, colr_font};
+    let mut app = browsing(colr_family(true), colr_font(true));
+    let (own, image) = drawn_cell(&mut app, COLR_SWEEP_CHAR);
+    assert!(own);
+    let mostly = |of: fn(Color32) -> [u8; 2]| image.pixels.iter().any(|&p| p.a() == 255 && of(p)[0] > 200 && of(p)[1] < 60);
+    assert!(mostly(|p| [p.r(), p.b()]), "the red end");
+    assert!(mostly(|p| [p.b(), p.r()]), "the blue end");
+}
+
 /// A glyph of an SVG document is drawn as the document draws it. One whose document does not read is its outline in the text color.
 #[test]
 fn an_svg_glyph_is_drawn_from_its_document_or_as_its_outline() {
@@ -164,6 +176,21 @@ fn the_revision_follows_the_text_color_for_color_fonts_only() {
     assert_ne!(first, other, "another text color");
     let [first, _, other] = revisions(alternates_family(true), alternates_font(true));
     assert_eq!(first, other, "a font without color glyphs");
+}
+
+/// The pictures of a font with color glyphs are made again when the color settings they are shown through change. The active
+/// color settings are the whole process's, so the test runs in its own.
+#[test]
+fn the_revision_of_a_color_font_follows_the_color_settings() {
+    use vectorcraft_color::cms;
+    use vectorcraft_text::test_fonts::{colr_family, colr_font};
+    if !crate::testing::in_own_process("panels::glyphs::tests::the_revision_of_a_color_font_follows_the_color_settings") {
+        return;
+    }
+    let mut app = browsing(colr_family(false), colr_font(false));
+    let before = source(&mut app).in_ink(INK).revision();
+    cms::set_active(&cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() }).unwrap();
+    assert_ne!(source(&mut app).in_ink(INK).revision(), before);
 }
 
 /// The panel draws the foreground layer of a color glyph in the text color of the interface, also after the theme changes.

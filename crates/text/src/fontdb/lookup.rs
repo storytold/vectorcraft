@@ -1013,6 +1013,23 @@ impl FontDb {
         face.skrifa().is_some_and(|f| svg_drawn(&face, &f, gid) && crate::svg_glyph::has_document(&f, gid))
     }
 
+    /// Does face `face_id` hold COLR layers or a PNG bitmap for glyph `gid`, which a writer that
+    /// draws a font's own glyphs tries before the outline? Only the glyph's own PNG in the font's
+    /// first bitmap table counts. A PNG named by an `sbix` dupe or flip record is excluded.
+    /// This check leaves reading to the layout, which keeps the outline if the layers or PNG exceed
+    /// its limits or can't be read. False for glyphs from an SVG document ([`Self::is_svg_glyph`])
+    /// and for an unknown face.
+    pub fn has_layers_or_bitmap(&self, face_id: u32, gid: u32) -> bool {
+        let Some(face) = self.face_by_id(face_id) else { return false };
+        if !face.colour_layers && !face.colour_bitmaps {
+            return false;
+        }
+        face.skrifa().is_some_and(|f| {
+            crate::colr::has_colour_glyph(&f, gid)
+                || (crate::bitmap::has_png(&f, gid) && !(face.svg_glyphs && crate::svg_glyph::has_document(&f, gid)))
+        })
+    }
+
     /// Glyph `gid`'s colour content in `face`, from its COLR layers or else its SVG document, in
     /// the text's `foreground` (fill) and `stroke` colours where it uses them; cached per (face,
     /// glyph), and per text colours for the glyphs that paint with them.

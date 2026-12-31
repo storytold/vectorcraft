@@ -699,7 +699,7 @@ fn raster(
     ctx.render(&mut pm, &mut vello_cpu::Resources::new());
     let png = pm.into_png().ok()?;
     let xf = Affine::new([1.0 / s, 0.0, 0.0, 1.0 / s, b.x0, -b.y1]);
-    Some(GlyphImage { blob: ImageBlob::png(png), width: u32::from(w), height: u32::from(h), xf })
+    Some(GlyphImage { blob: ImageBlob::png(png), width: u32::from(w), height: u32::from(h), xf, from_other_glyph: false })
 }
 
 /// A [`ColorPainter`] drawing a colour glyph with vello_cpu.

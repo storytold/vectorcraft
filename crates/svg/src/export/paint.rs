@@ -1795,7 +1795,8 @@ impl<'a> Writer<'a> {
                 let fid = self.fresh_id("filter");
                 // Only a region given against the object's box reads the box.
                 let user_box = if sf.measured() { self.live_filter_box(n, sf) } else { Rect::ZERO };
-                let def = sf.written_xml(user_box).and_then(|xml| vectorcraft_effects::svg_filter::with_id(&xml, &fid));
+                let viewer_box = if sf.measured() { self.viewer_box(n, sf) } else { None };
+                let def = sf.written_xml_on(user_box, viewer_box).and_then(|xml| vectorcraft_effects::svg_filter::with_id(&xml, &fid));
                 if let Some(def) = &def {
                     self.def(1, def);
                     self.open_effect(n, &format!(" filter=\"url(#{fid})\""), fade.take(), mixes);
@@ -1899,6 +1900,14 @@ impl<'a> Writer<'a> {
             opened.push(EffectGroup::isolated());
         }
         (opened, live_filter_written)
+    }
+
+    /// The box of `n` without its strokes in the user space of its live SVG filter `sf`, as an SVG viewer
+    /// measures it.
+    fn viewer_box(&self, n: &Node, sf: &vectorcraft_effects::svg_filter::SvgFilterFx) -> Option<Rect> {
+        let mut shown = without_template_layers(n);
+        shown.transform(sf.to_doc().inverse(), false);
+        shown.geometric_bounds_with(&self.symbol_lookup.unmeasured())
     }
 
     /// The box of `n` in the user space of its live SVG filter `sf`, which a region given against the

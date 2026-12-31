@@ -1373,7 +1373,7 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             let TextKind::Area { frame } = &t.kind else { continue };
             let fb = frame.bounds().unwrap_or_default();
             // Point type is in no thread: its first paragraph starts in it.
-            t.first_para_continues = false;
+            t.set_first_para_continues(false);
             let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
             // The lines are in line space; the frame's bounds are taken there too.
             let fb = lay.line_xf.inverse().transform_rect_bbox(fb);

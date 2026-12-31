@@ -203,11 +203,11 @@ fn begin(d: &mut Document, sel: &mut Selection, name: &str, xf: Affine, instance
     };
     let layer = d.add_layer(Some(name));
     let mut ids = Vec::with_capacity(parts.len());
-    for mut copy in d.reid_connector_parts(&parts) {
+    for mut copy in d.reid_stored_parts(&parts) {
         copy.transform(xf, false);
         ids.push(d.insert(Some(layer), usize::MAX, copy)?);
     }
-    // Copied type whose layout caches `reid` dropped has them again.
+    // Type that the symbol holds without its layout gets it.
     super::typecmd::refresh_bounds_of(d, &ids);
     d.symbol_edit = Some(SymbolEdit { symbol: name.to_string(), layer, instance, xf, group, changed: false, back_isolation: None, back_layer: None });
     sel.set(ids);

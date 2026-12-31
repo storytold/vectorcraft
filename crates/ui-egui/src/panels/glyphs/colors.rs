@@ -12,7 +12,8 @@ use vectorcraft_text::{ColourContent, FontDb, FontFace, GlyphImage};
 pub(super) fn image(face: &FontFace, gid: u32, px: u32, ink: Color32) -> ColorImage {
     let px = px.clamp(1, 1024);
     let at = super::cell_placement(face, gid, px);
-    let [r, g, b, _] = ink.to_normalized_gamma_f32();
+    // A document's color has no opacity.
+    let [r, g, b, _] = ink.to_srgba_unmultiplied().map(|v| f32::from(v) / 255.0);
     match FontDb::global().colour_content(face, gid, Color::from_display_rgb([r, g, b])) {
         Some(ColourContent::Art(art)) => art_image(&art, art.visual_bounds().map_or(at, |bounds| inside_cell(at, bounds, px)), px),
         Some(ColourContent::Image(image)) => bitmap_image(&image, inside_cell(at, image.xf.transform_rect_bbox(image.rect()), px), px),
@@ -67,9 +68,12 @@ fn bitmap_image(image: &GlyphImage, at: Affine, px: u32) -> ColorImage {
     if width == 0 || pixels.len() != width * height {
         return blank(px);
     }
-    // A glyph's bitmap is placed upright and never turned.
+    // A glyph's bitmap is placed upright and never turned, but it can be mirrored left to right.
     let [sx, _, _, sy, left, top] = (at * image.xf).as_coeffs();
-    let columns = samples(px, width, left, sx);
+    let mut columns = samples(px, width, left.min(left + width as f64 * sx), sx.abs());
+    if sx < 0.0 {
+        columns.iter_mut().flatten().for_each(|(x, _)| *x = width - 1 - *x);
+    }
     let rows = samples(px, height, top, sy);
     let mut out = blank(px);
     for (cell, (row, column)) in out.pixels.iter_mut().zip(rows.iter().flat_map(|row| columns.iter().map(move |column| (row, column)))) {
@@ -159,7 +163,7 @@ mod tests {
             picture.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
             bytes.into_inner()
         };
-        let glyph = GlyphImage { blob: vectorcraft_doc::ImageBlob::png(png), width: 2, height: 2, xf: Affine::IDENTITY };
+        let glyph = GlyphImage { blob: vectorcraft_doc::ImageBlob::png(png), width: 2, height: 2, xf: Affine::IDENTITY, from_other_glyph: false };
         let one = bitmap_image(&glyph, Affine::scale(0.5), 1);
         assert_eq!(one.pixels, [Color32::from_rgba_premultiplied(100, 50, 25, 128)], "half covered in the one color");
         let cut = bitmap_image(&glyph, Affine::translate((-1.0, 0.0)), 2);
@@ -181,8 +185,10 @@ mod tests {
         let upright = craft_image_codecs::decode_as(craft_image_codecs::Format::Png, &png).unwrap();
         assert_eq!(upright.to_rgba8(), [blue, red, blue, red].concat(), "default decoding swaps the halves");
 
-        let glyph = GlyphImage { blob: vectorcraft_doc::ImageBlob::png(png), width: 2, height: 2, xf: Affine::IDENTITY };
+        let glyph = GlyphImage { blob: vectorcraft_doc::ImageBlob::png(png), width: 2, height: 2, xf: Affine::IDENTITY, from_other_glyph: false };
         let drawn = bitmap_image(&glyph, Affine::IDENTITY, 2);
         assert_eq!(drawn.pixels, [Color32::RED, Color32::BLUE, Color32::RED, Color32::BLUE]);
+        let mirrored = bitmap_image(&glyph, Affine::new([-1.0, 0.0, 0.0, 1.0, 2.0, 0.0]), 2);
+        assert_eq!(mirrored.pixels, [Color32::BLUE, Color32::RED, Color32::BLUE, Color32::RED], "mirrored in its own box");
     }
 }
