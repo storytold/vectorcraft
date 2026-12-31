@@ -603,18 +603,21 @@ fn bar_groups(nodes: &[Node], held: &HashMap<String, usize>, path: &str, out: &m
     let mut groups = Vec::new();
     for group in nodes.split(|node| matches!(node, Node::Separator)) {
         let mut names = Vec::new();
-        let mut entries = 0;
+        let mut heading = None;
         for node in group {
-            let (name, entry) = match node {
-                Node::Item(item) if held.contains_key(&item.command.key()) => (item.label.clone(), 1),
-                Node::Submenu { label, children, .. } if bar_groups(children, held, &format!("{path} › {label}"), out) => (label.clone(), 1),
-                Node::Heading(label) => (format!("#{label}"), 0),
+            let name = match node {
+                Node::Item(item) if held.contains_key(&item.command.key()) => item.label.clone(),
+                Node::Submenu { label, children, .. } if bar_groups(children, held, &format!("{path} › {label}"), out) => label.clone(),
+                Node::Heading(label) => {
+                    heading = Some(format!("#{label}"));
+                    continue;
+                }
                 _ => continue,
             };
+            names.extend(heading.take());
             names.push(name);
-            entries += entry;
         }
-        if entries > 0 {
+        if !names.is_empty() {
             groups.push(names);
         }
     }
