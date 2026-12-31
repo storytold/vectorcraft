@@ -44,7 +44,10 @@ fn the_random_blend_warning_goes_with_the_resources_that_joined() {
         let unexpanded = super::Unexpanded::of(&d, rolls_back, true, &raster);
         join(&mut d, &mut raster);
         assert_eq!(state(&d, &raster), (true, true), "joined, rolls back: {rolls_back}");
+        // An image made for the art lost a blend mode, which goes with the image.
+        raster.blends_lost = true;
         unexpanded.restore(&mut d, &mut raster);
+        assert!(!raster.blends_lost, "rolls back: {rolls_back}");
         assert_eq!(state(&d, &raster), (!rolls_back, !rolls_back), "discarded, rolls back: {rolls_back}");
         join(&mut d, &mut raster);
         assert_eq!(state(&d, &raster), (true, true), "joined again, rolls back: {rolls_back}");

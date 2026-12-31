@@ -2597,7 +2597,7 @@ fn expanded_instance(d: &mut Document, c: &Node, depth: usize, budget: &mut u64,
     }
     let art = vectorcraft_render::instance_art(&sym.art, c);
     let row = rasterfx::split_at(d, c);
-    let before = has_raster.then(|| (d.clone(), raster.images, raster.pixels));
+    let before = has_raster.then(|| Unexpanded::of(d, true, false, raster));
     let image = if has_raster { raster_image(d, c, row, false, raster).ok()? } else { None };
     *budget -= count;
     let mut v = c.clone();
@@ -2616,10 +2616,10 @@ fn expanded_instance(d: &mut Document, c: &Node, depth: usize, budget: &mut u64,
         })
     };
     let Ok(art) = art_with_file_resources(d, &v, None, raster, &evaluate) else {
-        // The instance stays as it is, so the image made for it leaves the document.
-        if let Some((before, images, pixels)) = before {
-            restore_document(d, before);
-            (raster.images, raster.pixels) = (images, pixels);
+        // The instance stays as it is, so the image made for it leaves the document, and what the image lost
+        // is not reported.
+        if let Some(before) = before {
+            before.restore(d, raster);
         }
         return None;
     };
