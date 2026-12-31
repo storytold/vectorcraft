@@ -20,11 +20,13 @@
 //! the caller).
 
 mod copies;
+pub(crate) mod gradient_meshes;
 mod graphics;
 mod left_clips;
 mod made;
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
 pub(crate) use copies::{Mark as CopiesMark, Spent};
+pub use gradient_meshes::finding_gradient_meshes;
 pub use graphics::{inline_placement_key, inline_symbols, reserved_symbol_names, with_own_inline_symbols};
 pub use left_clips::{
     ClipRoom, HiddenClips, MeasuredClips, OpenedClip, clip_copies, clip_copies_pass_limit, clip_region, clip_without_copies, clips_by_copies,
@@ -1377,8 +1379,10 @@ fn bake_live_contents(d: &mut Document, n: &Node, place: Place, faces: bool) -> 
             None
         })
     };
+    let meshes = gradient_meshes::mark();
     let (baked, incomplete) = crate::trial_effects(|| charged(d));
     if baked.is_none() {
+        gradient_meshes::drop_since(meshes);
         placed.drop_since();
         graphics::discard_since(d, symbols);
     }
@@ -3032,7 +3036,10 @@ fn bake_node(d: &mut Document, n: &Node) -> Option<Node> {
     if made::refused() {
         return None;
     }
-    if n.extras().drawn_instance { bake_drawn_instance(d, n) } else { copies::counted(d, n, |d| bake_within_limit(d, n)) }
+    let meshes = gradient_meshes::mark();
+    let out = if n.extras().drawn_instance { bake_drawn_instance(d, n) } else { copies::counted(d, n, |d| bake_within_limit(d, n)) };
+    gradient_meshes::settle(meshes, n, out.is_some());
+    out
 }
 
 /// [`bake_node`] for the art of an instance drawn with its own effects.
@@ -5912,9 +5919,11 @@ pub fn expand_art(d: &mut Document, n: &mut Node, stroke_art: StrokeArt) {
 /// is given as the art [`reshape`] makes of it. `None` when `n` has neither a stroke to
 /// outline nor a geometry effect, so bending first changes nothing. Inside an evaluation that
 /// requires complete outlines ([`try_live_outlines`](crate::try_live_outlines)), a stroke too
-/// complex to outline completely is reported as that evaluation's failure.
+/// complex to outline completely is reported as that evaluation's failure. [`finding_gradient_meshes`] is told
+/// of the meshes it makes.
 pub fn bake_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    bake_appearance_as(doc, n, Some(|path, rule, st| Ok(Some(crate::geometry::live_outline_region(path, rule, st))))).ok().flatten()
+    let outline: OutlineStroke = |path, rule, st| Ok(Some(crate::geometry::live_outline_region(path, rule, st)));
+    bake_appearance_as(doc, n, Some(outline), &|g, meshes| gradient_meshes::note(doc, n, g, meshes)).ok().flatten()
 }
 
 /// [`bake_appearance`] for art that effects then reshape, move or copy: a stroke with a gradient
@@ -5925,13 +5934,19 @@ pub(crate) fn bake_appearance_for_effects(doc: Option<&Document>, n: &Node) -> O
         let keep = st.path_gradient().is_some() || st.opacity <= 0.0;
         Ok((!keep).then(|| crate::geometry::live_outline_region(path, rule, st)))
     };
-    bake_appearance_as(doc, n, Some(outline)).ok().flatten()
+    bake_appearance_as(doc, n, Some(outline), &|_, _| {}).ok().flatten()
 }
 
 /// [`bake_appearance`] with an error if a stroke it outlines is too complex to outline completely.
 pub fn try_bake_appearance(doc: Option<&Document>, n: &Node) -> Result<Option<Node>, TooComplex> {
+    try_bake_appearance_noting_meshes(doc, n, &|_, _| {})
+}
+
+/// Bakes the appearance and reports each gradient stroke converted to meshes, including the points it kept.
+/// The caller keeps these observations only when it uses the baked art.
+pub fn try_bake_appearance_noting_meshes(doc: Option<&Document>, n: &Node, note: &GradientMeshes<'_>) -> Result<Option<Node>, TooComplex> {
     let outline: OutlineStroke = |path, rule, st| crate::geometry::try_live_outline_region(path, rule, st).map(Some);
-    crate::try_live_outlines(|| bake_appearance_as(doc, n, Some(outline)))?
+    crate::try_live_outlines(|| bake_appearance_as(doc, n, Some(outline), note))?
 }
 
 /// [`bake_appearance`] for the glyph outlines of type in an envelope with Distort Appearance:
@@ -5941,7 +5956,7 @@ pub fn try_bake_appearance(doc: Option<&Document>, n: &Node) -> Result<Option<No
 /// at its own weight, as `.ai` files draw the strokes of type in an envelope (#6644). `None` when
 /// it has no geometry effect, so bending first changes nothing.
 pub fn bake_type_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    bake_appearance_as(doc, n, None).ok().flatten()
+    bake_appearance_as(doc, n, None, &|_, _| {}).ok().flatten()
 }
 
 /// [`bake_appearance`] for group or layer `n` in an envelope with Distort Appearance, such as the
@@ -6033,7 +6048,10 @@ fn bakes_to_its_shape(doc: Option<&Document>, n: &Node) -> bool {
     }
 }
 
-/// The filled outline of a stroke along a path; `None` for a stroke that stays a stroke.
+/// A callback with the input gradient and the meshes baked from its stroke.
+type GradientMeshes<'a> = dyn Fn(&vectorcraft_doc::color::Gradient, &[vectorcraft_doc::live::GradientMesh]) + 'a;
+
+/// The filled outline of a stroke along a path, or `None` for a stroke that stays a stroke.
 type OutlineStroke = fn(&PathData, FillRule, &StrokeLayer) -> Result<Option<PathData>, TooComplex>;
 
 /// Bake path appearance using `outline` for unbrushed strokes, or preserve the strokes if it is `None`.
@@ -6041,7 +6059,12 @@ type OutlineStroke = fn(&PathData, FillRule, &StrokeLayer) -> Result<Option<Path
 /// is a stroke that `outline` keeps and that has no geometry effect: it is its own art already. When a
 /// limit leaves out flat art that a 3D effect would make a solid of ([`crate::reshape::flat_art_drawn`])
 /// and the rest gives no solid, the art without it.
-fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineStroke>) -> Result<Option<Node>, TooComplex> {
+fn bake_appearance_as(
+    doc: Option<&Document>,
+    n: &Node,
+    outline: Option<OutlineStroke>,
+    note: &GradientMeshes<'_>,
+) -> Result<Option<Node>, TooComplex> {
     use vectorcraft_doc::live::{generation_refusals, reserve_placement_work};
 
     if !reserve_placement_work(|| 0) {
@@ -6082,7 +6105,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
         if object.is_some() {
             crate::reshape::mark_source(&mut m, object, false);
         }
-        bake_appearance_pieces(doc, &mut m, outline)?;
+        bake_appearance_pieces(doc, &mut m, outline, note)?;
         return Ok(reserve_placement_work(|| 0).then_some(m));
     }
     let outlined = |i: &AppearanceItem| outline.is_some() && paints(i) && matches!(i, AppearanceItem::Stroke(s) if s.brush.is_none());
@@ -6127,7 +6150,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
                 };
                 match st.path_gradient() {
                     // A gradient along or across the stroke: its gradient meshes clipped to the outline.
-                    Some(g) => match bake_gradient_stroke(n.id, &ig, rule, st, &g.gradient, outline) {
+                    Some(g) => match bake_gradient_stroke(n.id, &ig, rule, st, &g.gradient, outline, note) {
                         Some(group) => Arc::new(group),
                         None => return Ok(None),
                     },
@@ -6175,6 +6198,7 @@ fn bake_gradient_stroke(
     stroke: &vectorcraft_doc::StrokeLayer,
     gradient: &vectorcraft_doc::color::Gradient,
     outline: PathData,
+    note: &GradientMeshes<'_>,
 ) -> Option<Node> {
     use vectorcraft_doc::live::reserve_placement_work;
 
@@ -6190,6 +6214,9 @@ fn bake_gradient_stroke(
     if !reserve_placement_work(|| 0) {
         return None;
     }
+    if stroke.opacity > 0.0 {
+        note(gradient, &meshes);
+    }
     let meshes = meshes.into_iter().map(|mesh| Node::new(id, NodeKind::Mesh(mesh)));
     let children = std::iter::once(clip).chain(meshes).map(Arc::new).collect();
     let mut group = Node::new(id, NodeKind::Group { children, clip: true });
@@ -6200,9 +6227,9 @@ fn bake_gradient_stroke(
 
 /// [`bake_appearance_as`] every path and compound path in `n` that it changes, in place.
 /// On error, members baked before the error stay baked. The caller drops `n`.
-fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<OutlineStroke>) -> Result<(), TooComplex> {
+fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<OutlineStroke>, note: &GradientMeshes<'_>) -> Result<(), TooComplex> {
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-        if let Some(m) = bake_appearance_as(doc, n, outline)? {
+        if let Some(m) = bake_appearance_as(doc, n, outline, note)? {
             *n = m;
         }
         return Ok(());
@@ -6211,7 +6238,7 @@ fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<
         if !vectorcraft_doc::live::reserve_placement_work(|| 0) {
             break;
         }
-        bake_appearance_pieces(doc, Arc::make_mut(c), outline)?;
+        bake_appearance_pieces(doc, Arc::make_mut(c), outline, note)?;
     }
     Ok(())
 }
