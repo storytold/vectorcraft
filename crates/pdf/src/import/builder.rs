@@ -1570,12 +1570,10 @@ impl<'p> Builder<'p> {
                 // when its one object has them in its shape too. An object with them in its shape stays apart
                 // from a form with an opacity or a mask that are not.
                 let alpha = (opacity < 0.999 || mask.is_some()) && self.open_groups.in_knockout();
-                let is_lone_shape = |art: &[Arc<Node>]| matches!(art, [only] if self.alpha_shapes.contains(&only.id));
-                let lone_shape = is_lone_shape(&children);
-                let shaped =
-                    alpha && f.alpha_is_shape && (is_lone_shape(clip_chain(&children).1) || !children.iter().any(|n| self.is_see_through(n, 0)));
+                let lone_shape = matches!(clip_chain(&children).1, [only] if self.alpha_shapes.contains(&only.id));
+                let shaped = alpha && f.alpha_is_shape && (lone_shape || !children.iter().any(|n| self.is_see_through(n, 0)));
                 if alpha && !shaped && lone_shape {
-                    children = children.into_iter().map(|n| self.shape_element(n)).collect();
+                    self.shape_lone(&mut children);
                 }
                 let (_, art) = clip_chain(&children);
                 let outer = knockout && !own && self.open_groups.draws_elements() && art.len() == 1 && several(art, &self.stencil_masks);
@@ -2223,8 +2221,9 @@ impl<'p> Builder<'p> {
             }
             if self.plain_groups.remove(&n.id).is_some() {
                 let art = Arc::make_mut(&mut n).children_mut().map(std::mem::take).unwrap_or_default();
-                // Objects with their opacity in their shape show through each other as elements too.
-                if !art.iter().all(|c| self.alpha_shapes.contains(&c.id)) {
+                // Objects with their opacity in their shape show through each other as elements too, but one
+                // with a blend mode does not blend with the others.
+                if !art.iter().all(|c| self.alpha_shapes.contains(&c.id) && c.blend == BlendMode::Normal) {
                     self.warn(GROUP_TAKEN_APART);
                 }
                 out.extend(self.knockout_elements(art, depth));
@@ -2373,6 +2372,20 @@ impl<'p> Builder<'p> {
         let mut g = Node::group(self.id(), vec![n]);
         (g.blend, g.knockout) = (blend, Knockout::Off);
         Arc::new(g)
+    }
+
+    /// Puts the one object that is all of `art`, in the clip groups round it ([`clip_chain`]), in the group
+    /// that [`Self::shape_element`] gives it.
+    fn shape_lone(&mut self, art: &mut [Arc<Node>]) {
+        let mut inner = art;
+        for _ in 0..clip_chain(inner).0 {
+            // The first child of a clip group is its clip.
+            let Some(next) = inner.first_mut().and_then(|n| Arc::make_mut(n).children_mut()).and_then(|c| c.get_mut(1..)) else { return };
+            inner = next;
+        }
+        if let [only] = inner {
+            *only = self.shape_element(Arc::clone(only));
+        }
     }
 
     /// The element of a knockout group that `n` makes when it is an area filled with a pattern through

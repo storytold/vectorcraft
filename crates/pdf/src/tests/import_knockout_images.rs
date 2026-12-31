@@ -18,8 +18,8 @@ const YELLOW: [u8; 3] = [255, 255, 0];
 const CUT: &str = "0 50 m 50 0 l 100 50 l 50 100 l h W n";
 
 /// The graphics states of the page and its groups: /H is 50% opaque, /S takes alpha as shape, /O takes it as
-/// opacity, and /N does not say which.
-const STATES: &str = "/H << /ca 0.5 >> /S << /AIS true >> /O << /AIS false >> /N << /ca 1 >>";
+/// opacity, and /N does not say which. /Y multiplies.
+const STATES: &str = "/H << /ca 0.5 >> /S << /AIS true >> /O << /AIS false >> /N << /ca 1 >> /Y << /BM /Multiply >>";
 
 /// A soft mask that is 50% all over the page.
 const FAINT: &str = "0.5 g 0 0 100 100 re f";
@@ -202,6 +202,32 @@ fn opacity_that_is_a_shape_leaves_the_art_of_a_knockout_group_below() {
                 _ => mixed,
             };
             assert_colors(&d, left, mixed, &format!("{draw} {in_form}"));
+        }
+    }
+}
+
+/// A white square at 50%, with alpha as shape, in a form at 50% with alpha as opacity leaves half of the green
+/// below it. The other half is white at 50% on the yellow below the group. A clip in the form changes nothing.
+#[test]
+fn a_shape_in_a_form_with_an_opacity_leaves_only_its_own_part_of_the_art_below() {
+    for clip in ["", CUT] {
+        let in_form = format!("q {clip} /S gs /H gs 1 g 10 40 50 20 re f Q");
+        let d = import(&page_and_form(&RGB, Clear::Soft, true, "/O gs /H gs /F Do", "/X0 Do", &in_form)).unwrap();
+        assert_colors(&d, [128, 192, 64], [128, 192, 64], clip);
+    }
+}
+
+/// Two objects of a form with alpha as shape become elements of the knockout group and still show through each
+/// other. One that multiplies would blend with the first one in the form, so the import warns.
+#[test]
+fn shapes_of_a_form_taken_apart_show_through_each_other_and_a_blend_mode_warns() {
+    for (second, warns) in [("/H gs", false), ("/Y gs", true)] {
+        let in_form = format!("/S gs q /H gs 1 g 10 40 50 20 re f Q {second} 0 g 30 40 30 20 re f");
+        let bytes = page_and_form(&RGB, Clear::Soft, true, "/F Do", "/X0 Do", &in_form);
+        let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(report.warnings.iter().any(|w| w.contains("was taken apart")), warns, "{second}: {:?}", report.warnings);
+        if !warns {
+            assert_colors(&report.document, [128, 192, 128], [64, 96, 64], second);
         }
     }
 }
