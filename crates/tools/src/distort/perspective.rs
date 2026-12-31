@@ -100,8 +100,7 @@ pub use craft_geom::Homography;
 
 mod tools;
 
-#[cfg(test)]
-use tools::resize_cursor;
+pub(crate) use tools::resize_cursor;
 pub use tools::{PerspectiveGridTool, PerspectiveSelectionTool};
 
 fn two() -> u8 {
