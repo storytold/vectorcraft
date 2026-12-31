@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard};
 
 use craft_geom::{Anchor, FillRule, PathData, SubPath};
 use craft_pathops::{Join, PathOpsError};
@@ -15,15 +15,19 @@ const BUDGET: usize = 64 << 20;
 /// What a path is offset by.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Values {
+    /// The rule that tells what the closed subpaths fill.
     pub(crate) rule: FillRule,
+    /// The offset in points. Positive grows, negative insets.
     pub(crate) delta: f64,
+    /// The shape of outer corners.
     pub(crate) join: Join,
+    /// The longest miter, as a multiple of the offset, before a [`Join::Miter`] corner is beveled.
     pub(crate) miter_limit: f64,
 }
 
-/// The offset of a path, and whether it is of all that the path fills
-/// ([`offset_filled`](super::offset_filled)); or why the path can't be offset. Copies of a path share
-/// its anchors.
+/// The offset of a path and a flag, or why the path can't be offset. The flag is false when the
+/// outline of what the rule fills was found but could not be offset, so the path was offset as it is.
+/// Copies of a path share its anchors.
 pub(super) type Made = Result<(PathData, bool), PathOpsError>;
 
 /// One result with what it was made from.
@@ -117,18 +121,28 @@ fn key_of(path: &PathData, values: Values) -> u64 {
     hash.finish()
 }
 
+/// The results, emptied first when a panic stopped a change to them: their indexes and byte count may
+/// not agree then.
+fn locked(kept: &Mutex<Kept>) -> MutexGuard<'_, Kept> {
+    kept.lock().unwrap_or_else(|poisoned| {
+        let mut guard = poisoned.into_inner();
+        *guard = Kept::new(guard.budget);
+        kept.clear_poison();
+        guard
+    })
+}
+
 /// What `make` makes of `path` offset by `values`, or what it made of the same path and values before.
 /// `make` runs without the lock: threads that ask for the same result at once each make it.
 pub(super) fn kept_or(path: &PathData, values: Values, make: impl FnOnce() -> Made) -> Made {
     let key = key_of(path, values);
-    let kept = || KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(made) = kept().get(key, path, values) {
+    if let Some(made) = locked(&KEPT).get(key, path, values) {
         return made;
     }
     #[cfg(test)]
     OFFSETS_MADE.set(OFFSETS_MADE.get() + 1);
     let made = make();
-    kept().insert(key, path, values, &made);
+    locked(&KEPT).insert(key, path, values, &made);
     made
 }
 
@@ -165,6 +179,56 @@ mod tests {
         assert_eq!(kept.get(1, &square(1.0), VALUES), Some(made(1.0)));
         assert_eq!(kept.get(3, &square(3.0), VALUES), Some(made(3.0)));
         assert_eq!((kept.bytes, kept.used.len()), (kept.budget, 2));
+    }
+
+    #[test]
+    fn two_older_results_make_room() {
+        let mut kept = room_for(3);
+        for key in [1, 2, 3] {
+            kept.insert(key, &square(key as f64), VALUES, &made(key as f64));
+        }
+        assert_eq!(kept.get(1, &square(1.0), VALUES), Some(made(1.0)));
+
+        let path = PathData::new((4..7).flat_map(|i| square(f64::from(i) * 10.0).subpaths).collect());
+        let square_bytes = room_for(1).budget;
+        let new_bytes = size_of::<Entry>() + bytes_of(&path) + bytes_of(&square(4.0));
+        assert!(new_bytes > square_bytes && new_bytes <= 2 * square_bytes);
+        kept.insert(4, &path, VALUES, &made(4.0));
+
+        assert_eq!(kept.get(2, &square(2.0), VALUES), None);
+        assert_eq!(kept.get(3, &square(3.0), VALUES), None);
+        assert_eq!(kept.get(1, &square(1.0), VALUES), Some(made(1.0)));
+        assert_eq!(kept.get(4, &path, VALUES), Some(made(4.0)));
+        assert!(kept.bytes <= kept.budget);
+        assert_eq!(kept.bytes, kept.entries.values().map(|entry| entry.bytes).sum::<usize>());
+        assert_eq!(kept.entries.len(), kept.used.len());
+    }
+
+    #[test]
+    fn a_poisoned_lock_discards_results_and_can_be_used_again() {
+        let mut results = room_for(1);
+        let budget = results.budget;
+        results.insert(1, &square(1.0), VALUES, &made(1.0));
+        let kept = Mutex::new(results);
+        std::thread::scope(|scope| {
+            let panicked = scope.spawn(|| {
+                let mut guard = kept.lock().unwrap();
+                guard.used.clear();
+                panic!("stopped while changing the results");
+            });
+            assert!(panicked.join().is_err());
+        });
+        assert!(kept.is_poisoned());
+
+        let mut guard = locked(&kept);
+        assert!(guard.entries.is_empty());
+        assert!(guard.used.is_empty());
+        assert_eq!(guard.bytes, 0);
+        assert_eq!(guard.budget, budget);
+        assert!(!kept.is_poisoned());
+        guard.insert(2, &square(2.0), VALUES, &made(2.0));
+        drop(guard);
+        assert_eq!(kept.lock().unwrap().get(2, &square(2.0), VALUES), Some(made(2.0)));
     }
 
     #[test]

@@ -36,7 +36,8 @@ fn noting_incomplete(made: Made) -> Result<PathData, PathOpsError> {
     Ok(offset)
 }
 
-/// The offset for [`offset_filled`], and whether it is of all that the path fills.
+/// The offset for [`offset_filled`] and a flag. The flag is false when the outline of what the rule
+/// fills was found but could not be offset, so the path was offset as it is.
 fn make(path: &PathData, Values { rule, delta, join, miter_limit }: Values) -> Made {
     // First, so that a path too complex to offset isn't swept for its outline.
     let offset = try_offset_path(path, delta, join, miter_limit)?;
