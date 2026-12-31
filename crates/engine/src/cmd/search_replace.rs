@@ -2877,6 +2877,58 @@ mod tests {
     }
 
     #[test]
+    fn text_replacement_only_changes_runs_matching_the_query_style() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": "foo foo", "size": 12.0})).unwrap()["id"].as_u64().unwrap());
+        let red = Color::from_hex("#ff0000").unwrap();
+        s.edit("Split text styles", |d, _| {
+            let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { panic!() };
+            let mut first = t.runs[0].clone();
+            let mut second = t.runs[0].clone();
+            first.text = "foo ".into();
+            first.style.fill = Paint::solid(red);
+            second.text = "foo".into();
+            second.style.fill = Paint::solid(Color::from_hex("#0000ff").unwrap());
+            t.runs = vec![first, second];
+            refresh_bounds(t);
+            Ok(())
+        })
+        .unwrap();
+        let text_and_red = SearchQuery {
+            conditions: vec![
+                SearchCondition {
+                    field: ConditionField::Text,
+                    op: ConditionOp::Contains,
+                    value: ConditionValue::Text { pattern: "foo".into(), match_case: false, whole_word: false },
+                },
+                SearchCondition {
+                    field: ConditionField::FillColor,
+                    op: ConditionOp::Is,
+                    value: ConditionValue::Color { color: Some(red), tolerance: 0.0 },
+                },
+            ],
+            joiners: vec![LogicOp::And],
+            ..Default::default()
+        };
+        let replaced = execute_search_replace(&mut s, &text_and_red, &ReplaceAction::Text("X".into())).unwrap();
+        assert_eq!(replaced.updated, 1);
+        let text = match &s.doc().unwrap().doc.node(id).unwrap().kind {
+            NodeKind::Text(t) => t.plain_text(),
+            _ => panic!(),
+        };
+        assert_eq!(text, "Xfoo");
+
+        let style_only = SearchQuery { conditions: vec![text_and_red.conditions[1].clone()], ..Default::default() };
+        execute_search_replace(&mut s, &style_only, &ReplaceAction::Text("Y".into())).unwrap();
+        let text = match &s.doc().unwrap().doc.node(id).unwrap().kind {
+            NodeKind::Text(t) => t.plain_text(),
+            _ => panic!(),
+        };
+        assert_eq!(text, "Yfoo");
+    }
+
+    #[test]
     fn shape_replacement_remaps_clip_paint_bounds_to_copied_children() {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();

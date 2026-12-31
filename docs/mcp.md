@@ -28929,7 +28929,7 @@ object is not accepted, so give RGB as a hex string, an array or a tagged `{"mod
 `pointText`, `areaText`, `group`, `image` and `compoundPath`. For path filters, use `kind: "path"` with `value` set to
 `{"mode":"all"}`, `{"mode":"openClosed","closed":bool}`, `{"mode":"compound","compound":bool}`,
 `{"mode":"pointCount","min"?:n,"max"?:n}` or `{"mode":"length","min"?:pt,"max"?:pt}`. `replace` is
-`{kind: "none"}`, a text/style/shape action `{kind: "text"|"fillColor"|"strokeColor"|"strokeWeight"|"opacity"|"font"|"fontSize"|"name"|"shape", value}`, or `{kind: "fillSwatch"|"strokeSwatch", value: {swatch, tint?}}` to keep a global or spot swatch link (`shape`
+`{kind: "none"}`, a text/style/shape action `{kind: "text"|"fillColor"|"strokeColor"|"strokeWeight"|"opacity"|"font"|"fontSize"|"name"|"shape", value}`, where fillColor and strokeColor also accept `value: {swatch, tint?}` to keep a global or spot swatch link (`shape`
 takes a template node id and fits a copy into each matched object's bounds; the template itself is left
 unchanged, and matches inside or containing the template are skipped and counted. Targets that are clipping paths,
 graph-owned marks, or groups with locked or hidden descendants are skipped and counted. Children of a compound path
