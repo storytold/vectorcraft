@@ -17191,7 +17191,22 @@ expanded into stops and separated into C, M, Y and K through the document's own 
 none is assigned). Expand stores the mixes of those inks as CMYK, as the canvas mixes them. Freeform points
 that share CMYK, Gray, RGB or Lab mix in that model to color the mesh points, in either document mode. When the models differ, an RGB document mixes the
 colors in display RGB and stores them in the working RGB space, and a CMYK document separates each point into
-C, M, Y and K through its own profiles and mixes the inks. `fill` also
+C, M, Y and K through its own profiles and mixes the inks.
+Colors between two tints of one global or spot swatch, or between a tint and paper white, stay linked to it at their
+tint. A process swatch keeps its link only where the tint has the color of the gradient, which most of a Perceptual gradient
+hasn't; the other colors are kept without it. Where two spot inks mix, each ink has a part of its own in the clip group, named after the ink, and the upper part
+multiplies over the lower one: the inks stay on their plates and show printed over each other, as the gradient does. With
+translucent stops these parts share an opacity mask, and so does a mesh of a spot ink. A solid shape between a spot ink and process colors is filled with a
+gradient of that one color, since only a gradient's stop holds both; Expand leaves such a fill alone. Where links are kept like this, the shapes of a gradient that overprints lie side by side where the inks change, and a shape
+without ink is a gradient of 0% of a swatch, so the inks below print and Expand leaves it alone. The shapes of other gradients still overlap. Where two inks mix over
+one of the same inks, the upper part adds its ink to that below, where the gradient replaces it. A mesh point can't
+hold both either, so a mesh that needs one gets the process colors and the ink in two parts, and the colors in between
+look a little different, with a warning. So do the tints of a spot ink in a Perceptual gradient and those of an ink that fades on screen in other colors, such as a Lab ink. Spot colors in a freeform gradient, in a gradient mixed around the hue
+wheel and in one that mixes Registration with other colors become process colors, with a warning; PDF export writes
+the first two in process colors too. Outline Stroke does the same for a gradient along or across a stroke. With `strokesToOutlines`,
+Flatten Transparency and exports that flatten make one set of meshes without multiplied layers. The meshes are opaque where the gradient is.
+Two inks, or an ink and process colors, become process colors there, with a warning. PDF/X-1a and EPS files flatten the
+multiplied parts, which in an RGB document turns their spot inks into process colors, with the export's warning. `fill` also
 expands pattern fills: each
 becomes the pattern's tiles that reach the object's box, placed by the pattern's transform, in a clip group shaped like
 the object that isolates their blending, with the fill's opacity, blend mode and effects; the object's other fills
@@ -23773,7 +23788,8 @@ compound paths and compound shapes with their own 3D effect, those under a geome
 and, with a warning, a stroke that is too complex to outline. So do all strokes when a geometry or 3D effect of the
 placed document, or an effect, an envelope, a blend or the own paint of what holds it, makes other art of the document.
 `file.place` without `link` treats the strokes the same way when `replace` gives a document the uneven scale of the
-placed document or image that it replaces.
+placed document or image that it replaces. A gradient along or across such a stroke keeps its spot inks as with
+`object.path.outlineStroke`, with the same warnings, and becomes one set of meshes without multiplied layers where flattening outlines the stroke. The meshes are opaque where the gradient is.
 
 A `distort.transform` with `random` on in the file, in the art of its symbols, patterns and graph designs too, becomes
 one with the values that it takes in the file and `random` off, also when it is hidden. It gets `randomSettled`, which

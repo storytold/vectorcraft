@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData};
-use vectorcraft_color::BlendMode;
+use vectorcraft_color::{BlendMode, Gradient};
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
 use vectorcraft_doc::placed_document::{BrushOwners, PlacedBrushIdentity};
 use vectorcraft_doc::{Appearance, Document, Effect, Knockout, Node, NodeId, NodeKind, ObjectAttributes, ShapeMode};
@@ -16,6 +16,10 @@ use vectorcraft_render::effects::is_id_seeded as seeded;
 
 use crate::expand::{
     ItemImage, drawn_pieces, fill_shape, image_at, item_images, placed_image_items, placing_images, reshaped, unexpanded_copy, with_own_ids,
+};
+use crate::gradient_inks::{
+    InkLayers, InkNotes, InkParts, ink_layers, is_in_one_set, note_inks, note_mesh_inks, note_unlinked, noting_inks, settle_links, shown_colors,
+    stacked,
 };
 use crate::wraps::{note_dropped, take_joinable_wrap};
 
@@ -287,7 +291,7 @@ pub fn stroke_brush<'a>(
 /// The art stroke `st` of a path (`path`, `rule`) paints, as fills: its brush art (with the
 /// stroke's opacity, blend mode and raster effects), or the outline of the stroke (as on the canvas)
 /// filled with the stroke's paint, opacity, blend mode and effects (a gradient along or across the stroke: gradient meshes in a clip group shaped
-/// like the outline). Returns `Ok(None)` when it paints nothing, or an error if outlining fails.
+/// like the outline, with each spot ink in a part of its own unless [`crate::gradient_inks::in_one_set`]). Returns `Ok(None)` when it paints nothing, or an error if outlining fails.
 pub fn outlined_stroke(
     d: &mut Document,
     brushes: &[vectorcraft_brush::Brush],
@@ -320,13 +324,44 @@ pub fn outlined_stroke(
     }
     if let Some(g) = st.path_gradient() {
         // A gradient along or across the stroke: gradient meshes clipped to its outline.
-        let meshes = vectorcraft_render::effects::stroke::gradient_meshes(&path.to_bezpath(), rule, st, &g.gradient);
         let mut clip = shape_node(d, outline, None);
         if crate::clipping::as_clipping_path(&mut clip).is_err() {
             return Ok(None);
         }
-        let meshes: Vec<Node> = meshes.into_iter().map(|m| Node::new(d.alloc_id(), NodeKind::Mesh(m))).collect();
-        let children = std::iter::once(clip).chain(meshes).map(Arc::new).collect();
+        let meshes = |d: &mut Document, g: &Gradient| -> Vec<Node> {
+            let meshes = vectorcraft_render::effects::stroke::gradient_meshes(&path.to_bezpath(), rule, st, g);
+            // Compare links before settling, which drops zero-tint links on purpose.
+            note_mesh_inks(d, g, &meshes);
+            let mut made = Vec::with_capacity(meshes.len());
+            for mut m in meshes {
+                settle_links(d, &mut m);
+                made.push(Node::new(d.alloc_id(), NodeKind::Mesh(m)));
+            }
+            made
+        };
+        let layers = ink_layers(d, &g.gradient, InkParts::Apart);
+        let art = match layers.filter(|l| !is_in_one_set() || (l.layers.len() == 1 && l.opacity.is_none())) {
+            Some(InkLayers { layers, opacity: None, shifted }) if layers.len() == 1 => {
+                note_inks(InkNotes { lost: false, shifted });
+                meshes(d, &layers[0])
+            }
+            Some(InkLayers { layers, opacity, shifted }) => {
+                note_inks(InkNotes { lost: false, shifted });
+                let part = |d: &mut Document, g: &Gradient| {
+                    let art = meshes(d, g).into_iter().map(Arc::new).collect();
+                    Node::group(d.alloc_id(), art)
+                };
+                let parts = layers.iter().map(|layer| part(d, layer)).collect();
+                let opacity = opacity.map(|grays| part(d, &grays));
+                stacked(d, &layers, parts, opacity).into_iter().collect()
+            }
+            None => {
+                note_unlinked(d, &g.gradient);
+                let colors = if is_in_one_set() { shown_colors(d, &g.gradient) } else { g.gradient.without_links() };
+                meshes(d, &colors)
+            }
+        };
+        let children = std::iter::once(clip).chain(art).map(Arc::new).collect();
         let group = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
         let mut art = with_transparency(d, group, st.opacity, st.blend);
         art.appearance.effects = st.effects.clone();
@@ -368,8 +403,12 @@ fn is_live_outline(e: &Effect) -> bool {
 /// Returns `Ok(None)` when `source` has no stroke to outline or when the strokes paint no area
 /// and nothing else is left to replace the path. Returns an error if outlining fails.
 pub fn try_outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], source: &Node) -> Result<Option<Node>> {
-    vectorcraft_render::effects::try_live_outlines(|| outline_strokes(d, brushes, source))
-        .map_err(|_| EngineError::Other(OUTLINE_TOO_COMPLEX.into()))?
+    let (result, inks) = noting_inks(|| vectorcraft_render::effects::try_live_outlines(|| outline_strokes(d, brushes, source)));
+    let art = result.map_err(|_| EngineError::Other(OUTLINE_TOO_COMPLEX.into()))??;
+    if art.is_some() {
+        note_inks(inks);
+    }
+    Ok(art)
 }
 
 fn outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], source: &Node) -> Result<Option<Node>> {
@@ -698,7 +737,9 @@ pub fn try_outline_compound_shape(d: &mut Document, brushes: &[vectorcraft_brush
     let Some(mut art) = vectorcraft_render::effects::evaluate_container(Some(&*d), n) else { return Ok(None) };
     art.extras_mut().compound_shape = false;
     stand_in_once(&mut art, n);
-    outline_member_strokes(d, brushes, &mut art)?;
+    let (outlined, inks) = noting_inks(|| outline_member_strokes(d, brushes, &mut art));
+    outlined?;
+    note_inks(inks);
     Ok(Some(with_own_ids(d, art)))
 }
 
@@ -840,10 +881,36 @@ pub fn replace_objects(
 
 #[cfg(test)]
 mod tests {
-    use craft_geom::{Affine, Rect};
+    use craft_geom::{Affine, Point, Rect, SubPath};
+    use vectorcraft_color::{Color, GradientKind, GradientPaint, GradientSpread, GradientStop, Paint, Swatch};
+    use vectorcraft_doc::appearance::StrokeGradientMode;
     use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument};
 
     use super::*;
+
+    #[test]
+    fn outlining_warns_when_fitting_a_repeated_gradient_loses_its_spot_inks() {
+        let mut d = Document::new(100.0, 20.0);
+        let color = Color::rgb(0.7, 0.2, 0.1);
+        let names = ["First Ink", "Second Ink"];
+        d.swatches.extend(names.map(|name| Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true }));
+        let stop = |offset, ink: usize| GradientStop { swatch: Some(names[ink].into()), ..GradientStop::new(offset, color) };
+        let mut stops = vec![stop(0.0, 0)];
+        for i in 1..=5 {
+            let offset = i as f32 / 6.0;
+            stops.extend([stop(offset, (i - 1) % 2), stop(offset, i % 2)]);
+        }
+        stops.push(stop(1.0, 1));
+        let path = PathData::single(SubPath::polyline(&[Point::new(5.0, 10.0), Point::new(95.0, 10.0)], false));
+        for (repeats, lost) in [(2, false), (100, true)] {
+            let g = Gradient { spread: GradientSpread::Repeat, repeats, ..Gradient::new(GradientKind::Linear, stops.clone()) };
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+            let st = StrokeLayer { gradient_mode: StrokeGradientMode::Along, ..StrokeLayer::new(paint, 4.0) };
+            let (art, notes) = crate::gradient_inks::noting_inks(|| outlined_stroke(&mut d, &[], &path, FillRule::NonZero, &st));
+            assert!(art.unwrap().is_some());
+            assert_eq!(notes.lost, lost, "{repeats} repeats");
+        }
+    }
 
     /// A kept brush of a placed file serves the documents that mount the file alike. One that mounts
     /// other brush art reads it again, and one that does not mount its files reads it each time, unless
