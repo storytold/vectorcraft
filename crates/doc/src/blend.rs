@@ -6327,6 +6327,7 @@ const STRETCHES: usize = 1000;
 const SPINE_PLACES: usize = 20 * STRETCHES;
 
 /// The anchor work in one blend above which [`turned_steps_box`] bounds the steps from the prepared keys.
+/// [`placed_steps_box`] takes its work from the same limit.
 const STEP_ANCHOR_WORK: usize = 1_000_000;
 
 /// The largest turn of a segment inside a stretch, in radians, that adds room round the whole step
@@ -7138,6 +7139,23 @@ impl Lerp {
         }
     }
 
+    /// List the pairs of placed art in this pair whose steps outgrow the two ([`PlacedSteps`]). `around` are the
+    /// pairs of groups round this one. In a compound shape (`in_shape`), only the fills and strokes of the shape
+    /// are drawn.
+    fn placed_steps<'a>(&'a self, around: &[&'a Self], in_shape: bool, out: &mut Vec<PlacedSteps<'a>>) {
+        match &self.shape {
+            Shape::Group { children, clip } => {
+                let in_shape = in_shape || blends_as_compound_shape(&self.a, &self.b);
+                let around: Vec<&Self> = around.iter().copied().chain([self]).collect();
+                // The clipping paths are the first pair.
+                let shown = if *clip { 1 } else { children.len() };
+                children.iter().take(shown).for_each(|child| child.placed_steps(&around, in_shape, out));
+            }
+            Shape::Placed if outgrows_keys(&self.a, &self.b) => out.push(PlacedSteps { pair: self, own: !in_shape, around: around.to_vec() }),
+            _ => {}
+        }
+    }
+
     /// The step of this pair of groups at `place`, its shape and color positions, with `member` as its only
     /// member.
     fn step_round(&self, member: Node, (t, tc): (f64, f64)) -> Node {
@@ -7160,14 +7178,13 @@ impl Lerp {
 /// steps anywhere between the keys, and `moved` how far the spine moves them. `inner` measures how far the
 /// paint in an object reaches from its paths, and `measure` is as in [`uneven_reach`].
 fn turned_steps_box(
-    mut pair: Lerp,
+    pair: &Lerp,
     (spec, railed): (&BlendSpec, bool),
     (steps, moved): (Option<usize>, Option<&MovedSteps>),
     left: &mut usize,
     inner: &impl Fn(&Arc<Node>) -> f64,
     measure: &impl Fn(&Node, bool) -> Option<Rect>,
 ) -> Option<Rect> {
-    pair.set_stroke_edges(spec.stroke_edges && !single_strokes());
     let mut turned = Vec::new();
     pair.turned_steps((&[], &[]), false, spec.rings, &mut turned);
     let anchors = turned.iter().map(TurnedSteps::anchor_work).fold(0usize, usize::saturating_add);
@@ -7206,8 +7223,9 @@ fn turned_steps_box(
 /// The box of the steps between `keys` that paint past the boxes of the keys, although neither key's paint
 /// is outgrown ([`point_pair_reach`]): the easing gives a step near one key the stroke weight of the other
 /// ([`BlendSpec::color_position`]), the steps change halfway from one key's copies, joins, caps,
-/// alignments and arrowheads to the other's, they close a contour that is open in one key, or their
-/// segments and corners have other directions than those of the keys ([`TurnedSteps`]). `painted` are the
+/// alignments and arrowheads to the other's, they close a contour that is open in one key, their
+/// segments and corners have other directions than those of the keys ([`TurnedSteps`]), or they show placed art
+/// that turns or has another size than that of the other key ([`PlacedSteps`]). `painted` are the
 /// visual boxes of the keys, and `measure` gives the geometric box of an object, or with `true` its visual
 /// box, in the same frame. When a key holds a blend, the box allows for steps anywhere between the keys.
 /// Otherwise it uses the counted step positions. The keys and steps that the spine moves off the straight
@@ -7239,7 +7257,8 @@ pub(crate) fn uneven_reach(
         let matches = stored(i);
         let reordered = starts != (None, None) || matches.is_some_and(moves_anchors);
         let turned = may_turn_strokes(a, b, TurningStrokes::default(), false, reordered);
-        if excess.is_none() && !turned && !on_spine {
+        let outgrown = holds_outgrown_art(a, b);
+        if excess.is_none() && !turned && !outgrown && !on_spine {
             continue;
         }
         let (rail, steps, curve_lengths) = drawn.get_or_init(|| {
@@ -7256,21 +7275,25 @@ pub(crate) fn uneven_reach(
         let moved = moving.map(|rail| MovedSteps { rail, pair: i, frame, stretches, curve_lengths });
         let steps = steps.get(i).copied().flatten();
         let placing = (spec, rail.is_some());
-        let boxes = if let Some(moved) = &moved {
-            let boxes = room_for_pictures((a, b), (*first, *second), measure);
+        let boxes = (*first, *second);
+        if let Some(moved) = &moved {
             let stroked = room_for_point_strokes((a, b), boxes, &inner, measure);
             reach = craft_geom::union_opt(reach, moved_pair_reach(stroked, placing, steps, moved));
-            boxes
-        } else {
-            (*first, *second)
-        };
+        }
         if !excess.is_none() {
             reach = craft_geom::union_opt(reach, uneven_pair_reach(boxes, excess, placing, steps, moved.as_ref()));
         }
-        if turned && steps != Some(0) {
-            let pair = matched_pair(a, b, starts, matches).0;
-            let steps = turned_steps_box(pair, placing, (steps, moved.as_ref()), &mut left, &inner, measure);
-            reach = craft_geom::union_opt(reach, steps);
+        if (turned || outgrown) && steps != Some(0) {
+            let mut pair = matched_pair(a, b, starts, matches).0;
+            pair.set_stroke_edges(spec.stroke_edges && !single_strokes());
+            if outgrown {
+                let steps = placed_steps_box(&pair, placing, (steps, moved.as_ref(), frame), &mut left, measure);
+                reach = craft_geom::union_opt(reach, steps);
+            }
+            if turned {
+                let steps = turned_steps_box(&pair, placing, (steps, moved.as_ref()), &mut left, &inner, measure);
+                reach = craft_geom::union_opt(reach, steps);
+            }
         }
     }
     reach
@@ -7305,29 +7328,203 @@ fn room_for_point_strokes(
     (grown(first, a), grown(second, b))
 }
 
-/// `first` and `second`, the visual boxes of keys `a` and `b`, each with the box of the other key's picture placed
-/// as the key is. A step between two images, placed documents or symbol instances shows the picture of the nearer
-/// key, with a placement between those of the keys, so its box is between the two that this gives.
-fn room_for_pictures((a, b): (&Node, &Node), (first, second): (Rect, Rect), measure: &impl Fn(&Node, bool) -> Option<Rect>) -> (Rect, Rect) {
-    let pictures = matches!(
-        (&a.kind, &b.kind),
-        (NodeKind::Image(_), NodeKind::Image(_))
-            | (NodeKind::PlacedDocument(_), NodeKind::PlacedDocument(_))
-            | (NodeKind::SymbolInstance { .. }, NodeKind::SymbolInstance { .. })
-    );
-    // The corners of distorted images lie between those of the keys.
-    if !pictures || a.is_distorted_image() || b.is_distorted_image() {
-        return (first, second);
+/// The transform that places the art of image, placed document, symbol instance or text object `n`. `None` for
+/// other objects.
+fn art_placement(n: &Node) -> Option<Affine> {
+    match &n.kind {
+        NodeKind::Image(o) => Some(o.xf),
+        NodeKind::PlacedDocument(o) => Some(o.xf),
+        NodeKind::SymbolInstance { xf, .. } => Some(*xf),
+        NodeKind::Text(o) => Some(o.xf),
+        _ => None,
     }
-    let (mut own, mut other) = (a.clone(), b.clone());
-    match (&mut own.kind, &mut other.kind) {
-        (NodeKind::Image(x), NodeKind::Image(y)) => std::mem::swap(&mut x.xf, &mut y.xf),
-        (NodeKind::PlacedDocument(x), NodeKind::PlacedDocument(y)) => std::mem::swap(&mut x.xf, &mut y.xf),
-        (NodeKind::SymbolInstance { xf: x, .. }, NodeKind::SymbolInstance { xf: y, .. }) => std::mem::swap(x, y),
-        _ => {}
+}
+
+/// Whether the steps between `a` and `b`, two images, placed documents, symbol instances or text objects, can
+/// reach past the boxes between those of the two. Such a step shows the art of the nearer object
+/// ([`Shape::Placed`]), which can be larger than the other one's, and the box of art that turns on the way is
+/// larger than the boxes of the objects.
+fn outgrows_keys(a: &Node, b: &Node) -> bool {
+    let Some((from, to)) = art_placement(a).zip(art_placement(b)) else { return false };
+    let (from, to) = (decompose(from), decompose(to));
+    let same_art = match (&a.kind, &b.kind) {
+        // The corners of distorted images lie between those of the keys.
+        (NodeKind::Image(x), NodeKind::Image(y)) => {
+            if a.is_distorted_image() || b.is_distorted_image() {
+                return false;
+            }
+            (x.width, x.height) == (y.width, y.height)
+        }
+        (NodeKind::PlacedDocument(x), NodeKind::PlacedDocument(y)) => (x.width, x.height) == (y.width, y.height),
+        (NodeKind::SymbolInstance { symbol: x, .. }, NodeKind::SymbolInstance { symbol: y, .. }) => {
+            x == y && a.extras().symbol_overrides == b.extras().symbol_overrides
+        }
+        (NodeKind::Text(x), NodeKind::Text(y)) => {
+            let same_type = match (&x.kind, &y.kind) {
+                (crate::text::TextKind::Point, crate::text::TextKind::Point) => same_point_type(x, y),
+                (crate::text::TextKind::Area { .. }, crate::text::TextKind::Area { .. }) => true,
+                _ => false,
+            };
+            same_type && (from[3..] == to[3..] || x.local_bounds() == y.local_bounds())
+        }
+        _ => return false,
+    };
+    !same_art || short_turn(to[2] - from[2]).abs() > 1e-9
+}
+
+/// Whether `n` is an object with an [`art_placement`] or a group that holds one.
+fn holds_placed_art(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Group { children, .. } => children.iter().any(|child| holds_placed_art(child)),
+        _ => art_placement(n).is_some(),
     }
-    let with = |key: Rect, picture: &Node| measure(picture, true).map_or(key, |b| b.union(key));
-    (with(first, &other), with(second, &own))
+}
+
+/// Whether `a` and `b`, or two of their members that blend to each other, have steps that outgrow them
+/// ([`outgrows_keys`]).
+fn holds_outgrown_art(a: &Node, b: &Node) -> bool {
+    if !holds_placed_art(a) || !holds_placed_art(b) {
+        return false;
+    }
+    let Some((clip, pairs)) = member_pairing(a, b) else { return outgrows_keys(a, b) };
+    let shown = if clip { 1 } else { pairs.len() };
+    // A member without a counterpart shrinks evenly to a point.
+    pairs.into_iter().take(shown).any(|(i, j)| {
+        let members = i.and_then(|i| member_node(a, i)).zip(j.and_then(|j| member_node(b, j)));
+        members.is_some_and(|(x, y)| holds_outgrown_art(x, y))
+    })
+}
+
+/// The work of measuring a symbol instance once, as a share of [`STEP_ANCHOR_WORK`]. An image takes 1, and type
+/// 1 for each byte.
+const INSTANCE_WORK: usize = 100;
+
+/// The fewest stretches between two keys in which [`placed_steps_box`] measures steps that are not counted.
+const FEWEST_STRETCHES: usize = 16;
+
+/// A pair of images, placed documents, symbol instances or text objects whose steps outgrow the two
+/// ([`outgrows_keys`]).
+struct PlacedSteps<'a> {
+    pair: &'a Lerp,
+    /// Whether the fills and strokes of the objects themselves count.
+    own: bool,
+    /// The pairs of groups that hold the objects, the outermost first.
+    around: Vec<&'a Lerp>,
+}
+
+impl PlacedSteps<'_> {
+    /// The work of measuring one step.
+    fn work(&self) -> usize {
+        let art = |n: &Node| match &n.kind {
+            NodeKind::Text(o) => o.runs.iter().map(|r| r.text.len()).fold(1usize, usize::saturating_add),
+            NodeKind::SymbolInstance { .. } => INSTANCE_WORK,
+            _ => 1,
+        };
+        art(&self.pair.a).max(art(&self.pair.b)).saturating_add(self.around.len())
+    }
+
+    /// The step whose shape is at `t` and whose colors are at `tc`, in the groups that paint round it.
+    fn step(&self, (t, tc): (f64, f64)) -> Node {
+        let mut step = self.pair.at_eased(t, tc);
+        let near = if t < 0.5 { &self.pair.a } else { &self.pair.b };
+        // Type of another size has no layout yet.
+        if let (NodeKind::Text(o), NodeKind::Text(near), NodeKind::Text(x), NodeKind::Text(y)) =
+            (&mut step.kind, &near.kind, &self.pair.a.kind, &self.pair.b.kind)
+            && matches!(o.kind, crate::text::TextKind::Point)
+            && o.cached_bounds.is_none()
+            && near.cached_bounds.is_some()
+        {
+            o.cached_bounds = Some(text_step_box(near, x, y, t));
+        }
+        if !self.own {
+            step.appearance = Appearance::default().into();
+        }
+        self.around.iter().rev().fold(step, |step, group| group.step_round(step, (t, tc)))
+    }
+
+    /// The box of the steps anywhere between the objects, measured at the ends of `stretches` stretches.
+    fn box_between(
+        &self,
+        (spec, railed): (&BlendSpec, bool),
+        stretches: usize,
+        (moved, frame): (Option<&MovedSteps>, Affine),
+        measure: &impl Fn(&Node, bool) -> Option<Rect>,
+    ) -> Option<Rect> {
+        let position = |j: usize| step_position(spec, railed, j, stretches - 1);
+        let mut start = position(0);
+        let mut reach = None;
+        for j in 1..=stretches {
+            let end = position(j);
+            let colors: Vec<f64> = split_at_switch(start.1, end.1).into_iter().flat_map(|(x, y)| [x, y]).collect();
+            // The strokes change from one color position to the other while the art moves.
+            let painted = |t: f64| colors.iter().filter_map(|&tc| measure(&self.step((t, tc)), true)).reduce(|x, y| x.union(y));
+            for (from, to) in split_at_switch(start.0, end.0) {
+                let Some((first, last)) = painted(from).zip(painted(to)) else { continue };
+                let room = self.turn_room([(from, first), (to, last)], frame);
+                let boxes = [first, last].map(|b| b.inflate(room, room));
+                let steps = moved.map_or_else(|| boxes[0].union(boxes[1]), |moved| moved.over_stretch([from, to], boxes));
+                reach = craft_geom::union_opt(reach, Some(steps));
+            }
+            start = end;
+        }
+        reach
+    }
+
+    /// How far the art can reach past the boxes between those at the two `ends` of a stretch, each a place and the
+    /// box there in the measuring `frame`, because it turns on the way. A point at distance `r` from the origin
+    /// of the art, which turns by `d` while its distance changes evenly, stays within `r (d² + 4 d) / 8` of the
+    /// straight line.
+    fn turn_room(&self, ends: [(f64, Rect); 2], frame: Affine) -> f64 {
+        let Some((a, b)) = art_placement(&self.pair.a).zip(art_placement(&self.pair.b)) else { return 0.0 };
+        let turn = short_turn(decompose(b)[2] - decompose(a)[2]).abs() * (ends[1].0 - ends[0].0).abs();
+        let farthest = ends.map(|(t, painted)| {
+            let origin = frame * lerp_affine(a, b, t).translation().to_point();
+            let (x, y) =
+                ((painted.x0 - origin.x).abs().max((painted.x1 - origin.x).abs()), (painted.y0 - origin.y).abs().max((painted.y1 - origin.y).abs()));
+            x.hypot(y)
+        });
+        turn * (turn / 8.0 + 0.5) * farthest[0].max(farthest[1]) * stretch_ratio(frame)
+    }
+}
+
+/// How many times farther `frame` stretches lengths in one direction than in another: 1 for a turn. Also 1 for a
+/// frame that flattens to a line.
+fn stretch_ratio(frame: Affine) -> f64 {
+    let [a, b, c, d, ..] = frame.as_coeffs();
+    let half = (a * a + b * b + c * c + d * d) / (2.0 * (a * d - b * c).abs());
+    if half.is_finite() { half + (half * half - 1.0).max(0.0).sqrt() } else { 1.0 }
+}
+
+/// The box of the steps of `pair` that show placed art and outgrow the two objects ([`PlacedSteps`]). `steps` is
+/// the number of steps, or `None` for steps anywhere between the keys, and `moved` how far the spine moves them.
+/// Steps are measured one by one when the work fits in what is `left` of [`STEP_ANCHOR_WORK`], and otherwise
+/// in stretches that share it. `frame` and `measure` are as in [`uneven_reach`].
+fn placed_steps_box(
+    pair: &Lerp,
+    placing: (&BlendSpec, bool),
+    (steps, moved, frame): (Option<usize>, Option<&MovedSteps>, Affine),
+    left: &mut usize,
+    measure: &impl Fn(&Node, bool) -> Option<Rect>,
+) -> Option<Rect> {
+    let mut placed = Vec::new();
+    pair.placed_steps(&[], false, &mut placed);
+    let work = placed.iter().map(PlacedSteps::work).fold(0usize, usize::saturating_add);
+    let affordable = *left / work.max(1);
+    let share = moved.map_or(STRETCHES, |moved| moved.stretches);
+    if let Some(steps) = steps.filter(|&steps| steps <= affordable && (moved.is_none() || steps <= share)) {
+        *left -= work * steps;
+        let step_box = |j: usize| {
+            let place = step_position(placing.0, placing.1, j, steps);
+            let painted = placed.iter().filter_map(|steps_of| measure(&steps_of.step(place), true)).reduce(|x, y| x.union(y))?;
+            Some(painted + moved.map_or(Vec2::ZERO, |moved| moved.offset(place.0)))
+        };
+        return (1..=steps).filter_map(step_box).reduce(|x, y| x.union(y));
+    }
+    // Each stretch is measured at both ends, at two color positions.
+    let stretches = share.min(affordable / 4).max(FEWEST_STRETCHES);
+    *left = left.saturating_sub(work.saturating_mul(4 * stretches));
+    let between = placed.iter().filter_map(|steps_of| steps_of.box_between(placing, stretches, (moved, frame), measure));
+    between.reduce(|x, y| x.union(y))
 }
 
 /// The box at `t` on the way from box `a` to box `b`.
@@ -23655,21 +23852,107 @@ mod tests {
         }
     }
 
-    /// A step between images of different sizes shows the nearer one with a placement between those of the keys. At
-    /// a bend of the spine, a step that shows the larger one reaches past the keys and the spine.
-    #[test]
-    fn a_blends_box_holds_the_images_at_a_bend() {
-        let image = |x: f64, y: f64, size: u32| {
-            let xf = Affine::translate((x, y));
-            let picture =
-                crate::ImageObject { key: "pic".into(), width: size, height: size, xf, link: None, placement: Default::default(), pixels: None };
-            Node::new(NodeId(2), NodeKind::Image(Box::new(picture)))
+    /// An image of `size` by `size` pixels placed by `xf`.
+    fn image_at(size: u32, xf: Affine) -> Node {
+        let picture =
+            crate::ImageObject { key: "pic".into(), width: size, height: size, xf, link: None, placement: Default::default(), pixels: None };
+        Node::new(NodeId(2), NodeKind::Image(Box::new(picture)))
+    }
+
+    /// A placed document of `size` by `size` pt placed by `xf`.
+    fn placed_file_at(size: f64, xf: Affine) -> Node {
+        let file = crate::PlacedDocument {
+            link: crate::LinkInfo::new("/art/placed.vectorcraft"),
+            key: "blend-steps-placed".into(),
+            bounding: false,
+            page_box: crate::PageBox::Crop,
+            width: size,
+            height: size,
+            xf,
+            placement: Default::default(),
         };
-        // The fifth of seven steps sits on the bend and shows the larger image.
+        Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(file)))
+    }
+
+    /// A step between images, placed documents or type of different sizes shows the nearer one with a placement
+    /// between those of the keys, also in groups. At a bend of the spine, a step that shows the larger one reaches
+    /// past the keys and the spine.
+    #[test]
+    fn a_blends_box_holds_the_placed_art_at_a_bend() {
+        let type_at = |x: f64, letters: &str| {
+            let text = crate::TextObject::point(Point::ZERO, letters, crate::CharStyle::default());
+            let mut n = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
+            n.transform(Affine::translate(Vec2::new(x, 0.0) - center_of(&n).to_vec2()), false);
+            n
+        };
+        let images = [image_at(10, Affine::translate((-5.0, -5.0))), image_at(100, Affine::translate((70.0, -50.0)))];
+        let files = [placed_file_at(10.0, Affine::translate((-5.0, -5.0))), placed_file_at(100.0, Affine::translate((70.0, -50.0)))];
+        let type_ = [type_at(0.0, "I"), type_at(120.0, "A long line of type")];
+        // The fifth of seven steps sits on the bend and shows the art of the second key.
         let spec = along(&[(0.0, 0.0), (120.0, -90.0), (120.0, 0.0)], 7);
-        let [bounds, painted, keys] = blend_boxes(&image(-5.0, -5.0, 10), &image(70.0, -50.0, 100), spec);
-        assert!(painted.x1 > keys.x1 + 15.0, "{painted:?} reaches past the keys {keys:?}");
-        assert!(bounds.inflate(1e-6, 1e-6).contains_rect(painted), "{bounds:?} holds {painted:?}");
+        for (what, keys) in [("images", images), ("placed documents", files), ("type", type_)] {
+            for grouped in [false, true] {
+                let [a, b] = keys.clone().map(|key| if grouped { group_of(vec![key]) } else { key });
+                let [bounds, painted, keys] = blend_boxes(&a, &b, spec.clone());
+                assert!(painted.x1 > keys.x1 + 5.0, "{what}, grouped {grouped}: {painted:?} reaches past the keys {keys:?}");
+                assert!(bounds.inflate(1e-6, 1e-6).contains_rect(painted), "{what}, grouped {grouped}: {bounds:?} holds {painted:?}");
+            }
+        }
+    }
+
+    /// The step between two images or symbol instances of which one is turned by 90 degrees is turned by 45, and
+    /// its box is larger than both. The blend's box holds it on a straight line and at a bend of the spine, also
+    /// when a blend in the keys leaves the steps without a count.
+    #[test]
+    fn a_blends_box_holds_the_steps_of_placed_art_that_turns() {
+        let second = Affine::translate((400.0, 0.0)) * craft_geom::rotate_deg(90.0);
+        let images = [image_at(100, Affine::IDENTITY), image_at(100, second)];
+        let instance = |xf: Affine| Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Mark".into(), xf });
+        // An instance without its symbol is a square of 20 pt round its origin.
+        let instances = [
+            Affine::translate((50.0, 50.0)) * Affine::scale(5.0),
+            Affine::translate((350.0, 50.0)) * craft_geom::rotate_deg(90.0) * Affine::scale(5.0),
+        ]
+        .map(instance);
+        let straight = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let bent = along(&[(50.0, 50.0), (200.0, 250.0), (350.0, 50.0)], 1);
+        for (what, keys) in [("images", images), ("symbol instances", instances)] {
+            for (line, spec) in [("a straight line", &straight), ("a bend", &bent)] {
+                let what = format!("{what} on {line}");
+                let [bounds, painted, boxes] = blend_boxes(&keys[0], &keys[1], spec.clone());
+                assert!(painted.y1 > boxes.y1 + 15.0, "{what}: the step reaches past the keys, {painted:?} and {boxes:?}");
+                assert_boxes_match(bounds, painted, &what);
+
+                let nested = |key: &Node| {
+                    let c = center_of(key) - Vec2::new(0.5, 0.5);
+                    group_of(vec![key.clone(), blend_of(filled_square(c.x, c.y, 1.0), filled_square(c.x, c.y, 1.0), BlendSpacing::Steps(1))])
+                };
+                let [bounds, painted, _] = blend_boxes(&nested(&keys[0]), &nested(&keys[1]), spec.clone());
+                assert!(bounds.inflate(1e-6, 1e-6).contains_rect(painted), "{what}, not counted: {bounds:?} holds {painted:?}");
+                assert!(bounds.y1 < painted.y1 + 2.0, "{what}, not counted: {bounds:?} has little more room than {painted:?}");
+            }
+        }
+    }
+
+    /// Steps that turn stay in the box when it is measured in a few long stretches, in any measuring frame.
+    #[test]
+    fn long_stretches_have_room_for_placed_art_that_turns() {
+        let a = image_at(100, Affine::IDENTITY);
+        let b = image_at(40, Affine::translate((400.0, 0.0)) * craft_geom::rotate_deg(150.0));
+        let pair = Lerp::new(&a, &b, (None, None));
+        let spec = BlendSpec::default();
+        let d = crate::Document::new(100.0, 100.0);
+        let symbols = d.symbol_boxes();
+        for frame in [Affine::IDENTITY, craft_geom::rotate_deg(30.0), Affine::new([2.0, 0.0, 0.5, 1.0, 10.0, 0.0])] {
+            let measure = |n: &Node, visual: bool| n.bounds_in_frame(&symbols, frame, visual);
+            // Without work left, the pair gets the fewest stretches.
+            let mut left = 0;
+            let bounds = placed_steps_box(&pair, (&spec, false), (None, None, frame), &mut left, &measure).expect("the steps have bounds");
+            for j in 0..=100 {
+                let step = measure(&pair.at(f64::from(j) / 100.0), true).expect("the step has bounds");
+                assert!(bounds.inflate(1e-6, 1e-6).contains_rect(step), "{frame:?}: {bounds:?} holds {step:?}");
+            }
+        }
     }
 
     /// The keys of a blend share the places that are measured on its spine. With more steps than its share, a
