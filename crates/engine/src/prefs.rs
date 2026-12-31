@@ -458,6 +458,10 @@ pub struct Prefs {
     pub drawing_spacing_guides: bool,
     pub distance_guides: bool,
     pub rotation_angle_ticks: bool,
+    /// Smart Guides › Ctrl Locks the Rotation Line to an Axis: with Smart Guides on and this on,
+    /// holding Ctrl with the Rotate tool locks the line from the reference point to the pointer to
+    /// the nearest horizontal or vertical direction. Off by default.
+    pub rotation_ctrl_axis_lock: bool,
     /// Angle Tick Step: the degrees from one tick of `rotation_angle_ticks` to the next
     /// ([`rotation_step`]).
     pub rotation_tick_step: f64,
@@ -1397,6 +1401,7 @@ impl Default for Prefs {
             drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
+            rotation_ctrl_axis_lock: false,
             rotation_tick_step: rotation_step::DEFAULT_TICK,
             rotation_shift_step: rotation_step::DEFAULT_SHIFT,
             rotation_level_guides: false,

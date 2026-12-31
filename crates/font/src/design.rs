@@ -59,6 +59,8 @@ pub fn empty_glyph(name: impl std::fmt::Display) -> String {
     format!("{EMPTY_GLYPH_START}{name}{EMPTY_GLYPH_END}")
 }
 
+/// The error for an outline that has a contour without area once its points are on the font's grid.
+pub(crate) const COLLAPSED: &str = "Remove stray points and collapsed contours.";
 const EMPTY_GLYPH_START: &str = "The artboard for ";
 const EMPTY_GLYPH_END: &str = " has no filled shape. Draw a closed path with a fill on it.";
 
@@ -159,7 +161,7 @@ fn quadratic(path: &BezPath) -> Result<BezPath, String> {
     }
     validate_coordinates(&out)?;
     if out.area() == 0. && !has_fill(&out)? {
-        return Err("Remove stray points and collapsed contours.".into());
+        return Err(COLLAPSED.into());
     }
     Ok(out)
 }
@@ -317,7 +319,7 @@ fn checked_glyph(glyph: SimpleGlyph) -> Result<SimpleGlyph, String> {
         points.all(|c| (b.0 - a.0) * (c.1 - a.1) == (b.1 - a.1) * (c.0 - a.0))
     });
     if glyph.contours.is_empty() || collapsed || !has_rounded_fill(&glyph)? {
-        return Err("Remove stray points and collapsed contours.".into());
+        return Err(COLLAPSED.into());
     }
     Ok(glyph)
 }
