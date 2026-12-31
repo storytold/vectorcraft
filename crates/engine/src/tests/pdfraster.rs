@@ -2212,6 +2212,41 @@ fn a_fill_stays_a_path_beside_the_image_of_a_stroke_of_no_weight() {
     }
 }
 
+/// On type too, a stroke of no weight with a blend mode becomes an image of its own, below or above the
+/// characters, which stay type with the fill. Without a blend mode to keep, one image holds them all.
+#[test]
+fn type_keeps_the_blend_mode_of_a_stroke_of_no_weight() {
+    use vectorcraft_color::BlendMode::{Multiply, Normal};
+
+    for (blend, below, drawn) in [
+        (Multiply, false, vec![("type", Normal), ("image", Multiply)]),
+        (Multiply, true, vec![("image", Multiply), ("type", Normal)]),
+        (Normal, false, vec![("image", Normal)]),
+    ] {
+        let (mut d, mut n) = over_blue_square(true);
+        let mut look = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+        look.items.truncate(1);
+        let mut row = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+        row.blend = blend;
+        row.effects = vec![white_rasterize()];
+        look.items.insert(usize::from(!below), AppearanceItem::Stroke(row));
+        look.set_contents_at(usize::from(below));
+        n.appearance = look.into();
+        let id = n.id;
+        add(&mut d, n);
+
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        let mut written = vec![];
+        flat.node(id).unwrap().walk(&mut |n| match n.kind {
+            NodeKind::Text(_) => written.push(("type", n.blend)),
+            NodeKind::Image(_) => written.push(("image", n.blend)),
+            _ => {}
+        });
+        assert_eq!(written, drawn, "{blend:?}, below the characters: {below}");
+        assert_eq!(blend_warnings(&d), 0, "{blend:?}, below the characters: {below}");
+    }
+}
+
 /// The path of a fill and the image of a stroke, also one of no weight, never knock each other out, whatever
 /// Knockout Group is on the path and on the group around it.
 #[test]
