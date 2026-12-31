@@ -5,7 +5,7 @@
 //! (<https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/distort-objects-with-envelopes.html>).
 //! The drawn art has the symbols' art bent from the box of that art. A document measures an instance
 //! in an envelope as a square of a fixed size instead, so the envelope is given the box it maps from
-//! ([`Shown::from_art`]).
+//! ([`Shown::mapped_from_art`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -91,7 +91,7 @@ impl Shown {
     /// Envelope `kind`, read from dictionary `o`, mapping from the box of the art that its contents
     /// draw, with the margins of that art's strokes where the file saves its size with them
     /// ([`saved_margin`]). `None` where it maps from that box already.
-    pub(super) fn from_art(&self, o: &Obj, kind: &NodeKind, scale: f64) -> Option<NodeKind> {
+    pub(super) fn mapped_from_art(&self, o: &Obj, kind: &NodeKind, scale: f64) -> Option<NodeKind> {
         let NodeKind::Envelope { content, options, .. } = kind else { return None };
         let boxes = self.doc.symbol_boxes();
         let (mut stroked, mut plain) = (None, None);
