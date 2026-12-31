@@ -26,7 +26,8 @@ const TRANSPARENCY_KEY: &str = "wand-hide-transparency";
 const PARTS: [(&str, &str, &str); 2] =
     [("ui.magicWand.strokeOptions", STROKE_KEY, "Stroke Options"), ("ui.magicWand.transparencyOptions", TRANSPARENCY_KEY, "Transparency Options")];
 
-fn options(app: &mut VectorcraftApp) -> Value {
+/// The Magic Wand's options (`magicWand.options`).
+pub(crate) fn options(app: &mut VectorcraftApp) -> Value {
     app.session.execute("magicWand.options", &json!({})).unwrap_or_default()
 }
 
@@ -66,7 +67,7 @@ fn row(app: &mut VectorcraftApp, ui: &mut Ui, o: &Value, attribute: &Attribute<'
 }
 
 /// The largest color tolerance in the active document: 100 in a CMYK document, else 255.
-fn color_max(app: &VectorcraftApp) -> f64 {
+pub(crate) fn color_max(app: &VectorcraftApp) -> f64 {
     color_tolerance_max(app.session.active().map(|d| d.doc.color_mode).unwrap_or_default())
 }
 

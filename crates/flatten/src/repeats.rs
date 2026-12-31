@@ -7,13 +7,15 @@ use vectorcraft_doc::pattern::RepeatKind;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, pattern};
 use vectorcraft_engine_base::{EngineError, Result};
+use vectorcraft_render::effects::{builds_faces, in_faces};
 
 use crate::own_paint::{PaintScope, before_samples, linked_in_envelopes, repeats_sampled};
 use crate::symbols::InstanceClip;
 
-/// Fresh-id deep copies of `nodes`.
+/// Fresh-id deep copies of `nodes`. A connector among them is attached to the copies of its objects
+/// ([`Document::reid_connector_parts`]).
 pub fn copies(d: &mut Document, nodes: &[Arc<Node>]) -> Vec<Node> {
-    nodes.iter().map(|n| d.reid(n)).collect()
+    d.reid_connector_parts(nodes)
 }
 
 fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>, tracked: &mut HashMap<NodeId, Vec<NodeId>>) {
@@ -29,7 +31,7 @@ fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>, tracked
         }
     });
     if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
-        fix_ids(d, Arc::make_mut(&mut mask.art), placed, tracked);
+        d.with_connectors_kept(Arc::make_mut(&mut mask.art), |d, art| fix_ids(d, art, placed, tracked));
     }
 }
 
@@ -55,8 +57,12 @@ fn past_expansion_limit(label: &str) -> EngineError {
 fn nested_group(d: &mut Document, n: &Node, solid: bool, expanded: Option<(Node, usize)>, label: &str) -> Result<Node> {
     let (mut group, _) = expanded.ok_or_else(|| past_expansion_limit(label))?;
     crate::envelope::keep_own_look(d, n, &mut group, false, solid);
-    for copy in group.children_mut().into_iter().flatten() {
-        *copy = Arc::new(d.reid_with_connectors(copy));
+    // The existing mask keeps the IDs that seed its random effects.
+    let mask = group.extras_if_any().and_then(|extras| extras.mask.take());
+    let id = group.id;
+    let mut group = d.reid_drawn_with_connectors(group, id);
+    if let Some(mask) = mask {
+        group.extras_mut().mask = Some(mask);
     }
     Ok(group)
 }
@@ -94,6 +100,8 @@ pub struct RepeatExpansion<'a> {
     /// Whether placing selected sources leaves group paint that reaches a changed Repeat.
     pub(crate) painted_over: bool,
     scope: PaintScope,
+    /// Whether a 3D effect around the art being expanded builds faces from it.
+    solid: bool,
     /// Whether an envelope in the copies holds the art being expanded. One around the selected Repeat does not
     /// count: it does not expand with the Repeat.
     enveloped: bool,
@@ -111,6 +119,7 @@ impl<'a> RepeatExpansion<'a> {
             left_to_envelopes: HashSet::new(),
             painted_over: false,
             scope: PaintScope::default(),
+            solid: false,
             enveloped: false,
         }
     }
@@ -160,6 +169,7 @@ impl<'a> RepeatExpansion<'a> {
         let clip = InstanceClip::of(d, id);
         let check_paint = self.painting && d.is_visible(id);
         self.scope = PaintScope::of(d, id);
+        self.solid = in_faces(d, id);
         self.enveloped = false;
         self.keep_look(d, &mut art, nested, clip);
         self.finish_copies(d, &mut art, (nested, check_paint), 0, &mut final_ids, clip)?;
@@ -203,9 +213,12 @@ impl<'a> RepeatExpansion<'a> {
     ) -> Result<Node> {
         let (mut group, _) = expanded.ok_or_else(|| past_expansion_limit(label))?;
         crate::envelope::keep_own_look(d, n, &mut group, false, false);
-        for child in group.children_mut().into_iter().flatten() {
-            fix_ids(d, Arc::make_mut(child), self.placed, tracked);
-        }
+        d.with_connectors_kept(&mut group, |d, group| {
+            for child in group.children_mut().into_iter().flatten() {
+                fix_ids(d, Arc::make_mut(child), self.placed, tracked);
+            }
+        });
+        d.release_moved_connector_ends(&mut group);
         Ok(group)
     }
 
@@ -219,7 +232,7 @@ impl<'a> RepeatExpansion<'a> {
     /// [`crate::intertwine::marks_around`] for one around it. `label` starts the error of an expansion
     /// past the limit.
     pub fn expand_nested(&mut self, d: &mut Document, art: &mut Node, label: &str) -> Result<()> {
-        let solid = holds_repeat(art) && vectorcraft_render::effects::in_faces(d, art.id);
+        let solid = holds_repeat(art) && in_faces(d, art.id);
         self.expand_nested_at(d, art, (false, solid), label)?;
         vectorcraft_render::effects::settle_object_pieces(d, art, false);
         Ok(())
@@ -247,7 +260,7 @@ impl<'a> RepeatExpansion<'a> {
         if !holds_repeat(art) {
             return Ok(());
         }
-        let builds = !clipping && (solid || vectorcraft_render::effects::builds_faces(d, art));
+        let builds = !clipping && (solid || builds_faces(d, art));
         // The gradients of a group's own paint fit that larger box too.
         if let Some(pinned) = vectorcraft_render::effects::pinned_container_appearance(d, art) {
             art.appearance = pinned.into();
@@ -305,7 +318,7 @@ impl<'a> RepeatExpansion<'a> {
         let original_id = art.id;
         let stays = self.stays(art);
         let linked = clip.adds_nothing || clip.bends_art() || stays;
-        let placed_depth = if linked { depth } else { crate::symbols::expand_colored_instance(d, art, &mut self.symbols_left, depth)? };
+        let placed_depth = if linked { depth } else { crate::symbols::expand_colored_instance(d, art, self.solid, &mut self.symbols_left, depth)? };
         let check_paint = check_paint && art.visible;
         if placed_depth != depth {
             // Materializing a sampled symbol assigns IDs to artwork that fix_ids could not see.
@@ -350,6 +363,8 @@ impl<'a> RepeatExpansion<'a> {
         self.enveloped = enveloped || matches!(art.kind, NodeKind::Envelope { .. });
         let path = (clip.member(art, true), scope.member(art, true));
         let rest = (clip.member(art, false), scope.member(art, false));
+        let solid = self.solid;
+        self.solid |= builds_faces(d, art);
         // The document does not hold the envelopes in the copies yet.
         let source = vectorcraft_doc::live::envelope_source(art);
         for (i, child) in art.children_mut().into_iter().flatten().enumerate() {
@@ -359,6 +374,7 @@ impl<'a> RepeatExpansion<'a> {
         }
         vectorcraft_doc::live::keep_envelope_source(art, source);
         self.scope = scope;
+        self.solid = solid;
         self.enveloped = enveloped;
         Ok(())
     }

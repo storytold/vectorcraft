@@ -211,6 +211,14 @@ impl HostCalls for VectorcraftApp {
         crate::prefs_dialog::moved::set(self, key, on)
     }
 
+    fn prefs_dialog_save(&mut self, values: serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+        crate::prefs_dialog::save(self, values)
+    }
+
+    fn smart_guides_on(&self) -> bool {
+        self.ui.view.smart_guides
+    }
+
     fn replay(&mut self, id: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
         self.replay(id, params)
     }

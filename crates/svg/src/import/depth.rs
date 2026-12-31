@@ -14,7 +14,7 @@
 //! cap is left out (`files`).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use craft_svg::tree::usvg::roxmltree;
@@ -546,7 +546,13 @@ fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
 /// `most`. At least as deep as usvg goes, whichever values its cascade picks ([`nesting`]); for an SVG
 /// `budget` passed, which bounds the rules matched here. Without recursion.
 pub(super) fn height(xml: &roxmltree::Document, most: usize) -> Option<usize> {
-    Some(nesting::deepest(xml)).filter(|height| *height <= most)
+    height_wrapped(xml, &HashSet::new(), most)
+}
+
+/// [`height`] of `xml` with each element of `wrapped` in one more element. A link to such an element counts
+/// that one too.
+pub(super) fn height_wrapped(xml: &roxmltree::Document, wrapped: &HashSet<roxmltree::NodeId>, most: usize) -> Option<usize> {
+    Some(nesting::deepest(xml, wrapped)).filter(|height| *height <= most)
 }
 
 #[cfg(test)]

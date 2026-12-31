@@ -754,8 +754,8 @@ mod tests {
         sel.set_slices([a]);
         let shown = cx(&d, &sel, &p);
         let hidden = guides_hidden(&shown);
-        let locked = ToolContext { guides: false, ..cx(&d, &sel, &p) };
-        let ruler_only = ToolContext { guides: false, smart_guides: false, snap_to_point: false, allow_snapping: true, ..cx(&d, &sel, &p) };
+        let locked = ToolContext { guides_pickable: false, ..cx(&d, &sel, &p) };
+        let ruler_only = ToolContext { guides_pickable: false, smart_guides: false, snap_to_point: false, allow_snapping: true, ..cx(&d, &sel, &p) };
         // As the session passes it with Allow Snapping off.
         let off = ToolContext { allow_snapping: false, smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &p) };
         for (down, drag, edge) in [
@@ -868,7 +868,7 @@ mod tests {
         sel.set_slices([a]);
         let shown = cx(&d, &sel, &p);
         let hidden = guides_hidden(&shown);
-        let locked = ToolContext { guides: false, ..cx(&d, &sel, &p) };
+        let locked = ToolContext { guides_pickable: false, ..cx(&d, &sel, &p) };
         let no_point = ToolContext { snap_to_point: false, ..cx(&d, &sel, &p) };
         for (down, drag, x) in
             [(&shown, &shown, 18.0), (&shown, &hidden, 16.0), (&hidden, &hidden, 16.0), (&shown, &locked, 18.0), (&no_point, &no_point, 16.0)]

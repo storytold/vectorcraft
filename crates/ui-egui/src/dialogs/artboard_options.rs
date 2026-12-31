@@ -56,7 +56,7 @@ use crate::panels::artboards::{self, FILLS, fill_colors_for_mode};
 use crate::panels::color::gamut_of;
 // PLAN: op.A10 must derive `Debug, PartialEq` on `ArtboardSizeChoice` (the value is compared by the form).
 use crate::panels::properties::{ArtboardSizeChoice, artboard_presets, artboard_size_controls};
-use crate::panels::transform::artboard_rect;
+use crate::panels::transform::{artboard_rect, sized_rect};
 
 /// The field of the guide label, as `artboard.setProps` and `artboard.new` take it: a layer
 /// color's name, `#rrggbb`, or null for none.
@@ -126,6 +126,12 @@ impl ArtboardOptionsValue {
     /// Where the fields put the artboard.
     fn placed(&self) -> Rect {
         Rect::new(self.x, self.y, self.x + self.width, self.y + self.height)
+    }
+
+    /// The shortest side a typed width or height gives, in points: 1 for an artboard of the document, which
+    /// `artboard.setProps` edits. `artboard.new` takes a shorter one.
+    fn least_side(&self) -> f64 {
+        if self.new { f64::NEG_INFINITY } else { 1.0 }
     }
 
     /// Stores document-coordinate draft bounds, retaining an editable minimum for zero-area art.
@@ -629,17 +635,17 @@ fn place_rows(ui: &mut Ui, v: &mut ArtboardOptionsValue, s: &Setup, (was, w0, h0
         TextField::new(name.clone(), Bind::bound(&mut v.name)).show(ui);
     });
     if let Some(w) = length_row(ui, tl!("Width:"), "width", v.width, lengths) {
-        v.width = w;
+        v.width = w.max(v.least_side());
     }
     if let Some(h) = length_row(ui, tl!("Height:"), "height", v.height, lengths) {
-        v.height = h;
+        v.height = h.max(v.least_side());
     }
     let (w, h) = (v.width, v.height);
     if !picked && (w != w0 || h != h0) {
         v.size_choice = None;
     }
     // Only the side that changed moves, so an untouched coordinate stays exactly as it was.
-    let n = artboard_rect(was, refi, None, None, Some(w), Some(h), false);
+    let n = sized_rect(was, refi, (None, None), (w, h));
     if w != w0 {
         (v.x, v.ref_x) = (n.x0, refi % 3);
     }
@@ -1146,6 +1152,30 @@ mod tests {
             }
             panel.app().run("edit.undo", json!({})).unwrap();
             assert_eq!(panel.app().session.active().unwrap().doc, document);
+        }
+    }
+
+    /// A typed width below 1 pt stays for a new artboard, and is 1 pt for one of the document.
+    #[test]
+    fn a_typed_width_below_one_point_stays_only_for_a_new_artboard() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        for (new, width) in [(true, 0.5), (false, 1.0)] {
+            let mut panel = Panel::new(app(), crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1100.0, 1100.0));
+            if new {
+                open_new(&mut panel.app()).unwrap();
+            } else {
+                open(&mut panel.app()).unwrap();
+            }
+            panel.frame();
+            panel.click_role("Width:", Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text(&crate::tests::regional_text("0.5 pt"));
+            panel.key(Key::Tab, Modifiers::NONE);
+            assert_eq!(actual_value(&panel).width, width, "new {new}");
         }
     }
 

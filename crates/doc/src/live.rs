@@ -54,7 +54,10 @@ pub use crate::blend::{
 
 mod blend_spec;
 mod envelope;
-pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry, envelope_drawn_bounds, geometric_with_drawn_envelopes};
+pub(crate) use envelope::{
+    envelope_bounds_with, envelope_content_geometry, envelope_drawn_bounds, envelope_part_box, geometric_with_drawn_envelopes,
+    holds_enveloped_instances,
+};
 mod copies;
 pub use copies::copy_room_limited;
 pub(crate) use copies::take_copy;
@@ -81,6 +84,8 @@ pub use envelope::{
     envelope_margin_lengths, envelope_of, envelope_overlay, envelope_source, envelope_stroke_margin, keep_envelope_source, set_type_ink,
     smooth_handles, stroke_margin, valid_envelope_grid_size, warp_grid,
 };
+pub use expand::affine_in_front;
+pub use expand::blend_as_group;
 pub use expand::max_generated;
 #[cfg(feature = "generated-limit")]
 pub use expand::with_max_generated;
@@ -92,17 +97,17 @@ pub use expand::{
     generation_left, generation_refusals, group_knockout, has_work_room, is_drawn_live, is_live, is_warp_cell, mesh_piece_nodes, mesh_quad_nodes,
     mesh_warp_cost, mesh_warp_image, move_warp_piece, note_generation_refusal, reserve_copy_work, reserve_placement_work, restore_generation,
     subtree_has_live, undoing_failed_work, warp_piece_corners, with_generation_budget, with_inner_generation_budget, with_inner_placement_work,
-    with_placement_work, with_placement_work_limiting_copies, without_second_charge, work_left,
+    with_placement_work, with_placement_work_limiting_copies, within_placement_room, without_second_charge, work_left,
 };
 pub use expand::{
     MAX_CORNER_REACH, PlacementCharges, RepeaterCharges, RepeatersInMask, cut_outline, grown_cell_overlap, shows_hidden_members,
     with_distorted_repeater_work,
 };
 pub(crate) use expand::{
-    TileWork, blend_as_group, blend_as_group_to_compare, budget_running, expanded_for_measuring, expanded_with_placed_frames, max_char_reach,
-    max_outset, max_outset_enveloped, max_outset_turned, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,
+    TileWork, blend_as_group_to_compare, budget_running, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset,
+    max_outset_enveloped, max_outset_turned, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,
 };
-pub(crate) use expand::{blend_step_room, max_outset_reshaped};
+pub(crate) use expand::{blend_step_room, budget_refused, cuts_off_members, max_outset_reshaped, painted_past_clip};
 pub use expand::{charge_generated_only, fits_generation, fits_placement_work, placement_unspent, set_placement_left};
 #[cfg(test)]
 use mesh::grid_eval;

@@ -5,6 +5,7 @@ use crate::i18n::LangExt as _;
 use crate::panels::action_studio;
 use craft::keymap::{Chord, CommandRef};
 use craft::ui::runtime::commands;
+use std::sync::Arc;
 
 /// Whether toggle `id` (params `p`) is on, as a button that shows it pressed reads it: the state a Show or Hide item's
 /// label follows ([`super::labels::flip_state`]), else its [`checked`] state.
@@ -270,9 +271,21 @@ pub fn shortcut_of(app: &VectorcraftApp, key: &str) -> Option<Chord> {
     command_shortcuts(app)(&crate::keymap::command_of(key))
 }
 
+/// Every shortcut of entry `key`, as its hover text lists them: the one [`shortcut_of`] gives, then the others. Empty
+/// before the window's first frame.
+pub(crate) fn all_shortcuts_of(app: &VectorcraftApp, key: &str) -> Arc<[Chord]> {
+    command_chords(app)(&crate::keymap::command_of(key))
+}
+
 /// The shortcut each command shows, as [`shortcut_of`] reads it, for a caller that asks for many: the
 /// keymap is read once. `None` for every command before the window's first frame.
 pub(crate) fn command_shortcuts(app: &VectorcraftApp) -> impl Fn(&CommandRef) -> Option<Chord> + '_ {
+    let chords = command_chords(app);
+    move |command| chords(command).first().copied()
+}
+
+/// Every shortcut of each command, as [`all_shortcuts_of`] lists them; the keymap is read once.
+pub(crate) fn command_chords(app: &VectorcraftApp) -> impl Fn(&CommandRef) -> Arc<[Chord]> + '_ {
     let ctx = app.ui_ctx.as_ref();
     let window = ctx.and_then(commands::keymap);
     // The window's keymap takes a change of the set (`shortcuts.set`) from its next frame; the set is read until then.
@@ -286,10 +299,10 @@ pub(crate) fn command_shortcuts(app: &VectorcraftApp) -> impl Fn(&CommandRef) ->
         Some(keymap)
     });
     move |command| {
-        let ctx = ctx.filter(|_| window.is_some())?;
+        let Some(ctx) = ctx.filter(|_| window.is_some()) else { return Arc::default() };
         match &pending {
-            None => commands::chord(ctx, command),
-            Some(keymap) => keymap.bindings(command).into_iter().find_map(|b| b.trigger.single_chord()),
+            None => commands::chords(ctx, command),
+            Some(keymap) => keymap.shown_chords(command),
         }
     }
 }
@@ -604,7 +617,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
             document_shown()
                 && app.last_pathfinder.as_ref().is_some_and(|op| {
                     let min = crate::panels::pathfinder::minimum_operands(op);
-                    crate::panels::pathfinder::operands(app) >= min
+                    crate::panels::pathfinder::operands_for(app, op) >= min
                 })
         }
         "file.export.pdf" | "ui.savePdfDialog" | "ui.fileInfoDialog" => app.session.active().is_some(),

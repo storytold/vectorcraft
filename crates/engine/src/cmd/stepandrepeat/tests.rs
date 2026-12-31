@@ -3000,6 +3000,8 @@ fn invalid_cut_layer_settings_leave_the_document_and_selection_intact() {
         (json!({"cutId": cut, "cutLayer": "Masked"}), "no opacity mask"),
         (json!({"cutId": cut, "cutLayer": "Duplicate"}), "more than one layer"),
         (json!({"cutId": cut, "cutLayer": "Die Cut", "cutStroke": {"none": true}}), "needs a solid color or swatch"),
+        (json!({"cutId": cut, "cutLayer": "Die Cut", "cutStroke": {"color": "#ff00ff", "tint": 50}}), "global or spot `swatch`"),
+        (json!({"cutId": cut, "cutLayer": "Die Cut", "cutStroke": {"color": "#ff00ff", "tint": "50"}}), "`tint` must be a number"),
     ] {
         let err = s.execute(CMD, &params).unwrap_err().to_string();
         assert!(err.contains(reason), "{params}: {err}");

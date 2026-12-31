@@ -315,9 +315,11 @@ pub(super) fn picture<'a>(
             }
         });
         let mut job = if same_job { previous.as_mut().and_then(|cached| cached.job.take()) } else { None };
-        let doc = open.preview.as_ref().and_then(|(_, preview)| preview.as_ref().as_ref().ok()).map_or(st.doc.as_ref(), |(_, art)| art.doc.as_ref());
-        let _reads = doc.use_prepared_placed_reads();
-        let result = compose(app, doc, layout, sheet, (rect, grid), (&mut job, art_texture), art).map_err(|()| clock());
+        let result = {
+            let doc = super::printed_art(open, st);
+            let _reads = doc.use_prepared_placed_reads();
+            compose(app, &doc, layout, sheet, (rect, grid), (&mut job, art_texture), art).map_err(|()| clock())
+        };
         if result.is_err()
             && let Some(ctx) = &app.ui_ctx
         {
@@ -1019,6 +1021,27 @@ mod tests {
             app.session.execute("print.preview", &json!({"settings": settings})).is_err(),
             "a new preview still reports missing paper descriptions"
         );
+    }
+
+    /// Without the art of a preview, a sheet with printer's marks shows the document without the layer of a
+    /// symbol that is being edited.
+    #[test]
+    fn a_marked_sheet_without_a_preview_leaves_out_the_editing_layer() {
+        let (mut app, mut open) = app();
+        let dot = app.session.execute("shape.ellipse", &json!({"x": 40, "y": 20, "width": 20, "height": 20})).unwrap()["id"].clone();
+        app.session.execute("symbol.new", &json!({"name": "Dot", "ids": [dot], "keepArt": true})).unwrap();
+        app.session.execute("symbol.edit", &json!({"name": "Dot"})).unwrap();
+        let pv = app.session.execute("print.preview", &json!({"settings": {"marks": {"trim": true}}})).unwrap();
+        let editing = app.session.active().unwrap().doc.symbol_edit.as_ref().expect("the symbol is still being edited").layer;
+        open.preview = None;
+        let mut drawn = None;
+        let note = |doc: &Document| {
+            drawn = Some((doc.layers.len(), doc.node(editing).is_some()));
+            art(doc)
+        };
+        let marked = picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (rect_of_art(), None, None), PpdInstant::now, note);
+        assert!(marked.is_some(), "the sheet has marks");
+        assert_eq!(drawn, Some((1, false)), "the layer of the page prints, and the editing layer does not");
     }
 
     #[test]

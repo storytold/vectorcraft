@@ -789,6 +789,31 @@ fn web_exports_resume_the_retained_companion_after_a_commit_collision() {
     }
 }
 
+/// A page that another program creates after the dialog's save panel closed was not approved in it: the export asks,
+/// and Cancel keeps that page.
+#[test]
+fn the_hosted_web_dialog_asks_about_a_page_created_after_its_save_panel_closed() {
+    let dir = vectorcraft_testkit::TempDir::new("web-hosted-late-page");
+    let (mut app, _) = app(&dir, false);
+    let picker = crate::tests::picks::scripted_unasked(&mut app);
+    let ctx = app.ui_ctx().clone().unwrap();
+    let page = dir.join("Untitled-1.html");
+    std::fs::write(&page, b"late page").unwrap();
+    app.services.exists = Some(Arc::new(|p| std::path::Path::new(p).exists()));
+    app.run("file.saveForWeb", json!({})).unwrap();
+    set(&mut app, "html", json!(true));
+    let id = id(&app);
+    host(&app).with(|h| h.confirm_by_id(&ctx, id));
+    settle(&mut app);
+    picker.answer_saved(&page.to_string_lossy(), None);
+    crate::tests::picks::poll(&mut app, &ctx);
+    settle(&mut app);
+    assert!(crate::dialogs::confirm::open_replace_files(&app).unwrap().iter().map(std::path::Path::new).eq([page.as_path()]));
+    crate::tests::picks::answer_replace(&mut app, false);
+    settle(&mut app);
+    assert_eq!(std::fs::read(&page).unwrap(), b"late page");
+}
+
 /// Only a native save-panel answer exempts the selected page; setting path alone grants no approval.
 #[test]
 fn the_hosted_web_dialog_keeps_only_native_panel_approval() {

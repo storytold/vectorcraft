@@ -174,6 +174,118 @@ fn a_blending_stroke_groups_its_separate_arrowhead() {
     }
 }
 
+/// Pattern `Far` in `d`, whose tile holds `art` where it is on the page. Its period is past the coordinates
+/// a file holds, so the tile is drawn as its objects.
+fn far_pattern(d: &mut Document, art: Vec<Node>) -> Paint {
+    let tile = Rect::new(0.0, 0.0, 2e9, 2e9);
+    d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Far", art.into_iter().map(Arc::new).collect()) });
+    Paint::Pattern { pattern: "Far".into(), xf: Affine::IDENTITY }
+}
+
+/// A document and an object in it with one fill or stroke that the file draws in pieces: brush art, the
+/// slices of a gradient along the stroke, tiles or the quadrants of a diamond gradient.
+fn in_pieces(what: &str) -> (Document, Node) {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+
+    let mut d = page();
+    let n = match what {
+        "brush art" | "brush art that blends" => {
+            let mut look = Appearance::basic(solid(YELLOW), Paint::None, 0.0);
+            if let Some(f) = look.fill_mut().filter(|_| what != "brush art") {
+                f.blend = BlendMode::Multiply;
+            }
+            let art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+            store(&mut d, &[Brush { name: "Art".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            let stroke = StrokeLayer { brush: Some("Art".into()), ..StrokeLayer::new(solid(BLUE), 1.0) };
+            let mut look = Appearance::basic(Paint::None, Paint::None, 0.0);
+            look.items = vec![AppearanceItem::Stroke(stroke)];
+            Node::path(NodeId(0), shapes::line(Point::new(20.0, 50.0), Point::new(80.0, 50.0)), look)
+        }
+        "slices" => {
+            let mut n = square(Paint::None, true);
+            if let Some(st) = n.appearance.stroke_mut() {
+                st.paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+                st.gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+            }
+            n
+        }
+        "tiles" => {
+            let paint = far_pattern(&mut d, vec![square(solid(YELLOW), true)]);
+            square(paint, false)
+        }
+        "quadrants" => square(diamond(), false),
+        _ => panic!("no fill or stroke named {what}"),
+    };
+    (d, n)
+}
+
+/// The pieces of one fill or stroke take its blend mode as one group, which is its opacity group below 100%.
+/// Overprint keeps the inks below in the group, except where the tiles of a blending fill knock out.
+#[test]
+fn the_pieces_of_a_blending_fill_or_stroke_are_one_group() {
+    for what in ["brush art", "slices", "tiles", "quadrants"] {
+        for (blend, opacity, overprint, isolated, open) in [
+            (BlendMode::Normal, 1.0, false, 0, false),
+            (BlendMode::Difference, 1.0, false, 1, false),
+            (BlendMode::Difference, 0.5, false, 1, false),
+            (BlendMode::Difference, 1.0, true, usize::from(what == "tiles"), what != "tiles"),
+        ] {
+            let (d, mut n) = in_pieces(what);
+            for item in &mut n.appearance.items {
+                *item.overprint_mut() = overprint;
+                match item {
+                    AppearanceItem::Fill(f) => (f.blend, f.opacity) = (blend, opacity),
+                    AppearanceItem::Stroke(st) => (st.blend, st.opacity) = (blend, opacity),
+                }
+            }
+            let t = text(&over_page(d, n, BlendMode::Normal));
+            let case = format!("{what}, {blend:?}, {opacity}, overprint {overprint}");
+            assert_eq!((t.matches("/Itrue").count(), t.contains("/S/Alpha")), (isolated, open), "{case}: {t}");
+            assert_eq!(t.contains("/BM/Difference"), blend == BlendMode::Difference, "{case}: {t}");
+        }
+    }
+}
+
+/// The group of an overprinting stroke isolates as that of another stroke in a file that discards overprints,
+/// and where its brush art blends: that would reach the art below the stroke.
+#[test]
+fn the_group_of_an_overprinting_stroke_isolates_without_overprint_or_with_blending_art() {
+    let mut discard = PdfOptions::uncompressed();
+    discard.settings.advanced.overprint = Overprint::Discard;
+    for (what, options) in [("brush art", discard), ("brush art that blends", PdfOptions::uncompressed())] {
+        let (d, mut n) = in_pieces(what);
+        if let Some(st) = n.appearance.stroke_mut() {
+            (st.blend, st.overprint) = (BlendMode::Difference, true);
+        }
+        let bytes = export(&over_page(d, n, BlendMode::Normal), &options).unwrap();
+        let t = String::from_utf8_lossy(&bytes).replace(' ', "");
+        assert_eq!((t.matches("/Itrue").count(), t.contains("/S/Alpha")), (1, false), "{what}: {t}");
+    }
+}
+
+/// Where two objects of a tile drawn as its objects overlap in a fill with a blend mode, the file shows the
+/// color of the upper one beside the lower one.
+#[test]
+fn the_objects_of_a_tile_in_a_blending_fill_do_not_blend_with_each_other() {
+    let mut d = page();
+    let mut upper = square(solid(BLUE), false);
+    upper.transform(Affine::translate((20.0, 0.0)), false);
+    let mut lower = square(solid(YELLOW), false);
+    lower.transform(Affine::translate((-10.0, 0.0)), false);
+    let mut n = square(far_pattern(&mut d, vec![lower, upper]), false);
+    if let Some(f) = n.appearance.fill_mut() {
+        f.blend = BlendMode::Difference;
+    }
+    let file = export(&over_page(d, n, BlendMode::Normal), &PdfOptions::default()).unwrap();
+    let drawn = render_artboard(&import(&file).unwrap());
+    // Yellow ends at 60 and blue starts at 50.
+    let (over, beside) = (drawn.over_white(55, 50), drawn.over_white(65, 50));
+    let off = [0, 1, 2].map(|i| over[i].abs_diff(beside[i]));
+    assert!(off.into_iter().max() <= Some(3), "{over:?}, not {beside:?}");
+    // Blue over the light green page in Difference.
+    assert!(beside[0].abs_diff(200 - BLUE[0]) <= 3 && beside[1].abs_diff(240 - BLUE[1]) <= 3, "{beside:?}");
+}
+
 /// A paint below 100% opacity that is drawn in pieces is a group already, which takes the mode of
 /// the object once.
 #[test]

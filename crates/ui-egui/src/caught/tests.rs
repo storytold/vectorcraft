@@ -109,8 +109,9 @@ fn a_panic_while_a_field_has_the_keyboard_takes_the_keyboard_from_it() {
         let focused = ui.ctx().memory(|memory| memory.focused()).is_some();
         assert!(!(failing.get() && focused), "the focused field failed");
     });
-    let field = window.fixture.by_role(Role::TEXT_INPUT).pop().expect("the field shows");
-    window.fixture.click(&field);
+    let fields = window.fixture.by_role(Role::TEXT_INPUT);
+    assert_eq!(fields.len(), 1, "the field shows");
+    window.fixture.click(&fields[0]);
     window.fixture.settle();
     let focused = |window: &Window| window.fixture.ctx().memory(|memory| memory.focused());
     assert!(focused(&window).is_some(), "the click gave the field the keyboard");
@@ -324,6 +325,53 @@ fn a_document_that_stops_ends_a_circle_with_a_typed_value() {
     let mut app = window.app.borrow_mut();
     crate::shortcuts::run_fired(&mut app, &ctx, &key);
     assert!(!busy_tool(&app) && app.session.tool_id() == "selection", "a key ends what the client left, and runs");
+}
+
+/// A pointer loaded from an overflow port drops its text when the document stops. Text that a client loads after the
+/// stop goes at the next key, which runs its command.
+#[test]
+fn a_document_that_stops_drops_loaded_text() {
+    use serde_json::json;
+    use vectorcraft_doc::{NodeId, NodeKind};
+    use vectorcraft_tools::text::{Port, port_centre};
+
+    for tool in ["selection", "type"] {
+        let fails = Rc::new(Cell::new(false));
+        let failing = Rc::clone(&fails);
+        let mut window = Window::new(move |app, ui| {
+            let part = crate::doc_windows::docked_part(app);
+            dock_part(app, ui, &part, |_, _| assert!(!failing.get(), "the document failed"));
+        });
+        let port = {
+            let mut app = window.app.borrow_mut();
+            let text =
+                json!({"x": 20, "y": 20, "text": "Words that overflow the frame. ".repeat(4), "size": 20, "area": {"width": 100, "height": 40}});
+            let id = NodeId(app.session.execute("text.create", &text).unwrap()["id"].as_u64().unwrap());
+            app.session.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            app.select_tool(tool);
+            let view = app.view_info();
+            let NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(id).unwrap().kind else { panic!("expected type") };
+            let port = port_centre(text, Port::Out, 1.0 / view.zoom).unwrap();
+            click(&mut app, port.x, port.y);
+            assert!(app.session.tool_holds_loaded_text(), "{tool}: the pointer holds the overflow text");
+            port
+        };
+        fails.set(true);
+        assert_eq!(window.caught_in(4), ["the document failed", "the document failed"], "{tool}: the document runs twice");
+        assert!(!window.app.borrow().session.tool_holds_loaded_text(), "{tool}: the pointer drops the text");
+
+        click(&mut window.app.borrow_mut(), port.x, port.y);
+        assert_eq!(window.caught_in(2), Vec::<String>::new());
+        assert!(window.app.borrow().session.tool_holds_loaded_text(), "{tool}: text a client loads after the stop stays loaded");
+
+        let key = Fired::new(CommandRef::new("select.none"), FireSource::Key, FirePhase::Press, 0.0);
+        let ctx = window.fixture.ctx().clone();
+        let mut app = window.app.borrow_mut();
+        crate::shortcuts::run_fired(&mut app, &ctx, &key);
+        assert!(!app.session.tool_holds_loaded_text(), "{tool}: a key drops the text");
+        assert!(app.session.doc().unwrap().selection.is_empty(), "{tool}: the key deselects the type");
+        assert_eq!(app.session.tool_id(), tool);
+    }
 }
 
 /// How many objects the first layer of the current document holds.

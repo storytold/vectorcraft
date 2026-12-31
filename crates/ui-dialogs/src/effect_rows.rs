@@ -6,7 +6,8 @@
 use std::ops::RangeInclusive;
 
 use craft::behavior::{EditEvent, Mixed};
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::choice::{Radio, RadioGroup};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, clicked};
 use craft::ui::dialog::FieldRefusal;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind};
@@ -20,6 +21,7 @@ use egui::{Rect, Stroke, pos2};
 use serde_json::{Map, Value};
 
 use super::effect_params::{EffectCx, FILM_GRAIN_FIELDS, GLASS, SHADES, choices, generic, glass_textures, texturizer_textures};
+use super::set_rules::SetRule;
 use super::tool_options::set_reference;
 use super::transform_each::{self, ScaleLink};
 use super::{duotone, effect_adjust, form};
@@ -71,7 +73,50 @@ pub(crate) fn is_relative(fields: &DialogFields) -> bool {
 /// The key of the row that holds Transform's Scale, Move and Rotate groups.
 const TRANSFORM_ROW: &str = "transform";
 
-/// Transform: Transform Each's rows, the options, Copies, the reflections and the reference point.
+/// Companion field set to `true` when the user interacts with Transform's `Stacking Order:` row,
+/// so choosing `Below` still sends `"stackOrder": "below"` even when the opening value is `"below"`.
+pub const STACK_ORDER_CHOSEN: &str = "stackOrderChosen";
+
+/// Transform's `Stacking Order:` radio row (`Below` / `Above`), recording [`STACK_ORDER_CHOSEN`]
+/// whenever the user picks either option via pointer, keyboard, or `ui.dialog.set`.
+fn stack_order_param(cx: &EffectCx) -> Param {
+    let options: Vec<(String, Label)> = choices(&cx.id, "stackOrder")
+        .unwrap_or_default()
+        .iter()
+        .map(|(label, value)| ((*value).to_owned(), Label::from(crate::i18n::tr_ctx(crate::i18n::current(), "effect", label).to_string())))
+        .collect();
+    Param::custom("stackOrder", lbl!("Stacking Order:"), move |ui, fields, _| {
+        let held = fields.text("stackOrder").filter(|v| matches!(*v, "below" | "above")).unwrap_or("below").to_owned();
+        let mut picked = None;
+        let group = RadioGroup::new(lbl!("Stacking Order:"), Bind::given(held)).show(ui, |ui, _| {
+            Row::new().show(ui, |ui, _| {
+                for (value, label) in &options {
+                    if clicked(&Radio::new(value.clone()).label(label.clone()).show(ui)) {
+                        picked = Some(value.clone());
+                    }
+                }
+            });
+        });
+        if let Some(value) = group.output.events.committed().cloned().or(picked) {
+            fields.set("stackOrder", value);
+            fields.set(STACK_ORDER_CHOSEN, true);
+        }
+        group.output.response
+    })
+    .companions([STACK_ORDER_CHOSEN])
+    .opens_with("below")
+    .on_set(|fields, key, value| match key {
+        "stackOrder" => {
+            let s = value.as_str().filter(|s| matches!(*s, "below" | "above")).ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?;
+            fields.set("stackOrder", s);
+            fields.set(STACK_ORDER_CHOSEN, true);
+            Ok(())
+        }
+        _ => Err(FieldRefusal::Unknown.message(key)),
+    })
+}
+
+/// Transform: Transform Each's rows, the options, Copies, Stacking Order, the reflections and the reference point.
 pub(crate) fn transform(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
     let lengths = cx.lengths;
     vec![
@@ -90,6 +135,7 @@ pub(crate) fn transform(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
         Param::new("patterns", lbl!("Transform Patterns"), ParamKind::bool(false)),
         Param::new("strokes", lbl!("Scale Strokes & Effects"), ParamKind::bool(false)),
         Param::new("copies", lbl!("Copies:"), ParamKind::int(Some(0), Some(1000), 0)),
+        stack_order_param(cx),
         Param::new("reflectX", lbl!("Reflect X"), ParamKind::bool(false)),
         Param::new("reflectY", lbl!("Reflect Y"), ParamKind::bool(false)),
         Param::new("random", lbl!("Random"), ParamKind::bool(false)),
@@ -154,6 +200,20 @@ fn scribble_setting(fields: &DialogFields) -> &'static str {
     vectorcraft_effects::scribble_setting_id(&Value::Object(values)).unwrap_or("custom")
 }
 
+/// The values of the Settings preset `id`; `None` for `custom` and for an id that names none.
+fn scribble_preset(id: &str) -> Option<&'static Map<String, Value>> {
+    vectorcraft_effects::scribble_settings().iter().find(|p| p.id == id)?.params.as_object()
+}
+
+/// Writes the values of a preset to the rows that hold them.
+fn fill_rows(fields: &mut DialogFields, preset: &Map<String, Value>) {
+    for (key, value) in preset {
+        if let Ok(value) = serde_json::from_value::<FieldValue>(value.clone()) {
+            fields.set(key.as_str(), value);
+        }
+    }
+}
+
 /// Scribble: a Settings menu whose pick fills the other rows, then the effect's own rows.
 pub(crate) fn scribble(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
     let settings = Param::custom("__scribbleSetting", lbl!("Settings"), |ui, fields, _| {
@@ -181,15 +241,21 @@ pub(crate) fn scribble(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
                 }
             }
         } else if let Some(id) = picked.events.landed().cloned()
-            && let Some(preset) = presets.iter().find(|p| p.id == id).and_then(|p| p.params.as_object())
+            && let Some(preset) = scribble_preset(&id)
         {
-            for (key, value) in preset {
-                if let Ok(value) = serde_json::from_value::<FieldValue>(value.clone()) {
-                    fields.set(key.as_str(), value);
-                }
-            }
+            fill_rows(fields, preset);
         }
         picked.response
+    })
+    .on_set(|fields, key, value| {
+        let id = value.as_str().unwrap_or_default();
+        if let Some(preset) = scribble_preset(id) {
+            fill_rows(fields, preset);
+        } else if id != scribble_setting(fields) {
+            // Custom is the menu's answer to rows that match no setting: it names no values of its own.
+            return Err(FieldRefusal::Rejects(&value).message(key));
+        }
+        Ok(())
     });
     std::iter::once(settings).chain(generic(cx, fields)).collect()
 }
@@ -224,14 +290,43 @@ pub(crate) fn film_grain(_cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
         .collect()
 }
 
+/// Sets Glass' texture from outside its row.
+fn set_glass_texture(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    set_texture(fields, key, &value, glass_textures)
+}
+
+/// Sets Texturizer's or Rough Pastels' texture from outside its row.
+fn set_texturizer_texture(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    set_texture(fields, key, &value, texturizer_textures)
+}
+
+/// Sets a texture menu ID, ignoring case, or sets the image from a stored string or an image source object.
+/// A null image is refused, because `effect.setParams` cannot take a stored image out of an effect. The texture
+/// selection is its own field.
+fn set_texture(fields: &mut DialogFields, key: &str, value: &Value, menu: fn(bool) -> form::Choices) -> Result<(), String> {
+    use vectorcraft_effects::pixel::{TEXTURE_IMAGE, texture};
+    let refused = || FieldRefusal::Rejects(value).message(key);
+    if key != TEXTURE_IMAGE {
+        // Loaded too when there is no image yet: a call that sets both can give the image after it.
+        let table = menu(true);
+        let id = value.as_str().and_then(|text| table.iter().find(|(_, id)| id.eq_ignore_ascii_case(text)));
+        fields.set(key, id.ok_or_else(refused)?.1);
+    } else if value.is_object() {
+        let stored = vectorcraft_engine::cmd::read_texture_image(value, "ui.dialog.set").map_err(|e| format!("`{key}`: {e}"))?;
+        fields.set(key, stored);
+    } else {
+        fields.set(key, value.as_str().filter(|image| texture(image).is_some()).ok_or_else(refused)?);
+    }
+    Ok(())
+}
+
 /// Glass, Texturizer and Rough Pastels: the Texture menu with the loaded texture's size, a path to load one from,
 /// then the other rows. The list does not depend on the values, so one list serves the dialog and the gallery.
 pub(crate) fn textured(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
     use vectorcraft_effects::pixel::{TEXTURE_IMAGE, texture};
     let menu: fn(bool) -> form::Choices = if cx.id == GLASS { glass_textures } else { texturizer_textures };
-    let exts: Vec<String> = vectorcraft_engine::cmd::fileio::FORMATS
-        .iter()
-        .filter(|f| f.read && f.raster)
+    let exts: Vec<String> = vectorcraft_engine::cmd::fileio::read_formats()
+        .filter(|f| f.raster)
         .flat_map(|f| vectorcraft_engine::cmd::fileio::read_extensions(f).iter().map(|e| e.to_string()))
         .collect();
     let exts: Vec<&str> = exts.iter().map(String::as_str).collect();
@@ -256,7 +351,8 @@ pub(crate) fn textured(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
         cx.gesture(&picked.events);
         picked.response
     })
-    .companions([TEXTURE_IMAGE]);
+    .companions([TEXTURE_IMAGE])
+    .on_set(if cx.id == GLASS { set_glass_texture as SetRule } else { set_texturizer_texture });
     let own = ["texture", "texturePath", TEXTURE_IMAGE];
     [picker, Param::new("texturePath", lbl!("Texture File"), ParamKind::text("")).browse(PathKind::open_file(&exts))]
         .into_iter()

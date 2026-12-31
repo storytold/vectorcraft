@@ -289,7 +289,7 @@ mod tests {
     use super::*;
 
     fn fill() -> RegionFill {
-        RegionFill { paint: Paint::solid(Color::BLACK), alpha: 1.0, overprint: false, line: 0, wraps: false, changes: false }
+        RegionFill { paint: Paint::solid(Color::BLACK), alpha: 1.0, overprint: false, line: 0, wraps: false, changes: false, mesh_inks: None }
     }
 
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> PathData {

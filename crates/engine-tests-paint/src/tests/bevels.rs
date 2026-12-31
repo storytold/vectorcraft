@@ -345,6 +345,32 @@ fn an_agent_outside_the_bevels_files_folder_sees_its_file_name_alone_and_cannot_
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A script that may read the bevels file's folder and not write there makes neither the file nor its missing folder.
+#[test]
+fn a_script_that_may_not_write_the_bevels_file_makes_no_folder() {
+    use vectorcraft_engine_base::file_access::{ScriptGate, ScriptScope, with_script_gate};
+
+    let dir = folder("script-edit");
+    let prefs = dir.join("prefs");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.attach_bevels_file(prefs.join(bevels::FILE_NAME).to_string_lossy().to_string());
+    let gate = ScriptGate {
+        read: ScriptScope::of_folder(&dir),
+        write: ScriptScope::default(),
+        documents: vec![],
+        held: vec![],
+        linked: Default::default(),
+        also: None,
+    };
+    let refused = with_script_gate(gate, || s.execute("threeD.bevels.edit", &json!({})));
+    assert!(refused.unwrap_err().to_string().contains("Script file access denied"));
+    assert!(!prefs.exists(), "no folder made");
+    // The person's own command makes both.
+    assert_eq!(s.execute("threeD.bevels.edit", &json!({})).unwrap()["created"], true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn an_agent_edits_the_bevels_file_only_inside_its_read_roots() {
     let dir = folder("roots-edit");

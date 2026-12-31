@@ -257,6 +257,161 @@ fn each_folders_mode_writes_its_folders() {
     }
 }
 
+/// Export for Screens open on a document whose layers are, from the front: Hidden (off), Second with a square and the
+/// sublayer Inner with another, and Layer 1 with an ellipse → the dialog, and the ids of Second, Inner and Layer 1.
+fn layered(extended: bool) -> (Panel, [u64; 3]) {
+    let mut panel = panel(extended);
+    let ids = {
+        let app = &mut *panel.app();
+        tests_export::cancel(app);
+        let layer = |app: &mut VectorcraftApp, id: &str, name: &str| app.run(id, json!({"name": name})).unwrap()["id"].as_u64().unwrap();
+        let square = |app: &mut VectorcraftApp, x: i32| app.run("shape.rectangle", json!({"x": x, "y": 25, "width": 6, "height": 6})).unwrap();
+        let first = app.session.active().unwrap().doc.layers[0].id.0;
+        let second = layer(app, "layer.new", "Second");
+        square(app, 40);
+        let inner = layer(app, "layer.newSublayer", "Inner");
+        app.run("layer.setCurrent", json!({"id": inner})).unwrap();
+        square(app, 50);
+        app.run("layer.setCurrent", json!({"id": second})).unwrap();
+        let hidden = layer(app, "layer.new", "Hidden");
+        square(app, 10);
+        app.run("layer.setProps", json!({"id": hidden, "visible": false})).unwrap();
+        // A layer of a group whose objects are hidden has nothing to export either.
+        let hollow = layer(app, "layer.new", "Hollow");
+        let ids = [20, 28].map(|x| square(app, x)["id"].clone());
+        app.run("object.group", json!({"ids": ids})).unwrap();
+        app.run("object.setProps", json!({"ids": ids, "visible": false})).unwrap();
+        let outline = layer(app, "layer.new", "Mask Only");
+        let art = square(app, 10)["id"].clone();
+        let mask = square(app, 20)["id"].clone();
+        let group = app.run("object.clippingMask.make", json!({"ids": [art, mask]})).unwrap()["id"].as_u64().unwrap();
+        app.session
+            .edit("Leave the clipping path alone", |doc, _| {
+                let group = doc.node_mut(vectorcraft_doc::NodeId(group)).unwrap();
+                let clip = group.clipping_path().unwrap().id;
+                group.children_mut().unwrap().retain(|n| n.id == clip);
+                Ok(())
+            })
+            .unwrap();
+        for (id, name) in [(hollow, "Hollow"), (outline, "Mask Only")] {
+            let e = app.session.execute("document.exportForScreens", &json!({"layers": [id], "formats": [{"format": "png"}]})).unwrap_err();
+            assert!(e.to_string().contains(&format!("layer `{name}` has no art to export")), "{e}");
+        }
+        app.run("file.exportForScreens", json!({})).unwrap();
+        [second, inner, first]
+    };
+    panel.frame();
+    panel.frame();
+    (panel, ids)
+}
+
+/// With More Options, the Layers tab lists the visible layers with art, and OK writes a file of each checked one at the
+/// size of its artboard.
+#[test]
+fn the_layers_tab_writes_a_file_of_each_checked_layer() {
+    let (mut panel, [second, inner, first]) = layered(true);
+    let checked = |fields: Value| [second, inner, first].map(|id| fields["layers"].as_array().unwrap().contains(&json!(id)));
+    assert_eq!(checked(fields(&panel)), [true, false, true], "the layers that are not sublayers are checked");
+    panel.click_role("Layers", Role::TAB);
+    panel.frame();
+    assert_eq!(fields(&panel)["tab"], "layers");
+    for name in ["Second", "Second / Inner", "Layer 1", "Use Artboard Size"] {
+        assert!(panel.shows(name), "{name} shows");
+    }
+    for name in ["Hidden", "Hollow", "Mask Only"] {
+        assert!(!panel.shows(name), "{name} writes no file");
+    }
+    assert!(!panel.shows("Select:"), "Select chooses artboards");
+    let dir = folder("layers");
+    set(&panel, "folder", json!(dir.to_string_lossy()));
+    set(&panel, "folders", json!("none"));
+    set(&panel, "layers", json!([inner, first]));
+    panel.click_role("Use Artboard Size", Role::CHECK_BOX);
+    panel.frame();
+    assert_eq!(fields(&panel)["artboardSize"], true);
+    panel.click("Export Layer");
+    panel.frame();
+    assert_eq!(files_under(&dir), ["Inner.png", "Layer-1.png"]);
+    for name in ["Inner.png", "Layer-1.png"] {
+        let png = std::fs::read(dir.join(name)).unwrap();
+        let decoded = craft_image_codecs::decode(&png).unwrap();
+        assert_eq!(decoded.dimensions(), (60, 40), "{name} has the size of the artboard");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    // The next window opens on the tab and the setting, with the layers checked anew.
+    panel.app().run("file.exportForScreens", json!({})).unwrap();
+    let opened = fields(&panel);
+    assert_eq!([&opened["tab"], &opened["artboardSize"]], [&json!("layers"), &json!(true)]);
+    assert_eq!(checked(opened), [true, false, true]);
+    // The checked layers without art are left out, so the others export.
+    let dir = folder("layers-anew");
+    set(&panel, "folder", json!(dir.to_string_lossy()));
+    set(&panel, "folders", json!("none"));
+    panel.frame();
+    panel.click("Export Layer");
+    panel.frame();
+    assert_eq!(files_under(&dir), ["Layer-1.png", "Second.png"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    panel.app().run("file.exportForScreens", json!({})).unwrap();
+    // Without More Options there is no Layers tab to open on.
+    tests_export::cancel(&mut panel.app());
+    panel.app().run("prefs.set", json!({"key": "exportForScreensExtended", "value": false})).unwrap();
+    panel.app().run("file.exportForScreens", json!({})).unwrap();
+    assert_eq!(fields(&panel)["tab"], "artboards");
+}
+
+/// Repainting the Layers tab uses its measured rows until the document changes.
+#[test]
+fn the_layers_tab_measures_again_only_after_the_document_changes() {
+    let (mut panel, [second, _, _]) = layered(true);
+    set(&panel, "tab", json!("layers"));
+    set(&panel, "layers", json!([second]));
+    for _ in 0..4 {
+        panel.frame();
+    }
+    let before = vectorcraft_doc::visual_boxes_measured();
+    panel.frame();
+    panel.frame();
+    assert_eq!(vectorcraft_doc::visual_boxes_measured(), before, "a repaint uses the cached layer crops");
+
+    panel.app().run("layer.setProps", json!({"id": second, "visible": false})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert!(!panel.shows("Second"));
+    assert!(!panel.enabled("Export Layer"), "the checked layer became hidden");
+}
+
+/// Clear Selection unchecks the layers, and Export Layer is then off.
+#[test]
+fn clear_selection_unchecks_the_layers() {
+    let (mut panel, _) = layered(true);
+    set(&panel, "tab", json!("layers"));
+    panel.frame();
+    assert!(panel.enabled("Export Layer"));
+    panel.click("Clear Selection");
+    panel.frame();
+    assert_eq!(fields(&panel)["layers"], json!([]));
+    assert!(!panel.enabled("Export Layer"), "nothing is checked");
+}
+
+/// Use Artboard Size takes the place of Select on the Assets tab, also without More Options, and a saved preset keeps it.
+#[test]
+fn the_assets_tab_has_use_artboard_size_and_presets_keep_it() {
+    let (mut panel, _) = layered(false);
+    assert!(!panel.shows("Use Artboard Size"), "the Artboards tab has Select");
+    panel
+        .app()
+        .run("document.exportPresets.save", json!({"name": "Framed", "settings": {"formats": [{"format": "png"}], "artboardSize": true}}))
+        .unwrap();
+    set(&panel, "tab", json!("assets"));
+    panel.frame();
+    assert!(panel.shows_role("Use Artboard Size", Role::CHECK_BOX));
+    assert_eq!(fields(&panel)["artboardSize"], false);
+    set(&panel, "exportPreset", json!("Framed"));
+    panel.frame();
+    assert_eq!(fields(&panel)["artboardSize"], true, "the preset turns it on");
+}
+
 /// Insert adds its tokens to the end of the pattern, Start at sets the counter's first value, and the example names
 /// the first file as the export then writes it.
 #[test]

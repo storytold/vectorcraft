@@ -7,6 +7,7 @@ use std::ops::Range;
 
 use craft_geom::PathEl;
 use craft_geom::kurbo::{CubicBez, ParamCurve, ParamCurveNearest};
+use vectorcraft_doc::path_outline::subpath_control_bounds;
 
 use super::fill_area::meet;
 use super::*;
@@ -199,7 +200,9 @@ impl Area {
     /// The path without the stretches that cannot meet `sp`: the places where it crosses `sp` are
     /// those of the whole path.
     pub fn near(&self, sp: &SubPath) -> Cow<'_, PathData> {
-        let Some(b) = sp.anchors.control_bounds().map(|b| b.inflate(NEAR_REACH, NEAR_REACH)) else { return Cow::Owned(PathData::default()) };
+        let Some(b) = subpath_control_bounds(sp, craft_geom::Affine::IDENTITY).map(|b| b.inflate(NEAR_REACH, NEAR_REACH)) else {
+            return Cow::Owned(PathData::default());
+        };
         // (subpath, first segment, how many), in path order.
         let mut runs: Vec<(usize, usize, usize)> = vec![];
         let mut taken = 0;
@@ -486,7 +489,9 @@ mod tests {
         let points: Vec<Point> = near.subpaths[0].anchors.iter().map(|a| a.p).collect();
         assert_eq!(points.len(), 3);
         assert_eq!(points[1], corner);
-        let far = area.near(&SubPath::polyline(&[Point::new(40.0, 40.0), Point::new(60.0, 60.0)], false));
-        assert_eq!(far.subpaths, vec![]);
+        let mut far = SubPath::polyline(&[Point::new(40.0, 40.0), Point::new(60.0, 60.0)], false);
+        far.anchors[0].h_in = corner;
+        far.anchors[1].h_out = corner;
+        assert!(area.near(&far).is_empty());
     }
 }

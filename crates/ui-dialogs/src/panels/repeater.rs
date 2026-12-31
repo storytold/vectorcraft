@@ -20,9 +20,18 @@ pub const FLIPS: [(&str, &str, bool, bool); 4] = [
 ];
 
 /// The Hex Grid choices: (`hexGrid` value, name).
-pub fn hex_grids() -> [(&'static str, &'static str); 4] {
-    [("none", tl!("None")), ("auto", tl!("Automatic")), ("hexByRow", tl!("Hex by Row")), ("hexByColumn", tl!("Hex by Column"))]
+pub fn hex_grids() -> [(&'static str, &'static str); 5] {
+    [
+        ("none", tl!("None")),
+        ("auto", tl!("Automatic")),
+        ("hexByRow", tl!("Hex by Row")),
+        ("hexByColumn", tl!("Hex by Column")),
+        (MATCH_SHAPE, tl!("Match Shape Angle")),
+    ]
 }
+
+/// The `hexGrid` value that turns the grid to the hexagon it repeats.
+pub const MATCH_SHAPE: &str = "matchShape";
 
 /// The Grid option that makes a resize change the number of copies.
 pub const RESIZE_COUNT: &str = tl_later!("Resize Changes Copy Count");

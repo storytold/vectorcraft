@@ -1,0 +1,1 @@
+The Gradient and color panels, the point popover, and Contrast follow the freeform gradient points fitted to the artwork. Selecting a point beyond the first four on a wide object keeps it available in those controls.

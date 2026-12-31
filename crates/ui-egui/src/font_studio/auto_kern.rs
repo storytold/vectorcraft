@@ -57,8 +57,7 @@ impl AutoKern {
 /// Opens the Kerning tab of Create Font and asks for a run for the active drawing, as the command does without
 /// parameters.
 pub(crate) fn open(app: &mut VectorcraftApp) {
-    app.ui.font_studio.get_or_insert_with(Default::default).open = true;
-    app.ui.font_studio_view.tab = window::Tab::Kerning;
+    open_at(app, window::Tab::Kerning);
     app.ui.font_studio_view.auto_kern.extend(app.session.active().map(|state| state.uid));
 }
 

@@ -127,6 +127,24 @@ fn a_learn_link_shows_the_hidden_tools_panel() {
     assert!(toolbar::shown(&a.ui));
 }
 
+/// A link clicked while the dock draws asks for the panel to open once: a second request would fail with the first.
+#[test]
+fn a_learn_link_clicked_while_the_dock_draws_reopens_a_floating_tools_panel() {
+    use craft::ui::docking::{close_requests, open_requests};
+
+    let mut a = app();
+    a.run("file.new", json!({})).unwrap();
+    a.run("window.panel.float", json!({"panel": "tools", "x": 200, "y": 200})).unwrap();
+    a.run("window.panel.close", json!({"panel": "tools"})).unwrap();
+    let ctx = a.ui_ctx.clone().expect("a window");
+    open_requests::<String>(&ctx);
+    assert_eq!(locate(&mut a, "gradient")["location"], "toolbar");
+    let requested = close_requests::<String>(&ctx);
+    assert!(!toolbar::shown(&a.ui), "the panel waits for the dock");
+    crate::panel_docking::apply(&mut a, None, requested).expect("the dock takes the requests");
+    assert!(toolbar::shown(&a.ui));
+}
+
 #[test]
 fn a_learn_link_shows_the_panel_of_the_custom_toolbar() {
     let mut a = app();

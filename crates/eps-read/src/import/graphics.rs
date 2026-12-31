@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -20,7 +21,7 @@ use super::cid::Unsure;
 use super::data::coarse;
 use super::interp::{Interp, MAX_GSAVE, Spare, matrix_obj};
 use super::obj::{Counted, DictRef, Key, Live, Obj, Op, PsError, Res, Shared, clamp_between, ps_err};
-use super::text::{NEAR_CMAP, UNMAPPED_CMAP};
+use super::text::{MISSING_CID_FONT, NEAR_CMAP, NO_NOTDEF, OTHER_OUTLINES, UNMAPPED_CMAP, UNREAD_CMAP};
 
 mod ops;
 mod paint;

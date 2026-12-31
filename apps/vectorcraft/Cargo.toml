@@ -37,7 +37,6 @@ craft = { workspace = true, features = ["ui", "ui-app", "settings", "automation"
 craft-nightly = { workspace = true }
 eframe = { workspace = true, features = ["clipboard", "default_fonts", "wayland", "x11"] }
 egui = { workspace = true }
-egui_extras = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
 
@@ -50,7 +49,7 @@ getrandom = "0.4"
 image = { workspace = true }
 # The window's monitors, size and position (the same winit eframe runs on).
 winit = { version = "0.30", default-features = false }
-# Opens the files View PDF after Saving and Show in Browser wrote in the default web browser
+# Opens the files Show in Browser wrote in the default web browser
 # (src/host_services.rs). MIT OR Apache-2.0.
 webbrowser = "1.2"
 
@@ -146,10 +145,15 @@ craft = { workspace = true, features = ["wayland", "tablet-egui", "tablet-waylan
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 
+# `mallopt`, which limits glibc's memory arenas (src/linux_malloc.rs). MIT OR Apache-2.0, already in
+# the build through std's own dependencies and winit.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 # The display's color profile over D-Bus (src/display_profile.rs). MIT, already in the build through
 # accesskit. Pinned exactly: review the diff before bumping.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
-zbus = "=5.19.1"
+zbus = "=5.19.2"
 # Closes the app's X11 windows before quitting (src/quit_windows.rs), on the BSDs as on Linux.
 x11rb = { version = "0.13", default-features = false }
 

@@ -21,7 +21,7 @@ fn text(s: &mut Session, y: f64, font: &str, style: &str) -> u64 {
 }
 
 fn bundled(file: &str) -> Vec<u8> {
-    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts").join(file)).unwrap()
+    std::fs::read(vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts").join(file)).unwrap()
 }
 
 #[test]
@@ -327,6 +327,10 @@ fn junk_search_params_never_fail_internally() {
         if r.is_ok() && p.get("folder").is_some_and(|f| f.is_string()) {
             assert_ne!(finished(&mut s)["state"], "searching", "{p}");
         }
+    }
+    for seconds in [0.5, 601.0] {
+        let e = s.execute("text.findFontFiles", &json!({"folder": root, "maxSeconds": seconds})).unwrap_err().to_string();
+        assert!(e.contains(&format!("`maxSeconds` must be from 1 to 600, not {seconds}")), "{e}");
     }
     // The same keys with good values start a search after all of those.
     for p in [

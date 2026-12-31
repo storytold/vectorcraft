@@ -3,11 +3,13 @@ name: FreeBSD
 
 # The run is slow, so it runs nightly on main and on pushes to `release`, not on every pull
 # request: a drifted dependency still shows up within a day, and always before a release ships.
-# PRs that change the FreeBSD workflow or packaging itself still run it.
+# PRs that change the FreeBSD workflow or packaging itself still run it, after a label starts their
+# tests (start-ci.yml).
 on:
   push:
     branches: [release]
   pull_request:
+    types: [synchronize, labeled]
     paths:
       - .github/workflows/freebsd.yml
       - packaging/freebsd/**
@@ -16,15 +18,25 @@ on:
     - cron: "17 4 * * *"
   workflow_dispatch:
 
+# Adding a label that starts no tests gets a group of its own, so it never cancels a real run.
 concurrency:
-  group: freebsd-${{ github.ref }}
+  group: freebsd-${{ github.event.action == 'labeled' && !contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name) && github.run_id || github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
+  # Lets a pull request's tests start once every review thread is resolved.
+  start:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/start-ci.yml
+
   freebsd:
+    needs: start
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     # Intentionally tracked at @main (not SHA-pinned) so org-wide CI improvements, security fixes, and build optimizations propagate without PR churn across all craftapp repos.
     uses: storytold/craft-common-actions/.github/workflows/freebsd.yml@main
     with:

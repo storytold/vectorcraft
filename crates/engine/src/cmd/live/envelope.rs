@@ -6,8 +6,10 @@ use vectorcraft_render::effects::{member_shapes, take_group_effects};
 
 use super::super::expand::{LEFT_AS_THEY_ARE, before_changing, report_left_because};
 use super::super::flatten::in_clipping_path;
+use super::super::intertwine::{fit_expanded_wraps, fit_freed_wraps};
 use super::super::object::choice;
 use super::super::pathops::with_trim_param;
+use super::super::textwrap_results::{warn_dropped, with_dropped};
 use super::common::{ids_json, in_knockout_group, is_envelope, selected_of, whole_roots_param, wrap};
 use super::mesh::{
     check_edited_mesh_bounds, contents_edited, envelope_edit_grid, handle_param, index_param, is_top_object, mesh_envelope, place_outline_point,
@@ -15,7 +17,8 @@ use super::mesh::{
 };
 use super::{
     Affine, Appearance, Arc, Beside, Color, Document, EngineError, EnvelopeKind, EnvelopeMap, EnvelopeOptions, Node, NodeId, NodeKind, Paint,
-    PathData, Point, PreserveShape, Result, Session, Value, bad, check_numbers, f64_or, f64_req, json, live, object_param, ok, switch_or, text_param,
+    PathData, Point, PreserveShape, Result, Selection, Session, Value, bad, check_numbers, f64_or, f64_req, json, live, object_param, ok, switch_or,
+    text_param,
 };
 
 // ---------- Envelope ----------
@@ -41,9 +44,11 @@ fn warp_kind(p: &Value, cmd: &str, cur: Option<&EnvelopeKind>) -> Result<Envelop
         }
         style = s.to_string();
     }
-    bend = f64_or(p, "bend", bend).clamp(-100.0, 100.0);
-    h = f64_or(p, "h", f64_or(p, "horizontalDistortion", h)).clamp(-100.0, 100.0);
-    v = f64_or(p, "v", f64_or(p, "verticalDistortion", v)).clamp(-100.0, 100.0);
+    // A percentage that is left out keeps its value, moved into the range when a file gave one outside it.
+    let percent = |key: &str, now: f64| crate::cmd::number_in(p, key, now.clamp(-100.0, 100.0), (-100.0, 100.0), cmd);
+    bend = percent("bend", bend)?;
+    h = percent("h", percent("horizontalDistortion", h)?)?;
+    v = percent("v", percent("verticalDistortion", v)?)?;
     let given = switch_or(p, "horizontal", horizontal, cmd)?;
     horizontal = match choice(p, cmd, "orientation", &["horizontal", "vertical"])? {
         Some(o) => o == "horizontal",
@@ -326,7 +331,8 @@ pub(in super::super) fn carry_look(d: &mut Document, from: &Node, mut nodes: Vec
 
 pub(super) fn env_release(s: &mut Session, _: &Value) -> Result<Value> {
     let envs = selected_of(s, is_envelope);
-    let ids = s.edit_keeping_template_sources("Release Envelope", &envs, |d, sel| {
+    let release = |d: &mut Document, sel: &mut Selection| {
+        let before = d.clone();
         let mut out = vec![];
         let mut released = Beside::replacing(d, &envs);
         for e in &envs {
@@ -341,10 +347,14 @@ pub(super) fn env_release(s: &mut Session, _: &Value) -> Result<Value> {
             released.put(d, *e, nodes)?;
         }
         released.finish(d)?;
+        fit_freed_wraps(&before, d, out.iter().copied())?;
         sel.set(out.iter().copied());
         Ok(out)
-    })?;
-    Ok(ids_json(&ids))
+    };
+    let (ids, wrap_dropped) = with_dropped(|| s.edit_keeping_template_sources("Release Envelope", &envs, release))?;
+    let mut reply = ids_json(&ids);
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 pub(super) fn env_options(s: &mut Session, p: &Value) -> Result<Value> {
@@ -417,8 +427,11 @@ fn reshaped_envelopes(d: &Document, envs: &[NodeId]) -> Vec<NodeId> {
         Some(member_shapes(Some(d), &Node::group(NodeId(0), vec![Arc::new(n)])))
     };
     let mut expanded = d.clone();
-    // The command fails at an envelope that can't be expanded.
-    painted.retain(|id| expand_envelope(&mut expanded, *id).is_ok() && shapes(d, *id) != shapes(&expanded, *id));
+    // The command fails at an envelope that can't be expanded. Only the expansion that is kept warns of untrimmed
+    // loops.
+    vectorcraft_doc::stroke_geometry::without_lobe_fallback(|| {
+        painted.retain(|id| expand_envelope(&mut expanded, *id).is_ok() && shapes(d, *id) != shapes(&expanded, *id));
+    });
     painted
 }
 
@@ -435,7 +448,7 @@ fn expand_keeping_paint(d: &mut Document, envs: Vec<NodeId>, left: &mut Vec<Node
     Ok(ids)
 }
 
-/// Object → Expand: the envelopes `envs` expanded ([`expand_keeping_paint`]).
+/// Object → Expand: each envelope in `envs` expanded ([`expand_keeping_paint`]).
 pub(in super::super) fn expand_envelopes(d: &mut Document, envs: Vec<NodeId>, left: &mut Vec<NodeId>) -> Result<()> {
     expand_keeping_paint(d, envs, left).map(|_| ())
 }
@@ -455,7 +468,7 @@ pub(in super::super) fn envelopes_under(d: &Document, roots: &[NodeId], held: &H
         }
     }
     let mut envs = vec![];
-    for n in roots.iter().filter_map(|root| d.node(*root)) {
+    for n in roots.iter().filter_map(|id| d.node(*id)) {
         collect(n, held, &mut envs);
     }
     envs
@@ -470,13 +483,17 @@ pub(super) fn env_expand(s: &mut Session, p: &Value) -> Result<Value> {
     with_trim_param(s, p, "object.envelope.expand", |s| {
         let envs = selected_of(s, is_envelope);
         let mut left = vec![];
-        let ids = s.edit("Expand Envelope", |d, sel| {
+        let expand = |d: &mut Document, sel: &mut Selection| {
+            let before = d.clone();
             let ids = expand_keeping_paint(d, envs, &mut left)?;
+            fit_expanded_wraps(&before, d, &ids)?;
             sel.set(ids.iter().copied());
             Ok(ids)
-        })?;
+        };
+        let (ids, wrap_dropped) = with_dropped(|| s.edit("Expand Envelope", expand))?;
         let mut reply = ids_json(&ids);
         report_left_because(&mut reply, &left, LEFT_AS_THEY_ARE);
+        warn_dropped(&mut reply, wrap_dropped);
         Ok(reply)
     })
 }

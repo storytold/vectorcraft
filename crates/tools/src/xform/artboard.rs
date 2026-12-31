@@ -415,8 +415,8 @@ fn snap_resize(
     proportional: bool,
     from_center: bool,
 ) -> (Affine, Vec<Overlay>) {
-    let (snapped, guides) = targets.snap_scale(bounds, handle, scale, proportional, from_center, tol);
-    if guides.is_empty() && snapped == scale && cx.doc.setup.has_bleed() {
+    let (snapped, guides, hit) = targets.snap_scale_edges_hit(bounds, None, handle, scale, proportional, from_center, tol);
+    if !hit && cx.doc.setup.has_bleed() {
         let bleed = Some((cx.doc.setup.bleed_rect(bounds.rect), true));
         return targets.snap_scale_edges(bounds, bleed, handle, scale, proportional, from_center, tol);
     }

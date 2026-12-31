@@ -253,6 +253,7 @@ mod tests {
         let f = fields(&app);
         assert_eq!((f["name"].as_str(), f["color"].as_str()), (Some("Layer 1"), Some("Light Blue")));
         set(&mut app, "name", json!("Sky"));
+        assert!(try_set(&mut app, "color", json!("#00ff0080")).is_err());
         set(&mut app, "color", json!("#00ff00"));
         set(&mut app, "dimImages", json!(true));
         set(&mut app, "dimPercent", json!(30));

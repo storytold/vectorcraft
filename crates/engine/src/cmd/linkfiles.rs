@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 
 use super::findfiles::{self, Limits, Visitor};
-use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, cmd, ids_param, recorded_switch_or};
+use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, cmd, ids_param, number_in, recorded_switch_or};
 
 /// The most linked files one search looks for.
 const MAX_LINKS: usize = 1_000;
@@ -163,11 +163,7 @@ pub(super) fn seconds_param(p: &Value, cmd: &str) -> Result<f64> {
     if super::is_reading_saved_step() {
         return Ok(p.get("maxSeconds").and_then(Value::as_f64).map_or(60.0, |seconds| seconds.clamp(1.0, 600.0)));
     }
-    let seconds = super::number_or(p, "maxSeconds", 60.0, cmd)?;
-    if !(1.0..=600.0).contains(&seconds) {
-        return Err(bad(cmd, format!("`maxSeconds` must be from 1 to 600, not {seconds}")));
-    }
-    Ok(seconds)
+    number_in(p, "maxSeconds", 60.0, (1.0, 600.0), cmd)
 }
 
 fn find(s: &mut Session, p: &Value) -> Result<Value> {

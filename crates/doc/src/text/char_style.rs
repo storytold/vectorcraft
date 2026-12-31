@@ -816,6 +816,15 @@ impl CharStyle {
     pub fn effective_leading(&self) -> f64 {
         self.leading.unwrap_or(self.size * 1.2)
     }
+    /// Whether the fill or the stroke is a pattern or a placed gradient, which
+    /// [`Self::transform_placed_paints`] maps.
+    pub fn has_placed_paints(&self) -> bool {
+        [&self.fill, &self.stroke].into_iter().any(|paint| match paint {
+            Paint::Gradient(g) => g.geom.is_some() || g.freeform.is_some(),
+            Paint::Pattern { .. } => true,
+            Paint::None | Paint::Solid { .. } => false,
+        })
+    }
     /// Map the pattern tiles and placed gradients of the fill and stroke, which are in the type
     /// object's own space, through `a`. A gradient fitted to the type stays fitted, and a contour
     /// gradient's distance stays as it is. Under an uneven `a` a conic, diamond or freeform gradient
@@ -972,7 +981,9 @@ impl CharStyle {
     /// The characters' paint as the basic fill and stroke rows (the stroke row even when it has
     /// no paint): the appearance the Eyedropper and graphic styles take from type.
     pub fn basic_appearance(&self) -> Appearance {
-        Appearance { items: vec![AppearanceItem::Fill(self.fill_layer()), AppearanceItem::Stroke(self.stroke_layer())], ..Default::default() }
+        let fill = FillLayer { plate_source: self.fill_plate_source.clone(), ..self.fill_layer() };
+        let stroke = StrokeLayer { plate_source: self.stroke_plate_source.clone(), ..self.stroke_layer() };
+        Appearance { items: vec![AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)], ..Default::default() }
     }
     /// Keeps the superscript or subscript proportions in range with [`CharPosition::in_range`] and
     /// keeps the small caps size to 1 to 200%, the range `document.setup` takes for `smallCapsSize`.
