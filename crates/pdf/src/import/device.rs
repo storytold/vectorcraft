@@ -261,7 +261,18 @@ impl Builder<'_> {
             Change::Ask => self.open_groups.ask(),
             Change::Knockout => self.set_knockout(),
             Change::Isolated => self.set_isolated(),
+            Change::AlphaIsShape(alpha_is_shape) => self.use_alpha_is_shape(alpha_is_shape),
         }
+    }
+
+    /// What is drawn next has its constant alpha and its soft mask in its shape, or in its opacity. Only what
+    /// is drawn in a knockout group tells the two apart, so only there does it part the art.
+    fn use_alpha_is_shape(&mut self, alpha_is_shape: bool) {
+        if self.open_groups.in_knockout() {
+            self.flush();
+            self.last_fill = None;
+        }
+        self.alpha_is_shape = alpha_is_shape;
     }
 
     /// What is drawn next has blend mode `blend`.
@@ -525,17 +536,10 @@ impl<'a> Device<'a> for Builder<'_> {
         }
     }
 
-    // Only what is drawn in a knockout group tells the two apart, so only there does it part the art.
     fn set_alpha_is_shape(&mut self, alpha_is_shape: bool) {
-        if alpha_is_shape == self.alpha_is_shape {
-            return;
+        if alpha_is_shape != self.next_alpha_is_shape() && !self.waits(0, || Change::AlphaIsShape(alpha_is_shape)) {
+            self.use_alpha_is_shape(alpha_is_shape);
         }
-        if self.in_or_next_in_knockout() {
-            self.place_span();
-            self.flush();
-            self.last_fill = None;
-        }
-        self.alpha_is_shape = alpha_is_shape;
     }
 
     fn set_overprint(&mut self, fill: bool, _stroke: bool, mode: u8) {

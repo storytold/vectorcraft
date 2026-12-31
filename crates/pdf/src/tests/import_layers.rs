@@ -351,7 +351,8 @@ fn a_clip_in_a_transparency_group_stays_one_group() {
 
 /// A knockout group that holds one plain group, whose see-through objects overlap, adds nothing to the page and
 /// goes. A clip in it, in the plain group or round it, then keeps the art of each layer on that layer, also in
-/// another clip. Next to other art of the knockout group, the clip stays one clip group.
+/// another clip, and the art of a layer that is off stays hidden there. Next to other art of the knockout group,
+/// the clip stays one clip group.
 #[test]
 fn a_clip_in_a_knockout_group_that_goes_keeps_its_art_on_its_layers() {
     let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
@@ -365,8 +366,8 @@ fn a_clip_in_a_knockout_group_that_goes_keeps_its_art_on_its_layers() {
         ("/X1 Do".to_string(), format!("{around} {in_plain} Q"), 2),
         (format!("{around} {round_plain} Q"), art.to_string(), 2),
     ] {
-        for beside in ["", "0 1 0 rg 90 90 5 5 re f"] {
-            let (_, catalog, ids) = groups(1, "");
+        for (beside, config) in [("", ""), ("", "/OFF [{B}]"), ("0 1 0 rg 90 90 5 5 re f", "")] {
+            let (_, catalog, ids) = groups(1, config);
             let resources = format!("{} /XObject << /X1 {} 0 R >> /ExtGState << /GS << /ca 0.5 >> >>", page(ids).resources, form_no + 1);
             let form = |flags: &str, content: &str| {
                 let dict = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency";
@@ -376,7 +377,7 @@ fn a_clip_in_a_knockout_group_that_goes_keeps_its_art_on_its_layers() {
             let page = PdfPage { resources: format!("/XObject << /X0 {form_no} 0 R >>"), ..PdfPage::new(100.0, 100.0, "/X0 Do") };
             let layers = [ocg("Under", ""), ocg("Over", "")];
             let d = import(&pdf_with_catalog(&[page], &[&layers[0], &layers[1], &knockout, &plain], &catalog, None)).unwrap();
-            let what = format!("{outer} | {inner} | {beside}");
+            let what = format!("{outer} | {inner} | {beside} | {config}");
             // The colors on the layer with this name, in the order drawn.
             let on = |name: &str| {
                 let mut art = vec![];
@@ -388,6 +389,10 @@ fn a_clip_in_a_knockout_group_that_goes_keeps_its_art_on_its_layers() {
             if beside.is_empty() {
                 assert_eq!((on("Under"), on("Over")), (vec![red], vec![blue]), "{what}");
                 assert_eq!(cut, [clips, clips], "{what}");
+                assert_eq!(visibility(&d.layers), [true, config.is_empty()], "{what}");
+                let mut art = vec![];
+                colors_where(&d.layers, |n| n.visible, true, &mut art);
+                assert_eq!(art, [(red, true), (blue, config.is_empty())], "{what}");
             } else {
                 assert_eq!(on("Under").first(), Some(&red), "{what}");
                 assert_eq!(on("Over").len(), 0, "the art is in one knockout group: {what}");

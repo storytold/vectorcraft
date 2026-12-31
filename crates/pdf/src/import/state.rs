@@ -313,7 +313,7 @@ pub(super) struct MixedClip {
 }
 
 /// A clip group that stayed whole because a group open round it may composite its art together
-/// ([`OpenGroups::is_whole`]), with art of several optional content groups in it.
+/// ([`OpenGroups::is_whole`]), with art of another optional content group in it than the one it starts in.
 pub(super) struct WholeClip {
     /// The group each object in it was drawn in.
     pub(super) drawn: Vec<Option<usize>>,

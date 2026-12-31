@@ -207,13 +207,16 @@ fn opacity_that_is_a_shape_leaves_the_art_of_a_knockout_group_below() {
 }
 
 /// A white square at 50%, with alpha as shape, in a form at 50% with alpha as opacity leaves half of the green
-/// below it. The other half is white at 50% on the yellow below the group. A clip in the form changes nothing.
+/// below it. The other half is white at 50% on the yellow below the group. An opaque square leaves no green. A
+/// clip in the form changes nothing.
 #[test]
 fn a_shape_in_a_form_with_an_opacity_leaves_only_its_own_part_of_the_art_below() {
     for clip in ["", CUT] {
-        let in_form = format!("q {clip} /S gs /H gs 1 g 10 40 50 20 re f Q");
-        let d = import(&page_and_form(&RGB, Clear::Soft, true, "/O gs /H gs /F Do", "/X0 Do", &in_form)).unwrap();
-        assert_colors(&d, [128, 192, 64], [128, 192, 64], clip);
+        for (opacity, color) in [("/H gs", [128, 192, 64]), ("", [255, 255, 128])] {
+            let in_form = format!("q {clip} /S gs {opacity} 1 g 10 40 50 20 re f Q");
+            let d = import(&page_and_form(&RGB, Clear::Soft, true, "/O gs /H gs /F Do", "/X0 Do", &in_form)).unwrap();
+            assert_colors(&d, color, color, &format!("{clip} {opacity}"));
+        }
     }
 }
 
