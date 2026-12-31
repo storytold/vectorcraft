@@ -48,6 +48,46 @@ fn a_row_is_dimmed_while_the_other_options_turn_it_off() {
     }
 }
 
+/// The rows are in the order of the Repeater panel, which `the_options_are_in_the_order_of_repeat_options` checks there.
+/// The scale limits follow Scaling, and Tone Rotation follows Rotate by Tone.
+#[test]
+fn the_rows_are_in_the_order_of_the_panel() {
+    let points = LengthUnits::new(UnitKind::Points, UnitKind::Points, 72.0);
+    let grid = [
+        "extentW",
+        "extentH",
+        "hexGrid",
+        "hexGap",
+        "spaceX",
+        "spaceY",
+        "shiftX",
+        "shiftY",
+        "content",
+        "angle",
+        "fixedTileCount",
+        "verticalFirst",
+        "resizeChangesCount",
+        "flipRowsHorizontal",
+        "flipRowsVertical",
+        "flipColumnsHorizontal",
+        "flipColumnsVertical",
+    ];
+    let shared = ["copyRotation", "colorizer", "scaling", "scaleMin", "scaleMax", "rotateByTone", "toneRotation"];
+    let mut values = json!({
+        "extentW": 20.0, "extentH": 10.0, "hexGrid": "none", "hexGap": 0.0, "spaceX": 5.0, "spaceY": 2.5, "shiftX": 0.0, "shiftY": 0.0,
+        "content": 100.0, "angle": 0.0, "fixedTileCount": false, "verticalFirst": false, "resizeChangesCount": false,
+        "flipRowsHorizontal": false, "flipRowsVertical": false, "flipColumnsHorizontal": false, "flipColumnsVertical": false,
+        "copyRotation": 0.0, "colorizer": "none", "scaling": "none", "scaleMin": 20.0, "scaleMax": 100.0, "rotateByTone": false,
+        "toneRotation": 45.0,
+    });
+    for (geometry, own) in [("grid", &grid[..]), ("alongPath", &["angle"][..])] {
+        values["geometry"] = json!(geometry);
+        let values = values.as_object().unwrap();
+        let keys: Vec<String> = fields(values, points).into_iter().map(|row| row.key).filter(|key| values.contains_key(key)).collect();
+        assert_eq!(keys, [own, &shared[..]].concat(), "{geometry}");
+    }
+}
+
 #[test]
 fn grid_options_are_offered_only_for_the_grid_layout() {
     let mut row = json!({

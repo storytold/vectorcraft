@@ -1910,6 +1910,43 @@ mod tests {
         }
     }
 
+    /// The panel shows the options it shares with Repeat Options in that dialog's order, which
+    /// `the_rows_are_in_the_order_of_the_panel` checks there.
+    #[test]
+    fn the_options_are_in_the_order_of_repeat_options() {
+        let mut panel = panel();
+        panel.exact_window(egui::vec2(300.0, 1600.0));
+        panel.frame();
+        panel.frame();
+        let labels = [
+            "Extent W",
+            "Extent H",
+            "Hex Grid",
+            "Space X",
+            "Space Y",
+            "Shift X",
+            "Shift Y",
+            "Content",
+            "Rotation",
+            "Fixed Tile Count",
+            "Vertical First",
+            "Resize Changes Copy Count",
+            "Flip",
+            "Copy Rotation",
+            "Colorizer",
+            "Scaling",
+            "Minimum Scale",
+            "Maximum Scale",
+            "Rotate by Tone",
+            "Tone Rotation",
+        ];
+        let tops = labels.map(|label| match panel.painted(label)[..] {
+            [at] => at.top(),
+            ref found => panic!("{label} is painted at {found:?}: {:?}", panel.texts()),
+        });
+        assert!(tops.is_sorted_by(|above, below| above < below), "{:?}", labels.iter().zip(tops).collect::<Vec<_>>());
+    }
+
     /// Shift Y can stagger the grid rows, and Shift X can stagger the grid columns. A flip of
     /// staggered lines shows only the page direction of its mirror, and the other two buttons keep
     /// their band icons. A shift that is a whole multiple of 200% keeps all four band icons.
