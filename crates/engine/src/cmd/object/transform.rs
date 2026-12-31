@@ -509,16 +509,34 @@ pub(crate) fn transform_patterns(s: &mut Session, p: &Value, ids: &[NodeId]) -> 
     transform_patterns_at(s, p, &paths)
 }
 
+/// Resolve for trial artwork and any objects transformed separately in the current document.
+pub(crate) fn transform_patterns_with_trial(s: &mut Session, p: &Value, doc: &Document, art: NodeId, separate: &[NodeId]) -> Result<bool> {
+    let uses = doc.node(art).is_some_and(uses_pattern_tiles);
+    let d = &s.doc()?.doc;
+    let paths = d.index_paths(separate.iter().copied());
+    let uses = uses || paths.values().filter_map(|path| d.node_at(path)).any(uses_pattern_tiles);
+    Ok(note_transform_patterns(s, p, uses))
+}
+
 /// [`transform_patterns`] with `paths`, the places of the objects in the document's tree, found already.
 fn transform_patterns_at(s: &mut Session, p: &Value, paths: &IdMap<Vec<usize>>) -> Result<bool> {
-    let on = bool_or(p, "patterns", s.prefs.transform_pattern_tiles);
     let d = &s.doc()?.doc;
+    let uses = paths.values().filter_map(|p| d.node_at(p)).any(uses_pattern_tiles);
+    Ok(note_transform_patterns(s, p, uses))
+}
+
+fn uses_pattern_tiles(node: &Node) -> bool {
     // Type flattened to a line keeps its tiles in place but still uses their pattern.
-    let uses = || paths.values().filter_map(|p| d.node_at(p)).any(vectorcraft_doc::pattern::uses_pattern_with_linked_masks);
-    if has_pattern_tiles_at(d, paths) || uses() {
+    vectorcraft_doc::pattern::keeps_pattern_transform(node) || vectorcraft_doc::pattern::uses_pattern_with_linked_masks(node)
+}
+
+fn note_transform_patterns(s: &mut Session, p: &Value, uses: bool) -> bool {
+    // test-lint: allow ignored-type the commands check it with `check_switches`
+    let on = bool_or(p, "patterns", s.prefs.transform_pattern_tiles);
+    if uses {
         s.note_journal("patterns", json!(on));
     }
-    Ok(on)
+    on
 }
 
 /// The objects of `ids` in which Transform Patterns has something to move
