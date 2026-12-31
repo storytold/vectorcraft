@@ -41,7 +41,7 @@ fn alpha_10_bit_and_grid_images_keep_their_pixels() {
 #[test]
 fn a_grid_of_cropped_tiles_is_refused() {
     // 32 × 32 quadrants as a 2 × 2 grid of 16 × 16 tiles, each coded 64 × 64 and cropped back
-    // with its own clap, which heic-rs 0.1.4 leaves out when it composes the grid.
+    // with its own clap, which heic-rs 0.2.1 leaves out when it composes the grid.
     let error = load::raster_image(GRID16).err().unwrap().to_string();
     assert!(error.contains("kind of image that can't be read"), "{error}");
 }

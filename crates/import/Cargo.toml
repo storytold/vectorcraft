@@ -49,7 +49,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tiff = { workspace = true }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
-# Pure Rust, no unsafe; pinned at the version photocraft-heif uses.
+# Pure Rust, no unsafe.
 heic-rs = { version = "=0.2.1", default-features = false, features = ["std"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
