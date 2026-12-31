@@ -9078,6 +9078,16 @@ fn encoding_pairs_read_the_glyph_list() {
     assert_eq!(got, ["őčЖB,ÍÎÏÐ", "ЯčЖB,ÍÎÏÐ"]);
 }
 
+/// A font's own name for a code goes before `TE`'s, also when it says no letter: the code's letter then stays.
+/// `.notdef` leaves the code to `TE`.
+#[test]
+fn a_fonts_name_that_says_no_letter_is_not_replaced_by_the_file_encoding() {
+    let setup = "[65/B/B\nTE\n%AI3_BeginEncoding: _F F\n[ 65/nosuchglyph/.notdef\n/_F/F 0 0 1 TZ\n%AI3_EndEncoding AdobeType\n";
+    assert_eq!(legacy_chars(setup, &["_F", "_G"], "A\\102"), ["AB", "BB"]);
+    let setup = setup.replace("[65/B/B", "[65/B/D");
+    assert_eq!(legacy_chars(&setup, &["_F"], "A\\102"), ["AD"]);
+}
+
 /// Type at a code whose glyph name says no letter opens with the code's letter, with a warning that counts
 /// as a loss. `.notdef` and a name at a code that the type doesn't use give none.
 #[test]

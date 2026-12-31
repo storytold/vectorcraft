@@ -2375,8 +2375,8 @@ fn spaces_in_a_cmap_that_cannot_be_read_are_not_left_out() {
 /// differ in it, also those of an EPS file it places, and not when they were only measured.
 #[test]
 fn characters_left_out_or_changed_are_a_loss_in_the_document() {
-    use super::text::{LOSSES, MISSING_CID_FONT, NEAR_CMAP, NO_NOTDEF, OTHER_OUTLINES, TOO_MANY_TABLES, UNMAPPED_CMAP, UNREAD_CMAP};
-    let warnings = [MISSING_CID_FONT, NEAR_CMAP, NO_NOTDEF, OTHER_OUTLINES, TOO_MANY_TABLES, UNMAPPED_CMAP, UNREAD_CMAP];
+    use super::text::{LOSSES, MISSING_CID_FONT, NEAR_CMAP, NO_NOTDEF, OTHER_OUTLINES, TOO_MANY_TABLES, UNMAPPED_CMAP, UNREAD_CMAP, UNREAD_NAMES};
+    let warnings = [MISSING_CID_FONT, NEAR_CMAP, NO_NOTDEF, OTHER_OUTLINES, TOO_MANY_TABLES, UNMAPPED_CMAP, UNREAD_CMAP, UNREAD_NAMES];
     assert_eq!(warnings.len(), LOSSES.len());
     for warning in warnings {
         assert!(crate::is_loss(warning), "{warning}");

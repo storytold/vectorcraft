@@ -162,7 +162,8 @@ mod tests {
             assert_eq!(chars_named(name).as_deref(), Some(text), "{name}");
         }
         let unnamed = [".notdef", "", "f_nosuchglyph", "f__i", "a12.alt", "uni0041D800", "uni0041202E", "f_f_f_f_f_f_f_f_f", "nosuchglyph"];
-        for name in unnamed {
+        // The first group of digits is a control character, not the start of a longer number.
+        for name in unnamed.into_iter().chain(["uni00010041", "uni00010041.alt", "f_uni00100041"]) {
             assert_eq!(chars_named(name), None, "{name}");
         }
     }

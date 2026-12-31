@@ -1000,7 +1000,8 @@ impl Interp<'_> {
         Ok((name, font_matrix(&f, 0.001) * Affine::scale(units(&f))))
     }
 
-    /// Measure or outline named-font text, keeping groups in the file's order.
+    /// Measure or outline named-font text, keeping groups in the file's order. It moves the point as far as
+    /// showing the text does, which measures the letters as they join.
     fn set_type(&mut self, s: &[u8], at: Point, draw: Draw) -> Res<Vec2> {
         self.spend(s.len() as u64)?;
         self.with_named_chars(s, |it, codes| {
@@ -1008,15 +1009,16 @@ impl Interp<'_> {
             if typed.in_place {
                 return it.set_type_part(&typed, at, draw);
             }
-            let mut moved = Vec2::ZERO;
+            let moved = it.set_type_part(&typed, at, Draw::No)?;
+            if draw == Draw::No {
+                return Ok(moved);
+            }
             let mut pen = at;
             let mut chars = codes.text.chars();
             for (range, n) in code_groups(&codes.text, &codes.codes) {
                 let part = take_chars(&mut chars, n);
                 let own = codes.codes.get(range).unwrap_or_default();
-                let step = it.set_type_part(&Typed::of(part, own, false), pen, draw)?;
-                pen += step;
-                moved += step;
+                pen += it.set_type_part(&Typed::of(part, own, false), pen, draw)?;
             }
             Ok(moved)
         })
@@ -3749,11 +3751,15 @@ fn font_bytes(font: &DictRef) -> usize {
 }
 
 /// The character a glyph name stands for (`A`, `space`, `uni20AC`), or `None` for a name that says no
-/// character this way.
+/// character this way. Eight digits after `uni` are two characters
+/// ([`chars_named`](super::glyph_list::chars_named)).
 pub(super) fn glyph_char(name: &str) -> Option<char> {
     let mut chars = name.chars();
     if let (Some(c), None) = (chars.next(), chars.next()) {
         return Some(c);
+    }
+    if name.strip_prefix("uni").is_some_and(|hex| hex.len() == 8) {
+        return None;
     }
     if let Some(hex) = name.strip_prefix("uni").or_else(|| name.strip_prefix('u'))
         && hex.len() <= 8
@@ -3820,6 +3826,8 @@ mod tests {
     fn glyph_char_rejects_plus_in_hex() {
         assert_eq!(glyph_char("uni20AC"), Some('€'));
         assert_eq!(glyph_char("u1F600"), Some('\u{1F600}'));
+        assert_eq!(glyph_char("uni1F600"), Some('\u{1F600}'));
+        assert_eq!(glyph_char("uni00010041"), None, "two groups of four digits");
         assert_eq!(glyph_char("uni+041"), None);
         assert_eq!(glyph_char("u+41"), None);
     }
