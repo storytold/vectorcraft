@@ -276,13 +276,13 @@ fn copied_row_raster_at(fx: &[Effect]) -> Option<usize> {
 /// recolors all the copies ([`with_adjustments`]). The Pathfinder effects of a symbol instance or
 /// live object do not count, as they do nothing on it, nor do those that combine the letters of type
 /// before copying ([`Node::combines_letters`]). `None` otherwise, and for an object with a linked
-/// opacity mask, a 3D effect, Vector Halftone, a live-effect plug-in that paints what it returns, a
-/// fill or stroke that paints with geometry effects of its own, or a perspective with Crop Marks
-/// before the copies: marks go around what is drawn on the plane. So it is for a live object with Crop
-/// Marks or with a color adjustment before the copies. Other type and symbol instances in perspective
-/// are copied flat, and the copies are then projected onto their plane ([`project_onto_plane`]). The
-/// fills and strokes of a path or an image have copies of their own ([`has_copied_row_raster`],
-/// [`has_copied_image_rows`]).
+/// opacity mask and Crop Marks ([`marks_outside_mask`]), a 3D effect, Vector Halftone, a live-effect
+/// plug-in that paints what it returns, a fill or stroke that paints with geometry effects of its own,
+/// or a perspective with Crop Marks before the copies: marks go around what is drawn on the plane. So
+/// it is for a live object with Crop Marks or with a color adjustment before the copies. Other type and
+/// symbol instances in perspective are copied flat, and the copies are then projected onto their plane
+/// ([`project_onto_plane`]). The fills and strokes of a path or an image have copies of their own
+/// ([`has_copied_row_raster`], [`has_copied_image_rows`]).
 pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
     let live = vectorcraft_doc::live::is_live(n);
     match n.kind {
@@ -311,7 +311,7 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
     let does_nothing = live || matches!(n.kind, NodeKind::SymbolInstance { .. });
     let unused = |e: &Effect| (combines_letters && !e.goes_on_art()) || e.leaves_members() || (does_nothing && crate::is_pathfinder(&e.id));
     let carried = crate::raster::carried_by_copies(before.iter().filter(|e| !unused(e)), rows);
-    let excluded = n.extras().mask.as_ref().is_some_and(|m| m.linked)
+    let excluded = marks_outside_mask(n)
         || crate::has_solid(n)
         || crate::has_revolve(n)
         || crate::has_vector_bevel(n)
@@ -321,6 +321,14 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
         || (live && (paints_pieces(effects) || crate::has_crop_marks(n) || before.iter().any(|e| e.visible && crate::is_adjustment(&e.id))))
         || n.appearance.items.iter().any(|i| crate::marks::draws_or_measured(i) && crate::has_geometry(i.effects()));
     (carried && !excluded).then_some(t)
+}
+
+/// Has `n` a linked opacity mask and visible Crop Marks, or is it such an object without its marks
+/// ([`crate::without_outer_crop_marks`])? The marks are drawn outside the mask, so under it
+/// the copies carry no marks, nor raster effects. What [`crate::crop_marks_art`] draws has the mask
+/// around it, and the copies of the object in it carry their raster effects.
+pub(crate) fn marks_outside_mask(n: &Node) -> bool {
+    n.extras().mask.as_ref().is_some_and(|m| m.linked) && (crate::has_crop_marks(n) || n.extras().copies_together)
 }
 
 /// Has type or symbol instance `n` a raster effect that follows a Transform effect
@@ -366,13 +374,13 @@ pub fn copies_carry_raster(n: &Node) -> bool {
 /// copies, when they carry the effects listed before it or the raster effects of a fill or stroke that
 /// paints ([`crate::raster::carried_by_copies`]), Pathfinder effects before it passed over. A compound
 /// shape's operation and Pathfinder effects combine the members before every other effect, wherever
-/// they are listed. `None` otherwise, and for a linked opacity mask, a 3D effect, Vector Halftone, a
-/// live-effect plug-in that paints what it returns (its own or on a fill or stroke that paints), a
-/// perspective, Crop Marks beside a fill or stroke that paints with geometry effects of its own, or a
-/// Shaper group with a fill or stroke of its own that paints and a geometry effect after the copies:
-/// that effect works about the shapes the group draws, and the fill or stroke paints its original
-/// shapes too. The geometry effects of a fill or stroke of its own run on that fill's or stroke's art
-/// in each copy.
+/// they are listed. `None` otherwise, and for a linked opacity mask with Crop Marks
+/// ([`marks_outside_mask`]), a 3D effect, Vector Halftone, a live-effect plug-in that paints what it
+/// returns (its own or on a fill or stroke that paints), a perspective, Crop Marks beside a fill or
+/// stroke that paints with geometry effects of its own, or a Shaper group with a fill or stroke of its
+/// own that paints and a geometry effect after the copies: that effect works about the shapes the group
+/// draws, and the fill or stroke paints its original shapes too. The geometry effects of a fill or
+/// stroke of its own run on that fill's or stroke's art in each copy.
 pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
     if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         return None;
@@ -396,7 +404,7 @@ pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
     // clipping pieces those of the group are on the groups in it.
     let own = &n.extras().measured_as.as_deref().unwrap_or(n).appearance.items;
     let marks = crate::has_crop_marks(n);
-    let excluded = n.extras().mask.as_ref().is_some_and(|m| m.linked)
+    let excluded = marks_outside_mask(n)
         || (later && n.extras().shaper.is_some() && crate::group::has_own_paint(n))
         || (marks && own.iter().any(|i| crate::marks::draws_or_measured(i) && crate::has_geometry(i.effects())))
         || crate::has_solid(n)

@@ -164,15 +164,16 @@ fn reach_in_turns(mut along: (f64, f64), mut across: (f64, f64), copies: i32) ->
 
 /// Does VectorCraft draw each Gaussian Blur, shadow, glow and Feather of `appearance` on `object`, an
 /// image, moved, turned and scaled with the art by the Transforms listed after it, as the file does? It
-/// doesn't for a blur before a Transform that makes copies when the image has a linked opacity mask, one
-/// that is turned off too, as it then blurs the copies together, each by the same radius, or for an effect
-/// whose lengths the Transforms scale past the largest ones drawn. The style's reader checks that each
-/// Transform after a Gaussian Blur scales by one factor in every direction (`style`'s `scales_evenly`).
+/// doesn't for a blur before a Transform that makes copies when the image has Crop Marks and a linked
+/// opacity mask, one that is turned off too, as it then blurs the copies together, each by the same
+/// radius, or for an effect whose lengths the Transforms scale past the largest ones drawn. The style's
+/// reader checks that each Transform after a Gaussian Blur scales by one factor in every direction
+/// (`style`'s `scales_evenly`).
 pub fn blurs_follow(object: &Node, appearance: &Appearance) -> bool {
     /// The longest blur of a shadow or glow and the largest radius of a Feather drawn.
     const MAX_BLUR: f64 = 1000.0;
     const MAX_SHADOW_OFFSET: f64 = 1e4;
-    let masked = object.extras().mask.as_ref().is_some_and(|m| m.linked);
+    let together = appearance.has_crop_marks() && object.extras().mask.as_ref().is_some_and(|m| m.linked);
     // How much larger the Transforms after the effect at hand make its largest copy.
     let mut grown = 1.0_f64;
     let mut later = LaterTransforms::default();
@@ -190,7 +191,7 @@ pub fn blurs_follow(object: &Node, appearance: &Appearance) -> bool {
                 later.add(scales, number("rotate", 0.0), copies);
                 true
             }
-            "blur.gaussian" => !(masked && later.copied) && fits("radius", vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS),
+            "blur.gaussian" => !(together && later.copied) && fits("radius", vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS),
             "stylize.feather" => fits("radius", MAX_BLUR),
             "stylize.innerGlow" | "stylize.outerGlow" => fits("blur", MAX_BLUR),
             "stylize.dropShadow" => {
@@ -303,8 +304,8 @@ mod tests {
 
     use super::*;
 
-    /// A blur follows the Transforms after it, unless they copy an image under a linked opacity mask
-    /// or make the largest copy's radius larger than the largest one drawn, as they can the lengths of a
+    /// A blur follows the Transforms after it, unless they copy an image with Crop Marks under a linked
+    /// opacity mask or make the largest copy's radius larger than the largest one drawn, as they can the lengths of a
     /// shadow, a glow or a Feather. A hidden effect, a Transform before the blur and one with Transform
     /// Objects off don't keep a blur from following, nor does a radius past the largest one that no
     /// Transform makes larger.
@@ -325,17 +326,22 @@ mod tests {
             mask.linked = false;
             mask
         };
+        let marks = |visible: bool| Effect { visible, ..effect(vectorcraft_effects::CROP_MARKS, json!({})) };
         // The effects, and whether they follow without a mask, under a linked one and under another.
         let cases = [
             (vec![blur(5.0), scaled(50.0, 0)], (true, true, true)),
-            (vec![blur(5.0), scaled(100.0, 1)], (true, false, true)),
-            (vec![blur(5.0), scaled(100.0, 1), scaled(50.0, 0)], (true, false, true)),
+            (vec![blur(5.0), scaled(100.0, 1)], (true, true, true)),
+            (vec![blur(5.0), scaled(100.0, 1), scaled(50.0, 0)], (true, true, true)),
+            (vec![blur(5.0), marks(true), scaled(100.0, 1)], (true, false, true)),
+            (vec![marks(true), blur(5.0), scaled(100.0, 1), scaled(50.0, 0)], (true, false, true)),
+            (vec![blur(5.0), marks(true), scaled(100.0, 0)], (true, true, true)),
+            (vec![blur(5.0), marks(false), scaled(100.0, 1)], (true, true, true)),
             (vec![scaled(100.0, 1), blur(5.0)], (true, true, true)),
             (vec![blur(5.0), off], (true, true, true)),
             (vec![blur(500.0), scaled(200.0, 0)], (true, true, true)),
             (vec![blur(501.0), scaled(200.0, 0)], (false, false, false)),
             (vec![blur(300.0), scaled(200.0, 2)], (false, false, false)),
-            (vec![blur(600.0), scaled(50.0, 2)], (true, false, true)),
+            (vec![blur(600.0), scaled(50.0, 2)], (true, true, true)),
             (vec![blur(600.0), scaled(200.0, 0), scaled(50.0, 0)], (true, true, true)),
             (vec![scaled(200.0, 0), blur(600.0)], (true, true, true)),
             (vec![blur(500.000_016), scaled(200.0, 0)], (true, true, true)),
@@ -343,7 +349,7 @@ mod tests {
             (vec![blur(1500.0), scaled(100.0, 0)], (true, true, true)),
             (vec![effect("warp.arc", json!({"bend": 40.0})), blur(1500.0)], (true, true, true)),
             (vec![hidden, scaled(200.0, 1)], (true, true, true)),
-            // A mask with copies keeps only a blur from following, and a length over its limit keeps any.
+            // A length over its limit keeps every effect from following.
             (vec![blur(1.0), feather(600.0), scaled(200.0, 0)], (false, false, false)),
             (vec![blur(1.0), feather(500.0), scaled(200.0, 0)], (true, true, true)),
             (vec![feather(5.0), scaled(200.0, 1)], (true, true, true)),

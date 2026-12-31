@@ -1531,9 +1531,7 @@ struct PlacedNode {
     stage: OnceCell<Option<Rc<RasterStage>>>,
     /// Its [`Drawn::drawn_art`].
     art: OnceCell<Option<Arc<Node>>>,
-    /// Its art with the copies that carry raster effects of their own ([`outer_effects`]). In several
-    /// places, that is the member of the group of a path with a linked opacity mask: the member is
-    /// without the mask that keeps the path's copies from carrying them.
+    /// Its art with the copies that carry raster effects of their own ([`outer_effects`]).
     copied: OnceCell<Option<Arc<Node>>>,
     /// [`RasterBounds::page`] of what its own raster stack paints around.
     page: OnceCell<Option<Rect>>,
@@ -4929,8 +4927,7 @@ mod tests {
     }
 
     /// An Offset Path effect, a shadow that each of three copies carries, an image of them on white
-    /// that is moved, then a shadow around it, all of it in `copies` more places. The copies carry the
-    /// shadow on a path with a linked opacity mask only as the member of its [`placed_image_group`].
+    /// that is moved, then a shadow around it, all of it in `copies` more places.
     fn moved_image_of_copies(copies: u32) -> [(&'static str, serde_json::Value); 7] {
         use serde_json::json;
 

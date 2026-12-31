@@ -3641,22 +3641,102 @@ fn copies_of_a_shaper_group_whose_objects_share_an_id_turn_about_its_faces() {
     assert!(rects_close(&got, &want), "{got:?}, not {want:?}");
 }
 
-/// A group or Shaper group with a linked opacity mask keeps the shadow listed before its copying
-/// Transform effect, and it paints once around all the copies. With the mask unlinked, each copy
-/// carries the shadow.
+/// `n` with an opacity mask of a 50 pt square, which has the id 260.
+fn masked_by_square(mut n: Node, linked: bool) -> Node {
+    let mask = vectorcraft_doc::OpacityMask { linked, ..vectorcraft_doc::OpacityMask::new(square(260, vec![]), true) };
+    n.extras_mut().mask = Some(Box::new(mask));
+    n
+}
+
+/// The bounds of the art of the opacity mask of `n`.
+fn mask_bounds(n: &Node) -> Option<Rect> {
+    n.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds())
+}
+
+/// Each copy of a group or Shaper group with an opacity mask, linked or unlinked, carries the shadow
+/// listed before its copying Transform effect, and none paints around all the copies. Baked, the one
+/// mask stays where it is, around all the copies.
 #[test]
-fn a_linked_opacity_mask_keeps_one_shadow_around_a_groups_copies() {
+fn each_copy_of_a_group_with_an_opacity_mask_carries_the_shadow() {
     let effects = || vec![shadow(10.0, 0.0, 4.0), transform(json!({"moveH": 100, "copies": 2}))];
     for (name, g) in [("group", group(255, vec![square(256, vec![])], effects())), ("Shaper group", shaper(250, effects()))] {
-        for (linked, outer, shadows) in [(true, 2, 1), (false, 1, 3)] {
-            let mut g = g.clone();
-            let mask = vectorcraft_doc::OpacityMask { linked, ..vectorcraft_doc::OpacityMask::new(square(260, vec![]), true) };
-            g.extras_mut().mask = Some(Box::new(mask));
-            assert_eq!(crate::outer_effects(&g).len(), outer, "{name}, linked {linked}");
+        for linked in [true, false] {
+            let what = format!("{name}, linked {linked}");
+            let g = masked_by_square(g.clone(), linked);
+            assert_eq!(crate::outer_effects(&g).len(), 1, "{what}");
             let art = crate::evaluate_container(None, &g).unwrap();
-            assert_eq!(raster_effects(&art.appearance.effects).len(), usize::from(linked), "{name}, linked {linked}: around the copies");
-            assert_eq!(shadows_in(&art).len(), shadows, "{name}, linked {linked}");
+            assert!(raster_effects(&art.appearance.effects).is_empty(), "{what}: around the copies");
+            assert!(near(&shadows_in(&art), &[(10.0, 0.0); 3]), "{what}: {:?}", shadows_in(&art));
+            let b = baked(g);
+            assert!(near(&shadows_in(&b), &[(10.0, 0.0); 3]), "{what}, baked: {:?}", shadows_in(&b));
+            assert!(rects_close(&[mask_bounds(&b).unwrap()], &[Rect::new(0.0, 0.0, 50.0, 50.0)]), "{what}, baked: {:?}", mask_bounds(&b));
         }
+    }
+}
+
+/// Each copy of a path, an image, a symbol instance or a live object with an opacity mask, linked or
+/// unlinked, carries the shadow listed before its copying Transform effect, scaled with that copy. A
+/// baked path keeps its one mask where it is, around all the copies.
+#[test]
+fn each_copy_of_an_object_with_an_opacity_mask_carries_the_shadow() {
+    let effects = || vec![shadow(10.0, 0.0, 4.0), transform(json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1}))];
+    let want = [(20.0, 0.0), (10.0, 0.0)];
+    let (placed, art) = instance(262, effects());
+    let mut objects = vec![("path", square(261, effects()), None), ("instance", placed, Some(art)), ("image", image(263, effects()), None)];
+    objects.extend(live_objects("with-an-opacity-mask", &effects()).into_iter().map(|(kind, n)| (kind, n, None)));
+    for (name, n, symbol) in objects {
+        for linked in [true, false] {
+            let what = format!("{name}, linked {linked}");
+            let n = masked_by_square(n.clone(), linked);
+            assert!(crate::copies_carry_raster(&n), "{what}");
+            assert_eq!(crate::outer_effects(&n).len(), 1, "{what}");
+            let drawn = shadows_in(&crate::reshape(None, &n, symbol.as_ref()).unwrap());
+            assert!(near(&drawn, &want), "{what}: {drawn:?}");
+        }
+    }
+    let n = masked_by_square(square(261, effects()), true);
+    let expanded = expand_outlined(None, &n, None).unwrap();
+    assert!(near(&shadows_in(&expanded), &want), "expanded: {:?}", shadows_in(&expanded));
+    let b = baked(n);
+    assert!(near(&shadows_in(&b), &want), "baked: {:?}", shadows_in(&b));
+    assert!(rects_close(&[mask_bounds(&b).unwrap()], &[Rect::new(0.0, 0.0, 50.0, 50.0)]), "baked: {:?}", mask_bounds(&b));
+}
+
+/// The Transform effect of a group moves the copies of a member with their shadows and the member's
+/// linked opacity mask, and leaves an unlinked mask where it is.
+#[test]
+fn a_group_moves_the_copies_of_a_masked_member_with_their_shadows() {
+    let effects = || vec![shadow(10.0, 0.0, 4.0), transform(json!({"moveH": 100, "copies": 1}))];
+    for (linked, at) in [(true, 30.0), (false, 0.0)] {
+        let member = masked_by_square(square(264, effects()), linked);
+        let g = group(265, vec![member], vec![transform(json!({"moveH": 30}))]);
+        let art = node_in(&crate::evaluate_container(None, &g).unwrap(), 264);
+        assert!(near(&shadows_in(&art), &[(10.0, 0.0); 2]), "linked {linked}: {:?}", shadows_in(&art));
+        let bounds = [art.geometric_bounds().unwrap(), mask_bounds(&art).unwrap()];
+        let want = [Rect::new(30.0, 0.0, 180.0, 50.0), Rect::new(at, 0.0, at + 50.0, 50.0)];
+        assert!(rects_close(&bounds, &want), "linked {linked}: {bounds:?}, not {want:?}");
+    }
+}
+
+/// Under a linked opacity mask, the shadow of an object with Crop Marks is measured around its copies,
+/// also while the marks are left out. The object that is drawn inside the marks has no mask, and each of
+/// its copies carries the shadow.
+#[test]
+fn crop_marks_keep_the_shadow_of_a_masked_object_around_its_copies_where_it_is_measured() {
+    let copying = || transform(json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1}));
+    let lists = [vec![crop_marks(), shadow(10.0, 0.0, 4.0), copying()], vec![shadow(10.0, 0.0, 4.0), copying(), crop_marks()]];
+    for (i, effects) in lists.into_iter().enumerate() {
+        let n = masked_by_square(square(266, effects), true);
+        assert!(!crate::copies_carry_raster(&n), "list {i}");
+        let unmarked = crate::without_outer_crop_marks(&n);
+        assert!(!crate::has_crop_marks(&unmarked), "list {i}");
+        assert!(!crate::copies_carry_raster(&unmarked), "list {i} without its marks");
+        let art = crate::crop_marks_art(None, &n).unwrap();
+        assert_eq!(mask_bounds(&art), mask_bounds(&n), "list {i}: the mask is around the object and its marks");
+        let object = art.children().and_then(|members| members.first()).unwrap();
+        assert!(object.extras().mask.is_none(), "list {i}");
+        let drawn = shadows_in(&crate::reshape(None, object, None).unwrap());
+        assert!(near(&drawn, &[(20.0, 0.0), (10.0, 0.0)]), "list {i}: {drawn:?}");
     }
 }
 
@@ -7327,9 +7407,9 @@ fn a_live_object_keeps_its_shadow_when_the_first_copy_reservation_fails() {
 
 /// A live object without a raster effect before its copies draws them as the plain group does, with a
 /// shadow listed after the Transform effect once around them. One whose Transform effect makes no
-/// copies, or that has a linked opacity mask, visible Crop Marks or Vector Halftone, a visible
-/// Rasterize effect or color adjustment before the copies, or a visible 3D effect after them, keeps
-/// its shadow around all of its art. Hidden ones do not count.
+/// copies, or that has visible Crop Marks or Vector Halftone, a visible Rasterize effect or color
+/// adjustment before the copies, or a visible 3D effect after them, keeps its shadow around all of its
+/// art. Hidden ones do not count.
 #[test]
 fn a_live_object_without_raster_effects_before_its_copies_keeps_the_others_around_them() {
     let copied = || transform(json!({"moveH": 100, "copies": 1}));
@@ -7358,11 +7438,6 @@ fn a_live_object_without_raster_effects_before_its_copies_keeps_the_others_aroun
                 assert_eq!(crate::copies_carry_raster(&n), !visible, "{kind}, {id} after the copies, visible {visible}");
             }
         }
-    }
-    for (kind, mut n) in live_objects("without-raster-effects", &[shadow(10.0, 0.0, 0.0), copied()]) {
-        assert!(crate::copies_carry_raster(&n), "{kind}");
-        n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(430, vec![]), true)));
-        assert!(!crate::copies_carry_raster(&n), "{kind} with a linked mask");
     }
 }
 
