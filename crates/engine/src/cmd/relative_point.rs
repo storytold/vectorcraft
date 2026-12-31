@@ -16,9 +16,9 @@ const NO_SIZE: f64 = 1e-9;
 pub(crate) struct RelativePoint {
     /// In parts of the box's width and height.
     part: [f64; 2],
-    /// In points, along an axis on which the objects have no size, such as the height of a
-    /// horizontal line.
-    points: [f64; 2],
+    /// In points from the center of the outline, along an axis on which the objects have no size, such as
+    /// the height of a horizontal line. `None` along an axis where `part` gives the place.
+    points: [Option<f64>; 2],
 }
 
 /// The boxes a [`RelativePoint`] is measured in.
@@ -47,23 +47,24 @@ fn outline_box(s: &Session, ids: &[NodeId]) -> Option<OrientedBox> {
 
 /// The place of `at` along one axis, as a part of the size of the `shown` side and as a distance in
 /// points from the center of the `outline` side. The distance is used outside the shown side of an
-/// object without a size: the size of its stroke says nothing about it.
-fn along(at: f64, shown: (f64, f64), outline: (f64, f64)) -> (f64, f64) {
+/// object without a size: the size of its stroke says nothing about it. It is 0 for a point on the outline
+/// that an effect draws the object away from.
+fn along(at: f64, shown: (f64, f64), outline: (f64, f64)) -> (f64, Option<f64>) {
     let size = shown.1 - shown.0;
     let beside = outline.1 - outline.0 <= NO_SIZE && !(shown.0 - NO_SIZE..=shown.1 + NO_SIZE).contains(&at);
     if beside {
-        (0.0, at - f64::midpoint(outline.0, outline.1))
+        (0.0, Some(at - f64::midpoint(outline.0, outline.1)))
     } else if size > NO_SIZE {
-        ((at - f64::midpoint(shown.0, shown.1)) / size, 0.0)
+        ((at - f64::midpoint(shown.0, shown.1)) / size, None)
     } else {
-        (0.0, 0.0)
+        (0.0, None)
     }
 }
 
 /// The reverse of [`along`].
-fn found(part: f64, points: f64, shown: (f64, f64), outline: (f64, f64)) -> f64 {
-    let center = if points == 0.0 { f64::midpoint(shown.0, shown.1) } else { f64::midpoint(outline.0, outline.1) };
-    center + part * (shown.1 - shown.0) + points
+fn found(part: f64, points: Option<f64>, shown: (f64, f64), outline: (f64, f64)) -> f64 {
+    let from = points.map_or_else(|| f64::midpoint(shown.0, shown.1), |points| f64::midpoint(outline.0, outline.1) + points);
+    from + part * (shown.1 - shown.0)
 }
 
 impl RelativePoint {
@@ -104,25 +105,26 @@ impl RelativePoint {
         (at.x.is_finite() && at.y.is_finite()).then_some(at)
     }
 
-    fn finite(part: [f64; 2], points: [f64; 2]) -> Option<Self> {
-        part.iter().chain(&points).all(|v| v.is_finite()).then_some(Self { part, points })
+    fn finite(part: [f64; 2], points: [Option<f64>; 2]) -> Option<Self> {
+        part.iter().chain(points.iter().flatten()).all(|v| v.is_finite()).then_some(Self { part, points })
     }
 
-    /// Whether this is the center of the box.
+    /// Whether this is the center of the box that the Transform panel measures.
     pub(crate) fn is_center(self) -> bool {
-        self.part.iter().chain(&self.points).all(|v| v.abs() <= NO_SIZE)
+        self.points == [None; 2] && self.part.iter().all(|v| v.abs() <= NO_SIZE)
     }
 
     /// The `originRel` param of a transform: `[rx, ry]` in parts of the box's width and height, or
-    /// `[rx, ry, dx, dy]` with the distances in points along an axis without a size.
+    /// `[rx, ry, dx, dy]` with the distance in points along an axis without a size, and null for the other.
     pub(crate) fn to_param(self) -> Value {
-        if self.points == [0.0; 2] { json!(self.part) } else { self.to_effect_param() }
+        let ([rx, ry], [dx, dy]) = (self.part, self.points);
+        if self.points == [None; 2] { json!([rx, ry]) } else { json!([rx, ry, dx, dy]) }
     }
 
-    /// The `originRel` param of an SVG filter: always `[rx, ry, dx, dy]`, since
-    /// [`RelativePoint::for_effect`] measures two numbers in another box.
+    /// The `originRel` param of an SVG filter: always four numbers, since [`RelativePoint::for_effect`]
+    /// measures two in another box. A distance of 0 is the same as none in the outline's own box.
     pub(crate) fn to_effect_param(self) -> Value {
-        let ([rx, ry], [dx, dy]) = (self.part, self.points);
+        let ([rx, ry], [dx, dy]) = (self.part, self.points.map(Option::unwrap_or_default));
         json!([rx, ry, dx, dy])
     }
 
@@ -135,12 +137,13 @@ impl RelativePoint {
     }
 
     /// The place that an `originRel` param gives ([`RelativePoint::to_param`]), or `None` when it is
-    /// not two or four finite numbers.
+    /// not two or four finite numbers, of which the last two can be null.
     pub(crate) fn from_param(value: &Value) -> Option<Self> {
-        let numbers: Vec<f64> = value.as_array().filter(|a| a.len() <= 4)?.iter().map(Value::as_f64).collect::<Option<_>>()?;
-        match numbers[..] {
-            [rx, ry] => Self::finite([rx, ry], [0.0; 2]),
-            [rx, ry, dx, dy] => Self::finite([rx, ry], [dx, dy]),
+        match value.as_array()?.as_slice() {
+            [rx, ry] => Self::finite([rx.as_f64()?, ry.as_f64()?], [None; 2]),
+            [rx, ry, dx, dy] if [dx, dy].iter().all(|v| v.is_null() || v.is_number()) => {
+                Self::finite([rx.as_f64()?, ry.as_f64()?], [dx.as_f64(), dy.as_f64()])
+            }
             _ => None,
         }
     }

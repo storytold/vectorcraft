@@ -273,7 +273,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let item_docs = start.iter().filter(|st| s.libraries.opened(st)).map(|st| st.uid).collect();
     let outer_stash = s.batch_stash.replace(BatchStash { remembers_each_paint, item_docs, ..BatchStash::of(&start) });
     let mut grouped = Vec::new();
-    let mut live_steps = (!keep_shape_selection && s.action_studio_recording()).then(LiveSteps::default);
+    // Recording can be on again when a preview is committed.
+    let mut live_steps = (!keep_shape_selection && (s.previewing || s.action_studio_recording())).then(LiveSteps::default);
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
     let options = StepOptions { artboard, require_save_path, keep_shape_selection };

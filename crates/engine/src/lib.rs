@@ -469,6 +469,11 @@ pub struct Session {
     /// [`Session::preview`] keeps those of a previewed `command.batch` or
     /// [`Session::record_action_studio_after`] records them.
     pub(crate) step_origins: cmd::actionstudio::StepOrigins,
+    /// The effects whose replacement a frontend asks about ([`Session::watches_effect`]).
+    watched_effects: Arc<std::collections::HashSet<EffectSlot>>,
+    /// The watched effects that the running preview replaced, until [`Session::preview`] keeps them in its
+    /// interaction.
+    preview_replaced_effects: Vec<EffectSlot>,
     /// The documents closed last ([`Session::closed_documents`]).
     pub(crate) closed: session::closed::Closed,
     /// Selection commands to replay before a batch step switches documents. Present only
@@ -856,6 +861,7 @@ pub use prefs::{
 pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
 pub use session::closed::{ClosedDocument, ClosingAll, MAX_CLOSED};
+pub use session::effect_watch::{EffectSlot, effect_at};
 pub(crate) use vectorcraft_doc::canvas::coord_limit;
 pub use vectorcraft_engine_base::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY, guard};
 #[cfg(test)]

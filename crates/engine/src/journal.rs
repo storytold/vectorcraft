@@ -64,8 +64,6 @@ pub struct Journal {
     trim_deferred: bool,
     /// How many times kept entries were changed, dropped or renumbered ([`Journal::rewrites`]).
     rewrites: u64,
-    /// The number of the first entry that [`Journal::mark_read`] has not counted as read.
-    unread: usize,
 }
 
 /// Journals with the same entries (by number) are equal, whatever their history.
@@ -125,12 +123,6 @@ impl Journal {
     pub fn rewrites(&self) -> u64 {
         self.rewrites
     }
-    /// Counts every entry as read → the number of the first one that was not, for [`Journal::since`].
-    /// The place moves with the entries that [`Journal::remove`] numbers down.
-    pub fn mark_read(&mut self) -> usize {
-        let end = self.len();
-        std::mem::replace(&mut self.unread, end)
-    }
     pub fn push(&mut self, e: JournalEntry) {
         let size = entry_bytes(&e);
         self.entries.push(e);
@@ -187,7 +179,6 @@ impl Journal {
         let live = self.live.pop().flatten();
         self.art.pop();
         self.bytes -= self.sizes.pop().unwrap_or_default();
-        self.unread = self.unread.min(self.len());
         Some((entry, live))
     }
     /// Drop the entries from number `len` on.
@@ -200,7 +191,6 @@ impl Journal {
         self.sizes.truncate(keep);
         self.bytes = self.sizes.iter().sum();
         self.dropped = self.dropped.min(len);
-        self.unread = self.unread.min(len);
     }
     /// Go back to `before`, including its hold and whether trimming was deferred.
     pub(crate) fn put_back(&mut self, before: Journal) {
@@ -240,7 +230,6 @@ impl Journal {
             numbers.iter().take_while(|&&m| m < n).filter(|&&m| last.replace(m) != Some(m)).count()
         };
         self.held = self.held.map(|h| h.saturating_sub(below(h)));
-        self.unread = self.unread.saturating_sub(below(self.unread));
         self.dropped = dropped.saturating_sub(below(dropped));
     }
     /// Put `e` in place of entry number `i`, if kept.

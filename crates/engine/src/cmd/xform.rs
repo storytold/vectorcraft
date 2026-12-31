@@ -765,12 +765,6 @@ impl EyedropperOptions {
         and_flags(&mut both, &json!(o.apply));
         serde_json::from_value(both).map_err(|e| e.to_string())
     }
-
-    /// Whether an `appearance.copyFrom` with `p` copies the whole appearance stack, effects included,
-    /// rather than some attributes of a fill and a stroke.
-    pub fn copies_effects(&self, p: &Value) -> bool {
-        self.attrs(p).is_ok_and(|attrs| attrs.appearance.fill == FillAttrs::ALL && attrs.appearance.stroke == StrokeAttrs::ALL)
-    }
 }
 
 /// Set the flags of `dst` named by `src` (`path`: where `dst` is, for errors).

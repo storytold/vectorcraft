@@ -152,7 +152,6 @@ fn a_failed_batch_gives_back_the_journal_entries_of_the_undo_group_its_step_canc
             s.execute("document.activate", &json!({"index": 1})).unwrap();
             let held = s.journal.len() - 1;
             s.journal.hold(Some(held));
-            s.journal.mark_read();
             let (before, journal, rewrites) = (documents(&s), s.journal.clone(), s.journal.rewrites());
 
             let end = json!({"command": "edit.undoGroup.end", "params": {"cancel": true}});
@@ -165,7 +164,6 @@ fn a_failed_batch_gives_back_the_journal_entries_of_the_undo_group_its_step_canc
             assert_eq!(s.journal, journal, "panics: {panics}");
             assert_eq!(s.journal.held(), Some(held), "panics: {panics}");
             assert!(s.journal.rewrites() > rewrites, "a reader of the journal sees that it changed");
-            assert_eq!(s.journal.mark_read(), journal.len(), "every entry is still read");
             assert_eq!(documents(&replayed(&s)), before, "panics: {panics}");
 
             s.execute("edit.undoGroup.end", &json!({ "cancel": cancel })).unwrap();

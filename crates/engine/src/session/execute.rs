@@ -655,7 +655,9 @@ impl Session {
         let open = (self.depth == 0).then(|| self.docs.iter().map(|d| d.uid).collect::<Vec<_>>());
         let (art_before, art_from) = (self.next_art_ids(), journal);
         let stroke_before = self.action_studio_stroke_selection(id);
+        let watch = self.watch_command(id);
         let r = if self.depth == 0 { self.run_guarded(id, run) } else { self.run_nested(run) };
+        self.note_replaced_effects(watch, r.is_ok() && Self::action_records(id, params));
         // Colors are drawn and converted through the profiles of the document in front now, also
         // after an undone or redone Assign Profile, a failed or panicked command's documents put
         // back, and a batch step, before the next step converts through them.

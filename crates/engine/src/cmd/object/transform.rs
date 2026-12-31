@@ -62,7 +62,7 @@ fn check_origin_rel(p: &Value, cmd: &str) -> Result<()> {
     match p.get("originRel") {
         None | Some(Value::Null) => Ok(()),
         Some(v) if RelativePoint::from_param(v).is_some() => Ok(()),
-        Some(_) => Err(bad(cmd, "originRel must be [rx, ry] or [rx, ry, dx, dy], all numbers")),
+        Some(_) => Err(bad(cmd, "originRel must be [rx, ry] or [rx, ry, dx, dy], all numbers (dx and dy can be null)")),
     }
 }
 

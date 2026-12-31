@@ -78,6 +78,9 @@ pub struct Interaction {
     /// The origins that the preview's steps and then `preview_commands` gave, numbered through both: the
     /// objects can have moved by the time the commit records them in the Action Studio list.
     pub(crate) origins: StepOrigins,
+    /// The watched effects that the preview and `preview_commands` replaced, which counts once the
+    /// interaction is committed ([`crate::Session::watches_effect`]).
+    pub(crate) replaced_effects: Vec<crate::EffectSlot>,
     /// Counts each replacement of the preview, which drops `preview_commands`.
     pub(crate) preview_run: u64,
     /// Indices of buffered screen exports that finished writing to disk.
@@ -299,6 +302,7 @@ impl Interaction {
         self.preview_run += 1;
         self.preview_commands.clear();
         self.origins.clear();
+        self.replaced_effects.clear();
         self.screen_exports_written.clear();
         self.preview_selection_changed = false;
         self.preview_defaults_only = false;

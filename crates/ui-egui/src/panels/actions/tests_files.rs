@@ -696,7 +696,7 @@ fn a_saved_repeater_create_mode_requires_version_13() {
 /// 14, also in a recorded batch, and loads back. One in two numbers does not.
 #[test]
 fn a_saved_origin_of_four_numbers_requires_version_14() {
-    for (origin, version) in [(json!([-0.5, 0.25, 0.0, 0.0]), 14), (json!([-0.5, 0.25]), 1)] {
+    for (origin, version) in [(json!([-0.5, 0.25, 0.0, 0.0]), 14), (json!([-0.5, 0.0, null, 0.0]), 14), (json!([-0.5, 0.25]), 1)] {
         let steps = [
             ("effect.setParams", json!({"index": 0, "params": {"originRel": origin}})),
             ("object.rotate", json!({"angle": 90, "originRel": origin})),

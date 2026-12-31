@@ -128,7 +128,7 @@ fn restores_art(command: &str, params: &Value) -> bool {
 }
 
 /// Whether another document can be the active one after `command`.
-pub fn changes_document(command: &str) -> bool {
+pub(crate) fn changes_document(command: &str) -> bool {
     can_switch_document(command) || command == "file.recovery.restore"
 }
 

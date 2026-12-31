@@ -32,7 +32,7 @@ use vectorcraft_effects::{
     BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_REVOLVE, EXTRUDE, INFLATE, THREE_D_TYPES, default_params, exports_three_d, is_three_d,
     merged_params,
 };
-use vectorcraft_engine::action_art::changes_document;
+use vectorcraft_engine::{EffectSlot, effect_at};
 
 use super::{Live, live_run};
 use crate::VectorcraftApp;
@@ -72,9 +72,6 @@ const LIGHT_COLOR: &str = "lightColor";
 /// The preference Trace Strokes as Single Lines sets, beside Expand as Wireframes.
 const SINGLE_LINES: &str = "wireframesTraceStrokesAsLines";
 
-/// One converted 3D effect: (document uid, object id, appearance item, effect index).
-type RememberedSlot = (u64, u64, Option<usize>, usize);
-
 /// Remembered per-type settings for one 3D effect slot, tagged with the document's revert
 /// generation so closing, reverting, removing, or moving the effect invalidates it while Undo and
 /// Redo of type switches keep it.
@@ -111,12 +108,12 @@ pub(crate) struct Model {
     before: Value,
     /// [`crate::state::UiState::status_sets`] when the gesture began: a live warning shown after it is the gesture's own.
     began_sets: u64,
-    /// Each 3D type's last settings for each converted object, keyed by [`RememberedSlot`]
+    /// Each 3D type's last settings for each converted object, keyed by the effect's place
     /// and then by type (`plane`, `extrude`, …): switching types drops the settings the new
     /// type doesn't take, so switching back seeds them again (#14013). Entries are invalidated
-    /// whenever the document closes or reverts, or the 3D effect at the slot is removed or
-    /// moved ([`prune_remembered`]).
-    remembered: HashMap<RememberedSlot, RememberedEntry>,
+    /// whenever the document closes or reverts, or the 3D effect at the slot is removed,
+    /// replaced or moved ([`prune_remembered`]).
+    remembered: HashMap<EffectSlot, RememberedEntry>,
 }
 
 /// Whether a drag of one of the panel's controls is previewing a change: the canvas then draws
@@ -198,8 +195,8 @@ pub(crate) fn set_type(app: &mut VectorcraftApp, kind: &str) -> Result<(), Strin
     let found: Vec<(u64, Option<Target>)> = subjects(app).map(|n| (n.id.0, find(n))).collect();
     // What each converted object leaves behind, and the seed each one takes: stored only once
     // the switch succeeds, so a refused switch leaves the cache as it was.
-    let mut outgoing: Vec<(RememberedSlot, String, Map<String, Value>)> = Vec::new();
-    let mut seeds: HashMap<RememberedSlot, Map<String, Value>> = HashMap::new();
+    let mut outgoing: Vec<(EffectSlot, String, Map<String, Value>)> = Vec::new();
+    let mut seeds: HashMap<EffectSlot, Map<String, Value>> = HashMap::new();
     for (id, t) in &found {
         let Some(t) = t else { continue };
         let Some(from) = type_of(&t.effect) else { continue };
@@ -268,152 +265,28 @@ pub(crate) fn set_type(app: &mut VectorcraftApp, kind: &str) -> Result<(), Strin
             let entry = app.three_d.remembered.entry(slot).or_insert_with(|| RememberedEntry { reverts, by_type: HashMap::new() });
             entry.reverts = reverts;
             entry.by_type.insert(from, merged);
+            app.session.watch_effect(slot);
         }
     }
     prune_remembered(app);
     result
 }
 
-/// The 3D object type at `(id, item, index)` in `doc`, or `None` when the object, item, or 3D
-/// effect is no longer there.
-fn slot_effect_type(doc: &vectorcraft_doc::Document, id: u64, item: Option<usize>, index: usize) -> Option<&'static str> {
-    let n = doc.node(NodeId(id))?;
-    let fx = match item {
-        None => n.appearance.effects.get(index)?,
-        Some(k) => n.appearance.items.get(k)?.effects().get(index)?,
-    };
-    type_of(&fx.id)
-}
-
-/// Whether `command` with `p` can leave another effect than before at `index` of the list of `item`
-/// (`None`: the object's own effects) of an object it edits.
-fn replaces_effect(command: &str, p: &Value, item: Option<usize>, index: usize) -> bool {
-    let lowest = |keys: [&str; 2]| {
-        let positions = keys.iter().filter_map(|key| p.get(*key)).flat_map(|at| at.as_array().map_or(std::slice::from_ref(at), Vec::as_slice));
-        positions.filter_map(Value::as_u64).min().unwrap_or(0)
-    };
-    // Aligned rows are those of the first target: another target can hold the effect elsewhere.
-    let aligned = p["aligned"] == true;
-    let in_list = aligned || p.get("item").is_none_or(|row| row.as_u64() == item.map(|item| item as u64));
-    let from = |first: u64| aligned || index as u64 >= first;
-    match command {
-        "effect.remove" => in_list && from(lowest(["index", "indices"])),
-        // The copy lands after the effect.
-        "effect.duplicate" => in_list && from(lowest(["index", "indices"]) + 1),
-        "effect.move" => from(lowest(["from", "to"])),
-        "appearance.removeItem" | "appearance.moveItem" | "appearance.duplicateItem" => item.is_some(),
-        "graphicStyle.apply" => p["add"] != true,
-        "appearance.copyFrom" => p["append"] != true && p["defaultsOnly"] != true,
-        "appearance.clear" | "appearance.reduceToBasic" | "appearance.transfer" | "effect.expandAppearance" | "graphicStyle.redefine" => true,
-        _ => false,
-    }
-}
-
-/// Whether `command` with `p` edits object `id` of `doc`. `selected` holds the objects it edits when it
-/// names none; `None` when they are unknown, and any object can be one of them.
-fn edits_object(doc: &vectorcraft_doc::Document, command: &str, p: &Value, id: u64, selected: Option<&[NodeId]>) -> bool {
-    let keys: &[&str] = match command {
-        "appearance.transfer" => &["source", "target"],
-        // Reversed, the copy goes onto the object it names as its source.
-        "appearance.copyFrom" if p["reverse"] == true => &["source"],
-        _ => &["id", "ids"],
-    };
-    let mut named: Vec<u64> = keys
-        .iter()
-        .filter_map(|key| p.get(*key))
-        .flat_map(|ids| ids.as_array().map_or(std::slice::from_ref(ids), Vec::as_slice))
-        .filter_map(Value::as_u64)
-        .collect();
-    if command == "appearance.copyFrom" {
-        // The copy goes onto the compound that a named member is in. A member deleted since then can have
-        // been in any of them.
-        for named_id in named.clone() {
-            match doc.node(NodeId(named_id)) {
-                Some(n) => named.push(doc.appearance_owner(n).id.0),
-                None if named_id < doc.peek_next_id() => return true,
-                None => {}
-            }
-        }
-    }
-    let names_none = keys.iter().all(|key| p.get(*key).is_none_or(Value::is_null));
-    if command == "graphicStyle.redefine" {
-        // The objects linked to the style follow it, and the one that gives the look keeps its own.
-        let from_selection = names_none && p.get("from").is_none();
-        let gives_look = named.contains(&id) || (from_selection && selected.is_some_and(|ids| ids.contains(&NodeId(id))));
-        return !gives_look && doc.node(NodeId(id)).is_some_and(|n| n.extras().graphic_style.is_some());
-    }
-    if p["target"] == "contents" || (names_none && selected.is_none()) {
-        return true;
-    }
-    let edited = |id: NodeId| if names_none { selected.is_some_and(|ids| ids.contains(&id)) } else { named.contains(&id.0) };
-    // A copied appearance goes onto the objects inside a group.
-    let inside = || doc.ancestry(NodeId(id)).is_some_and(|up| up.into_iter().any(edited));
-    edited(NodeId(id)) || (command == "appearance.copyFrom" && inside())
-}
-
-/// Whether a journaled command, or a step of a journaled batch, can make another document the active one,
-/// as a run of an action on a folder does with the files it leaves open.
-fn switches_document((command, p): &(String, Value)) -> bool {
-    let switches = |command: &str| changes_document(command) || command == "action.batch";
-    let mut steps = p["commands"].as_array().into_iter().flatten().filter_map(|step| step["command"].as_str());
-    switches(command) || steps.any(switches)
-}
-
-/// Drops the remembered settings of 3D effects that a command journaled since the last call can have
-/// replaced: the slot can hold a 3D effect again, as after a batch that removes one and applies another.
-fn forget_replaced(app: &mut VectorcraftApp) {
-    let unread = app.session.journal.mark_read();
-    if app.three_d.remembered.is_empty() {
-        return;
-    }
-    let entries = app.session.journal.since(unread);
-    let selected: Vec<NodeId> = subjects(app).map(|n| n.id).collect();
-    // The commands of a script are read together: an earlier one can have acted on another selection.
-    let selected = (entries.len() == 1).then_some(selected.as_slice());
-    // The commands acted on the active document, unless one of them can have made another one active.
-    let here = app.session.active().map(|st| st.uid).filter(|_| !entries.iter().any(switches_document));
-    let docs = app.session.documents();
-    let eyedropper = &app.session.prefs.eyedropper;
-    let remembered = &mut app.three_d.remembered;
-    let mut forget = |command: &str, p: &Value, selected: Option<&[NodeId]>| {
-        if command == "appearance.copyFrom" && !eyedropper.copies_effects(p) {
-            return;
-        }
-        remembered.retain(|&(uid, id, item, index), _| {
-            let doc = docs.iter().find(|st| st.uid == uid && here.is_none_or(|here| here == uid)).map(|st| &st.doc);
-            doc.is_none_or(|doc| !(replaces_effect(command, p, item, index) && edits_object(doc, command, p, id, selected)))
-        });
-    };
-    for (id, params) in entries {
-        // A discarded preview left the effects as they were.
-        if !vectorcraft_engine::Session::action_records(id, params) {
-            continue;
-        }
-        if id != "command.batch" {
-            forget(id, params, selected);
-            continue;
-        }
-        // An earlier step of a batch can have selected other objects.
-        for step in params["commands"].as_array().into_iter().flatten() {
-            if let Some(command) = step["command"].as_str() {
-                forget(command, &step["params"], None);
-            }
-        }
-    }
-}
-
-/// Drops remembered 3D settings whose document closed or reverted, whose effect was replaced
-/// ([`forget_replaced`]), or whose slot no longer holds a 3D effect (removed or shifted to another
-/// slot). Undo/Redo of type switches keeps the entry because a 3D effect remains at the slot.
+/// Drops remembered 3D settings whose document closed or reverted, whose effect a command replaced
+/// ([`vectorcraft_engine::Session::watches_effect`]), or whose slot no longer holds a 3D effect (removed or
+/// shifted to another slot). Undo/Redo of type switches keeps the entry because a 3D effect remains at the slot.
 fn prune_remembered(app: &mut VectorcraftApp) {
-    forget_replaced(app);
     if app.three_d.remembered.is_empty() {
         return;
     }
-    let docs = app.session.documents();
-    app.three_d.remembered.retain(|&(uid, id, item, index), entry| {
-        docs.iter().find(|d| d.uid == uid).is_some_and(|st| st.reverts == entry.reverts && slot_effect_type(&st.doc, id, item, index).is_some())
+    let (session, remembered) = (&mut app.session, &mut app.three_d.remembered);
+    let docs = session.documents();
+    remembered.retain(|slot, entry| {
+        let st = docs.iter().find(|st| st.uid == slot.0 && st.reverts == entry.reverts);
+        let effect = st.and_then(|st| effect_at(&st.doc, slot));
+        session.watches_effect(slot) && effect.is_some_and(|fx| type_of(&fx.id).is_some())
     });
+    session.retain_watched_effects(|slot| remembered.contains_key(slot));
 }
 
 /// Commits the gesture in progress, when the panel has one.

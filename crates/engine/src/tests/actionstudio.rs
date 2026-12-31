@@ -1044,8 +1044,28 @@ fn a_transform_about_a_point_beside_a_line_plays_back_at_the_same_distance() {
     }
 }
 
+/// A scale about a horizontal line itself plays back about the other line with Use Preview Bounds on, also
+/// when an effect draws the lines elsewhere.
+#[test]
+fn a_transform_about_a_line_drawn_elsewhere_plays_back_about_the_line() {
+    let mut s = session_with_doc();
+    s.prefs.use_preview_bounds = true;
+    let line = |s: &mut Session, x: f64, y: f64| {
+        let id = s.execute("shape.line", &json!({ "x1": x, "y1": y, "x2": x + 40.0, "y2": y })).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({ "ids": [id] })).unwrap();
+        s.execute("effect.apply", &json!({ "effect": "distort.transform", "item": null, "params": { "moveV": 100 } })).unwrap();
+        NodeId(id)
+    };
+    let first = line(&mut s, 10.0, 50.0);
+    s.execute("object.transform", &json!({ "matrix": [2, 0, 0, 2, -30, -50] })).unwrap();
+    let entry = entry_id(&mut s, "object.transform");
+    let second = line(&mut s, 110.0, 90.0);
+    s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
+    assert_eq!(edges_apart(&s, first, second), [100.0, 40.0, 100.0, 40.0]);
+}
+
 /// Runs the two `steps` as one entry: a direct batch, a committed preview of a batch, or a preview of the
-/// first step with the second one run inside it.
+/// first step with the second one run inside it. Recording is on when a preview is committed.
 fn run_as_one_entry(s: &mut Session, way: &str, steps: &[Value; 2]) {
     if way == "batch" {
         s.execute("command.batch", &json!({ "commands": steps })).unwrap();
@@ -1059,6 +1079,7 @@ fn run_as_one_entry(s: &mut Session, way: &str, steps: &[Value; 2]) {
         s.preview(steps[0]["command"].as_str().unwrap(), &steps[0]["params"]).unwrap();
         s.execute(steps[1]["command"].as_str().unwrap(), &steps[1]["params"]).unwrap();
     }
+    s.execute("actionStudio.setRecording", &json!({ "paused": false })).unwrap();
     s.commit_interaction().unwrap();
 }
 
@@ -1085,14 +1106,15 @@ fn a_filter_origin_set_beside_a_move_plays_back_on_the_selection() {
     }
 }
 
-/// Two transforms in one entry each play back about their own corner of the selected object.
+/// Two transforms in one entry each play back about their own corner of the selected object, also when
+/// recording was paused while they were previewed.
 #[test]
 fn two_transforms_in_one_entry_each_keep_their_pivot() {
     let steps = [
         json!({ "command": "object.scale", "params": { "sx": 200, "sy": 100, "origin": [10, 20] } }),
         json!({ "command": "object.rotate", "params": { "angle": 90, "origin": [50, 60] } }),
     ];
-    for way in ["batch", "preview", "command in a preview"] {
+    for (way, paused) in [("batch", false), ("preview", false), ("command in a preview", false), ("preview", true), ("command in a preview", true)] {
         let mut s = session_with_doc();
         let square = |s: &mut Session, x: f64, y: f64| {
             let id = s.execute("shape.rectangle", &json!({ "x": x, "y": y, "width": 20, "height": 40 })).unwrap()["id"].as_u64().unwrap();
@@ -1100,11 +1122,12 @@ fn two_transforms_in_one_entry_each_keep_their_pivot() {
             NodeId(id)
         };
         let first = square(&mut s, 10.0, 20.0);
+        s.execute("actionStudio.setRecording", &json!({ "paused": paused })).unwrap();
         run_as_one_entry(&mut s, way, &steps);
         let entry = entry_id(&mut s, "command.batch");
         let second = square(&mut s, 110.0, 70.0);
         s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
-        assert_eq!(edges_apart(&s, first, second), [100.0, 50.0, 100.0, 50.0], "{way}");
+        assert_eq!(edges_apart(&s, first, second), [100.0, 50.0, 100.0, 50.0], "{way}, paused: {paused}");
     }
 }
 

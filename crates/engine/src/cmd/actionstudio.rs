@@ -710,6 +710,7 @@ pub(crate) fn recorded_step<'a>(command: &'a str, params: &Value, origin: Option
     }
     let mut params = params.clone();
     if command == "object.transform" {
+        // test-lint: allow ignored-type the transform has run with these params, and it refuses an `anchors` of another type
         let whole = params.get("ids").is_none_or(Value::is_null) && params.get("anchors").and_then(Value::as_bool) != Some(true);
         if let Some(origin) = origin.filter(|_| whole)
             && let Some(p) = params.as_object_mut()

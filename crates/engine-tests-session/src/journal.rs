@@ -72,26 +72,4 @@ mod tests {
             assert_eq!(j.rewrites(), i as u64 + 1);
         }
     }
-
-    /// The first unread entry keeps its place when entries before and after it are taken out.
-    #[test]
-    fn a_reader_goes_on_at_the_first_entry_it_has_not_read() {
-        let mut j = Journal::default();
-        let push = |j: &mut Journal, count: usize| {
-            for i in 0..count {
-                j.push(("object.move".into(), json!({"dx": i})));
-            }
-        };
-        push(&mut j, 100);
-        assert_eq!([j.mark_read(), j.mark_read()], [0, 100]);
-        push(&mut j, 5);
-        // Three entries that were read, one of them given twice, and one that was not.
-        j.remove(&[10, 60, 60, 70, 101]);
-        let unread = j.mark_read();
-        assert_eq!((unread, j.since(unread).len()), (97, 4));
-        assert_eq!(j.since(unread)[1].1["dx"], json!(2));
-        j.truncate(20);
-        push(&mut j, 2);
-        assert_eq!((j.mark_read(), j.len()), (20, 22));
-    }
 }

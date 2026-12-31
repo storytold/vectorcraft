@@ -1918,8 +1918,10 @@ impl Session {
     ) {
         let mut direct = std::mem::take(&mut it.preview_commands);
         direct.retain(|(_, params)| params[cmd::fileio::PREVIEW_OUTPUT_RECORDED] != true);
+        let replaced = std::mem::take(&mut it.replaced_effects);
         it.clear_preview_commands();
         let Some(journal_start) = journal_start.filter(|_| !direct.is_empty()) else { return };
+        self.unwatch_effects(&replaced);
         let preview = it.preview.clone().unwrap_or_else(|| direct.remove(0));
         let mut entry = preview_with_direct(preview, direct);
         if entry.0 != "command.batch" {
@@ -2220,6 +2222,7 @@ impl Session {
             tool_start_doc: None,
             preview_commands: Vec::new(),
             origins: Vec::new(),
+            replaced_effects: Vec::new(),
             preview_run: 0,
             screen_exports_written: Default::default(),
             preview_selection_changed: false,
@@ -2481,6 +2484,7 @@ impl Session {
         let after_paint = r.is_ok().then(|| (base, self.paint.clone()));
         let after_item = self.active_appearance_item.clone();
         let origins = self.take_preview_origins(cmd, &params);
+        let replaced_effects = std::mem::take(&mut self.preview_replaced_effects);
         // A preview advances rollbacks when it discards an earlier preview that allocated node IDs, or
         // fails after discarding an earlier preview's document change, even when the command activates
         // another document.
@@ -2516,6 +2520,7 @@ impl Session {
             it.tool_preview = by_tool;
             it.clear_preview_commands();
             it.note_preview_origins(origins);
+            it.replaced_effects = replaced_effects;
             if r.is_err() {
                 it.swatch_edits.clear();
                 it.delivered_swatch_edits.clear();
@@ -2545,17 +2550,11 @@ impl Session {
         r
     }
 
-    /// The origins that the preview `cmd`, which just ran with `params`, gave for the Action Studio list.
-    /// While nothing is recorded, a transform's pivot is left for the commit.
+    /// The origins that the preview `cmd`, which just ran with `params`, gave for the Action Studio list. They
+    /// are kept while recording is paused too, as it can be on again when the preview is committed.
     fn take_preview_origins(&mut self, cmd: &str, params: &Value) -> cmd::actionstudio::StepOrigins {
         let steps = std::mem::take(&mut self.step_origins);
-        if cmd == "command.batch" {
-            steps
-        } else if self.action_studio_recording() {
-            cmd::actionstudio::take_origin(self, cmd, params).map(|origin| (0, origin)).into_iter().collect()
-        } else {
-            Vec::new()
-        }
+        if cmd == "command.batch" { steps } else { cmd::actionstudio::take_origin(self, cmd, params).map(|origin| (0, origin)).into_iter().collect() }
     }
 
     pub fn commit_interaction(&mut self) -> Result<()> {
@@ -2729,6 +2728,7 @@ impl Session {
         let stroke_before = cmd::actionstudio::StrokeSelectionSnapshot::capture(st, &it.doc, &it.selection, &preview.0);
         let stroke_art = it.preview_stroke_art;
         let origins = std::mem::take(&mut it.origins);
+        let replaced_effects = std::mem::take(&mut it.replaced_effects);
         st.keep_interaction(it);
         // The drag drew an object on, or attached one to, the plane Automatic Plane Positioning
         // held: the plane is back in its place now, as view state (undoing the drag holds it again).
@@ -2771,6 +2771,7 @@ impl Session {
             self.repeater_last = repeater_last;
         }
         self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
+        self.unwatch_effects(&replaced_effects);
         let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
         let mut entry = preview_with_direct(preview, direct);
         if repeat_preview_transform && entry.0 == "command.batch" {
