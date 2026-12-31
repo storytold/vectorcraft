@@ -4401,7 +4401,7 @@ fn painted_patterns(doc: &Document, art: Vec<&Node>, in_type: bool) -> HashSet<S
 /// Visit the objects of `art`, those in opacity masks included, then once each those of the symbols
 /// placed there, of the brushes that strokes there name and of the documents placed there. With
 /// `in_type`, those of the inline graphics in type and of the brushes on its frames and paths too.
-fn walk_placed(doc: &Document, art: Vec<&Node>, in_type: bool, f: &mut dyn FnMut(&Node)) {
+pub(crate) fn walk_placed(doc: &Document, art: Vec<&Node>, in_type: bool, f: &mut dyn FnMut(&Node)) {
     let brushes = vectorcraft_brush::library(doc);
     let (mut placed, mut brushed, mut files) = (HashSet::new(), HashSet::new(), HashSet::new());
     let mut art: Vec<Cow<'_, Node>> = art.into_iter().map(Cow::Borrowed).collect();

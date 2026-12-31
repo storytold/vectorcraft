@@ -11729,6 +11729,23 @@ fn tiles_in_layers_written_differently_count_where_most_is_written() {
     }
 }
 
+/// The tile of a pattern that only the hidden one of two layers shows is baked for an export that writes
+/// hidden objects in that layer alone, whichever of the two comes first.
+#[test]
+fn tiles_that_only_one_layer_has_written_are_baked() {
+    for hidden in [0, 1] {
+        let mut d = doc_with(patterned(710, "None"));
+        d.add_layer(None);
+        let layer = d.layers[hidden].id;
+        d.insert(Some(layer), 0, patterned(711, "Tile")).unwrap();
+        Arc::make_mut(&mut d.layers[hidden]).visible = false;
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(moved_square(800))]));
+        let written = |l: &Node| WrittenLayers { hidden: !l.visible, hidden_objects: !l.visible, ..ALL };
+        let out = bake_document_placing_symbols_by_layer(&d, true, &written);
+        assert!(out.is_some_and(|d| tile_moved(&d, "Tile")), "layer {hidden} is hidden");
+    }
+}
+
 /// The size of a file counts the copies in what shows: a hidden clip group and a pattern tile count only
 /// for the rest. A Repeat without instances counts its source, which a crop can show.
 #[test]

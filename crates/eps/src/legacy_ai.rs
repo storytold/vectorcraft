@@ -66,8 +66,8 @@
 //! The format has one artboard, no transparency, sublayers, object names, hidden objects (only
 //! layers hide), live effects, symbols or appearances with several fills and strokes. Callers write
 //! one file per artboard and expand appearances first. The writer applies the live geometry effects
-//! and color adjustments that are left, in the art of symbols and live objects too, but not in that
-//! of placed documents and pattern tiles. The rest is written as the format can hold it, each loss a
+//! and color adjustments that are left, in the art of symbols, live objects and pattern tiles too, but
+//! not in that of placed documents. The rest is written as the format can hold it, each loss a
 //! warning: transparent objects are written opaque, sublayers become groups,
 //! live objects and symbols their art, other graphs their art, brushed strokes a group of their
 //! brush's art, other strokes a plain line can't draw their outlines, pattern fills their tiles
@@ -102,6 +102,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_effects::stroke;
 
+use crate::ai_editing::walk_placed;
 use crate::import::{JAPANESE, japanese_code, with_selectors};
 use crate::{ai_ops, latin, ps};
 
@@ -370,14 +371,19 @@ struct Prepared {
 
 /// `doc` with the live geometry effects and color adjustments in the art that the file holds applied
 /// ([`vectorcraft_effects::bake_document_placing_symbols_by_layer`]), a distorted Repeater's among them,
-/// and with the resources of its placed documents' art. Baking leaves template layers as they are, but
-/// the file holds their art, so they are baked as other layers.
+/// and with the resources of its placed documents' art. So are those in the tiles of the patterns that the
+/// art uses, and the fills and strokes that groups in the tiles have of their own. Baking leaves template
+/// layers as they are, but the file holds their art, so they are baked as other layers.
 fn bake_written(doc: &Document, hidden: HiddenObjects) -> Prepared {
     // A hidden layer is written with the hidden objects in it, whatever `hidden` says.
     let omits = |layer: &Node| hidden == HiddenObjects::Omit && layer.visible;
     let mut prepared = doc.clone();
     // The symbols whose hidden objects are written, and the symbol that each copy among them is of.
     let (in_hidden, copies) = if hidden == HiddenObjects::Omit { split_symbols(doc, &mut prepared) } else { Default::default() };
+    // A tile is one for all layers, so what a hidden layer shows in its tiles keeps its hidden objects. So
+    // does what it shows as inline graphics in type.
+    let hidden_layers = doc.layers.iter().filter(|l| hidden == HiddenObjects::Omit && !l.visible).map(|l| &**l).collect();
+    let Shown { symbols: in_hidden_tiles, patterns: hidden_tiles } = Shown::beyond_objects(doc, hidden_layers);
     // The type is laid out by all of the art of the symbols in it.
     let whole = prepared.clone();
     prepared.keep_inline_sizes_of(&whole);
@@ -387,7 +393,18 @@ fn bake_written(doc: &Document, hidden: HiddenObjects) -> Prepared {
     let (sliced, used) = (sliced_symbols(&prepared), symbols_shown_by(&prepared, uses_members));
     let overridden = overridden_symbols(&prepared);
     let boxes = doc.symbol_boxes().quick();
-    let omits_symbol = |name: &str| hidden == HiddenObjects::Omit && !in_hidden.contains(name);
+    let omits_symbol = |name: &str| hidden == HiddenObjects::Omit && !in_hidden.contains(name) && !in_hidden_tiles.contains(name);
+    let omits_tile = |name: &str| hidden == HiddenObjects::Omit && !hidden_tiles.contains(name);
+    // Hidden objects written for a hidden layer only do not keep an effect off the art that a visible layer
+    // shows too.
+    let mut in_visible = Shown::by(doc, doc.layers.iter().filter(|l| omits(l)).collect(), true);
+    if !in_hidden_tiles.is_empty() || !hidden_tiles.is_empty() {
+        let beyond = Shown::beyond_objects(doc, doc.layers.iter().filter(|l| omits(l)).map(|l| &**l).collect());
+        in_visible.symbols.extend(beyond.symbols);
+        in_visible.patterns.extend(beyond.patterns);
+    }
+    let splits_symbol = |name: &str| omits_symbol(name) || in_visible.symbols.contains(name);
+    let splits_tile = |name: &str| omits_tile(name) || in_visible.patterns.contains(name);
     for symbol in &mut prepared.symbols {
         // An instance draws its symbol's art also when the root of that art is hidden.
         symbol.art = vectorcraft_doc::symbol_overrides::root_shown(&symbol.art);
@@ -413,15 +430,20 @@ fn bake_written(doc: &Document, hidden: HiddenObjects) -> Prepared {
             empty_hidden(layer, None);
         }
     }
-    let sketched = Sketched::split(doc, &mut prepared, &copies, &omits_symbol);
+    empty_unwritten_in_tiles(&mut prepared.patterns, &omits_tile, &boxes);
+    let sketched = Sketched::split(doc, &mut prepared, &copies, &splits_symbol);
     let mut out = Prepared::default();
     for omit in [false, true] {
         let layers: Vec<&Arc<Node>> = prepared.layers.iter().filter(|l| omits(l) == omit).collect();
         out.appearance_lost |= layers.iter().any(|l| loses_appearance(l, &sketched, false, omit, false));
-        let shown = symbols_shown(&prepared, layers, Some(omit));
-        for symbol in prepared.symbols.iter().filter(|s| shown.contains(&s.name)) {
+        let shown = Shown::by(&prepared, layers, omit);
+        for pattern in prepared.patterns.iter().filter(|p| shown.patterns.contains(&p.name)) {
+            let omit = omit || splits_tile(&pattern.name);
+            out.appearance_lost |= pattern.art.iter().any(|n| loses_appearance(n, &sketched, false, omit, false));
+        }
+        for symbol in prepared.symbols.iter().filter(|s| shown.symbols.contains(&s.name)) {
             let whole = sketched.overridden.contains(&symbol.name);
-            out.appearance_lost |= loses_appearance(&symbol.art, &sketched, whole, omit, false);
+            out.appearance_lost |= loses_appearance(&symbol.art, &sketched, whole, omit || splits_symbol(&symbol.name), false);
             if (whole || sliced.contains(&symbol.name)) && loses_hidden(&symbol.art, &sketched, whole, omit) {
                 *(if omit { &mut out.hidden_omitted } else { &mut out.hidden_lost }) = true;
             }
@@ -430,13 +452,14 @@ fn bake_written(doc: &Document, hidden: HiddenObjects) -> Prepared {
     let named = prepared.clone();
     let boxes = named.symbol_boxes();
     let (mut symbols, mut layers) = (std::mem::take(&mut prepared.symbols), std::mem::take(&mut prepared.layers));
+    let mut patterns = std::mem::take(&mut prepared.patterns);
     let mut templates = HashSet::new();
     // The symbols whose art loses hidden objects.
     let mut losing = HashSet::new();
     let mut new_id = || prepared.alloc_id();
     for symbol in &mut symbols {
         let whole = sketched.overridden.contains(&symbol.name);
-        let omit = omits_symbol(&symbol.name) && !sketched.retains_hidden.contains(&symbol.name);
+        let omit = splits_symbol(&symbol.name) && !sketched.retains_hidden.contains(&symbol.name);
         clear_templates(&mut symbol.art, &sketched, whole, LeftOut::from_file(omit), &mut HashSet::new(), &mut new_id);
         if !whole && !sliced.contains(&symbol.name) && keep_hidden(&named, &mut symbol.art, &boxes, &mut HashSet::new(), &mut new_id, false) {
             losing.insert(symbol.name.clone());
@@ -448,26 +471,30 @@ fn bake_written(doc: &Document, hidden: HiddenObjects) -> Prepared {
             *(if omits(layer) { &mut out.hidden_omitted } else { &mut out.hidden_lost }) = true;
         }
     }
-    (prepared.symbols, prepared.layers) = (symbols, layers);
-    if !prepared.symbols.is_empty() {
+    // The patterns whose art loses hidden objects.
+    let losing_tiles = prepare_tiles((&named, &boxes), &mut patterns, &sketched, &splits_tile, &mut new_id);
+    (prepared.symbols, prepared.layers, prepared.patterns) = (symbols, layers, patterns);
+    if !prepared.symbols.is_empty() || !losing_tiles.is_empty() {
         for (omit, report) in [(false, &mut out.hidden_lost), (true, &mut out.hidden_omitted)] {
             let mut roots: Vec<_> = prepared.layers.iter().filter(|l| omits(l) == omit).collect();
-            let shown = symbols_shown(&prepared, roots.clone(), Some(omit));
-            *report |= !losing.is_disjoint(&shown);
-            roots.extend(prepared.symbols.iter().filter(|s| shown.contains(&s.name)).map(|s| &s.art));
+            let shown = Shown::by(&prepared, roots.clone(), omit);
+            *report |= !losing.is_disjoint(&shown.symbols) || !losing_tiles.is_disjoint(&shown.patterns);
+            roots.extend(prepared.symbols.iter().filter(|s| shown.symbols.contains(&s.name)).map(|s| &s.art));
+            roots.extend(tiles_of(&prepared, &shown.patterns));
             *report |= loses_hidden_symbol_art(&prepared, doc, roots, omit, false);
         }
     }
     let written = |layer: &Node| {
         let with_hidden = !omits(layer);
-        vectorcraft_effects::WrittenLayers { hidden: with_hidden, non_printing: true, hidden_objects: with_hidden, ..Default::default() }
+        vectorcraft_effects::WrittenLayers { hidden: with_hidden, non_printing: true, hidden_objects: with_hidden, masks: false, tiles: true }
     };
-    for art in prepared.layers.iter_mut().chain(prepared.symbols.iter_mut().map(|s| &mut s.art)) {
+    let tiles = prepared.patterns.iter_mut().flat_map(|p| &mut p.art);
+    for art in prepared.layers.iter_mut().chain(prepared.symbols.iter_mut().map(|s| &mut s.art)).chain(tiles) {
         name_template_sources_in(art, &named);
     }
     let baked = vectorcraft_effects::bake_document_placing_symbols_by_layer(&prepared, true, &written);
     let Some(mut baked) = baked.or_else(|| out.appearance_lost.then(|| prepared.clone())) else { return out };
-    // The instances left as they are and those in pattern tiles show the art as it was.
+    // The instances left as they are, in pattern tiles too, show the art as it was.
     for (i, symbol) in baked.symbols.iter_mut().enumerate() {
         match doc.symbols.get(i) {
             Some(was) => symbol.art = was.art.clone(),
@@ -491,6 +518,30 @@ fn bake_written(doc: &Document, hidden: HiddenObjects) -> Prepared {
     }
     out.doc = Some(baked);
     out
+}
+
+/// Prepare the art in the tiles of `patterns` for baking as that of the layers of `doc`
+/// ([`clear_templates`], [`keep_hidden`]), whose symbols `boxes` measure. `omits`: are the hidden objects in
+/// the tiles of the pattern of a name left out of the file? Returns the names of the patterns that lose
+/// hidden art.
+fn prepare_tiles(
+    (doc, boxes): (&Document, &SymbolBoxes),
+    patterns: &mut [vectorcraft_doc::PatternDef],
+    sketched: &Sketched,
+    omits: &dyn Fn(&str) -> bool,
+    new_id: &mut dyn FnMut() -> NodeId,
+) -> HashSet<String> {
+    let mut losing = HashSet::new();
+    for pattern in patterns {
+        let left_out = LeftOut::from_file(omits(&pattern.name));
+        for art in &mut pattern.art {
+            clear_templates(art, sketched, false, left_out, &mut HashSet::new(), new_id);
+            if keep_hidden(doc, art, boxes, &mut HashSet::new(), new_id, false) {
+                losing.insert(pattern.name.clone());
+            }
+        }
+    }
+    losing
 }
 
 /// Does the file hold `n`, when what `n` is in is written? `omit`: hidden objects are left out there.
@@ -604,6 +655,120 @@ fn symbols_shown<'a>(doc: &'a Document, roots: Vec<&'a Arc<Node>>, omit: Option<
     shown
 }
 
+/// The names of the symbols and patterns that written art shows, those in pattern tiles included.
+struct Shown {
+    symbols: HashSet<String>,
+    patterns: HashSet<String>,
+}
+
+impl Shown {
+    /// Those that `roots` show in `doc`. `omit`: hidden objects are left out there.
+    fn by<'a>(doc: &'a Document, roots: Vec<&'a Arc<Node>>, omit: bool) -> Self {
+        use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
+        let (mut symbols, mut patterns) = (HashSet::<String>::new(), HashSet::<String>::new());
+        let mut left = roots;
+        for depth in 0..=MAX_TILE_DEPTH {
+            if left.is_empty() {
+                break;
+            }
+            let mut found = symbols_shown(doc, left.clone(), Some(omit));
+            found.retain(|name| !symbols.contains(name));
+            let mut painted = HashSet::new();
+            // Tiles nested deeper are written as one color.
+            if depth < MAX_TILE_DEPTH {
+                left.iter().copied().for_each(|art| add_patterns(art, omit, false, false, &mut painted));
+                for symbol in doc.symbols.iter().filter(|s| found.contains(&s.name)) {
+                    add_patterns(&symbol.art, omit, true, false, &mut painted);
+                }
+            }
+            symbols.extend(found);
+            painted.retain(|name| !patterns.contains(*name));
+            left = doc.patterns.iter().filter(|p| painted.contains(p.name.as_str())).flat_map(|p| &p.art).collect();
+            patterns.extend(painted.into_iter().map(str::to_owned));
+        }
+        Self { symbols, patterns }
+    }
+
+    /// The patterns that anything in `layers` of `doc` is painted with, hidden objects, the art of brushes
+    /// and the inline graphics in type included, and the symbols in their tiles and in those graphics.
+    fn beyond_objects(doc: &Document, layers: Vec<&Node>) -> Self {
+        use vectorcraft_doc::swatches::{node_paints, override_paints};
+        let (mut graphics, mut patterns) = (HashSet::<String>::new(), HashSet::<String>::new());
+        let mut left = layers;
+        for _ in 0..vectorcraft_doc::pattern::MAX_TILE_DEPTH {
+            if left.is_empty() {
+                break;
+            }
+            let mut painted = HashSet::<String>::new();
+            walk_placed(doc, left, true, &mut |n| {
+                graphics.extend(vectorcraft_effects::inline_symbols(n).map(str::to_owned));
+                painted.extend(node_paints(n).chain(override_paints(n)).filter_map(|p| match p {
+                    Paint::Pattern { pattern, .. } => Some(pattern.clone()),
+                    _ => None,
+                }));
+            });
+            painted.retain(|name| !patterns.contains(name));
+            left = tiles_of(doc, &painted).map(|n| &**n).collect();
+            patterns.extend(painted);
+        }
+        let mut roots: Vec<&Node> = tiles_of(doc, &patterns).map(|n| &**n).collect();
+        roots.extend(doc.symbols.iter().filter(|s| graphics.contains(&s.name)).map(|s| &*s.art));
+        let mut symbols = graphics;
+        if !roots.is_empty() {
+            walk_placed(doc, roots, true, &mut |n| {
+                symbols.extend(vectorcraft_effects::inline_symbols(n).map(str::to_owned));
+                if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                    symbols.insert(symbol.clone());
+                }
+            });
+        }
+        Self { symbols, patterns }
+    }
+}
+
+/// Add the names of the patterns that paint `n` and the objects in it. `omit` as in [`Shown::by`],
+/// `root_shown`: `n` is drawn also when it is hidden. `in_blend`: `n` is in a blend, whose steps can show an
+/// object, fill or stroke that is not drawn itself ([`written_paints`]).
+fn add_patterns<'a>(n: &'a Node, omit: bool, root_shown: bool, in_blend: bool, painted: &mut HashSet<&'a str>) {
+    use vectorcraft_doc::swatches::{node_paints, override_paints};
+    if !in_blend && (n.opacity <= 0.0 || (omit && !root_shown && !n.visible)) {
+        return;
+    }
+    let mut add = |p: &'a Paint| {
+        if let Paint::Pattern { pattern, .. } = p {
+            painted.insert(pattern.as_str());
+        }
+    };
+    if in_blend {
+        node_paints(n).for_each(&mut add);
+    } else {
+        written_paints(n).for_each(&mut add);
+    }
+    override_paints(n).for_each(add);
+    let in_blend = in_blend || matches!(n.kind, NodeKind::Blend { .. });
+    n.children().into_iter().flatten().for_each(|c| add_patterns(c, omit, false, in_blend, painted));
+}
+
+/// The paints of `n` ([`vectorcraft_doc::swatches::node_paints`]) that the file holds: those of a fill or
+/// stroke that is turned off or at 0% opacity, and of a stroke without a width, are left out.
+fn written_paints(n: &Node) -> impl Iterator<Item = &Paint> {
+    let written = |i: &AppearanceItem| vectorcraft_effects::paints(i) && i.opacity() > 0.0;
+    let (runs, type_path) = match &n.kind {
+        NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice())),
+        _ => (&[][..], &[][..]),
+    };
+    // In the order of `node_paints`: the object's own, those of the characters, those of a type path and the
+    // colors of images and repeats.
+    let characters = runs.iter().flat_map(|r| [true, r.style.has_stroke()]);
+    let kept = n.appearance.items.iter().map(written).chain(characters).chain(type_path.iter().map(written)).chain(std::iter::repeat(true));
+    vectorcraft_doc::swatches::node_paints(n).zip(kept).filter_map(|(paint, kept)| kept.then_some(paint))
+}
+
+/// The art in the tiles of the patterns `names` of `doc`.
+fn tiles_of<'a>(doc: &'a Document, names: &HashSet<String>) -> impl Iterator<Item = &'a Arc<Node>> {
+    doc.patterns.iter().filter(move |p| names.contains(&p.name)).flat_map(|p| &p.art)
+}
+
 /// Make the instances in `n` of the symbols that `names` has show the symbols it gives for them. The
 /// sources of a Template Repeater keep the names by which they find their areas in `doc`.
 fn show_symbols(n: &mut Arc<Node>, names: &HashMap<String, String>, doc: &Document) {
@@ -696,6 +861,11 @@ fn uses_members(n: &Node) -> bool {
     }
 }
 
+/// The layers of `doc` and the art of its symbols and pattern tiles.
+fn stored_art(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
+    doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art))
+}
+
 /// The names of the symbols of `doc` that an object for which `shows` is true shows.
 fn symbols_shown_by(doc: &Document, shows: fn(&Node) -> bool) -> HashSet<String> {
     fn add<'a>(n: &'a Arc<Node>, shows: fn(&Node) -> bool, found: &mut Vec<&'a Arc<Node>>) {
@@ -705,7 +875,7 @@ fn symbols_shown_by(doc: &Document, shows: fn(&Node) -> bool) -> HashSet<String>
         n.children().into_iter().flatten().for_each(|c| add(c, shows, found));
     }
     let mut found = vec![];
-    doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).for_each(|art| add(art, shows, &mut found));
+    stored_art(doc).for_each(|art| add(art, shows, &mut found));
     symbols_shown(doc, found, None)
 }
 
@@ -771,7 +941,7 @@ fn symbols_sampled(doc: &Document) -> HashSet<String> {
     let mut sampled = HashSet::new();
     let mut tiled = HashSet::new();
     let mut found: Vec<&Node> = vec![];
-    for art in doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)) {
+    for art in stored_art(doc) {
         art.walk(&mut |n| {
             if vectorcraft_effects::addons::halftone::has_halftone(n) {
                 found.push(n);
@@ -831,10 +1001,10 @@ fn sliced_symbols(doc: &Document) -> HashSet<String> {
     sliced
 }
 
-/// The names of symbols with overridden instances in layers, symbol art, or opacity masks.
+/// The names of symbols with overridden instances in layers, symbol art, pattern tiles, or opacity masks.
 fn overridden_symbols(doc: &Document) -> HashSet<String> {
     let mut overridden = HashSet::new();
-    for art in doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)) {
+    for art in stored_art(doc) {
         vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
                 && !n.extras().symbol_overrides.is_empty()
@@ -1710,8 +1880,8 @@ fn with_hidden_areas(n: &mut Arc<Node>, in_layer: bool, boxes: &SymbolBoxes, new
 /// Take the art out of the hidden objects in `n` that the file leaves out, so that it takes nothing
 /// from what an export may generate and place. They stay as hidden groups, which the writer still
 /// reports. Images generate nothing and stay, and so do hidden objects that a clipping path, an effect
-/// or a live object can use. `boxes`, for an `n` that is symbol art whose box 9-slice guides cut,
-/// measure the instances in it: each group then holds an unpainted rectangle as large as its object,
+/// or a live object can use. `boxes`, for an `n` that is symbol art whose box 9-slice guides cut or the
+/// art of a tile, measure the instances in it: each group then holds an unpainted rectangle as large as its object,
 /// because that box takes in the hidden objects.
 fn empty_hidden(n: &mut Arc<Node>, boxes: Option<&SymbolBoxes>) {
     let mut found = false;
@@ -1740,17 +1910,65 @@ fn empty_hidden(n: &mut Arc<Node>, boxes: Option<&SymbolBoxes>) {
     }
 }
 
+/// Take the art that is not written out of the tiles of `patterns` ([`without_unwritten_bakes`]), that of the
+/// hidden objects in those whose names `omits` is true for included ([`empty_hidden`]). `boxes` measure the
+/// instances in it: the box of a tile's art, which takes in the hidden objects, decides how many tiles a fill
+/// draws.
+fn empty_unwritten_in_tiles(patterns: &mut [vectorcraft_doc::PatternDef], omits: &dyn Fn(&str) -> bool, boxes: &SymbolBoxes) {
+    for pattern in patterns {
+        let mut art = Arc::new(Node::group(NodeId(0), std::mem::take(&mut pattern.art)));
+        if let Some(left) = without_unwritten_bakes(&art, true, boxes) {
+            art = Arc::new(left);
+        }
+        if omits(&pattern.name) {
+            empty_hidden(&mut art, Some(boxes));
+        }
+        pattern.art = Arc::make_mut(&mut art).children_mut().map(std::mem::take).unwrap_or_default();
+    }
+}
+
+/// Does the file hold the art of a symbol instance or live object of `doc` ([`writes_live_object`])?
+fn writes_live_objects(doc: &Document, hidden: HiddenObjects) -> bool {
+    [false, true].into_iter().any(|in_hidden| {
+        let tiles = live_tiles(doc, hidden, in_hidden);
+        doc.layers.iter().any(|layer| layer.visible != in_hidden && writes_live_object(layer, hidden, in_hidden, &tiles))
+    })
+}
+
+/// The names of the patterns of `doc` whose tiles, or those of the patterns in them, hold a symbol instance
+/// or live object that the file holds. The arguments are those of [`writes_live_object`].
+fn live_tiles(doc: &Document, hidden: HiddenObjects, in_hidden: bool) -> HashSet<&str> {
+    let mut live = HashSet::new();
+    // Tiles nested deeper are written as one color.
+    for _ in 0..vectorcraft_doc::pattern::MAX_TILE_DEPTH {
+        let holds = |art: &[Arc<Node>]| art.iter().any(|n| writes_live_object(n, hidden, in_hidden, &live));
+        let found: Vec<&str> = doc.patterns.iter().filter(|p| holds(&p.art)).map(|p| p.name.as_str()).collect();
+        if found.len() == live.len() {
+            break;
+        }
+        live = found.into_iter().collect();
+    }
+    live
+}
+
 /// Does the file hold the art of a symbol instance or live object in `n`, outside other such objects?
-/// `in_hidden`: `n` is in a hidden layer, which is written with the hidden objects in it.
-fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool) -> bool {
+/// `in_hidden`: `n` is in a hidden layer, which is written with the hidden objects in it. An object painted
+/// with one of the patterns `live_tiles` ([`live_tiles`]) counts too.
+fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool, live_tiles: &HashSet<&str>) -> bool {
     if !is_written(n, hidden == HiddenObjects::Omit && !in_hidden) {
         return false;
+    }
+    let live_paint = |p: &Paint| matches!(p, Paint::Pattern { pattern, .. } if live_tiles.contains(pattern.as_str()));
+    if !live_tiles.is_empty() && written_paints(n).any(live_paint) {
+        return true;
     }
     match &n.kind {
         NodeKind::Layer { .. } | NodeKind::Group { .. } => {
             // A clipping path is written as its outline. One without an outline hides the clipped art.
             let clip = n.clipping_path();
-            unclipping_children(n).any(|c| writes_live_object(c, hidden, in_hidden))
+            let omit = hidden == HiddenObjects::Omit && !in_hidden;
+            let painted_clip = || clip.is_some_and(|clip| is_written(clip, omit) && written_paints(clip).any(live_paint));
+            (unclipping_children(n).any(|c| writes_live_object(c, hidden, in_hidden, live_tiles)) || painted_clip())
                 && clip.is_none_or(|clip| vectorcraft_effects::clip_outline(clip).is_some())
         }
         NodeKind::Image(_) => n.is_distorted_image(),
@@ -1817,7 +2035,7 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions, designs_live: boo
     }
     // The writer finds no symbol instance or live object where baking left plain art of one.
     let warned = w.warnings.iter().any(|warning| warning == LIVE);
-    if prepared.doc.is_some() && !warned && drawn.layers.iter().any(|layer| writes_live_object(layer, o.hidden, !layer.visible)) {
+    if prepared.doc.is_some() && !warned && writes_live_objects(&drawn, o.hidden) {
         w.warnings.push(LIVE.into());
     }
     if prepared.appearance_lost {
