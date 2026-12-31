@@ -2033,7 +2033,9 @@ impl<'a> Writer<'a> {
         if matches!(n.kind, NodeKind::SymbolInstance { .. }) || (brushed && own_effects) {
             return vectorcraft_render::painted_bounds_with(symbols, n);
         }
-        let own = if brushed { vectorcraft_brush::expand(self.doc, n).and_then(|art| art.visual_bounds_with(symbols)) } else { None };
+        // Writing the art counts its cuts at the stroke limit.
+        let art = if brushed { vectorcraft_brush::without_counting_cuts(|| vectorcraft_brush::expand(self.doc, n)) } else { None };
+        let own = art.and_then(|art| art.visual_bounds_with(symbols));
         let with = |b: Option<Rect>, c: &Node| craft_geom::union_opt(b, self.brush_box(symbols, c));
         let held = if let Some(clip) = n.clipping_path() {
             let paint = clip.clip_paint();

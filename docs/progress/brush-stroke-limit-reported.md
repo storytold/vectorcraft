@@ -5,6 +5,8 @@ its objects, whichever is greater. The last piece is made whole. Art of more tha
 placed on the whole path while it fits the limit. The commands that expand or rasterize art, exports and prints warn when a
 stroke is cut there. AI, AIT and EPS saves report cuts in drawn brush art. SVG reports cuts in the artwork it writes.
 Cached raster effects, pattern tiles and brush art count their cuts again each time they are drawn. The canvas draws the cut stroke without a message.
+Measuring brush art or searching it for blending counts no cut, so an export of selected artboards does not
+warn about a stroke that is outside them.
 
 Tests include
 `a_calligraphic_stroke_stops_at_the_limit_on_anchors`, `contours_drawn_one_by_one_share_the_limit_on_anchors`,
@@ -18,5 +20,7 @@ Tests include
 `cached_pixel_effects_replay_brush_cuts`, `selected_svg_artboards_report_only_their_cut_brush_strokes`,
 `svg_reports_brush_cuts_when_raster_padding_reaches_the_artboard`, `svg_reports_a_cut_live_brush_stroke`,
 `partial_web_slices_report_only_their_cut_brush_strokes`, `slice_measurement_restores_brush_cut_count`,
-`pattern_tiles_replay_brush_cuts_when_cached`, `kept_brush_art_counts_its_cut_again` and
+`pattern_tiles_replay_brush_cuts_when_cached`, `kept_brush_art_counts_its_cut_again`,
+`measuring_brush_art_counts_no_cut`, `flatten_warning_overlap_counts_no_cut_brush_stroke`,
+`a_search_of_brush_art_counts_no_cut_stroke` and
 `scatter_stops_after_the_first_refused_copy`.

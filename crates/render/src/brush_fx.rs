@@ -449,7 +449,7 @@ pub(crate) fn art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     if !measures_brush_art(n) {
         return None;
     }
-    vectorcraft_brush::expand(symbols.document(), n)?.visual_bounds_with(symbols)
+    vectorcraft_brush::without_counting_cuts(|| vectorcraft_brush::expand(symbols.document(), n))?.visual_bounds_with(symbols)
 }
 
 /// Do the cull bounds of `n` depend on brush definitions: does it, or an object in it, have a
@@ -552,10 +552,7 @@ impl Renderer {
             self.brushes.measured += 1;
         }
         // Drawing the art counts its cuts at the stroke limit and notes any stroke lobe fallback in it.
-        let cuts = vectorcraft_brush::strokes_cut();
-        let pieces = self.brush_pieces(f, n, bp, st, source);
-        vectorcraft_brush::restore_strokes_cut(cuts);
-        let (pieces, _) = pieces?;
+        let (pieces, _) = vectorcraft_brush::without_counting_cuts(|| self.brush_pieces(f, n, bp, st, source))?;
         let area = crate::effects::stroke::without_lobe_fallback(|| {
             let bounds = crate::fx::pieces_bounds(f.symbols, &pieces)?;
             let outline = outlined.then(|| {

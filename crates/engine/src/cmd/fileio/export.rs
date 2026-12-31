@@ -1635,6 +1635,20 @@ fn flatten_warning_overlap_keeps_whole_groups_and_both_margins() {
     }
 }
 
+/// Looking for the art that reaches an exported region counts no cut of a brush stroke outside it.
+#[test]
+fn flatten_warning_overlap_counts_no_cut_brush_stroke() {
+    use craft_geom::Rect;
+
+    let doc = crate::cmd::webexport::scatter_stroke_at_limit();
+    // The stroke runs along y = 20.
+    let region = Rect::new(0.0, 50.0, 100.0, 100.0);
+    let before = vectorcraft_brush::strokes_cut();
+    let areas = with_overlapping_art(&doc, &[region], 72.0, true);
+    assert_eq!(areas, vec![region, region.inflate(1.0, 1.0)]);
+    assert_eq!(vectorcraft_brush::strokes_cut(), before);
+}
+
 #[test]
 fn flatten_warning_overlap_includes_brush_art_of_a_clipping_path() {
     use craft_geom::{Rect, shapes};

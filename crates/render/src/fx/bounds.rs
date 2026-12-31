@@ -2799,7 +2799,8 @@ fn letters_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_
     // One with effects keeps the room, since its effects also draw around the brush art.
     let piece = |c: &Node| {
         if !crate::brush_fx::leaves_brush_art_out() && vectorcraft_brush::has_brush(c) && !has_fx(c) && painted_cull_bounds(symbols, c).is_none() {
-            let brushed = vectorcraft_brush::expand(doc, c).and_then(|art| art.visual_bounds_with(symbols));
+            let art = vectorcraft_brush::without_counting_cuts(|| vectorcraft_brush::expand(doc, c));
+            let brushed = art.and_then(|art| art.visual_bounds_with(symbols));
             craft_geom::union_opt(cull_bounds_in(symbols, c, after_reshape, false, painted_results, work), brushed)
         } else {
             member_cull_bounds(symbols, c, after_reshape, true, painted_results, work)

@@ -3726,13 +3726,11 @@ fn cached_pixel_effects_replay_brush_cuts() {
     });
 }
 
-/// Each draw of kept brush art counts the cut at the stroke limit that was made in it. Measuring
-/// the art counts none.
-#[test]
-fn kept_brush_art_counts_its_cut_again() {
+/// A document that holds one brushed line, from x = 10 to 90, whose brush art is cut at the stroke limit.
+fn document_with_a_cut_stroke() -> Document {
     use craft_geom::{Anchor, PathData, SubPath};
-    use vectorcraft_brush::{Brush, BrushKind, Scatter, strokes_cut};
-    use vectorcraft_doc::{AppearanceItem, NodeId, OpacityMask};
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_doc::{NodeId, OpacityMask};
 
     let square = shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0));
     let mut art = Node::path(NodeId(0), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
@@ -3747,10 +3745,46 @@ fn kept_brush_art_counts_its_cut_again() {
     let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     look.stroke_mut().unwrap().brush = Some("Stamp".into());
     let line = shapes::line((10.0, 20.0).into(), (90.0, 20.0).into());
-    let along = line.to_bezpath();
     let id = d.alloc_id();
     d.insert(Some(d.layers[0].id), 0, Node::path(id, line, look)).unwrap();
+    d
+}
 
+/// Measuring brush art counts no cut at the stroke limit, as the art may not be shown.
+#[test]
+fn measuring_brush_art_counts_no_cut() {
+    use vectorcraft_brush::strokes_cut;
+    use vectorcraft_doc::{CharStyle, NodeId, NodeKind, TextObject};
+
+    let d = document_with_a_cut_stroke();
+    let symbols = d.symbol_boxes();
+    let line = &d.layers[0].children().unwrap()[0];
+    // Type makes an export measure the members of the group by what they paint.
+    let text = TextObject::point(Point::new(20.0, 30.0), "A", CharStyle::default());
+    let text = Arc::new(Node::new(NodeId(901), NodeKind::Text(Box::new(text))));
+    let pair = Node::new(NodeId(900), NodeKind::Intertwine { children: vec![text, line.clone()] });
+    let measured = |measure: &dyn Fn() -> bool| {
+        let before = strokes_cut();
+        (measure(), strokes_cut() - before)
+    };
+    let found = [
+        measured(&|| crate::drawn_bounds_with_brush_art_each(&symbols, |measure| measure(line)).is_some()),
+        measured(&|| crate::brush_fx::art_bounds(&symbols, line).is_some()),
+        measured(&|| super::brush_reach::stroke_outline(&symbols, line).is_some()),
+        measured(&|| crate::export_bounds(&symbols, &pair).is_some()),
+    ];
+    assert_eq!(found, [(true, 0); 4]);
+}
+
+/// Each draw of kept brush art counts the cut at the stroke limit that was made in it. Measuring
+/// the art counts none.
+#[test]
+fn kept_brush_art_counts_its_cut_again() {
+    use vectorcraft_brush::strokes_cut;
+    use vectorcraft_doc::AppearanceItem;
+
+    let d = document_with_a_cut_stroke();
+    let along = shapes::line((10.0, 20.0).into(), (90.0, 20.0).into()).to_bezpath();
     let mut r = Renderer::new();
     let mut draw = || {
         let before = strokes_cut();

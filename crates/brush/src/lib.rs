@@ -2059,6 +2059,19 @@ pub fn restore_strokes_cut(count: u64) {
     STROKES_CUT.set(count);
 }
 
+/// What `make` returns, with [`strokes_cut`] left as it was: for brush art that is measured or searched
+/// and may not be shown. Drawing the art counts its cuts.
+pub fn without_counting_cuts<R>(make: impl FnOnce() -> R) -> R {
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            restore_strokes_cut(self.0);
+        }
+    }
+    let _restore = Restore(strokes_cut());
+    make()
+}
+
 /// Records a piece refused at the stroke limit ([`strokes_cut`]).
 fn note_cut_stroke() {
     STROKES_CUT.set(STROKES_CUT.get().wrapping_add(1));
