@@ -141,14 +141,18 @@ impl std::io::Write for LinkOnWrite<'_> {
     }
 }
 
-/// A streamed native save refuses a link to the drawing at the start and during encoding.
+/// A streamed native save refuses a link to the drawing at the start and during encoding, also when
+/// reading the drawing left things out.
 #[test]
 fn a_streamed_save_refuses_a_late_link_to_the_drawing() {
     use crate::cmd::fileio::{SaveMode, save_job, save_plan, write_save_file_with};
 
-    for before_fill in [true, false] {
+    for (before_fill, lossy) in [(true, false), (false, false), (true, true), (false, true)] {
         let dir = TempDir::new("save-drawing-streamed");
         let (mut s, drawing) = saved_session(&dir);
+        if lossy {
+            read_with_losses(&mut s, &drawing);
+        }
         let target = dir.join("Art.vctemplate");
         let p = json!({"path": target, "format": "template", "preview": false, "pdfCompatible": false, "compress": false});
         let plan = save_plan(&s, SaveMode::Template, &p).unwrap();
@@ -166,7 +170,8 @@ fn a_streamed_save_refuses_a_late_link_to_the_drawing() {
             })
             .unwrap_err()
             .to_string();
-        assert!(e.contains(REPLACES_DRAWING), "before fill: {before_fill}: {e}");
+        let refusal = if lossy { "left things out" } else { REPLACES_DRAWING };
+        assert!(e.contains(refusal), "before fill: {before_fill}, lossy: {lossy}: {e}");
         assert_eq!(wrote.get(), !before_fill);
         assert_eq!(std::fs::read(&drawing).unwrap(), before);
         assert_eq!(std::fs::read(&target).unwrap(), before);
@@ -354,7 +359,7 @@ fn an_export_protects_the_file_a_document_was_converted_from() {
     let art = r#"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="60"><rect width="80" height="50"/></svg>"#;
     std::fs::write(&drawing, art).unwrap();
     let mut s = Session::new();
-    run(&mut s, "file.open", &json!({"path": drawing.to_string_lossy()}));
+    run(&mut s, "document.open", &json!({"path": drawing.to_string_lossy()}));
     let (link, same) = (dir.join("Art.png"), dir.join("Art.svg"));
     std::fs::hard_link(&drawing, &link).unwrap();
     let e = s.execute("document.export", &json!({"path": link.to_string_lossy()})).unwrap_err().to_string();
@@ -411,7 +416,7 @@ fn a_linked_image_uses_its_own_format_for_the_drawing_check() {
     image::RgbaImage::from_pixel(2, 2, image::Rgba([40, 200, 40, 255])).save(&picture).unwrap();
     let before = std::fs::read(&drawing).unwrap();
     let mut s = Session::new();
-    run(&mut s, "file.open", &json!({"path": drawing}));
+    run(&mut s, "document.open", &json!({"path": drawing}));
     run(&mut s, "file.place", &json!({"path": picture, "link": false}));
 
     for id in ["document.export", "file.saveCopy"] {
@@ -450,7 +455,7 @@ fn an_export_protects_an_image_opened_with_options() {
         let mut s = Session::new();
         let mut p = options.clone();
         p["path"] = json!(image.to_string_lossy());
-        run(&mut s, "file.open", &p);
+        run(&mut s, "document.open", &p);
         let e = s.execute("document.export", &json!({"path": link.to_string_lossy()})).unwrap_err().to_string();
         assert!(e.contains(REPLACES_DRAWING), "{options}: {e}");
         assert_eq!(std::fs::read(&image).unwrap(), before, "{options}");

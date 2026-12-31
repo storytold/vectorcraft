@@ -4714,6 +4714,7 @@ fn lossy_overwrite(target: &str, losses: &[String], cmd: &str) -> EngineError {
 /// The document's own file ([`LossySource::check_drawing`]) and any source losses that still need
 /// acknowledgment under `p` ([`overwrite_losses`]).
 pub fn lossy_source(st: &crate::DocState, p: &Value) -> Option<LossySource> {
+    // test-lint: allow ignored-type the command checked it with `check_acknowledge_loss`
     LossySource::of(st, p, bool_or(p, "acknowledgeLoss", false))
 }
 

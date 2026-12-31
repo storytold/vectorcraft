@@ -131,6 +131,10 @@ fn convert_keeps_a_drawing_that_an_artboard_file_leads_to() {
     let [first, second] = files.as_slice() else { panic!("a file per artboard: {written}") };
     std::fs::remove_file(first).unwrap();
     std::fs::remove_file(second).unwrap();
+    // The writer follows a symbolic link.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&drawing, second).unwrap();
+    #[cfg(not(unix))]
     std::fs::hard_link(&drawing, second).unwrap();
     let before = std::fs::read(&drawing).unwrap();
 

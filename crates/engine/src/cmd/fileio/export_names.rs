@@ -180,14 +180,17 @@ pub(super) fn write_encoded(
     Ok(merge(out, extra))
 }
 
+/// A file an export writes: its path and bytes, whether it is a linked image, and whether it has the
+/// format of the export.
+type PlannedWrite<'a> = (&'a str, &'a [u8], bool, bool);
+
 /// Choose the writes once and check their losses before any file is written. A linked image
-/// whose file already holds its bytes stays out of the write list. Each write records whether
-/// it is a linked image and whether it uses the main export format.
+/// whose file already holds its bytes stays out of the write list.
 fn planned_writes<'a>(
     files: &'a [(String, Cow<[u8]>)],
     linked_at: Range<usize>,
     lossy: Option<(&super::LossySource, &str)>,
-) -> Result<Vec<(&'a str, &'a [u8], bool, bool)>> {
+) -> Result<Vec<PlannedWrite<'a>>> {
     let writes: Vec<_> = files
         .iter()
         .enumerate()
@@ -201,7 +204,7 @@ fn planned_writes<'a>(
 }
 
 /// Write only the planned files, checking for a changed destination at each write.
-fn commit_writes(writes: Vec<(&str, &[u8], bool, bool)>, lossy: Option<(&super::LossySource, &str)>) -> Result<()> {
+fn commit_writes(writes: Vec<PlannedWrite<'_>>, lossy: Option<(&super::LossySource, &str)>) -> Result<()> {
     let by_name = lossy.map(|(source, cmd)| (source.clone().writing(None), cmd));
     for (path, bytes, linked, main) in writes {
         let lossy = if main { lossy } else { by_name.as_ref().map(|(source, cmd)| (source, *cmd)) };

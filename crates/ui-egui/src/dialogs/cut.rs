@@ -1001,7 +1001,8 @@ fn open_send_connection(
     language: vectorcraft_cut::Language,
 ) -> std::io::Result<Box<dyn vectorcraft_cut::send::Port + Send>> {
     if let (vectorcraft_cut::device::Connection::File { path }, Some(source)) = (connection, source) {
-        source.writing(Some(language.id())).check_drawing(&path.to_string_lossy()).map_err(std::io::Error::other)?;
+        let source = source.writing(Some(language.id()));
+        io::save::check_source_overwrite(Some(&source), &path.to_string_lossy()).map_err(std::io::Error::other)?;
     }
     connection.open()
 }

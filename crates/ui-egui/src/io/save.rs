@@ -1891,7 +1891,7 @@ pub(crate) fn write_asking_for_source<T>(
 
 /// Refuses to overwrite the source file when reading it left content out, and a link to the
 /// document's own file under a name of another format.
-pub(super) fn check_source_overwrite(source: Option<&fileio::LossySource>, path: &str) -> Result<(), String> {
+pub(crate) fn check_source_overwrite(source: Option<&fileio::LossySource>, path: &str) -> Result<(), String> {
     let Some(source) = source else { return Ok(()) };
     if let Some(losses) = fileio::source_overwrite_losses(source, path) {
         return Err(lossy_overwrite_error(path, losses));

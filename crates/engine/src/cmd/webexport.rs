@@ -1384,6 +1384,7 @@ pub struct WebExportFiles {
     /// Each output path, its bytes and its written format id. Unchecked background bytes use
     /// `"background"`, which is outside the format registry.
     pub files: Vec<(String, Vec<u8>, &'static str)>,
+    /// The reply of `document.exportForWeb` once `files` are written.
     pub reply: Value,
 }
 

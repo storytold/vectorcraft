@@ -192,7 +192,8 @@ impl LossySource {
         self.drawing.is_some().then_some(self)
     }
 
-    /// Whether a write over some file would lose something for good ([`Self::lost`]).
+    /// Whether reading some file left something out. An acknowledgment of single files doesn't count
+    /// here: [`Self::lost`] checks one target.
     pub fn has_losses(&self) -> bool {
         !self.files.is_empty() || !self.unlisted.is_empty()
     }
@@ -214,6 +215,7 @@ impl LossySource {
         Ok(())
     }
 
+    /// The files that reading left something out of, the ones acknowledged by path included.
     pub fn files(&self) -> &[FileLosses] {
         &self.files
     }

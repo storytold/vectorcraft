@@ -289,6 +289,7 @@ fn read_save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     let st = s.doc()?;
     let source = st.confirmed_doc();
     let path = str_param(p, "path").map(str::to_string);
+    let path_given = path.as_deref().is_some_and(|given| !given.is_empty());
     let saved_template = mode == SaveMode::Template && crate::cmd::is_reading_saved_step();
     let asked = crate::cmd::recorded_text(p, "format", cmd)?;
     let format = match (mode, asked, path.as_deref().and_then(format_for_name)) {
@@ -403,9 +404,10 @@ fn read_save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     let lossy_source = super::lossy_source(st, p).map(|source| source.writing(Some(format.id)));
     if let (Some(path), Some(source)) = (&path, &lossy_source) {
         // Without a path, it is the document's own file: the error names it as the request may see it.
-        let given = str_param(p, "path").is_some_and(|g| !g.is_empty());
+        // A link to the document's own file is refused for a save with a file per artboard too, which
+        // makes `path` the document's own path.
         super::check_files_not_lossy_overwrite(source, [path.as_str()], cmd)
-            .map_err(|e| if given { e } else { super::access::naming_in_error(e, path) })?;
+            .map_err(|e| if path_given { e } else { super::access::naming_in_error(e, path) })?;
     }
     let chosen = Value::Object(options.clone());
     let written = written_as(cmd, format, &chosen);
@@ -438,7 +440,6 @@ fn read_save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
             }
         }
     }
-    let path_given = str_param(p, "path").is_some_and(|g| !g.is_empty());
     Ok(SavePlan {
         mode,
         path,
@@ -1736,14 +1737,14 @@ impl SaveJob {
         }
         let main_source = plan.lossy_source.as_ref();
         let by_name = main_source.cloned().map(|source| source.writing(None));
-        let check_drawing = |i, p: &str| {
+        let check_kept = |i, p: &str| {
             let source = by_name.as_ref().filter(|_| content_named.contains(&i)).or(main_source);
-            self.check_drawing_kept(p, source)
+            self.check_kept(p, source)
         };
-        writes.iter().try_for_each(|(i, (p, _))| check_drawing(*i, p))?;
+        writes.iter().try_for_each(|(i, (p, _))| check_kept(*i, p))?;
         for (n, &(i, (p, bytes))) in writes.iter().enumerate() {
-            // A path may have come to lead to the document's file while the ones before it were written.
-            check_drawing(i, p)?;
+            // A path may have come to lead to one of those files while the ones before it were written.
+            check_kept(i, p)?;
             let mut write_one = || {
                 if n == 0 {
                     write(p, bytes)
@@ -1772,11 +1773,11 @@ impl SaveJob {
         Ok(out)
     }
 
-    /// An error when `path` is a link to the document's own file under a name of another format
-    /// ([`LossySource::check_drawing`]).
-    fn check_drawing_kept(&self, path: &str, source: Option<&LossySource>) -> Result<()> {
+    /// An error when `path` leads to a file that reading left something out of, or is a link to the
+    /// document's own file and the write has another format ([`LossySource::check_drawing`]).
+    fn check_kept(&self, path: &str, source: Option<&LossySource>) -> Result<()> {
         let Some(source) = source else { return Ok(()) };
-        super::check_drawing_kept(source, [path], self.plan.mode.command())
+        super::check_files_not_lossy_overwrite(source, [path], self.plan.mode.command())
             .map_err(|e| if self.redact_paths { super::access::naming_in_error(e, path) } else { e })
     }
 
@@ -1810,12 +1811,16 @@ impl SaveJob {
         let (cmd, f) = (self.plan.mode.command(), self.plan.format);
         let ((limited, fallback), written) = stream_file(path, stream, |w| {
             // The writer has just followed the links of `path`: it replaces the file they lead to now.
-            self.check_drawing_kept(path, self.plan.lossy_source.as_ref())?;
+            self.check_kept(path, self.plan.lossy_source.as_ref())?;
             let (limited, kept_lobes) = with_lobe_fallback(|| {
-                with_trim_inner_lobes(self.trim_inner_lobes, || super::native::encode_to(cmd, f, &self.doc, &self.params, self.link_paths.base(), w))
+                with_trim_inner_lobes(self.trim_inner_lobes, || {
+                    super::native::encode_to(cmd, f, &self.doc, &self.params, self.link_paths.base(), &mut *w)
+                })
             });
             let limited = limited?;
-            self.check_drawing_kept(path, self.plan.lossy_source.as_ref())?;
+            // Checked with every byte written, the buffered ones too.
+            w.flush().map_err(|e| crate::EngineError::Other(e.to_string()))?;
+            self.check_kept(path, self.plan.lossy_source.as_ref())?;
             Ok((limited, kept_lobes))
         })?;
         self.written.lock().unwrap_or_else(PoisonError::into_inner).push(WrittenFile::new(path));
