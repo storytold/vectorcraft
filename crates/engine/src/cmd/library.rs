@@ -584,17 +584,22 @@ impl Libraries {
     }
 
     /// Delete library `id` and its file, with the links to that file in the library folder: they
-    /// would bring the library back, or lead nowhere. The links go first: after an error the library is
-    /// still there, to be deleted again. The link that a file of another library here has become stays
-    /// → the warnings of [`Libraries::discard_linked`].
+    /// would bring the library back, or lead nowhere. When the write guard refuses the file or one of the
+    /// links, all of them stay. The links go first: after an error the library is still there, to be
+    /// deleted again. The link that a file of another library here has become stays → the warnings of
+    /// [`Libraries::discard_linked`].
     fn delete(&mut self, id: &str) -> Result<Vec<String>> {
         // Another window may have added graphics that only the file has.
         let mut linked = self.read_again(id).map(|file| file.linked_files(None)).unwrap_or_default();
         if let Some(path) = self.path(id) {
-            for link in links_to(&path).into_iter().filter(|link| self.get(&stem_of(link)).is_none()) {
-                remove_file(&link)?;
+            let mut files = links_to(&path);
+            files.retain(|link| self.get(&stem_of(link)).is_none());
+            files.push(path);
+            crate::file_access::unconfined(|| files.iter().try_for_each(|file| crate::file_access::check_write_unrecorded(file)))
+                .map_err(EngineError::Other)?;
+            for file in &files {
+                remove_file(file)?;
             }
-            remove_file(&path)?;
         }
         let here = self.get(id).map(|lib| lib.linked_files(None)).unwrap_or_default();
         linked.extend(here);
@@ -1289,8 +1294,11 @@ fn links_to(_: &str) -> Vec<String> {
     vec![]
 }
 
+/// Remove the file at `path` in the library folder, if there is one. The folder is the app's own: no
+/// root applies, but the script gate and the write guard do.
 #[cfg(not(target_arch = "wasm32"))]
 fn remove_file(path: &str) -> Result<()> {
+    crate::file_access::unconfined(|| crate::file_access::check_write_unrecorded(path)).map_err(EngineError::Other)?;
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
