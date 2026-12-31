@@ -125,6 +125,8 @@ def ask(app, channel, method, when, **params):
     still_running(app, when)
     try:
         return channel.request(method, **params)
+    except Failed as error:
+        raise Failed(f"{error} ({when})") from error
     except (OSError, ValueError) as error:
         # An app that ends closes the channel first.
         with contextlib.suppress(subprocess.TimeoutExpired):
