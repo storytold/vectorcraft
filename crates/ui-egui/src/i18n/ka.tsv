@@ -20,7 +20,7 @@
 	 an object in a group to select it  |  	 ჯგუფში მყოფ ობიექტზე — მის მოსანიშნად  |  
 	 to add the group it is in  |  	 — მისი ჯგუფის დასამატებლად  |  
 	Add Font Files…	შრიფტის ფაილების დამატება…
-	Allow Snapping	მიბმის დაშვება
+	Allow Snapping	მიბმის ჩართვა
 	Clear Size Reference	საყრდენი ზომის მოხსნა
 	Dry Run	საცდელი გაშვება
 	Duplicate Linked	დაკავშირებული ასლის შექმნა
@@ -970,7 +970,7 @@ preflight-output	Screen	ეკრანი
 	Couldn't get the list of Language packs: {error}	ენის პაკეტების სიის მიღება ვერ მოხერხდა: {error}
 	Couldn't install the {language} Language pack: {error}	ენის პაკეტი ვერ დაინსტალირდა ({language}): {error}
 	Couldn't remove the {language} Language pack: {error}	ენის პაკეტი ვერ წაიშალა ({language}): {error}
-	Downloading is off. Install or Refresh List turns it on, for every Craft app.	ჩამოტვირთვა გამორთულია. „დაინსტალირება“ ან „სიის განახლება“ მას Craft-ის ყველა აპისთვის ჩართავს.
+	Downloading is off. Install or Refresh List turns it on, for every Craft app.	ჩამოტვირთვა გამორთულია. „ინსტალაცია“ ან „სიის განახლება“ მას Craft-ის ყველა აპისთვის ჩართავს.
 	Getting the list of languages…	ენების სიის მიღება…
 	Installing… {percent}%	დაინსტალირება… {percent}%
 	Language packs aren't available: there is no font store folder for this user.	ენის პაკეტები მიუწვდომელია: ამ მომხმარებელს შრიფტების საცავის საქაღალდე არ აქვს.
@@ -1039,7 +1039,7 @@ preflight-output	Screen	ეკრანი
 	Hex with Alpha	Hex ალფათი
 	Generate	გენერაცია
 	Insert Selected	მონიშნულის ჩასმა
-	Making the Concept to Vector styles	კონცეპტის ვექტორული სტილების შექმნა
+	Making the Concept to Vector styles	„კონცეფცია ვექტორად“: სტილების შექმნა
 	Offline Image Trace styles, made on this computer	გამოსახულების ვექტორიზაციის ოფლაინ სტილები, შექმნილი ამ კომპიუტერზე
 	Offline styles do not use prompts	ოფლაინ სტილები მოთხოვნის ტექსტს არ იყენებს
 	The preview leaves out part of this style	წინასწარი ნახვა ამ სტილის ნაწილს არ აჩვენებს
@@ -1131,6 +1131,10 @@ preflight-output	Screen	ეკრანი
 @msgplural	{n} RGB colour|{n} RGB colours	{n} RGB ფერი|{n} RGB ფერი
 @msgplural	{n} RGB image that is written in RGB, not CMYK: to write it in CMYK, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset|{n} RGB images that are written in RGB, not CMYK: to write them in CMYK, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset	{n} RGB გამოსახულება, რომელიც CMYK-ის ნაცვლად RGB-ში იწერება: CMYK-ში ჩასაწერად აირჩიეთ „გამოტანა“ › „ფერის გარდაქმნა“ › „სამიზნეში გარდაქმნა“ CMYK დანიშნულებით ან პრესეტი PDF/X-1a:2001|{n} RGB გამოსახულება, რომელიც CMYK-ის ნაცვლად RGB-ში იწერება: CMYK-ში ჩასაწერად აირჩიეთ „გამოტანა“ › „ფერის გარდაქმნა“ › „სამიზნეში გარდაქმნა“ CMYK დანიშნულებით ან პრესეტი PDF/X-1a:2001
 @msgplural	{n} RGB image|{n} RGB images	{n} RGB გამოსახულება|{n} RGB გამოსახულება
+@msg	this CMYK document has {converted}; and {kept}	ამ CMYK დოკუმენტშია {converted}; ასევე {kept}
+@msg	this CMYK document has {contents}	ამ CMYK დოკუმენტშია {contents}
+@msg	{colours} and {images}: they are converted to CMYK through the colour settings, so dark ones can come out as rich blacks on several plates; paint them with CMYK colours (Edit › Edit Colors › Convert to CMYK) for pure black ink	{colours} და {images}: CMYK-ად გარდაიქმნება ფერის პარამეტრების მიხედვით, ამიტომ მუქი ფერები შეიძლება რამდენიმე ფირფიტაზე შედგენილ შავად გამოვიდეს; სუფთა შავი საღებავისთვის CMYK ფერები გამოიყენეთ („რედაქტირება“ › „ფერების რედაქტირება“ › „CMYK-ად გარდაქმნა“)
+@msg	{source}: they are converted to CMYK through the colour settings, so dark ones can come out as rich blacks on several plates; paint them with CMYK colours (Edit › Edit Colors › Convert to CMYK) for pure black ink	{source}: CMYK-ად გარდაიქმნება ფერის პარამეტრების მიხედვით, ამიტომ მუქი ფერები შეიძლება რამდენიმე ფირფიტაზე შედგენილ შავად გამოვიდეს; სუფთა შავი საღებავისთვის CMYK ფერები გამოიყენეთ („რედაქტირება“ › „ფერების რედაქტირება“ › „CMYK-ად გარდაქმნა“)
 @plural	{n} byte|{n} bytes	{n} ბაიტი|{n} ბაიტი
 	Accessibility	ხელმისაწვდომობა
 	Dismiss	უგულებელყოფა
