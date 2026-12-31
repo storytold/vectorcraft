@@ -37,7 +37,8 @@ impl Footprint {
 
     pub fn local(&self, point: [f32; 2], center: [f32; 2], size: [f32; 2]) -> Option<[f32; 2]> {
         let delta = [point[0] - center[0], point[1] - center[1]];
-        let local = [(delta[0] * self.cosine + delta[1] * self.sine) * 2.0 / size[0], (-delta[0] * self.sine + delta[1] * self.cosine) * 2.0 / size[1]];
+        let local =
+            [(delta[0] * self.cosine + delta[1] * self.sine) * 2.0 / size[0], (-delta[0] * self.sine + delta[1] * self.cosine) * 2.0 / size[1]];
         // For axis-aligned stamps the preceding interval owns a sample on the shared edge.
         let outside = if self.sine == 0.0 || self.cosine == 0.0 {
             // Subtract the radius from the center before testing the open edge at pixel precision.

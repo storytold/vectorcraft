@@ -1,5 +1,7 @@
 use super::remaining::{Piece, Submission};
-use super::{COLLECTING_GROUPS, COPIES_PER_BATCH, DrawPosition, LAST_QUADRANT_PAIR, LEADING_SUBTREES, RANGES_PER_CHILD, REPEATED_GROUPS, UnderfilledQuadrants};
+use super::{
+    COLLECTING_GROUPS, COPIES_PER_BATCH, DrawPosition, LAST_QUADRANT_PAIR, LEADING_SUBTREES, RANGES_PER_CHILD, REPEATED_GROUPS, UnderfilledQuadrants,
+};
 
 impl UnderfilledQuadrants {
     pub(super) fn collecting_tail(&self, slot: usize) -> Option<[Piece<'_>; 3]> {
@@ -103,7 +105,9 @@ impl UnderfilledQuadrants {
         // Without a following tree these unfinished batches drain in producer order.
         // A full transfer can submit earlier and change the order of the other producers.
         let mut pending = Vec::new();
-        let (Some(first), Some(second), Some(third)) = (self.collecting_tail(0), self.collecting_tail(1), self.collecting_tail(2)) else { return Some(()) };
+        let (Some(first), Some(second), Some(third)) = (self.collecting_tail(0), self.collecting_tail(1), self.collecting_tail(2)) else {
+            return Some(());
+        };
         let middle = self.middle_tail()?;
         let last_child = self.last_child_tail()?;
         for pieces in [&first[..], &second, &third, &middle, &last_child] {

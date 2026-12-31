@@ -101,32 +101,15 @@ fn ordered_window(position: u32, length: u32, reach: f32, horizontal: bool, tile
     taps
 }
 
-pub(in crate::atomic) fn normalized_taps(axis: crate::atomic::BlurAxis, length: u32, position: u32, uv_slope: Option<f32>) -> Vec<crate::atomic::BlurTap> {
-    let edges = uv_slope.map_or(Edges::Paired, Edges::Sheared);
-    ordered_window(position, length, axis.reach, axis.horizontal, axis.tile, edges)
-        .into_iter()
-        .map(|tap| {
-            let (level, sample) = match tap.read {
-                Read::Texel { level, position } => {
-                    let index = position.rem_euclid(i64::from(length >> level)) as u32;
-                    (level as u32, crate::atomic::BlurSample::Texel(index))
-                }
-                Read::Filtered(uv) => {
-                    let (first, fraction) = texture_sampler::axis(uv, length, axis.tile);
-                    let address = |i: i64| if axis.tile { i.rem_euclid(i64::from(length)) as u32 } else { i.clamp(0, i64::from(length) - 1) as u32 };
-                    (0, crate::atomic::BlurSample::Along { first: address(first), second: address(first + 1), fraction })
-                }
-                Read::AcrossSeam { level, along, shift } => {
-                    let index = (along * (length >> level) as f32) as u32;
-                    (level as u32, crate::atomic::BlurSample::Across { index, shift })
-                }
-            };
-            crate::atomic::BlurTap { level, sample, weight: tap.weight }
-        })
-        .collect()
-}
-
-pub(super) fn filter(input: &Image, reach: f32, horizontal: bool, tile: bool, source: OutputFormat, destination: OutputFormat, edges: Edges) -> Image {
+pub(super) fn filter(
+    input: &Image,
+    reach: f32,
+    horizontal: bool,
+    tile: bool,
+    source: OutputFormat,
+    destination: OutputFormat,
+    edges: Edges,
+) -> Image {
     let radius = 0.5 + reach;
     let length = if horizontal { input.width() } else { input.height() };
     let mut levels = vec![input.clone()];

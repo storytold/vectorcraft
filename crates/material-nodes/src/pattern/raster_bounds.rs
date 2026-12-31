@@ -1,6 +1,9 @@
-use super::{TILE_SIDE, coordinates::PixelPlanes};
+use super::coordinates::PixelPlanes;
 
-/// CPU scanlines and GPU tile bins share the same conservative stamp coverage.
+/// Rows in one coverage strip.
+pub(super) const TILE_SIDE: u32 = 8;
+
+/// The conservative coverage of a stamp, in strips of rows.
 #[derive(Default)]
 pub(super) struct RasterBounds {
     pub rect: [[u32; 2]; 2],

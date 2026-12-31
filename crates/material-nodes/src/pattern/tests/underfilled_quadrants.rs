@@ -134,13 +134,16 @@ fn marked_tree_pixel(
             Continuation::ActiveTrees(count) => count,
             _ => 2,
         };
-        graph.nodes[(iterate - 1) as usize].parameters.insert("numberadded".into(), set_then_return("tree_index", Value::Float(0.0), Value::Int(count)));
+        graph.nodes[(iterate - 1) as usize]
+            .parameters
+            .insert("numberadded".into(), set_then_return("tree_index", Value::Float(0.0), Value::Int(count)));
         graph.nodes[(root - 1) as usize].parameters.insert("branchoffset".into(), advance_tree_offset());
     }
     let end = matches!(continuation, Continuation::EmptySwitch).then(|| graph.add(PatternNodeKind::Switch).unwrap());
     let marked_depth = negative.0.max(positive.0).max(3);
     let plain = quadrant_tail(&mut graph, marked_depth + 1, end, None);
-    let wrapped = if wrapped_subtrees.is_empty() { plain } else { quadrant_tail(&mut graph, marked_depth + 1, end, Some(corner_offset(wrap_iteration))) };
+    let wrapped =
+        if wrapped_subtrees.is_empty() { plain } else { quadrant_tail(&mut graph, marked_depth + 1, end, Some(corner_offset(wrap_iteration))) };
     // Share the unmarked subtrees so a sixth-level marker fits in an ordinary pattern graph.
     let unmarked = quadrant_tail(&mut graph, marked_depth, end, None);
     let unmarked_wrapped =
@@ -307,7 +310,8 @@ fn receiving_groups_submit_before_their_own_carried_pair() {
     let small = 2.0_f32.powi(-25);
     for (negative, positive, first, count) in [(880, 671, 864, 7), (943, 169, 928, 4)] {
         let wrapped: Vec<_> = (first..first + count).collect();
-        let sample = |wrapped: &[usize]| marked_tree_pixel((5, negative), (5, positive), Continuation::ActiveTrees(2), wrapped, Some([2, 2]), Some(2));
+        let sample =
+            |wrapped: &[usize]| marked_tree_pixel((5, negative), (5, positive), Continuation::ActiveTrees(2), wrapped, Some([2, 2]), Some(2));
         assert!(sample(&wrapped[..count - 1]) < small * 0.5);
         assert_eq!(sample(&wrapped).to_bits(), small.to_bits());
     }
@@ -330,7 +334,8 @@ fn carried_pairs_can_fill_before_the_following_tree_starts() {
 
 #[test]
 fn a_receiving_batch_precedes_the_upper_pair_after_a_sibling_transfer() {
-    let sample = |first, second, wrapped: &[usize]| marked_tree_pixel((5, first), (5, second), Continuation::ActiveTrees(2), wrapped, Some([2, 2]), Some(2));
+    let sample =
+        |first, second, wrapped: &[usize]| marked_tree_pixel((5, first), (5, second), Continuation::ActiveTrees(2), wrapped, Some([2, 2]), Some(2));
     let small = 2.0_f32.powi(-25);
     assert_eq!(sample(896, 336, &[]).to_bits(), small.to_bits());
     // The 64 corner squares add 192 copies. The lower pair hands off two
@@ -343,8 +348,9 @@ fn a_receiving_batch_precedes_the_upper_pair_after_a_sibling_transfer() {
 fn subsequent_trees_keep_completed_quadrant_batches_ahead_of_unfinished_groups() {
     let small = 2.0_f32.powi(-25).to_bits();
     for trees in [3, 4] {
-        let sample =
-            |first, second| marked_tree_pixel((5, first), (5, second), Continuation::ActiveTrees(trees), &[832, 896, 897], Some([2, 2]), Some(2)).to_bits();
+        let sample = |first, second| {
+            marked_tree_pixel((5, first), (5, second), Continuation::ActiveTrees(trees), &[832, 896, 897], Some([2, 2]), Some(2)).to_bits()
+        };
         assert_eq!(sample(896, 768), small, "{trees} trees");
         assert_eq!(sample(336, 80), small, "{trees} trees");
     }
@@ -395,7 +401,8 @@ fn third_tree_receivers_continue_a_collecting_group_before_the_final_pair() {
 
 #[test]
 fn unfinished_quadrant_groups_receive_children_after_the_full_batches() {
-    let sample = |first, second| marked_tree_pixel((5, first), (5, second), Continuation::ActiveTrees(2), &[832, 896, 897], Some([2, 2]), Some(2)).to_bits();
+    let sample =
+        |first, second| marked_tree_pixel((5, first), (5, second), Continuation::ActiveTrees(2), &[832, 896, 897], Some([2, 2]), Some(2)).to_bits();
     let small = 2.0_f32.powi(-25).to_bits();
     // The upper pair gives a child to the first group. A sibling from that
     // group's own cut is drawn only after the middle quadrant has finished.
@@ -416,8 +423,9 @@ fn earlier_sibling_transfers_keep_their_order_across_repeated_trees() {
 
 #[test]
 fn a_full_quadrant_pair_transfers_its_pending_sibling() {
-    let sample =
-        |negative, positive, wrapped: &[usize]| marked_tree_pixel((5, negative), (5, positive), Continuation::ActiveTrees(1), wrapped, Some([1, 1]), Some(1));
+    let sample = |negative, positive, wrapped: &[usize]| {
+        marked_tree_pixel((5, negative), (5, positive), Continuation::ActiveTrees(1), wrapped, Some([1, 1]), Some(1))
+    };
     let small = 2.0_f32.powi(-25);
     assert!(sample(32, 30, &[]) < small * 0.5);
     assert_eq!(sample(32, 30, &[928]).to_bits(), small.to_bits());

@@ -2,11 +2,6 @@ use crate::Resource;
 use crate::{CoreError, Graph, Result};
 use serde::{Deserialize, Serialize};
 
-/// Path of an asset referenced by package, graph or port metadata.
-pub fn metadata_resource_path(entry: &crate::MetadataEntry) -> Option<&str> {
-    (entry.kind == crate::MetadataKind::Url && !entry.value.is_empty() && !entry.value.contains("://")).then_some(entry.value.as_str())
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Package {
     pub name: String,
@@ -86,26 +81,6 @@ impl Package {
         }
     }
 
-    pub fn folder_paths(&self) -> std::collections::BTreeSet<String> {
-        let mut folders = std::collections::BTreeSet::from(["Resources".to_string()]);
-        for path in self
-            .folders
-            .iter()
-            .map(String::as_str)
-            .chain(self.graphs.iter().map(|graph| graph.folder.as_str()))
-            .chain(self.resources.iter().map(|resource| resource.folder.as_str()))
-        {
-            let mut parent = path;
-            while !parent.is_empty() {
-                if !folders.insert(parent.to_string()) {
-                    break;
-                }
-                parent = parent.rsplit_once('/').map_or("", |(parent, _)| parent);
-            }
-        }
-        folders
-    }
-
     pub fn graph(&self, i: usize) -> Result<&Graph> {
         self.graphs.get(i).ok_or(CoreError::NoGraph(i))
     }
@@ -115,7 +90,12 @@ impl Package {
     }
 
     pub fn graph_by_name(&self, name: &str) -> Option<(usize, &Graph)> {
-        self.graphs.iter().enumerate().find(|(_, g)| g.sbs_path() == name).or_else(|| {
+        // Compares the parts of `Graph::sbs_path` without building the path of every graph
+        let at_path = |g: &Graph| match g.folder.is_empty() {
+            true => g.name == name,
+            false => name.strip_prefix(g.folder.as_str()).and_then(|rest| rest.strip_prefix('/')) == Some(g.name.as_str()),
+        };
+        self.graphs.iter().enumerate().find(|(_, g)| at_path(g)).or_else(|| {
             let mut matches = self.graphs.iter().enumerate().filter(|(_, g)| g.name == name);
             let first = matches.next()?;
             matches.next().is_none().then_some(first)

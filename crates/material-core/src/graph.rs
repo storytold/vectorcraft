@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     ops::{Deref, DerefMut},
     sync::Arc,
 };
@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::{CoreError, Result, Value};
 
 use crate::{
-    Attributes, BaseParameter, BaseParameters, Comment, Connection, DEFAULT_PARENT_SIZE, ExposedParameter, Frame, GraphKind, MAX_SIZE_LOG2, MIN_SIZE_LOG2,
-    Node, NodeId, OutputFormat, Pin, Preset,
+    Attributes, BaseParameter, BaseParameters, Comment, Connection, DEFAULT_PARENT_SIZE, ExposedParameter, Frame, GraphKind, MAX_SIZE_LOG2,
+    MIN_SIZE_LOG2, Node, NodeId, OutputFormat, Pin, Preset,
 };
 
 /// An editable graph. Snapshots share its contents until an editor changes this graph.
@@ -204,7 +204,11 @@ impl Graph {
 
     /// All editable Function canvases, including processor and parameter functions
     pub fn functions(&self) -> impl Iterator<Item = &crate::FunctionGraph> {
-        self.function.iter().chain(self.output_size_function.iter()).chain(self.seed_function.iter()).chain(self.nodes.iter().flat_map(Node::functions))
+        self.function
+            .iter()
+            .chain(self.output_size_function.iter())
+            .chain(self.seed_function.iter())
+            .chain(self.nodes.iter().flat_map(Node::functions))
     }
 
     pub fn functions_mut(&mut self) -> impl Iterator<Item = &mut crate::FunctionGraph> {
@@ -278,23 +282,6 @@ impl Graph {
         let id = NodeId(self.alloc_id());
         self.nodes.push(Node::new(id, def, pos));
         id
-    }
-
-    /// Remove nodes and every connection touching them
-    pub fn remove_nodes(&mut self, ids: &[NodeId]) {
-        if let [id] = ids {
-            self.retain_nodes(|node| node != *id);
-        } else if !ids.is_empty() {
-            let removed: HashSet<_> = ids.iter().copied().collect();
-            self.retain_nodes(|node| !removed.contains(&node));
-        }
-    }
-
-    /// Keep matching nodes and links whose two endpoints survive.
-    pub fn retain_nodes(&mut self, keep: impl Fn(NodeId) -> bool) {
-        self.primary_input = self.primary_input.filter(|id| keep(*id));
-        self.nodes.retain(|node| keep(node.id));
-        self.connections.retain(|link| keep(link.from) && keep(link.to));
     }
 
     pub fn connect(&mut self, from: NodeId, from_port: &str, to: NodeId, to_port: &str) -> Result<()> {
@@ -377,16 +364,6 @@ impl Graph {
         self.size.map(|axis| 1 << axis.clamp(MIN_SIZE_LOG2, MAX_SIZE_LOG2))
     }
 
-    /// Literal graph size in pixels. Cooking also evaluates the output size function.
-    pub fn size_px(&self) -> [u32; 2] {
-        self.resolved_output_size(None, None).0
-    }
-
-    /// Resolve this graph's output for the caller's parent size, including graph instances.
-    pub fn output_size_px(&self, parent: [u32; 2]) -> [u32; 2] {
-        self.resolved_output_size(Some((parent, [0; 2])), None).0
-    }
-
     /// The SBS size setting before applying it to a particular caller.
     pub fn output_size_setting(&self) -> (crate::SizeMode, [i32; 2]) {
         use crate::{GraphSizeOffset, SizeMode};
@@ -405,7 +382,11 @@ impl Graph {
     }
 
     /// Resolve the graph size and track axes whose relative size exceeds the texture limit.
-    pub fn resolved_output_size_with_clipping(&self, parent: Option<([u32; 2], [i32; 2])>, evaluated: Option<[i32; 2]>) -> ([u32; 2], [i32; 2], [bool; 2]) {
+    pub fn resolved_output_size_with_clipping(
+        &self,
+        parent: Option<([u32; 2], [i32; 2])>,
+        evaluated: Option<[i32; 2]>,
+    ) -> ([u32; 2], [i32; 2], [bool; 2]) {
         let (mode, literal) = self.output_size_setting();
         let size = evaluated.unwrap_or(literal);
         if mode == crate::SizeMode::Absolute {
@@ -509,7 +490,5 @@ mod tests {
         assert_eq!(g.connections.len(), 2);
         assert_eq!(g.topo_order().first(), Some(&a));
         assert_eq!(g.upstream(c), vec![a]);
-        g.remove_nodes(&[a]);
-        assert_eq!(g.connections.len(), 0);
     }
 }

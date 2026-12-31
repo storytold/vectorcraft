@@ -89,7 +89,8 @@ impl PatternArguments {
                 }
             } else if let Some(forwarded) = super::returned_product::forwarded(op, &program.instructions, &origins, None) {
                 lanes = forwarded;
-            } else if !op.definition.id.starts_with("const_") && (!op.depends_only_on_operands() || matches!(op.definition.id, "ifelse" | "sequence")) {
+            } else if !op.definition.id.starts_with("const_") && (!op.depends_only_on_operands() || matches!(op.definition.id, "ifelse" | "sequence"))
+            {
                 // Random draws, assignments and control flow can interleave with the caller's inputs.
                 return None;
             }
@@ -117,7 +118,11 @@ impl PatternArguments {
 impl FunctionCall {
     /// A straight-line function can read the components of a packed argument in a
     /// different order from the pack. Repeated reads use the first draw for that lane.
-    pub(super) fn packed_arithmetic(&self, registers: &[usize], sources: &[[Option<super::vector::PatternComponent>; 4]]) -> Option<PatternArguments> {
+    pub(super) fn packed_arithmetic(
+        &self,
+        registers: &[usize],
+        sources: &[[Option<super::vector::PatternComponent>; 4]],
+    ) -> Option<PatternArguments> {
         use super::returned_product::{float_width, forwarded};
         use super::vector::PatternComponent;
 
@@ -183,7 +188,11 @@ impl FunctionCall {
 
     /// A function made entirely of argument reads, vector packs and swizzles can return
     /// caller components directly. Sampling one of its return channels then stays lazy.
-    pub(super) fn packed_projection(&self, registers: &[usize], sources: &[[Option<super::vector::PatternComponent>; 4]]) -> Option<PatternArguments> {
+    pub(super) fn packed_projection(
+        &self,
+        registers: &[usize],
+        sources: &[[Option<super::vector::PatternComponent>; 4]],
+    ) -> Option<PatternArguments> {
         if !self.defaults.values().any(|value| super::returned_product::float_width(super::value_type::type_code(value)) > 1) {
             return None;
         }
@@ -209,7 +218,11 @@ impl FunctionCall {
         if width == 0 {
             return None;
         }
-        Some(PatternArguments { registers: channels.get(..width)?.iter().copied().collect::<Option<_>>()?, target: PatternTarget::ReturnedChannels, channels })
+        Some(PatternArguments {
+            registers: channels.get(..width)?.iter().copied().collect::<Option<_>>()?,
+            target: PatternTarget::ReturnedChannels,
+            channels,
+        })
     }
 }
 

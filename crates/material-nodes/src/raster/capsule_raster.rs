@@ -2,14 +2,13 @@ use super::capsule_segment::CapsuleSegment;
 
 const MAX_GRID_SIDE: usize = 128;
 
-// Bound CPU index storage by the largest grid the device path accepts
-const MAX_BIN_ENTRIES: usize = MAX_GRID_SIDE * MAX_GRID_SIDE * CapsuleRaster::MAX_GPU_BIN;
+// Bound the index storage of the largest grid
+const MAX_BIN_ENTRIES: usize = MAX_GRID_SIDE * MAX_GRID_SIDE * 512;
 
-// Bound the six-word geometry separately from the bin references
-const SEGMENT_WORDS: usize = 6;
-const MAX_SEGMENTS: usize = MAX_BIN_ENTRIES / SEGMENT_WORDS;
+// Bound the segments separately from the bin references
+const MAX_SEGMENTS: usize = MAX_BIN_ENTRIES / 6;
 
-// Coincident endpoints still need a finite projection on both CPU and GPU
+// Coincident endpoints still need a finite projection
 const MIN_LENGTH_SQUARED_PX: f32 = 1e-12;
 
 pub(crate) struct CapsuleRaster {
@@ -21,8 +20,6 @@ pub(crate) struct CapsuleRaster {
 }
 
 impl CapsuleRaster {
-    pub(crate) const MAX_GPU_BIN: usize = 512;
-
     pub fn try_new(mut segments: Vec<CapsuleSegment>, radius: f32, w: u32, h: u32, tile: bool, max_bin: usize) -> Option<Self> {
         // Keep bins at least eight pixels wide on the long axis and large enough for thick strokes
         const MIN_CELL_PX: f32 = 8.0;
@@ -96,7 +93,8 @@ impl CapsuleRaster {
             };
             let (x0, x1) = periods(0, w);
             let (y0, y1) = periods(1, h);
-            let copies = usize::try_from(x1.checked_sub(x0)?.checked_add(1)?).ok()?.checked_mul(usize::try_from(y1.checked_sub(y0)?.checked_add(1)?).ok()?)?;
+            let copies =
+                usize::try_from(x1.checked_sub(x0)?.checked_add(1)?).ok()?.checked_mul(usize::try_from(y1.checked_sub(y0)?.checked_add(1)?).ok()?)?;
             if copies > MAX_SEGMENTS - segments.len() + 1 {
                 return None;
             }
@@ -121,37 +119,6 @@ impl CapsuleRaster {
         }
 
         Some(CapsuleRaster { segments, radius, grid_side, cell_size, bins })
-    }
-
-    /// Pack the built-in font's unit-weight strokes for text.wgsl. Each bin
-    /// spans two adjacent offsets and contains word addresses of segment data.
-    pub fn text_geometry(&self) -> Option<Vec<u32>> {
-        let header = 4 + self.bins.len() + 1;
-        let segments = header + self.bins.iter().map(Vec::len).sum::<usize>();
-        let mut words = Vec::with_capacity(segments + SEGMENT_WORDS * self.segments.len());
-        words.extend([self.cell_size[0].to_bits(), self.cell_size[1].to_bits(), self.radius.to_bits(), self.grid_side as u32]);
-        let mut offset = header;
-        words.push(offset as u32);
-        for bin in &self.bins {
-            offset += bin.len();
-            words.push(offset as u32);
-        }
-        for &index in self.bins.iter().flatten() {
-            words.push(u32::try_from(segments + index as usize * SEGMENT_WORDS).ok()?);
-        }
-        for segment in &self.segments {
-            // Binary32 cannot distinguish adjacent pixels beyond its significand
-            const PIXEL_LIMIT: f32 = (1_u32 << f32::MANTISSA_DIGITS) as f32;
-            if !segment.start.iter().chain(&segment.end).all(|v| v.abs() < PIXEL_LIMIT) {
-                return None;
-            }
-
-            let [x, y] = segment.start;
-            let [dx, dy] = [segment.end[0] - x, segment.end[1] - y];
-            let length_squared = (dx * dx + dy * dy).max(MIN_LENGTH_SQUARED_PX);
-            words.extend([x, y, dx, dy, length_squared, length_squared.recip()].map(f32::to_bits));
-        }
-        Some(words)
     }
 
     /// Coverage (0..1, the strongest segment's weight) at pixel coordinates `(x, y)`

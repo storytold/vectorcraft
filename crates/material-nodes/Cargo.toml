@@ -1,0 +1,24 @@
+[package]
+name = "vectorcraft-material-nodes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The nodes of a material graph: definitions, function graphs and the CPU code that draws each node"
+
+[lints]
+workspace = true
+
+[dependencies]
+# The name this crate has in MaterialCraft, which the sources are copied from (NOTICE).
+materialcraft-core = { package = "vectorcraft-material-core", path = "../material-core" }
+craft-font-catalog = { workspace = true }
+craft-texture = { workspace = true, features = ["parallel"] }
+half = { workspace = true }
+harfrust = { workspace = true }
+rayon = { workspace = true }
+read-fonts = { workspace = true }
+serde_json = { workspace = true }
+stacker = { workspace = true }
+unicode-bidi = { workspace = true }
+vello_common = { workspace = true }

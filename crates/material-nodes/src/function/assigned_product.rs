@@ -53,8 +53,9 @@ fn product(op: &Instruction) -> Option<(usize, usize)> {
 
 fn unit(op: &Instruction, instructions: &[Instruction]) -> Option<usize> {
     let &[input, scalar] = op.inputs.as_slice() else { return None };
-    (op.definition.id == "mulscalar" && instructions.get(scalar).is_some_and(|i| i.definition.id == "const_float1" && i.value == Some(Value::Float(1.0))))
-        .then_some(input)
+    (op.definition.id == "mulscalar"
+        && instructions.get(scalar).is_some_and(|i| i.definition.id == "const_float1" && i.value == Some(Value::Float(1.0))))
+    .then_some(input)
 }
 
 type ReadMasks = BTreeMap<String, u8>;
@@ -304,9 +305,10 @@ fn install(program: &mut ProgramCode, uses: &Uses, observed: &ReadMasks, mut nam
             }
         }
         let forwarded = match (op.definition.id, op.inputs.as_slice()) {
-            ("get_float1" | "get_float2" | "get_float3" | "get_float4", []) => {
-                variable(op).and_then(|name| names.get(name)).copied().filter(|binding| uses.ordered || matches!(binding.registers, Registers::Argument(_)))
-            }
+            ("get_float1" | "get_float2" | "get_float3" | "get_float4", []) => variable(op)
+                .and_then(|name| names.get(name))
+                .copied()
+                .filter(|binding| uses.ordered || matches!(binding.registers, Registers::Argument(_))),
             ("passthrough", &[i]) => source(i),
             _ => unit(op, previous).and_then(source),
         };

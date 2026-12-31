@@ -37,7 +37,7 @@ fn sharpen(context: &CookContext) -> CookResult {
             })
         };
         std::array::from_fn(|channel| {
-            // Kept alpha passes the input's own coverage; colour is sharpened either way
+            // Kept alpha passes the input's own coverage; color is sharpened either way
             if keep_alpha && channel == 3 {
                 return center[3];
             }
@@ -77,10 +77,11 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn sharpened(keep_alpha: bool) -> Image {
-        // An alpha step with constant colour
+        // An alpha step with constant color
         let input = Image::generate(8, 1, Kind::Color, |x, _| [0.5, 0.5, 0.5, if x < 4 { 0.7 } else { 0.3 }]);
         let inputs = [Some(input)];
-        let params = resolve_params(&definition(), &BTreeMap::from([("intensity".into(), Value::Float(4.0)), ("keep_alpha".into(), Value::Bool(keep_alpha))]));
+        let params =
+            resolve_params(&definition(), &BTreeMap::from([("intensity".into(), Value::Float(4.0)), ("keep_alpha".into(), Value::Bool(keep_alpha))]));
         let vars = BTreeMap::new();
         let context = CookContext {
             input_formats: &[OutputFormat::F32],

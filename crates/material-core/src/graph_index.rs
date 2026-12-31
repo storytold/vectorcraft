@@ -121,7 +121,8 @@ mod tests {
         let second = graph.add_node("dot", [0.0; 2]);
         let third = graph.add_node("blend", [0.0; 2]);
         let fourth = graph.add_node("dot", [0.0; 2]);
-        for (from, to, port) in [(first, second, "input"), (first, third, "foreground"), (second, third, "background"), (NodeId(99), fourth, "input")] {
+        for (from, to, port) in [(first, second, "input"), (first, third, "foreground"), (second, third, "background"), (NodeId(99), fourth, "input")]
+        {
             graph.connections.push(Connection { from, from_port: "output".into(), to, to_port: port.into() });
         }
         let index = GraphIndex::new(&graph);

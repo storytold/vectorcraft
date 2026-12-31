@@ -31,11 +31,6 @@ static EXPONENTIALS: LazyLock<[Quadratic; 64]> = LazyLock::new(|| {
     })
 });
 
-/// The shader restores the constant's 13 trailing zero bits during interpolation.
-pub fn gpu_coefficients() -> [[i32; 3]; 64] {
-    EXPONENTIALS.each_ref().map(|bin| [(bin.constant >> 13) as i32, bin.slope as i32, bin.curvature as i32])
-}
-
 fn interpolate(bins: &[Quadratic; 64], bits: u32) -> i64 {
     let bin = &bins[((bits & MANTISSA) >> 17) as usize];
     let fraction = bits & 0x1_ffff;

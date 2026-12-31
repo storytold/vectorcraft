@@ -65,6 +65,7 @@ impl DrawOrder {
         missed
     }
 
+    #[allow(clippy::too_many_arguments)] // The state of one loop of the pattern, read by this function only.
     pub(super) fn iteration(
         &mut self,
         graph: &PatternGraph,

@@ -17,7 +17,7 @@ pub struct NodeDefinition {
     pub params: Vec<ParameterDefinition>,
     /// A generator takes its size from the graph, not from an input
     pub generator: bool,
-    /// One of the engine's built-in ("atomic") nodes (shown with a grey header)
+    /// One of the engine's built-in ("atomic") nodes (shown with a gray header)
     pub atomic: bool,
     pub cook: Cook,
 }
@@ -25,18 +25,5 @@ pub struct NodeDefinition {
 impl NodeDefinition {
     pub fn param(&self, id: &str) -> Option<&ParameterDefinition> {
         self.params.iter().find(|p| p.id == id)
-    }
-
-    pub fn input_index(&self, id: &str) -> Option<usize> {
-        self.inputs.iter().position(|p| p.id == id)
-    }
-
-    pub fn output_index(&self, id: &str) -> Option<usize> {
-        self.outputs.iter().position(|p| p.id == id)
-    }
-
-    /// The last path element of the category ("Blurs")
-    pub fn group(&self) -> &'static str {
-        self.category.rsplit('/').next().unwrap_or(self.category)
     }
 }

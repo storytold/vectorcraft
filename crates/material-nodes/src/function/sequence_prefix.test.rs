@@ -54,7 +54,8 @@ fn discarded_sequence_values_preserve_assignments_and_shared_random_draws() {
     for scope in [FunctionScope::Node, FunctionScope::FxMap, FunctionScope::PixelProcessor, FunctionScope::ValueProcessor] {
         for choice in [true, false] {
             let variables = BTreeMap::from([("choice".into(), Value::Bool(choice)), ("tone".into(), Value::Float(0.25))]);
-            let context = EvaluationContext { scope, position: [0.0; 2], size: [16.0; 2], images: &[], image_formats: &[], tile: true, variables: &variables };
+            let context =
+                EvaluationContext { scope, position: [0.0; 2], size: [16.0; 2], images: &[], image_formats: &[], tile: true, variables: &variables };
             for seed in [0, 17] {
                 // An ordinary vector observes the first two draws from this particular scope.
                 graph.output = Some(control);

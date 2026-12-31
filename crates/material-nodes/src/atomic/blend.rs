@@ -131,8 +131,11 @@ pub fn blend_with_opacity(context: &CookContext, dynamic_opacity: bool) -> CookR
 
     // Outside a crop without a background the result is transparent, which only a color image can hold
     let transparent_outside = crop.is_some() && background.is_none();
-    let kind =
-        if transparent_outside || [&foreground, &background].iter().any(|i| i.as_ref().is_some_and(|i| !i.is_gray())) { Kind::Color } else { Kind::Gray };
+    let kind = if transparent_outside || [&foreground, &background].iter().any(|i| i.as_ref().is_some_and(|i| !i.is_gray())) {
+        Kind::Color
+    } else {
+        Kind::Gray
+    };
 
     // Clamped reads broadcast a single pixel for a missing input
     let foreground = foreground.unwrap_or_else(|| Image::filled(1, 1, kind, [0.0, 0.0, 0.0, 0.0]));
@@ -141,8 +144,10 @@ pub fn blend_with_opacity(context: &CookContext, dynamic_opacity: bool) -> CookR
     let mask = resized_input(context, 2, InputResize::Filter).map(|m| m.to_gray());
     let color_blending = context.i("color_blending");
     let blend_alpha = context.b("alpha") && !foreground.is_gray();
-    let clamp =
-        matches!(context.format, materialcraft_core::OutputFormat::U8 | materialcraft_core::OutputFormat::U16 | materialcraft_core::OutputFormat::Inherit);
+    let clamp = matches!(
+        context.format,
+        materialcraft_core::OutputFormat::U8 | materialcraft_core::OutputFormat::U16 | materialcraft_core::OutputFormat::Inherit
+    );
     let (w, h) = (context.w as f32, context.h as f32);
     Ok(vec![Image::generate(context.w, context.h, kind, |x, y| {
         // Outside the cropping area the background passes as if the foreground had no weight
@@ -175,7 +180,7 @@ pub fn blend_with_opacity(context: &CookContext, dynamic_opacity: bool) -> CookR
     })])
 }
 
-/// Whether a pixel centre lies in `[start, end)`. Reversed edges leave that axis unrestricted.
+/// Whether a pixel center lies in `[start, end)`. Reversed edges leave that axis unrestricted.
 fn within(position: f32, start: f32, end: f32) -> bool {
     start > end || (start..end).contains(&position)
 }
@@ -201,7 +206,8 @@ mod tests {
                 inputs[slot] = Some(selected.clone());
                 let mut formats = [F32; 3];
                 formats[slot] = source;
-                let params = resolve_params(&definition(), &BTreeMap::from([("mode".into(), Value::Enum(7)), ("opacity".into(), Value::Float(opacity))]));
+                let params =
+                    resolve_params(&definition(), &BTreeMap::from([("mode".into(), Value::Enum(7)), ("opacity".into(), Value::Float(opacity))]));
                 let vars = BTreeMap::new();
                 let context = CookContext {
                     w: 3,
@@ -269,7 +275,9 @@ mod tests {
             None,
         ];
         let vars = BTreeMap::new();
-        for (opacity, masked, expected) in [(6.000_000_5, false, [37_476, 32_766]), (-0.5, false, [32_767, 32_767]), (6.000_000_5, true, [34_115, 32_767])] {
+        for (opacity, masked, expected) in
+            [(6.000_000_5, false, [37_476, 32_766]), (-0.5, false, [32_767, 32_767]), (6.000_000_5, true, [34_115, 32_767])]
+        {
             inputs[2] = masked.then(|| Image::gray(2, 1, |x, _| if x == 0 { 73.0 / 255.0 } else { 126.0 / 255.0 }));
             let params = resolve_params(&definition(), &BTreeMap::from([("mode".into(), Value::Enum(4)), ("opacity".into(), Value::Float(opacity))]));
             let context = CookContext {

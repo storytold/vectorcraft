@@ -134,18 +134,4 @@ impl CookContext<'_> {
     pub fn any_or(&self, i: usize, kind: Kind, v: [f32; 4]) -> Image {
         self.sized(i).unwrap_or_else(|| Image::filled(self.w, self.h, kind, v))
     }
-
-    /// The kind an "Any" output takes: the main input's, else `fallback`
-    pub fn main_kind(&self, fallback: Kind) -> Kind {
-        self.inputs.iter().flatten().next().map_or(fallback, |i| i.kind())
-    }
-
-    /// A gray image from `f(u, v)` at the output size
-    pub fn gen_gray(&self, f: impl Fn(f32, f32) -> f32 + Sync) -> Image {
-        Image::generate_uv(self.w, self.h, Kind::Gray, |u, v| [f(u, v), 0.0, 0.0, 0.0])
-    }
-
-    pub fn gen_color(&self, f: impl Fn(f32, f32) -> [f32; 4] + Sync) -> Image {
-        Image::generate_uv(self.w, self.h, Kind::Color, f)
-    }
 }

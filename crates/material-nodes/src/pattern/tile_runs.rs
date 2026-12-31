@@ -209,8 +209,10 @@ impl TileCopies {
         let head = self.first_quadrant_cut(first)?;
         // The end of the first eight groups and one subtree each from groups
         // 52 and 56 now fill a tenth batch. Split the latter at the physical copy.
-        let combined =
-            first.checked_add(self.subtree_copies(30..32)?)?.checked_add(self.subtree_copies(209..210)?)?.checked_add(self.subtree_copies(225..226)?)?;
+        let combined = first
+            .checked_add(self.subtree_copies(30..32)?)?
+            .checked_add(self.subtree_copies(209..210)?)?
+            .checked_add(self.subtree_copies(225..226)?)?;
         let extra = combined.checked_sub(10 * COPIES_PER_BATCH)?;
         if extra >= self.subtree_copies(225..226)? {
             return None;
@@ -260,7 +262,11 @@ impl TileCopies {
         Some(paired_batches::eight_middle_groups(last_cut, middle_cut, filled))
     }
 
-    fn shift_horizontal_boundaries(ordinary: &'static [(usize, usize)], pair: Option<(usize, usize)>, full_prefix: bool) -> Cow<'static, [(usize, usize)]> {
+    fn shift_horizontal_boundaries(
+        ordinary: &'static [(usize, usize)],
+        pair: Option<(usize, usize)>,
+        full_prefix: bool,
+    ) -> Cow<'static, [(usize, usize)]> {
         if pair.is_none() && !full_prefix {
             return Cow::Borrowed(ordinary);
         }
@@ -327,7 +333,9 @@ impl TileCopies {
         // tail leaves space in group 48, where its remaining draws continue.
         let first_tail = self.group_copies(58..60)?.checked_sub(2 * COPIES_PER_BATCH)?;
         let last_tail = self.group_copies(62..64)?.checked_sub(2 * COPIES_PER_BATCH)?;
-        if self.group_copies(0..1)?.checked_add(first_tail)? < COPIES_PER_BATCH || self.group_copies(48..49)?.checked_add(last_tail)? >= COPIES_PER_BATCH {
+        if self.group_copies(0..1)?.checked_add(first_tail)? < COPIES_PER_BATCH
+            || self.group_copies(48..49)?.checked_add(last_tail)? >= COPIES_PER_BATCH
+        {
             return None;
         }
         Some(Cow::Owned(paired_batches::three_final_pairs(self.penultimate_copies(penultimate)? >= 2 * COPIES_PER_BATCH)))
@@ -439,7 +447,8 @@ impl TileCopies {
             let partner = self.group_copies(58..60)?;
             if partner.checked_add(self.group_copies(0..2)?)? >= COPIES_PER_BATCH {
                 // A cut before the second group has a different, unmeasured continuation.
-                return (partner.checked_add(self.group_copies(0..1)?)? < COPIES_PER_BATCH).then_some(Cow::Borrowed(four_children::FILLED_FIRST_PAIR));
+                return (partner.checked_add(self.group_copies(0..1)?)? < COPIES_PER_BATCH)
+                    .then_some(Cow::Borrowed(four_children::FILLED_FIRST_PAIR));
             }
         }
         if self.full_pairs == u8::MAX && self.axes[0] {
@@ -485,12 +494,20 @@ impl TileCopies {
             // A full batch can land on the end of group 87, the middle of
             // group 116, or the end of the pending pair at parent 31,936.
             if parents == 351 * DEPTH_FOUR_PARENTS + 1 || parents == 466 * DEPTH_FOUR_PARENTS - 1 || parents == 498 * DEPTH_FOUR_PARENTS + 1 {
-                return self.subtree_ends.get(subtree - 1).zip(self.subtree_ends.get(subtree)).is_some_and(|(&lower, &upper)| lower < cut && cut <= upper);
+                return self
+                    .subtree_ends
+                    .get(subtree - 1)
+                    .zip(self.subtree_ends.get(subtree))
+                    .is_some_and(|(&lower, &upper)| lower < cut && cut <= upper);
             }
             // The earlier cuts and the later cut in group 120 can each
             // fall on either side of an interior subtree boundary.
             if parents == 348 * DEPTH_FOUR_PARENTS + 1 || parents == 382 * DEPTH_FOUR_PARENTS + 1 || parents == 483 * DEPTH_FOUR_PARENTS + 1 {
-                return self.subtree_ends.get(subtree - 2).zip(self.subtree_ends.get(subtree)).is_some_and(|(&lower, &upper)| lower < cut && cut < upper);
+                return self
+                    .subtree_ends
+                    .get(subtree - 2)
+                    .zip(self.subtree_ends.get(subtree))
+                    .is_some_and(|(&lower, &upper)| lower < cut && cut < upper);
             }
         }
         if self.parents_per_subtree == DEPTH_FOUR_PARENTS && self.axes == [true, false] && parents % DEPTH_THREE_PARENTS < DEPTH_FOUR_PARENTS {
@@ -506,7 +523,11 @@ impl TileCopies {
                 _ => false,
             };
             if previous {
-                return self.subtree_ends.get(subtree - 2).zip(self.subtree_ends.get(subtree)).is_some_and(|(&lower, &upper)| lower < cut && cut < upper);
+                return self
+                    .subtree_ends
+                    .get(subtree - 2)
+                    .zip(self.subtree_ends.get(subtree))
+                    .is_some_and(|(&lower, &upper)| lower < cut && cut < upper);
             }
         }
         self.subtree_ends.partition_point(|&end| end <= cut) == subtree
@@ -562,51 +583,5 @@ impl TileCopies {
             return None;
         }
         cuts.into_iter().collect()
-    }
-
-    /// One plan holds a header and up to 96 runs, matching the device rank buffer.
-    /// The shader selects a layout only when its copy counts satisfy the same
-    /// branch conditions as `layout`. Any other layout uses the host planner.
-    pub(super) fn deep_submission_plans() -> Vec<[u32; 4]> {
-        use super::mixed_depth_runs::FOUR_CHILDREN_AND_GRANDCHILDREN as ORDINARY;
-
-        let layouts = [
-            Cow::Borrowed(ORDINARY),
-            Self::shift_horizontal_boundaries(ORDINARY, None, true),
-            Cow::Borrowed(PairedBatches::ThirdFromEnd.layout()),
-            Cow::Borrowed(paired_batches::ALL_FULL_PAIRS),
-        ];
-        let mut rows = vec![[0; 4]; layouts.len() * 97];
-        for (plan, layout) in rows.as_chunks_mut::<97>().0.iter_mut().zip(&layouts) {
-            plan[0] = [layout.len() as u32, COPIES_PER_BATCH, layouts.len() as u32, 0];
-            let mut start = 0;
-            for (run, &(end, rank)) in layout.iter().enumerate() {
-                let split = !end.is_multiple_of(DEPTH_FOUR_PARENTS) || layout.get(run + 1).is_some_and(|&(next, _)| next == end);
-                let draws = ((end - start) * 21) as u32;
-                plan[run + 1][0] = end as u32;
-                plan[run + 1][1] = u32::from(split);
-                plan[rank + 1][2] = run as u32;
-                plan[run + 1][3] = draws.div_ceil(COPIES_PER_BATCH) * COPIES_PER_BATCH;
-                start = end;
-            }
-        }
-        rows
-    }
-
-    /// Compile the two depth-eight layouts once. The GPU fills in the cuts that depend on wrapped copies.
-    pub(super) fn submission_plans() -> [[[u32; 4]; 37]; 2] {
-        [FOUR_CHILDREN, four_children::FILLED_FIRST_PAIR].map(|layout| {
-            let mut rows = [[0; 4]; 37];
-            rows[0] = [layout.len() as u32, COPIES_PER_BATCH, 0, 0];
-            let mut start = 0;
-            for (run, &(end, rank)) in layout.iter().enumerate() {
-                let draws = ((end - start) * 5) as u32;
-                rows[run + 1][0] = end as u32;
-                rows[rank + 1][2] = run as u32;
-                rows[run + 1][3] = draws.div_ceil(COPIES_PER_BATCH) * COPIES_PER_BATCH;
-                start = end;
-            }
-            rows
-        })
     }
 }

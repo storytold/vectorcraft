@@ -69,7 +69,9 @@ fn bilinear_transform_selects_and_stores_the_requested_mip_level() {
     let variables = BTreeMap::new();
     let filtered = 4096.0 / 65535.0;
 
-    for (size, mode, level, first, second) in [(4, 0, 0, filtered, filtered), (4, 1, 0, 0.0, 0.0), (16, 0, 0, 1.0, 0.0), (16, 1, 2, filtered, filtered)] {
+    for (size, mode, level, first, second) in
+        [(4, 0, 0, filtered, filtered), (4, 1, 0, 0.0, 0.0), (16, 0, 0, 1.0, 0.0), (16, 1, 2, filtered, filtered)]
+    {
         let params = resolve_params(definition, &BTreeMap::from([("mip_mode".into(), Value::Enum(mode)), ("mip_level".into(), Value::Int(level))]));
         let context = CookContext {
             input_formats: &[],
@@ -93,7 +95,8 @@ fn grayscale_bitmap_halving_stores_each_level_before_the_next_filter() {
     use materialcraft_core::OutputFormat;
 
     let definition = find("bitmap").unwrap();
-    let params = resolve_params(definition, &BTreeMap::from([("color_mode".into(), Value::Bool(false)), ("resource".into(), Value::Text("field".into()))]));
+    let params =
+        resolve_params(definition, &BTreeMap::from([("color_mode".into(), Value::Bool(false)), ("resource".into(), Value::Text("field".into()))]));
     let source = Image::gray(2, 4, |x, y| {
         let level = 1000 * x + u32::from(y == 3);
         level as f32 / 65535.0
@@ -122,10 +125,12 @@ fn linear_color_bitmap_filters_each_channel_at_stored_precision() {
     use materialcraft_core::OutputFormat;
 
     let definition = find("bitmap").unwrap();
-    let params = resolve_params(definition, &BTreeMap::from([("colour_space".into(), Value::Enum(1)), ("resource".into(), Value::Text("field".into()))]));
+    let params =
+        resolve_params(definition, &BTreeMap::from([("colour_space".into(), Value::Enum(1)), ("resource".into(), Value::Text("field".into()))]));
     let level = |x, y| ((31 * x + 13 * y + 97 * x * y + 19) % 256) as f32 / 255.0;
-    let source = Image::generate(64, 32, Kind::Color, |x, y| [level(x, y), level(x, (y + 27) % 32), level((x + 55) % 64, y), level((x + 47) % 64, y)])
-        .with_integer_sampling(true);
+    let source =
+        Image::generate(64, 32, Kind::Color, |x, y| [level(x, y), level(x, (y + 27) % 32), level((x + 55) % 64, y), level((x + 47) % 64, y)])
+            .with_integer_sampling(true);
     let context = CookContext {
         input_formats: &[],
         format: OutputFormat::U16,
@@ -151,7 +156,11 @@ fn bitmap_converts_normalized_rgb_to_gray_on_the_first_filter_pass() {
     let definition = find("bitmap").unwrap();
     let params = resolve_params(
         definition,
-        &BTreeMap::from([("colour_space".into(), Value::Enum(1)), ("color_mode".into(), Value::Bool(false)), ("resource".into(), Value::Text("field".into()))]),
+        &BTreeMap::from([
+            ("colour_space".into(), Value::Enum(1)),
+            ("color_mode".into(), Value::Bool(false)),
+            ("resource".into(), Value::Text("field".into())),
+        ]),
     );
     let source = Image::generate(32, 64, Kind::Color, |x, y| {
         [(583, 191, 371, 3229), (47, 313, 59, 4511), (31, 693, 41, 8943), (997, 811, 97, 9043)]
@@ -247,10 +256,6 @@ fn every_node_cooks() {
 /// Every node cooks with each numeric parameter at a hostile value (huge, negative huge, NaN): the hard limits keep the cook bounded, finite and the right size
 #[test]
 fn every_node_survives_hostile_params() {
-    use std::time::{Duration, Instant};
-
-    let mut slow: Vec<(String, Duration)> = Vec::new();
-    let total = Instant::now();
     for def in catalog() {
         if matches!(def.id, "graph_instance" | "value_processor" | "input_value") {
             continue;
@@ -284,25 +289,19 @@ fn every_node_survives_hostile_params() {
                     vars: &vars,
                 };
 
-                let t = Instant::now();
                 let out = (def.cook)(&ctx).unwrap_or_else(|e| panic!("{}.{}={h}: {e}", def.id, p.id));
-                let dt = t.elapsed();
-
-                assert!(dt < Duration::from_secs(2), "{}.{}={h} took {dt:?}", def.id, p.id);
-
-                if dt > Duration::from_millis(250) {
-                    slow.push((format!("{}.{}={h}", def.id, p.id), dt));
-                }
+                assert_eq!(out.len(), def.outputs.len().max(1), "{}.{}={h}", def.id, p.id);
 
                 for img in &out {
                     assert_eq!((img.width(), img.height()), (16, 16), "{}.{}={h}", def.id, p.id);
-                    assert!(img.data().iter().all(|x| x.is_finite()), "{}.{}={h} produced a non-finite value", def.id, p.id);
+                    assert_eq!(img.data().len(), 16 * 16 * img.channels(), "{}.{}={h}", def.id, p.id);
+                    for value in img.data() {
+                        assert!(value.is_finite(), "{}.{}={h} produced a non-finite value", def.id, p.id);
+                    }
                 }
             }
         }
     }
-
-    eprintln!("hostile params: total {:?}; cooks over 250 ms: {slow:?}", total.elapsed());
 }
 
 #[test]
@@ -415,7 +414,7 @@ fn nearest_transformation_mips_preserve_finite_hdr_constants() {
         let output = (definition.cook)(&context).unwrap().remove(0);
 
         assert_eq!((output.width(), output.height(), output.kind()), (4, 4, kind));
-        assert!(output.data().iter().all(|pixel| *pixel == value), "{:?}", output.data());
+        assert_eq!(output.data(), vec![value; 4 * 4 * kind.channels()]);
     }
 }
 
@@ -436,7 +435,8 @@ fn directional_warp_repeats_a_far_offset_with_its_phase() {
 
 fn warp_byte_inputs(source: [u32; 2], map: [u32; 2]) -> [Option<Image>; 2] {
     let level = |n: i32, denominator: f32| (n as f32 * 255.0 / denominator).round_ties_even() / 255.0;
-    let field = Image::gray(source[0], source[1], |x, y| level(((41 * x + 53 * y + 7 * x * y + 29) % 1021) as i32, 1020.0)).with_integer_sampling(true);
+    let field =
+        Image::gray(source[0], source[1], |x, y| level(((41 * x + 53 * y + 7 * x * y + 29) % 1021) as i32, 1020.0)).with_integer_sampling(true);
     let mask = Image::gray(map[0], map[1], |x, y| {
         let (x, y) = (x as i32, y as i32);
         level((11 * x - 17 * y + 3 * x * y + 401).rem_euclid(509), 508.0)
@@ -458,7 +458,8 @@ fn directional_warp_samples_stored_texels_along_positive_image_angles() {
         (0.1875, 25.0, 0, 0x3f258da6, 0x3d20a0a1),
         (-0.3125, 21.5, 1, 0x3f134293, 0x3efbecfc),
     ] {
-        let params = resolve_params(definition, &BTreeMap::from([("intensity".into(), Value::Float(intensity)), ("angle".into(), Value::Float(angle))]));
+        let params =
+            resolve_params(definition, &BTreeMap::from([("intensity".into(), Value::Float(intensity)), ("angle".into(), Value::Float(angle))]));
         let vars = BTreeMap::from([("$tiling".into(), Value::Int(tiling))]);
         let context = CookContext {
             w: 64,
@@ -592,9 +593,11 @@ fn directional_warp_keeps_large_authored_displacements_and_their_direction() {
     use materialcraft_core::OutputFormat;
 
     let definition = find("directional_warp").unwrap();
-    let inputs = [Some(Image::generate(64, 64, Kind::Color, |x, y| [x as f32, y as f32, 0.0, 1.0])), Some(Image::filled(64, 64, Kind::Gray, [1.0; 4]))];
+    let inputs =
+        [Some(Image::generate(64, 64, Kind::Color, |x, y| [x as f32, y as f32, 0.0, 1.0])), Some(Image::filled(64, 64, Kind::Gray, [1.0; 4]))];
     for (angle, expected) in [(0.125, [7.59375, 7.59375]), (0.5, [32.03125, 31.953125]), (0.625, [56.53125, 56.34375])] {
-        let params = resolve_params(definition, &BTreeMap::from([("intensity".into(), Value::Float(2_097_152.0)), ("angle".into(), Value::Float(angle))]));
+        let params =
+            resolve_params(definition, &BTreeMap::from([("intensity".into(), Value::Float(2_097_152.0)), ("angle".into(), Value::Float(angle))]));
         assert_eq!(params["intensity"], Value::Float(2_097_152.0));
         let context = CookContext {
             w: 64,

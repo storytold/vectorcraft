@@ -37,44 +37,6 @@ impl Plane {
         [start, end]
     }
 
-    pub(super) fn gpu_fixed(&self, origin: [f64; 2], size: [u32; 2]) -> Option<[u32; 16]> {
-        let base = self.base + (0.5 - origin[0]) * self.step[0] + (0.5 - origin[1]) * self.step[1];
-        super::fixed_terms(base, self.step, self.pair_offset, self.quantum, false, size, None).or_else(|| {
-            // A near-axis rotation can put the smaller slope below the guard bits of the larger one
-            // Keep the triangle origin separate so the shader rounds each sum in the CPU order
-            let extent = std::array::from_fn(|axis| {
-                let edge = origin[axis].max((f64::from(size[axis]) - origin[axis]).abs());
-                (2.0 * edge + 1.0) as u32
-            });
-            super::fixed_terms(self.base, self.step.map(|step| step * 0.5), self.pair_offset, self.quantum, false, extent, Some(origin))
-        })
-    }
-
-    pub(super) fn gpu_terms(&self, origin: [f64; 2]) -> [f32; 12] {
-        let base = self.base;
-        let high = base as f32;
-        [
-            high,
-            (base - f64::from(high)) as f32,
-            self.step[0] as f32,
-            self.step[1] as f32,
-            self.pair_offset[0][0] as f32,
-            self.pair_offset[0][1] as f32,
-            self.pair_offset[1][0] as f32,
-            self.pair_offset[1][1] as f32,
-            self.quantum as f32,
-            self.inverse_quantum as f32,
-            origin[0] as f32,
-            origin[1] as f32,
-        ]
-    }
-
-    pub(super) fn affine(&self, [x, y]: [u32; 2], origin: [f64; 2]) -> [f32; 3] {
-        let dx = f64::from(x) + 0.5 - origin[0];
-        let dy = f64::from(y) + 0.5 - origin[1];
-        [self.step[0] as f32, self.step[1] as f32, (self.base + dx * self.step[0] + dy * self.step[1]) as f32]
-    }
-
     pub(super) fn y_term(&self, y: u32, dy: f64) -> f64 {
         dy * self.step[1] + self.pair_offset[1][(y & 1) as usize]
     }

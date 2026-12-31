@@ -53,6 +53,7 @@ pub(super) fn scale(context: &CookContext<'_>, [w, h]: [f32; 2], [mw, mh]: [f32;
 
     // A slope spans one stored gradient texel
     // Stretched pixels measure displacement separately along each output axis
-    let axis_scale = |extent: f32, output: f32, gradient: f32| (intensity * (extent / REFERENCE_SIDE as f32)) * (extent / output) * (gradient / output);
+    let axis_scale =
+        |extent: f32, output: f32, gradient: f32| (intensity * (extent / REFERENCE_SIDE as f32)) * (extent / output) * (gradient / output);
     [axis_scale(extent_x, w, mw), axis_scale(extent_y, h, mh)]
 }

@@ -44,11 +44,6 @@ const INTERVALS: [[[i32; 3]; 64]; 2] = [
     ],
 ];
 
-/// The two parity tables in the order used by device pixel expressions.
-pub fn gpu_coefficients() -> [[i32; 3]; 128] {
-    std::array::from_fn(|i| INTERVALS[i / 64][i % 64])
-}
-
 pub(crate) fn evaluate(value: f32) -> f32 {
     if value < f32::MIN_POSITIVE || value.is_nan() {
         return 0.0;

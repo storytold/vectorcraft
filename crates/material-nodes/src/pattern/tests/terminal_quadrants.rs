@@ -26,8 +26,28 @@ fn location(draw: u32) -> (u32, u32) {
 fn check_terminal_levels(expanded: bool) {
     for (count, markers) in [
         (1, [(28193, 32245, false), (52923, 80165, false), (13176, 44146, true), (9090, 37313, false), (17308, 46423, true), (6792, 15213, false)]),
-        (2, [(148776, 167500, false), (108044, 154830, false), (2356, 50934, true), (80910, 98000, false), (24344, 108669, true), (29011, 120962, false)]),
-        (4, [(81374, 106292, false), (261307, 262710, false), (43010, 163056, true), (224189, 266224, false), (176006, 303409, true), (52157, 146973, false)]),
+        (
+            2,
+            [
+                (148776, 167500, false),
+                (108044, 154830, false),
+                (2356, 50934, true),
+                (80910, 98000, false),
+                (24344, 108669, true),
+                (29011, 120962, false),
+            ],
+        ),
+        (
+            4,
+            [
+                (81374, 106292, false),
+                (261307, 262710, false),
+                (43010, 163056, true),
+                (224189, 266224, false),
+                (176006, 303409, true),
+                (52157, 146973, false),
+            ],
+        ),
     ] {
         check_terminal_case(count, expanded, 0, 257831 + 19 * count as u32, &markers, None);
     }
@@ -151,18 +171,37 @@ fn single_copy_terminal_trees_use_the_same_order_in_wide_tiling_regions() {
 #[test]
 fn partly_wrapped_terminal_quadrants_fill_each_physical_batch() {
     for (count, limit, seed, markers) in [
-        (1, 5, 275418, [(29710, 61959, false), (69391, 59206, true), (70042, 81747, false), (85417, 29721, true), (48532, 62040, false), (83643, 70043, true)]),
+        (
+            1,
+            5,
+            275418,
+            [(29710, 61959, false), (69391, 59206, true), (70042, 81747, false), (85417, 29721, true), (48532, 62040, false), (83643, 70043, true)],
+        ),
         (
             2,
             14,
             275459,
-            [(109064, 165953, false), (164259, 152021, true), (37714, 69543, false), (109902, 106389, true), (148173, 169808, false), (112642, 94347, true)],
+            [
+                (109064, 165953, false),
+                (164259, 152021, true),
+                (37714, 69543, false),
+                (109902, 106389, true),
+                (148173, 169808, false),
+                (112642, 94347, true),
+            ],
         ),
         (
             4,
             19,
             275541,
-            [(179109, 248770, false), (207897, 148080, true), (6866, 144342, false), (327758, 324304, true), (109032, 131846, false), (180497, 179055, true)],
+            [
+                (179109, 248770, false),
+                (207897, 148080, true),
+                (6866, 144342, false),
+                (327758, 324304, true),
+                (109032, 131846, false),
+                (180497, 179055, true),
+            ],
         ),
     ] {
         check_terminal_case(count, false, limit, seed, &markers, None);
@@ -316,7 +355,12 @@ fn final_pair_batches_precede_the_next_subtree_above_inactive_children() {
         [0.0; 2],
         &[(64000, 20559, true), (23599, 24029, false), (76101, 7902, true), (69817, 48750, true)],
     );
-    check_final_pair_markers(FinalPairTree::InactiveChildren, false, [0.125, -0.25], &[(36180, 51209, false), (30717, 30722, false), (56659, 10240, true)]);
+    check_final_pair_markers(
+        FinalPairTree::InactiveChildren,
+        false,
+        [0.125, -0.25],
+        &[(36180, 51209, false), (30717, 30722, false), (56659, 10240, true)],
+    );
 }
 
 #[test]

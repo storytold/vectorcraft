@@ -1,7 +1,9 @@
 mod uniform_sample;
 
+use crate::atomic::bitmap_placement::{check_cancel, generate};
 use craft_texture::{Image, Kind};
 use materialcraft_core::OutputFormat;
+use std::{convert::Infallible, sync::atomic::AtomicBool};
 pub(crate) use uniform_sample::UniformSample;
 
 /// Resample one stored input level at destination pixel centers.
@@ -26,7 +28,7 @@ pub fn next_filter_size(current: (u32, u32), target: (u32, u32)) -> (u32, u32) {
 
 /// Resize a raster bound directly to an input, converting its channels after the first sampling pass.
 pub fn resize_bound_image(image: Image, size: (u32, u32), kind: Kind, source: OutputFormat, output: OutputFormat, tiling: [bool; 2]) -> Image {
-    resize_stored_levels(image, size, kind, source, output, tiling, next_bound_size)
+    resize_levels(image, size, kind, source, output, tiling, next_bound_size)
 }
 
 pub(crate) fn next_bound_size(current: (u32, u32), target: (u32, u32)) -> (u32, u32) {
@@ -36,24 +38,64 @@ pub(crate) fn next_bound_size(current: (u32, u32), target: (u32, u32)) -> (u32, 
 
 /// A graph connection uses the same final two-axis filter as an atomic node input.
 pub fn resize_connected_image(image: Image, size: (u32, u32), kind: Kind, source: OutputFormat, output: OutputFormat, tiling: [bool; 2]) -> Image {
-    resize_stored_levels(image, size, kind, source, output, tiling, next_filter_size)
+    resize_levels(image, size, kind, source, output, tiling, next_filter_size)
 }
 
-fn resize_stored_levels(
-    mut image: Image,
+fn resize_levels(
+    image: Image,
     size: (u32, u32),
     kind: Kind,
-    mut source: OutputFormat,
+    source: OutputFormat,
     output: OutputFormat,
     tiling: [bool; 2],
     next_size: impl Fn((u32, u32), (u32, u32)) -> (u32, u32),
 ) -> Image {
+    match resize_stored_levels(image, size, kind, source, output, |image, current, size, source| {
+        let (w, h) = next_size(current, size);
+        Ok::<_, Infallible>(resize_input_level(image, w, h, source, tiling))
+    }) {
+        Ok(image) => image,
+        Err(never) => match never {},
+    }
+}
+
+pub(crate) fn resize_bound_bitmap(
+    image: Image,
+    size: (u32, u32),
+    kind: Kind,
+    output: OutputFormat,
+    cancel: Option<&AtomicBool>,
+) -> Result<Image, String> {
+    if cancel.is_none() {
+        return Ok(resize_bound_image(image, size, kind, OutputFormat::U16, output, [false; 2]));
+    }
+    let image = resize_stored_levels(image, size, kind, OutputFormat::U16, output, |image, current, size, source| {
+        let (w, h) = next_bound_size(current, size);
+        let (iw, ih) = (1.0 / w as f32, 1.0 / h as f32);
+        generate(w, h, image.kind(), cancel, |x, y| {
+            let uv = [(x as f32 + 0.5) * iw, (y as f32 + 0.5) * ih];
+            Ok(sample(image, uv, [false; 2], source, None))
+        })
+    })?;
+    check_cancel(cancel)?;
+    Ok(image)
+}
+
+type Size = (u32, u32);
+
+fn resize_stored_levels<E>(
+    mut image: Image,
+    size: Size,
+    kind: Kind,
+    mut source: OutputFormat,
+    output: OutputFormat,
+    resample: impl Fn(&Image, Size, Size, OutputFormat) -> Result<Image, E>,
+) -> Result<Image, E> {
     let size = craft_texture::clamp_size(size.0, size.1);
     loop {
         let current = (image.width(), image.height());
         if current != size {
-            let (w, h) = next_size(current, size);
-            image = resize_input_level(&image, w, h, source, tiling);
+            image = resample(&image, current, size, source)?;
         }
         // Later levels read the stored channels, including any RGB-to-gray conversion.
         if image.kind() != kind {
@@ -67,7 +109,7 @@ fn resize_stored_levels(
         }
         image = crate::output_precision::apply(image, output);
         if (image.width(), image.height()) == size {
-            return image;
+            return Ok(image);
         }
         source = output;
     }
@@ -93,6 +135,20 @@ pub(crate) fn sample(image: &Image, uv: [f32; 2], tiling: [bool; 2], format: Out
     filter_taps(image, taps(image, uv, tiling), tiling, format, matte, std::convert::identity)
 }
 
+/// The texel that holds a coordinate.
+pub(crate) fn nearest(image: &Image, uv: [f32; 2], repeat: bool) -> [f32; 4] {
+    let texel = |v: f32, size: u32| scaled_coordinate(v, size, repeat).floor() as i64;
+    image.get(texel(uv[0], image.width()), texel(uv[1], image.height()), repeat)
+}
+
+/// A coordinate in texels. From 2^23 texels an `f32` holds no fraction of one, so drop the whole
+/// repeats first. Nearer coordinates keep the rounding of the plain product.
+fn scaled_coordinate(uv: f32, size: u32, repeat: bool) -> f32 {
+    let extent = size as f32;
+    let scaled = uv * extent;
+    if repeat && scaled.abs() >= 8_388_608.0 { uv % 1.0 * extent } else { scaled }
+}
+
 /// Pixel functions address each coordinate before selecting or filtering texels.
 pub(crate) fn sample_pixel(image: &Image, uv: [f32; 2], format: OutputFormat, bilinear: bool, repeat: bool) -> [f32; 4] {
     // A singular projection can invalidate just one axis. Repeats sample the seam,
@@ -107,7 +163,7 @@ pub(crate) fn sample_pixel(image: &Image, uv: [f32; 2], format: OutputFormat, bi
         }
     });
     if !bilinear {
-        return image.get((uv[0] * image.width() as f32).floor() as i64, (uv[1] * image.height() as f32).floor() as i64, repeat);
+        return nearest(image, uv, repeat);
     }
     let tiling = [repeat; 2];
     if format != OutputFormat::F32 {
@@ -186,7 +242,7 @@ pub(super) struct NormalizedGray {
 }
 
 impl NormalizedGray {
-    fn packable(image: &Image, destination: [u32; 2]) -> Option<&[f32]> {
+    pub(super) fn new(image: &Image, destination: [u32; 2]) -> Option<Self> {
         const MAX_PACKED_BYTES: u64 = 32 << 20;
         let pixels = u64::from(image.width()) * u64::from(image.height());
         if pixels > u64::from(destination[0]) * u64::from(destination[1]) || pixels * 2 > MAX_PACKED_BYTES {
@@ -197,36 +253,11 @@ impl NormalizedGray {
         if !image.integer_sampling() || !width.is_power_of_two() || !height.is_power_of_two() {
             return None;
         }
-        Some(values)
-    }
-
-    pub(super) fn new(image: &Image, destination: [u32; 2]) -> Option<Self> {
-        let values = Self::packable(image, destination)?;
         if values.iter().any(|v| v.is_nan()) {
             return None;
         }
         let levels = values.iter().map(|v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16).collect();
-        Some(Self { width: image.width(), height: image.height(), levels })
-    }
-
-    pub(super) async fn new_sliced<F: std::future::Future<Output = bool>>(
-        image: &Image,
-        destination: [u32; 2],
-        proceed: &mut impl FnMut() -> F,
-    ) -> Result<Option<Self>, String> {
-        let Some(values) = Self::packable(image, destination) else { return Ok(None) };
-        let mut levels = Vec::new();
-        levels.try_reserve_exact(values.len()).map_err(|e| e.to_string())?;
-        for block in values.chunks(4096) {
-            if !proceed().await {
-                return Err("cook cancelled".into());
-            }
-            if block.iter().any(|v| v.is_nan()) {
-                return Ok(None);
-            }
-            levels.extend(block.iter().map(|v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16));
-        }
-        Ok(Some(Self { width: image.width(), height: image.height(), levels }))
+        Some(Self { width, height, levels })
     }
 
     pub(super) fn sample(&self, uv: [f32; 2], tiling: [bool; 2]) -> f32 {
@@ -346,6 +377,46 @@ mod tests {
         }
         let nan = Image::gray(2, 1, |_, _| f32::NAN).with_integer_sampling(true);
         assert!(super::NormalizedGray::new(&nan, [nan.width(), nan.height()]).is_none());
+    }
+
+    #[test]
+    fn repeating_reads_ignore_whole_repeats_at_any_distance() {
+        use materialcraft_core::OutputFormat;
+
+        // Three columns, because a power of two hides the rounding of the scaled coordinate
+        for width in [2, 3] {
+            let image = Image::gray(width, 1, |x, _| x as f32);
+            let first = image.get(0, 0, false);
+            let last = image.get(i64::from(width) - 1, 0, false);
+            for distant in [4_194_303.0, 4_194_304.0, 8_388_608.0, 8_388_609.0, 1e20, f32::MAX] {
+                let uv = [distant, 0.5];
+                assert_eq!(super::nearest(&image, uv, true), first, "{width}, {distant}");
+                assert_eq!(super::sample_pixel(&image, uv, OutputFormat::F32, false, true), first, "{width}, {distant}");
+                assert_eq!(super::sample_uniform(&image, uv, OutputFormat::F32, false, true), first, "{width}, {distant}");
+                // A nearest read on a negative boundary takes the preceding texel, as one repeat below zero does
+                for negative in [-1.0, -distant] {
+                    assert_eq!(super::sample_uniform(&image, [negative, 0.5], OutputFormat::F32, false, true), last, "{width}, {negative}");
+                }
+                for near in [uv, [-distant, 0.5]] {
+                    let origin = super::sample_uniform(&image, [0.0, 0.5], OutputFormat::F32, true, true);
+                    assert_eq!(super::sample_uniform(&image, near, OutputFormat::F32, true, true), origin, "{width}, {near:?}");
+                }
+                assert_eq!(super::nearest(&image, uv, false), last, "a clamped read keeps the edge, {width}, {distant}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_uniform_read_at_a_texel_center_ignores_its_neighbors() {
+        use materialcraft_core::OutputFormat;
+
+        for neighbor in [f32::INFINITY, f32::NAN] {
+            let image = Image::gray(2, 2, |x, y| if (x, y) == (0, 0) { 1.0 } else { neighbor });
+            let pixel = super::sample_uniform(&image, [0.25, 0.25], OutputFormat::F32, true, true);
+            assert_eq!(pixel[0], 1.0, "{neighbor}");
+            let between = super::sample_uniform(&image, [0.5, 0.25], OutputFormat::F32, true, true);
+            assert!(!between[0].is_finite(), "a neighbor with weight still counts");
+        }
     }
 
     #[test]

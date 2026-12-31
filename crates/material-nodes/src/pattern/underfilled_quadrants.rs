@@ -249,8 +249,10 @@ impl UnderfilledQuadrants {
         if !parent {
             self.occupied.push(false);
         }
-        let Some((group, span)) =
-            GROUPS.iter().enumerate().find_map(|(group, spans)| spans.iter().position(|&(lo, hi)| (lo..hi).contains(&segment)).map(|span| (group, span)))
+        let Some((group, span)) = GROUPS
+            .iter()
+            .enumerate()
+            .find_map(|(group, spans)| spans.iter().position(|&(lo, hi)| (lo..hi).contains(&segment)).map(|span| (group, span)))
         else {
             return false;
         };
@@ -502,7 +504,8 @@ impl UnderfilledQuadrants {
         }
         let total = carried.checked_add(next.total.checked_sub(gap.end.checked_sub(gap.start)?)?)?;
         let batches = total / COPIES_PER_BATCH;
-        let early_receivers = if early_batches == 0 && batches == 1 { [0, 1, 2].map(|slot| self.early_collecting_pieces(slot)) } else { [None, None, None] };
+        let early_receivers =
+            if early_batches == 0 && batches == 1 { [0, 1, 2].map(|slot| self.early_collecting_pieces(slot)) } else { [None, None, None] };
         if self.preceding_sibling(2).is_some() && early_receivers[2].is_none() {
             // Without a full receiver the earlier sibling transfer can change the subsequent pairs.
             return Some(());
@@ -552,7 +555,12 @@ impl UnderfilledQuadrants {
         (before_last_child < COPIES_PER_BATCH && (COPIES_PER_BATCH..2 * COPIES_PER_BATCH).contains(&incoming)).then_some(pieces)
     }
 
-    fn append_next_collecting_batches(&self, leading: &mut Vec<(DrawPosition, DrawPosition)>, pair_offsets: [u32; 3], middle_used: u32) -> Option<()> {
+    fn append_next_collecting_batches(
+        &self,
+        leading: &mut Vec<(DrawPosition, DrawPosition)>,
+        pair_offsets: [u32; 3],
+        middle_used: u32,
+    ) -> Option<()> {
         let mut remainders = Vec::with_capacity(3);
         for (slot, next) in self.next_collecting[..3].iter().enumerate() {
             let Some(pieces) = self.next_collecting_pieces(slot) else { return Some(()) };

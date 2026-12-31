@@ -78,6 +78,9 @@ craft-material-source = { git = "https://github.com/storytold/craft-libs", rev =
 craft-mesh-ops = { git = "https://github.com/storytold/craft-libs", rev = "347ad96221d61a193e3253654dbf0886d25aaa41" }
 craft-mesh = { git = "https://github.com/storytold/craft-libs", rev = "347ad96221d61a193e3253654dbf0886d25aaa41", default-features = false, features = ["gltf"] }
 craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "347ad96221d61a193e3253654dbf0886d25aaa41" }
+# Material graph files (.sbs): the graph document and its tables of node, filter and function names.
+craft-material-document = { git = "https://github.com/storytold/craft-libs", rev = "347ad96221d61a193e3253654dbf0886d25aaa41" }
+craft-sbs = { git = "https://github.com/storytold/craft-libs", rev = "347ad96221d61a193e3253654dbf0886d25aaa41" }
 # The craft-objects clipboard payload other Craft apps paste: objects, text, images and their resources.
 craft-objects = { git = "https://github.com/storytold/craft-libs", rev = "347ad96221d61a193e3253654dbf0886d25aaa41" }
 # The anchor-based path model, shape generators, hit testing and shape recognition over kurbo.
@@ -96,6 +99,15 @@ craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "347ad962
 craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "347ad96221d61a193e3253654dbf0886d25aaa41" }
 # Nightly profile isolation, launch protocol, and security fence.
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "347ad96221d61a193e3253654dbf0886d25aaa41" }
+# The nodes of a material graph: half floats, rows on all cores, glyph outlines, deep function graphs, bidi text and
+# the strip rasterizer.
+half = "2"
+rayon = "1.12"
+read-fonts = { version = "0.43", default-features = false }
+roxmltree = "0.21"
+stacker = "0.1.25"
+unicode-bidi = "0.3.18"
+vello_common = { version = "0.2", default-features = false, features = ["std"] }
 # internal
 vectorcraft-color = { path = "crates/color" }
 vectorcraft-doc = { path = "crates/doc" }

@@ -44,7 +44,9 @@ fn deep_repeated_quadrants_submit_first_level_shapes_by_slot_then_iteration() {
     let tiny = f32::EPSILON * 0.25;
     let sparse = [2, 6];
     let four = [0, 3, 5, 8];
-    for (depth, repeats, active) in [(5, 2, &[][..]), (6, 2, &[][..]), (10, 4, &[][..]), (5, 9, &sparse), (6, 9, &sparse), (9, 9, &[0, 1]), (10, 9, &four)] {
+    for (depth, repeats, active) in
+        [(5, 2, &[][..]), (6, 2, &[][..]), (10, 4, &[][..]), (5, 9, &sparse), (6, 9, &sparse), (9, 9, &[0, 1]), (10, 9, &four)]
+    {
         let markers = if active.is_empty() { [0, 1, repeats - 1] } else { [active[0], active[1], active[active.len() - 1]] };
         for reversed in [false, true] {
             let (negative, positive) = if reversed { (tiny, -1.0) } else { (-1.0, tiny) };
@@ -101,7 +103,11 @@ fn deep_repeated_quadrants_submit_first_level_shapes_by_slot_then_iteration() {
             let output = (definition.cook)(&context).unwrap().remove(0);
             let left = if (depth < 6) != reversed { tiny } else { 0.0 };
             let right = if reversed { 0.0 } else { tiny };
-            assert_eq!([output.get_gray(8, 8, false), output.get_gray(24, 8, false)], [left, right], "depth {depth}, repeats {repeats}, reversed {reversed}");
+            assert_eq!(
+                [output.get_gray(8, 8, false), output.get_gray(24, 8, false)],
+                [left, right],
+                "depth {depth}, repeats {repeats}, reversed {reversed}"
+            );
         }
     }
 }

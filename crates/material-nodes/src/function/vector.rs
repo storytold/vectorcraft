@@ -114,13 +114,16 @@ pub(crate) fn evaluate(op: &str, args: &[Value], setting: Option<&Value>) -> Res
         if integer {
             let left = integers(first)?;
             let right = integers(last)?;
-            for (result, value) in result_int.iter_mut().zip(left.into_iter().take(dimensions(first)).chain(right.into_iter().take(dimensions(last)))) {
+            for (result, value) in result_int.iter_mut().zip(left.into_iter().take(dimensions(first)).chain(right.into_iter().take(dimensions(last))))
+            {
                 *result = value;
             }
         } else {
             let left = floats(first)?;
             let right = floats(last)?;
-            for (result, value) in result_float.iter_mut().zip(left.into_iter().take(dimensions(first)).chain(right.into_iter().take(dimensions(last)))) {
+            for (result, value) in
+                result_float.iter_mut().zip(left.into_iter().take(dimensions(first)).chain(right.into_iter().take(dimensions(last))))
+            {
                 *result = value;
             }
         }

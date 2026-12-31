@@ -41,10 +41,9 @@ impl LoopSum {
             // A shared read, a second write or a callee that sees the sum can change a later term or the exit.
             if (index != read && index != write && refers_to(op, name))
                 || op.call.as_ref().is_some_and(|call| super::with_call_stack(|| call_uses(&call.program, name)))
-                || op
-                    .inputs
-                    .iter()
-                    .any(|&input| (input == read && index != add) || (input == add && index != write) || (input == write && index != body) || input == body)
+                || op.inputs.iter().any(|&input| {
+                    (input == read && index != add) || (input == add && index != write) || (input == write && index != body) || input == body
+                })
             {
                 return None;
             }
@@ -71,7 +70,10 @@ fn refers_to(op: &Instruction, name: &str) -> bool {
 
 fn call_uses(program: &ProgramCode, name: &str) -> bool {
     // Calls have already passed the compiler's depth and expanded instruction limits.
-    program.instructions.iter().any(|op| refers_to(op, name) || op.call.as_ref().is_some_and(|call| super::with_call_stack(|| call_uses(&call.program, name))))
+    program
+        .instructions
+        .iter()
+        .any(|op| refers_to(op, name) || op.call.as_ref().is_some_and(|call| super::with_call_stack(|| call_uses(&call.program, name))))
 }
 
 pub(super) struct SumCycle {
@@ -99,7 +101,8 @@ impl SumCycle {
 
     pub(super) fn replay(&self, state: &mut EvaluationState, last: &mut Value, remaining: u32, budget: &mut usize) -> u32 {
         let Value::Float(value) = last else { return 0 };
-        let (Some(Value::Float(visible)), Some(Value::Float(written))) = (state.variables.get_mut(&self.name), state.assignments.get_mut(&self.name)) else {
+        let (Some(Value::Float(visible)), Some(Value::Float(written))) = (state.variables.get_mut(&self.name), state.assignments.get_mut(&self.name))
+        else {
             return 0;
         };
         let period = self.increments.len();

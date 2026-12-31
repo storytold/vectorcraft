@@ -41,8 +41,9 @@ pub(super) fn identify(program: &mut ProgramCode, pattern_tail: Range<usize>) {
     let mut independent_range = Vec::with_capacity(instructions.len());
     for op in instructions {
         let fixed_input = op.definition.id == "get_float1" && matches!(&op.value, Some(Value::Text(name)) if !written.contains(name.as_str()));
-        independent_range
-            .push(op.type_code == 256 && (op.literal || fixed_input || (op.definition.id == "rand" && op.inputs.iter().all(|&i| independent_range[i]))));
+        independent_range.push(
+            op.type_code == 256 && (op.literal || fixed_input || (op.definition.id == "rand" && op.inputs.iter().all(|&i| independent_range[i]))),
+        );
     }
     // A called graph can observe the caller's assignments without listing them among its inputs.
     let has_calls_and_writes = !written.is_empty() && instructions.iter().any(|op| op.call.is_some());
@@ -125,7 +126,8 @@ fn shared_inputs(
                 }
                 let node = &instructions[index];
                 let shared_write = op.control_registers.binary_search(&index).is_ok();
-                let draw = draws.get(index).map_or_else(|| node.definition.id == "rand" && ranges[index] && !node.inputs.is_empty(), |draw| draw.direct);
+                let draw =
+                    draws.get(index).map_or_else(|| node.definition.id == "rand" && ranges[index] && !node.inputs.is_empty(), |draw| draw.direct);
                 if paths[index] == 0 && path != 4 && (shared_write || draw) {
                     effects.push(index);
                 }

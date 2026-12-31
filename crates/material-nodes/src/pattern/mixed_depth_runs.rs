@@ -384,7 +384,10 @@ impl MixedDepthRuns {
     }
 
     pub(super) fn finish(mut self, stamps: &[PatternStamp]) -> Option<Vec<DrawRun<'_>>> {
-        if self.trees == 0 || self.parents != self.trees * DEPTH_SEVEN_PARENTS + self.extra_parents || self.draws != self.parents * self.draws_per_parent {
+        if self.trees == 0
+            || self.parents != self.trees * DEPTH_SEVEN_PARENTS + self.extra_parents
+            || self.draws != self.parents * self.draws_per_parent
+        {
             return None;
         }
         if self.deepest == 9 && self.trees == 1 {
@@ -424,8 +427,9 @@ impl MixedDepthRuns {
                     DEFERRED_PAIR.as_slice(),
                     self.layout,
                 ];
-                let (selected, bounds) =
-                    candidates.into_iter().find_map(|candidate| copies.boundaries(candidate, self.draws_per_parent).map(|bounds| (candidate, bounds)))?;
+                let (selected, bounds) = candidates
+                    .into_iter()
+                    .find_map(|candidate| copies.boundaries(candidate, self.draws_per_parent).map(|bounds| (candidate, bounds)))?;
                 layout = Cow::Borrowed(selected);
                 self.starts = bounds;
             }

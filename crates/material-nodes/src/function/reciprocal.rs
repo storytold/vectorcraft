@@ -191,10 +191,6 @@ const fn polynomials() -> [Polynomial; 128] {
 
 const POLYNOMIALS: [Polynomial; 128] = polynomials();
 
-pub fn gpu_coefficients() -> [[i32; 3]; 128] {
-    POLYNOMIALS.map(|bin| [bin.quarter_constant, bin.half_slope, bin.curvature])
-}
-
 fn factor(denominator: f32, literal_divisor: bool) -> Option<f32> {
     let bits = denominator.to_bits();
     let exponent = (bits >> 23) & 255;
@@ -219,9 +215,9 @@ pub(crate) fn divide(numerator: f32, denominator: f32) -> f32 {
 }
 
 pub(super) fn divide_by(numerator: f32, denominator: f32, literal_divisor: bool) -> f32 {
-    factor(denominator, literal_divisor).map_or_else(|| numerator / denominator, |reciprocal| numerator * reciprocal)
+    factor(denominator, literal_divisor).map_or(numerator / denominator, |reciprocal| numerator * reciprocal)
 }
 
 pub(super) fn divide_add(numerator: f32, denominator: f32, addend: f32, literal_divisor: bool) -> f32 {
-    factor(denominator, literal_divisor).map_or_else(|| numerator / denominator + addend, |reciprocal| numerator.mul_add(reciprocal, addend))
+    factor(denominator, literal_divisor).map_or(numerator / denominator + addend, |reciprocal| numerator.mul_add(reciprocal, addend))
 }

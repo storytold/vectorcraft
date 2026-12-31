@@ -26,7 +26,10 @@ impl SiblingOffsets {
         // The receiving group filled in the first of two adjacent depth-three children.
         let siblings = &self.starts[0];
         let index = siblings.binary_search(&left.start).ok()?;
-        if left.end != right.start || siblings.get(index + 1) != Some(&right.start) || siblings.get(index + 2).copied().unwrap_or(span.total) != right.end {
+        if left.end != right.start
+            || siblings.get(index + 1) != Some(&right.start)
+            || siblings.get(index + 2).copied().unwrap_or(span.total) != right.end
+        {
             return None;
         }
         let cut = left.start.checked_add(COPIES_PER_BATCH.checked_sub(UnderfilledQuadrants::piece_count(&first.kept())?)?)?;

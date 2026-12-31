@@ -248,7 +248,12 @@ impl StampCache {
                 }
                 Storage::Placement | Storage::BranchTint { .. } => {
                     let [x, y] = if matches!(storage, Storage::BranchTint { .. }) { properties.branch_offset } else { stamp.center };
-                    self.placements.insert(key, &properties, [x, y, stamp.rotation, stamp.color[3]], ANALYTIC_BYTES.saturating_sub(self.geometry.bytes))
+                    self.placements.insert(
+                        key,
+                        &properties,
+                        [x, y, stamp.rotation, stamp.color[3]],
+                        ANALYTIC_BYTES.saturating_sub(self.geometry.bytes),
+                    )
                 }
                 _ => false,
             };
@@ -322,7 +327,10 @@ mod tests {
             let a = cache.get(key, storage).unwrap();
             let b = make(v);
             assert_eq!(a.branch_offset, b.branch_offset);
-            assert_eq!((a.stamp.center, a.stamp.size, a.stamp.rotation, a.stamp.color), (b.stamp.center, b.stamp.size, b.stamp.rotation, b.stamp.color));
+            assert_eq!(
+                (a.stamp.center, a.stamp.size, a.stamp.rotation, a.stamp.color),
+                (b.stamp.center, b.stamp.size, b.stamp.rotation, b.stamp.color)
+            );
             assert_eq!((a.stamp.depth, a.stamp.pattern, a.stamp.variation), (9, 3, 0.25));
         }
         assert!(cache.get(Key { depth: 8, ..first }, storage).is_none());

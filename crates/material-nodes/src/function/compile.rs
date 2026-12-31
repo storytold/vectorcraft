@@ -135,32 +135,25 @@ fn compile_nested(graph: &FunctionGraph, seen: &mut BTreeSet<*const FunctionGrap
         }
 
         active.remove(&id);
-        let connected: Vec<usize> =
-            sources.iter().map(|input| indices.get(input).copied().ok_or_else(|| "unresolved function input".to_string())).collect::<Result<_, _>>()?;
+        let connected: Vec<usize> = sources
+            .iter()
+            .map(|input| indices.get(input).copied().ok_or_else(|| "unresolved function input".to_string()))
+            .collect::<Result<_, _>>()?;
         let inputs = if node.instance.is_some() || ports.iter().all(|(_, input)| input.is_some()) {
             connected
         } else {
-            let sibling = if node.op == "ifelse" {
-                // Absent value branches must use a value-port type
-                ports.iter().skip(1).find_map(|(_, input)| {
-                    input.and_then(|id| indices.get(&id)).and_then(|index| instructions.get(*index)).map(|instruction| instruction.type_code)
-                })
-            } else {
-                connected.first().and_then(|index| instructions.get(*index)).map(|instruction| instruction.type_code)
-            };
+            let names: Vec<_> = ports.iter().map(|(name, _)| *name).collect();
+            let port_types: Vec<Option<u32>> = ports
+                .iter()
+                .map(|(_, input)| input.and_then(|id| indices.get(&id)).and_then(|index| instructions.get(*index)).map(|source| source.type_code))
+                .collect();
             let mut connected = connected.into_iter();
             let mut inputs = Vec::with_capacity(ports.len());
-            for (slot, (name, input)) in ports.iter().enumerate() {
+            for (slot, (_, input)) in ports.iter().enumerate() {
                 let index = match input {
                     Some(_) => connected.next().ok_or("unresolved function input")?,
                     None => {
-                        let sibling_type_code = ports
-                            .get(if slot == 0 { 1 } else { 0 })
-                            .and_then(|(_, input)| **input)
-                            .and_then(|id| indices.get(&id))
-                            .and_then(|index| instructions.get(*index))
-                            .map(|instruction| instruction.type_code);
-                        let kind = super::unconnected_input::value_type(&node.op, name, sibling.unwrap_or(node.type_code), sibling_type_code);
+                        let kind = super::unconnected_input::value_type(&node.op, &names, slot, node.type_code, &port_types);
                         let (definition, value) = unconnected(kind)?;
                         let type_code = super::value_type::type_code(&value);
                         instructions.push(Instruction {
@@ -195,7 +188,8 @@ fn compile_nested(graph: &FunctionGraph, seen: &mut BTreeSet<*const FunctionGrap
         };
 
         let call = if let Some(instance) = &node.instance {
-            let source = node.source.as_ref().ok_or_else(|| format!("unresolved Function Graph `{}`", instance.graph))?.as_ref().map_err(Clone::clone)?;
+            let source =
+                node.source.as_ref().ok_or_else(|| format!("unresolved Function Graph `{}`", instance.graph))?.as_ref().map_err(Clone::clone)?;
             let program = super::with_call_stack(|| compile_nested(source, seen, remaining))?;
             for (port, index) in instance
                 .inputs
@@ -250,7 +244,8 @@ fn compile_nested(graph: &FunctionGraph, seen: &mut BTreeSet<*const FunctionGrap
         }
         let input_type = |index: usize| inputs.get(index).and_then(|index| instructions.get(*index)).map_or(256, |instruction| instruction.type_code);
         let inferred = super::inferred_type::inferred_type(&node.op, value.as_ref(), input_type);
-        let type_code = call.as_ref().map_or_else(|| if node.type_code == 0 { inferred } else { node.type_code }, |call| call.program.output_type());
+        let own_type = if node.type_code == 0 { inferred } else { node.type_code };
+        let type_code = call.as_ref().map_or(own_type, |call| call.program.output_type());
         let operation = |inputs, value, call| Instruction { call, ..Instruction::new(id, definition, inputs, value, type_code) };
         let mut inputs = inputs;
         if definition.id == "rand"
@@ -375,8 +370,12 @@ fn plan_pixel_operations(program: &mut ProgramCode, pixel: Option<&super::Evalua
     let pattern_end = super::sequence_prefix::pattern_planning_end(program);
     super::vector::identify_pattern_components(program, pattern_end, root);
     super::branch_inputs::identify(program, pattern_end..original_len);
-    program.loop_sums =
-        program.instructions.iter().enumerate().filter_map(|(index, op)| super::loop_sum::LoopSum::identify(program, op).map(|sum| (index, sum))).collect();
+    program.loop_sums = program
+        .instructions
+        .iter()
+        .enumerate()
+        .filter_map(|(index, op)| super::loop_sum::LoopSum::identify(program, op).map(|sum| (index, sum)))
+        .collect();
     // A large straight-line program must be able to execute once. Repeated loop work stays bounded.
     program.straight_line_steps = program.instructions.iter().fold(0usize, |steps, op| {
         steps.saturating_add(4 + op.inputs.len()).saturating_add(op.call.as_ref().map_or(0, |call| call.program.straight_line_steps))

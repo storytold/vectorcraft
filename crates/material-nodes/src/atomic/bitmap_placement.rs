@@ -18,7 +18,7 @@ pub struct BitmapPlacement {
 const CANCEL_INTERVAL_TEXELS: u32 = 256;
 
 impl BitmapPlacement {
-    /// The node's placement, or `None` for a smooth stretch, which the resize and device paths draw.
+    /// The node's placement, or `None` for a smooth stretch, which a resize draws.
     pub fn of(context: &CookContext) -> Option<BitmapPlacement> {
         let placement = BitmapPlacement {
             mode: context.i("resize_mode"),
@@ -29,7 +29,7 @@ impl BitmapPlacement {
         (placement.mode != 0 || placement.nearest).then_some(placement)
     }
 
-    /// The source drawn into a `w` × `h` node. Pixels the source does not cover take the padding colour.
+    /// The source drawn into a `w` × `h` node. Pixels the source does not cover take the padding color.
     pub fn image(
         self,
         source: &Image,
@@ -114,16 +114,22 @@ fn sample_normalized(source: &Image, u: f32, v: f32, levels: f64) -> [f32; 4] {
     std::array::from_fn(|i| ((a[i] + (x - x.floor()) * (b[i] - a[i])).round() / levels) as f32)
 }
 
-fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), String> {
+pub(crate) fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), String> {
     if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
-        return Err("cook cancelled".into());
+        return Err(crate::CANCELED.into());
     }
 
     Ok(())
 }
 
 // Stop parallel workers on cancellation and discard the partial image
-fn generate(w: u32, h: u32, kind: Kind, cancel: Option<&AtomicBool>, pixel: impl Fn(u32, u32) -> Result<[f32; 4], String> + Sync) -> Result<Image, String> {
+pub(crate) fn generate(
+    w: u32,
+    h: u32,
+    kind: Kind,
+    cancel: Option<&AtomicBool>,
+    pixel: impl Fn(u32, u32) -> Result<[f32; 4], String> + Sync,
+) -> Result<Image, String> {
     check_cancel(cancel)?;
     let limits = Limits::default();
     let len = limits.check(w, h, kind).map_err(|error| error.to_string())?;
@@ -227,7 +233,7 @@ mod placement_tests {
         let centered = placed(1, false);
         let top = placed(1, true);
 
-        assert!(padded(&centered, 0) && !padded(&centered, 3) && padded(&centered, 7), "centred: padding above and below");
+        assert!(padded(&centered, 0) && !padded(&centered, 3) && padded(&centered, 7), "centered: padding above and below");
         assert!(!padded(&top, 0) && padded(&top, 7), "top left: padding only below");
     }
 
@@ -245,7 +251,7 @@ mod placement_tests {
     }
 
     #[test]
-    fn a_grayscale_output_converts_the_sampled_colour() {
+    fn a_grayscale_output_converts_the_sampled_color() {
         let red = Image::filled(4, 4, Kind::Color, [1.0, 0.0, 0.0, 1.0]);
         let placed = BitmapPlacement { mode: 2, ..placement() }.image(&red, [4, 4], false, OutputFormat::F32, OutputFormat::F32, None).unwrap();
 
@@ -258,7 +264,8 @@ mod placement_tests {
         // 16 × 1 fitted into 8 × 8 is half a pixel tall; it still covers one row
         let line = Image::filled(16, 1, Kind::Color, [1.0; 4]);
         for nearest in [false, true] {
-            let placed = BitmapPlacement { mode: 1, nearest, ..placement() }.image(&line, [8, 8], true, OutputFormat::F32, OutputFormat::F32, None).unwrap();
+            let placed =
+                BitmapPlacement { mode: 1, nearest, ..placement() }.image(&line, [8, 8], true, OutputFormat::F32, OutputFormat::F32, None).unwrap();
             let covered = (0..8).filter(|&y| placed.get(4, y, false)[0] > 0.5).count();
 
             assert!(covered >= 1, "nearest {nearest}: the line shows");
@@ -283,9 +290,9 @@ mod placement_tests {
             }
         }
 
-        let cancelled = AtomicBool::new(true);
+        let canceled = AtomicBool::new(true);
 
-        assert!(fit.image(&source, [8, 8], false, OutputFormat::F32, OutputFormat::F32, Some(&cancelled)).is_err());
+        assert!(fit.image(&source, [8, 8], false, OutputFormat::F32, OutputFormat::F32, Some(&canceled)).is_err());
     }
 
     #[test]

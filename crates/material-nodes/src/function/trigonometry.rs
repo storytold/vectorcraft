@@ -13,16 +13,6 @@ const SEVENTH: f32 = (1.0 - f32::EPSILON as f64 - QUADRANT - CUBIC - FIFTH) as f
 // Derive each quadratic from the sine function over one 64th of the quadrant.
 static QUARTER_WAVE: LazyLock<[Quadratic; 64]> = LazyLock::new(|| std::array::from_fn(quarter_polynomial));
 
-/// Pixel quarter-wave coefficients, with the four uniform bounds coefficients
-/// stored in the fourth lane of the first four rows.
-pub fn gpu_rotation_coefficients() -> [[i32; 4]; 64] {
-    let mut rows = QUARTER_WAVE.each_ref().map(|bin| [bin.constant as i32, bin.slope as i32, bin.curvature as i32, 0]);
-    for (row, value) in rows.iter_mut().zip([std::f32::consts::FRAC_PI_2, CUBIC as f32, FIFTH as f32, SEVENTH]) {
-        row[3] = value.to_bits() as i32;
-    }
-    rows
-}
-
 fn quarter_polynomial(index: usize) -> Quadratic {
     let width = std::f64::consts::PI / 128.0;
     let (sine, cosine) = ((index as f64 + 0.5) * width).sin_cos();

@@ -85,10 +85,6 @@ impl Region {
         self.span
     }
 
-    pub fn start(&self) -> [f32; 2] {
-        self.start
-    }
-
     pub fn copy_origin(&self, center: [f32; 2], axes: [bool; 2]) -> [f32; 2] {
         std::array::from_fn(|i| {
             let start = f64::from(self.start[i]);

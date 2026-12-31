@@ -1,10 +1,7 @@
 use super::{EvaluationContext, EvaluationState};
-use crate::{
-    CookContext, CookResult,
-    atomic::{BlurExecution, BlurExecutor, ComputedImage},
-};
+use crate::{CookContext, CookResult};
 use craft_texture::{Image, Kind, Limits};
-use materialcraft_core::{OutputFormat, Value};
+use materialcraft_core::Value;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -44,16 +41,17 @@ fn varying_axes(program: &super::Program) -> [bool; 2] {
             (id, Some(Value::Text(name)), []) if id.starts_with("get_") && !name.starts_with('$') => 0,
             (id, _, []) if id.starts_with("const_") => 0,
             ("swizzle1", Some(Value::Int(axis @ (0 | 1))), [input])
-                if program
-                    .instructions
-                    .get(*input)
-                    .is_some_and(|source| source.definition.id == "get_float2" && matches!(&source.value, Some(Value::Text(name)) if name == "$pos")) =>
+                if program.instructions.get(*input).is_some_and(|source| {
+                    source.definition.id == "get_float2" && matches!(&source.value, Some(Value::Text(name)) if name == "$pos")
+                }) =>
             {
                 1 << axis
             }
-            ("add" | "sub" | "mul" | "div" | "mulscalar" | "neg" | "abs" | "min" | "max" | "swizzle1" | "vector2" | "vector3" | "vector4", _, inputs) => {
-                inputs.iter().fold(0, |mask, index| mask | masks.get(*index).copied().unwrap_or(3))
-            }
+            (
+                "add" | "sub" | "mul" | "div" | "mulscalar" | "neg" | "abs" | "min" | "max" | "swizzle1" | "vector2" | "vector3" | "vector4",
+                _,
+                inputs,
+            ) => inputs.iter().fold(0, |mask, index| mask | masks.get(*index).copied().unwrap_or(3)),
             _ => return [true; 2],
         };
         masks.push(mask);
@@ -63,7 +61,7 @@ fn varying_axes(program: &super::Program) -> [bool; 2] {
 }
 
 pub(crate) fn pixel_processor(context: &CookContext) -> CookResult {
-    pixel_processor_with_dependencies(context).map(|(image, _)| vec![image])
+    pixel_processor_with_dependencies(context, None).map(|(image, _)| vec![image])
 }
 
 struct PixelKernel<'a> {
@@ -95,11 +93,16 @@ impl<'a> PixelKernel<'a> {
         Ok(Self { frame, program, kind, width, height, axes })
     }
 
-    fn fill(&self, state: &mut EvaluationState, x: usize, y: usize, span: &mut [f32]) -> Result<(), String> {
+    fn fill(&self, state: &mut EvaluationState, y: usize, span: &mut [f32], cancel: Option<&AtomicBool>) -> Result<(), String> {
+        // One function can take a millisecond, so a wide row needs checks inside it
+        const PIXELS_PER_CHECK: usize = 64;
         let channels = self.kind.channels();
         let v = (y as f32 + 0.5) / self.height as f32;
-        let mut sample = |index| {
-            let position = [((x + index) as f32 + 0.5) / self.width as f32, v];
+        let mut sample = |x: usize| {
+            if x.is_multiple_of(PIXELS_PER_CHECK) && cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(crate::CANCELED.to_owned());
+            }
+            let position = [(x as f32 + 0.5) / self.width as f32, v];
             let frame = EvaluationContext { position, ..self.frame };
             pixel(self.program.evaluate_pixel(&frame, state)?, self.kind == Kind::Gray)
         };
@@ -123,66 +126,18 @@ impl<'a> PixelKernel<'a> {
 }
 
 /// Cook the image and report published inputs read by the compiled pixel function.
-pub fn pixel_processor_with_dependencies(context: &CookContext) -> Result<(Image, bool), String> {
-    let (image, bound, _) = pixel_processor_with_executor(context, None, None)?;
-    Ok((image.into_host().ok_or("pixel processor returned no host image")?, bound))
-}
-
-/// Cook using the native device when its scalar program matches the CPU representation.
-pub fn pixel_processor_with_executor(
-    context: &CookContext,
-    executor: Option<&dyn BlurExecutor>,
-    cancel: Option<&AtomicBool>,
-) -> Result<(ComputedImage, bool, Option<BlurExecution>), String> {
+/// A set `cancel` flag ends the cook within the row that is drawn.
+pub fn pixel_processor_with_dependencies(context: &CookContext, cancel: Option<&AtomicBool>) -> Result<(Image, bool), String> {
     let kernel = PixelKernel::new(context)?;
-    if kernel.kind == Kind::Gray
-        && matches!(context.format, OutputFormat::Inherit | OutputFormat::U8 | OutputFormat::U16)
-        && let Some(executor) = executor
-        && let Some(shader) = super::pixel_shader::compile_pixel_shader(&kernel.program, &kernel.frame)
-        && let Some((image, execution)) = executor.pixel_processor(&shader, [kernel.width, kernel.height], context.format, cancel)
-    {
-        return Ok((ComputedImage::Device(image), kernel.program.reads_graph_parameter(kernel.frame.variables), Some(execution)));
-    }
-
-    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-        return Err("cook cancelled".into());
-    }
-
     let row_len = kernel.width as usize * kernel.kind.channels();
     let mut data = vec![0.0; row_len * kernel.height as usize];
+    let fill = |state: &mut EvaluationState, y: usize, row: &mut [f32]| kernel.fill(state, y, row, cancel);
     if kernel.axes[1] {
-        data.par_chunks_mut(row_len).enumerate().try_for_each_init(EvaluationState::default, |state, (y, row)| kernel.fill(state, 0, y, row))?;
+        data.par_chunks_mut(row_len).enumerate().try_for_each_init(EvaluationState::default, |state, (y, row)| fill(state, y, row))?;
     } else {
         let (first, rest) = data.split_at_mut(row_len);
-        kernel.fill(&mut EvaluationState::default(), 0, 0, first)?;
+        fill(&mut EvaluationState::default(), 0, first)?;
         rest.par_chunks_mut(row_len).for_each(|row| row.copy_from_slice(first));
-    }
-    let (image, bound) = kernel.finish(data)?;
-    Ok((ComputedImage::Host(image), bound, None))
-}
-
-/// Cooperatively evaluate full-size editor pixels on a single-threaded host.
-pub async fn pixel_processor_sliced<F: Future<Output = bool>>(context: &CookContext<'_>, mut proceed: impl FnMut() -> F) -> Result<(Image, bool), String> {
-    let kernel = PixelKernel::new(context)?;
-    let channels = kernel.kind.channels();
-    let width = kernel.width as usize;
-    let mut data = Vec::new();
-    data.try_reserve_exact(width * channels * kernel.height as usize).map_err(|e| e.to_string())?;
-    let mut state = EvaluationState::default();
-    for y in 0..kernel.height as usize {
-        for x in (0..width).step_by(128) {
-            if !proceed().await {
-                return Err("cancelled".into());
-            }
-            let count = (width - x).min(128) * channels;
-            if y != 0 && !kernel.axes[1] {
-                data.extend_from_within(x * channels..x * channels + count);
-            } else {
-                let start = data.len();
-                data.resize(start + count, 0.0);
-                kernel.fill(&mut state, x, y, &mut data[start..])?;
-            }
-        }
     }
     kernel.finish(data)
 }

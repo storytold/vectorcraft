@@ -36,7 +36,8 @@ pub(super) fn blur_input(context: &CookContext, intensity: f32) -> (Image, Outpu
 }
 
 pub(super) fn sampled_input(context: &CookContext, port: usize) -> (Image, OutputFormat) {
-    resized_texture(context, port, InputResize::Sampled).unwrap_or_else(|| (Image::filled(context.w, context.h, Kind::Gray, [0.0; 4]), context.format))
+    resized_texture(context, port, InputResize::Sampled)
+        .unwrap_or_else(|| (Image::filled(context.w, context.h, Kind::Gray, [0.0; 4]), context.format))
 }
 
 fn clear_zero_signs(pixel: [f32; 4]) -> [f32; 4] {

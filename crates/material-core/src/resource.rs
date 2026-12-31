@@ -3,7 +3,7 @@ use craft_material_document::Resource as DocumentResource;
 use serde::{Deserialize, Serialize};
 use std::ops::{Deref, DerefMut};
 
-/// A package resource with MaterialCraft library visibility and descriptive attributes.
+/// A package resource with library visibility and descriptive attributes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Resource {
     #[serde(flatten)]

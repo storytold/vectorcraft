@@ -27,18 +27,6 @@ pub(super) struct ProductSum {
 }
 
 impl ProductSum {
-    /// Direct operands for a fused multiply-add in a pixel shader.
-    /// Retained call state and partial vector rounding need the full evaluator.
-    pub(super) fn shader_factors(&self, subtract: bool) -> Option<[(usize, bool); 3]> {
-        if self.retained.is_some() || self.rounded_components != 0 || !matches!(self.operation, "mul" | "mulscalar") {
-            return None;
-        }
-
-        let &[x, y, z] = self.inputs.as_slice() else { return None };
-        let [a, b, c] = if self.product_on_right { [y, z, x] } else { [x, y, z] };
-        Some([(a, self.negated ^ (subtract && self.product_on_right)), (b, false), (c, subtract && !self.product_on_right)])
-    }
-
     /// Evaluate the original call and vector arguments before reading the factors they used.
     pub(super) fn returned(inputs: &[usize], terms: super::returned_product::Sum) -> Self {
         Self {
@@ -92,7 +80,9 @@ impl ProductSum {
             (a, b, c, rest.first(), subtract)
         };
         let width = value_type::dimensions(a);
-        if width != value_type::dimensions(c) || (width != value_type::dimensions(b) && !(self.operation == "mulscalar" && value_type::dimensions(b) == 1)) {
+        if width != value_type::dimensions(c)
+            || (width != value_type::dimensions(b) && !(self.operation == "mulscalar" && value_type::dimensions(b) == 1))
+        {
             return Err("float operands must have the same dimensions".into());
         }
         if blend.is_some_and(|v| value_type::dimensions(v) != width && value_type::dimensions(v) != 1) {
@@ -216,7 +206,10 @@ fn pass_into_sums(call: &mut super::function_call::FunctionCall, inputs: &[usize
     });
     let Some((name, literal_divisor, operation, factors)) = candidates.next() else { return };
     let body = &mut call.program.instructions;
-    if candidates.next().is_some() || call.exports || body.iter().any(|op| op.call.is_some() || matches!(op.definition.id, "ifelse" | "sequence" | "while")) {
+    if candidates.next().is_some()
+        || call.exports
+        || body.iter().any(|op| op.call.is_some() || matches!(op.definition.id, "ifelse" | "sequence" | "while"))
+    {
         return;
     }
 

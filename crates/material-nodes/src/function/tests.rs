@@ -26,7 +26,7 @@ fn operation(name: &str, arguments: &[Value], setting: Option<Value>) -> Result<
 }
 
 #[test]
-fn pattern_shader_accepts_string_equality_but_not_numeric_operations() {
+fn pattern_functions_accept_string_equality_but_not_numeric_operations() {
     let variables = BTreeMap::from([("name".into(), Value::Text("first".into()))]);
     let context = EvaluationContext {
         scope: super::FunctionScope::FxMap,
@@ -48,7 +48,6 @@ fn pattern_shader_accepts_string_equality_but_not_numeric_operations() {
         let accepted = program.evaluate(&context, &mut EvaluationState::default()).is_ok();
 
         assert_eq!(accepted, matches!(op, "eq" | "noteq"), "{op}");
-        assert_eq!(super::PatternShader::default().program(&program, &context, false).is_some(), accepted, "{op}");
     }
 }
 
@@ -217,9 +216,13 @@ fn folded_integers_use_word_order_and_convert_unsigned_magnitudes() {
 #[test]
 fn variable_reads_consume_one_reference_marker() {
     let variables = BTreeMap::from([("level".into(), Value::Float(0.1875))]);
-    for (assigned, getter, expected) in
-        [("level", "%level", 0.6875), ("%level", "level", 0.1875), ("%level", "%level", 0.1875), ("%level", "%%level", 0.6875), ("level", "%%level", 0.0)]
-    {
+    for (assigned, getter, expected) in [
+        ("level", "%level", 0.6875),
+        ("%level", "level", 0.1875),
+        ("%level", "%level", 0.1875),
+        ("%level", "%%level", 0.6875),
+        ("level", "%%level", 0.0),
+    ] {
         let mut graph = FunctionGraph::default();
         let value = graph.add_constant(Value::Float(0.6875));
         let set = graph.add("set", &[value], Some(Value::Text(assigned.into())));
@@ -270,7 +273,8 @@ fn floating_modulo_wraps_a_rounded_period_to_zero() {
 
 #[test]
 fn runtime_arithmetic_flushes_subnormal_operands_and_results_with_their_signs() {
-    for scope in [super::FunctionScope::Node, super::FunctionScope::ValueProcessor, super::FunctionScope::PixelProcessor, super::FunctionScope::FxMap] {
+    for scope in [super::FunctionScope::Node, super::FunctionScope::ValueProcessor, super::FunctionScope::PixelProcessor, super::FunctionScope::FxMap]
+    {
         for (op, a, b, expected) in [
             ("add", 0x00800001, 0x80800000, 0),
             ("sub", 0x00800001, 0x00800000, 0),
@@ -373,7 +377,9 @@ fn uniform_exponential_rounds_each_product_before_adding() {
     use super::FunctionScope::{FxMap, Node, ValueProcessor};
     for scope in [Node, ValueProcessor, FxMap] {
         for (input, expected) in [(0x3d07db5a, 0x3f845114), (0x3eb3866e, 0x3fb5c18a), (0x3f25a984, 0x3ff47bcc), (0xc2b00000, 0)] {
-            let Value::Float(value) = scoped_operation(scope, "exp", &[Value::Float(f32::from_bits(input))], false) else { panic!("expected a scalar") };
+            let Value::Float(value) = scoped_operation(scope, "exp", &[Value::Float(f32::from_bits(input))], false) else {
+                panic!("expected a scalar")
+            };
             assert_eq!(value.to_bits(), expected, "{scope:?} exp({input:08x})");
         }
     }
@@ -531,7 +537,9 @@ fn pattern_angles_and_uniform_cartesian_use_the_same_components() {
     for scope in [Node, ValueProcessor, FxMap] {
         let angle = Value::Float(0.625);
         assert_eq!(scoped_operation(scope, "cos", std::slice::from_ref(&angle), false), Value::Float(f32::from_bits(0x3f4f9b7a)));
-        let Value::Float2(result) = scoped_operation(scope, "cartesian", &[Value::Float(0.875), angle], false) else { panic!("expected a coordinate") };
+        let Value::Float2(result) = scoped_operation(scope, "cartesian", &[Value::Float(0.875), angle], false) else {
+            panic!("expected a coordinate")
+        };
         assert_eq!(result.map(f32::to_bits), [0x3f35a80b, 0x3f030fd4]);
     }
 }
@@ -612,7 +620,8 @@ fn a_swizzle_of_a_quotient_keeps_the_other_vector_components_available_for_a_sum
             [0x3e20_02c4, 0x4027_9aa4, 0xbc9f_8b65, 0x3f08_00b1],
         ),
     ] {
-        let variables = BTreeMap::from([("a".into(), Value::Float3(numerator.map(f32::from_bits))), ("b".into(), Value::Float3(divisor.map(f32::from_bits)))]);
+        let variables =
+            BTreeMap::from([("a".into(), Value::Float3(numerator.map(f32::from_bits))), ("b".into(), Value::Float3(divisor.map(f32::from_bits)))]);
         let context = EvaluationContext {
             scope: super::FunctionScope::PixelProcessor,
             image_formats: &[],
@@ -869,9 +878,10 @@ fn called_pixel_sums_follow_assignments_in_execution_order() {
 #[test]
 fn called_pixel_sums_keep_factors_through_a_copied_step() {
     let sample = [0xbed0_b7e6, 0x3ee9_4b78, 0xbf01_df0b, 0xbf9a_729d].map(f32::from_bits);
-    for (read, expected) in
-        [(StepRead::Copy, [0x3f88_ad30, 0xbc7c_be30, 0xbfe0_d289, 0x3f86_2e37]), (StepRead::CopyBlue, [0x3f88_ad30, 0xbc7c_be30, 0xbfe0_d28a, 0xbf0c_bfd9])]
-    {
+    for (read, expected) in [
+        (StepRead::Copy, [0x3f88_ad30, 0xbc7c_be30, 0xbfe0_d289, 0x3f86_2e37]),
+        (StepRead::CopyBlue, [0x3f88_ad30, 0xbc7c_be30, 0xbfe0_d28a, 0xbf0c_bfd9]),
+    ] {
         assert_eq!(called_pixel_step(sample, false, None, read), Value::Float4(expected.map(f32::from_bits)));
     }
 }
@@ -1092,7 +1102,8 @@ fn a_pixel_quotient_rounds_with_the_subtraction_in_a_called_function() {
         defaults: names.into_iter().map(|name| (name.into(), Value::Float(0.0))).collect(),
     });
     call.source = Some(Ok(std::sync::Arc::new(inner)));
-    let variables = ["x", "y", "z"].map(str::to_owned).into_iter().zip([0xc022f465, 0xbfb54d77, 0x3f4cdf41].map(|b| Value::Float(f32::from_bits(b)))).collect();
+    let variables =
+        ["x", "y", "z"].map(str::to_owned).into_iter().zip([0xc022f465, 0xbfb54d77, 0x3f4cdf41].map(|b| Value::Float(f32::from_bits(b)))).collect();
     let context = EvaluationContext {
         image_formats: &[],
         scope: super::FunctionScope::PixelProcessor,
@@ -1125,7 +1136,9 @@ fn vector_sums_use_the_unrounded_product_of_each_independently_returned_lane() {
         graph: "pair".into(),
         inputs: [("left", 512), ("right", 512), ("side", 256)].map(|(name, type_code)| GraphPort { identifier: name.into(), type_code }).into(),
         outputs: Vec::new(),
-        defaults: [("left", Value::Float2([0.0; 2])), ("right", Value::Float2([0.0; 2])), ("side", Value::Float(0.0))].map(|(k, v)| (k.into(), v)).into(),
+        defaults: [("left", Value::Float2([0.0; 2])), ("right", Value::Float2([0.0; 2])), ("side", Value::Float(0.0))]
+            .map(|(k, v)| (k.into(), v))
+            .into(),
     };
     let mut graph = FunctionGraph::default();
     let [r, g, b, a] = ["r", "g", "b", "a"].map(|name| graph.add("get_float1", &[], Some(Value::Text(name.into()))));
@@ -1492,7 +1505,9 @@ fn a_literal_pixel_divisor_folds_before_varying_products_and_sums() {
     let two = graph.add_constant(Value::Float(2.0));
     let folded = graph.add("div", &[twice, two], None);
     let pixel = |graph: &FunctionGraph| compile(graph, 0).unwrap().evaluate_pixel(&context, &mut EvaluationState::default()).unwrap();
-    for (divisor, quotient_bits, sum_bits) in [(literal, 0xbf49_f299, 0xbfa4_f6f7), (folded, 0xbf49_f299, 0xbfa4_f6f7), (runtime, 0xbf49_f298, 0xbfa4_f6f6)] {
+    for (divisor, quotient_bits, sum_bits) in
+        [(literal, 0xbf49_f299, 0xbfa4_f6f7), (folded, 0xbf49_f299, 0xbfa4_f6f7), (runtime, 0xbf49_f298, 0xbfa4_f6f6)]
+    {
         let quotient = graph.add("div", &[numerator, divisor], None);
         graph.output = Some(quotient);
         assert_eq!(pixel(&graph), Value::Float(f32::from_bits(quotient_bits)));
@@ -1824,10 +1839,14 @@ fn measured_pixel_random_draws_share_one_stream() {
         variables: &variables,
     };
     let program = compile(&graph, 0).unwrap();
-    for (seed, bits) in [(9_091_073, [1060669180, 1057720276, 1034667712, 1054479120]), (3_342_178, [1058664790, 1044635448, 1061348922, 1062659162])] {
+    for (seed, bits) in [(9_091_073, [1060669180, 1057720276, 1034667712, 1054479120]), (3_342_178, [1058664790, 1044635448, 1061348922, 1062659162])]
+    {
         let mut state = crate::random::FunctionRandom::image(seed);
         let [a, b, c, d] = bits.map(f32::from_bits);
-        assert_eq!(program.evaluate_with_random(&context, &mut EvaluationState::default(), &mut state).unwrap(), Value::Float4([a, b, -2.0 * c, 0.375 * d]));
+        assert_eq!(
+            program.evaluate_with_random(&context, &mut EvaluationState::default(), &mut state).unwrap(),
+            Value::Float4([a, b, -2.0 * c, 0.375 * d])
+        );
     }
 }
 
@@ -1991,7 +2010,9 @@ fn pixel_branches_share_an_assignment_across_nested_alternatives() {
     let chosen = graph.add("ifelse", &[low, shared, last], None);
     let across_operands = graph.add("add", &[chosen, second], None);
 
-    for (root, expected) in [(across_arms, [1.03125, 0.015625, 0.03125]), (within_arm, [1.03125, 0.015625, 0.40625]), (across_operands, [0.046875; 3])] {
+    for (root, expected) in
+        [(across_arms, [1.03125, 0.015625, 0.03125]), (within_arm, [1.03125, 0.015625, 0.40625]), (across_operands, [0.046875; 3])]
+    {
         graph.output = Some(graph.add("sequence", &[init, root], None));
         let program = compile(&graph, 0).unwrap();
         for (selector, expected) in [0.0, 1.0, 2.0].into_iter().zip(expected) {
@@ -2005,7 +2026,11 @@ fn pixel_branches_share_an_assignment_across_nested_alternatives() {
                 tile: true,
                 variables: &variables,
             };
-            assert_eq!(program.evaluate_pixel(&context, &mut EvaluationState::default()), Ok(Value::Float(expected)), "root {root}, selector {selector}");
+            assert_eq!(
+                program.evaluate_pixel(&context, &mut EvaluationState::default()),
+                Ok(Value::Float(expected)),
+                "root {root}, selector {selector}"
+            );
         }
     }
 }
@@ -2068,9 +2093,17 @@ fn skipped_processor_loop_runs_its_initializer_and_returns_a_typed_zero() {
     let result = graph.add("while", &[initialize, yes, body], Some(Value::Int(2)));
     let started = graph.add("get_bool", &[], Some(Value::Text("started".into())));
     let after = graph.add("sequence", &[result, started], None);
-    for scope in [super::FunctionScope::Node, super::FunctionScope::PixelProcessor, super::FunctionScope::ValueProcessor, super::FunctionScope::FxMap] {
-        let context =
-            EvaluationContext { scope, position: [0.0; 2], size: [16.0; 2], images: &[], image_formats: &[], tile: true, variables: &BTreeMap::new() };
+    for scope in [super::FunctionScope::Node, super::FunctionScope::PixelProcessor, super::FunctionScope::ValueProcessor, super::FunctionScope::FxMap]
+    {
+        let context = EvaluationContext {
+            scope,
+            position: [0.0; 2],
+            size: [16.0; 2],
+            images: &[],
+            image_formats: &[],
+            tile: true,
+            variables: &BTreeMap::new(),
+        };
         for (output, expected) in [(result, Value::Float2([0.0; 2])), (after, Value::Bool(true))] {
             graph.output = Some(output);
             assert_eq!(compile(&graph, 0).unwrap().evaluate(&context, &mut EvaluationState::default()).unwrap(), expected);
@@ -2558,7 +2591,7 @@ fn one_random_node_reuses_its_sample_across_vector_connections() {
         panic!("expected color");
     };
 
-    assert!(channels.iter().all(|value| *value == channels[0]), "{channels:?}");
+    assert_eq!(channels, [channels[0]; 4]);
 }
 
 #[test]
@@ -2945,8 +2978,8 @@ fn packed_loop_products_keep_the_factors_from_the_current_iteration() {
         let Value::Float4(actual) = compile(&graph, 0).unwrap().evaluate_pixel(&context, &mut EvaluationState::default()).unwrap() else {
             panic!("expected a four-component sum");
         };
-        let [x, y, z] =
-            [r, g, b].map(|component| (0..256).fold(0.0_f32, |sum, _| if nested_read { component * weight + sum } else { component.mul_add(weight, sum) }));
+        let [x, y, z] = [r, g, b]
+            .map(|component| (0..256).fold(0.0_f32, |sum, _| if nested_read { component * weight + sum } else { component.mul_add(weight, sum) }));
         let alpha = (0..256).fold(0.0_f32, |sum, _| sum + weight);
         assert_eq!(actual.map(f32::to_bits), [x, y, z, alpha].map(f32::to_bits), "nested read {nested_read}");
     }

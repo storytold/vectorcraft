@@ -49,7 +49,7 @@ impl Instruction {
     }
 
     pub(super) fn product_operation(&self) -> Option<&'static str> {
-        // A cancelled reciprocal keeps the original operands live for their other readers.
+        // A canceled reciprocal keeps the original operands live for their other readers.
         // The retained-product pass can use its factor after both operands have run.
         if self.reciprocal_factor.is_some() {
             return None;

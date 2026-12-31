@@ -46,7 +46,11 @@ fn selecting_a_computed_pattern_channel_preserves_the_next_random_draw() {
                 for (seed, after_one, after_two) in [(0, 0x3f08_683c, 0x3f41_3194), (17, 0x3f4e_0964, 0x3ec2_8a10)] {
                     let graph = compile(&graph, seed).unwrap();
                     let expected = f32::from_bits(if operation == "ifelse" { after_one } else { after_two });
-                    assert_eq!(graph.evaluate(&context, &mut EvaluationState::default()).unwrap(), Value::Float(expected), "{operation} channel {lane}");
+                    assert_eq!(
+                        graph.evaluate(&context, &mut EvaluationState::default()).unwrap(),
+                        Value::Float(expected),
+                        "{operation} channel {lane}"
+                    );
                 }
             }
         }
@@ -177,7 +181,8 @@ fn a_returned_pattern_offset_finishes_each_component_in_read_order() {
     let origin = graph.add_constant(Value::Float2([0.0, 0.0]));
     graph.output = Some(graph.add("add", &[origin, scaled], None));
 
-    for (seed, words) in [(11_038_009, [0x3c41_a72f, 0x3cbf_ad3c]), (9_766_418, [0x3e74_d565, 0x3f3b_1f1e]), (22_858_730, [0x3ed1_98e7, 0x3e30_d4b5])] {
+    for (seed, words) in [(11_038_009, [0x3c41_a72f, 0x3cbf_ad3c]), (9_766_418, [0x3e74_d565, 0x3f3b_1f1e]), (22_858_730, [0x3ed1_98e7, 0x3e30_d4b5])]
+    {
         let expected = Value::Float2(words.map(f32::from_bits));
         assert_eq!(measured_pattern_argument(&graph, seed), expected, "returned offset at seed {seed}");
     }

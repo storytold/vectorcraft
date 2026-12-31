@@ -115,7 +115,11 @@ mod tests {
             let bounds = copies.boundaries(&layout, 5).unwrap();
             let rank = |stamp| {
                 let mark = DrawPosition { stamp, copy: 0 };
-                layout.iter().zip(bounds.windows(2)).find_map(|(&(_, rank), pair)| (pair[0] <= mark && mark < pair[1]).then_some((rank, stamp))).unwrap()
+                layout
+                    .iter()
+                    .zip(bounds.windows(2))
+                    .find_map(|(&(_, rank), pair)| (pair[0] <= mark && mark < pair[1]).then_some((rank, stamp)))
+                    .unwrap()
             };
             // Each pair shared one pixel in two independent fields with its gains exchanged.
             for (first, second, short_order, full_order) in [

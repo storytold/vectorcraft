@@ -105,7 +105,7 @@ fn strokes(glyph: &str) -> impl Iterator<Item = &[[u8; 2]]> {
     glyph.split_whitespace().map(|stroke| stroke.as_bytes().as_chunks::<2>().0)
 }
 
-/// Default font colour; the device text pass draws only this colour.
+/// Default font color.
 pub(super) const WHITE: [f32; 4] = [1.0; 4];
 
 /// Longest text drawn (an allocation cap)
@@ -114,13 +114,9 @@ pub(super) const MAX_CHARS: usize = 10_000;
 /// Explicit authoring choice for the built-in strokes, separate from an empty package font reference.
 pub const BUILTIN_STROKE_FONT: &str = "materialcraft://font/stroke";
 
-pub fn uses_builtin_font(node: &materialcraft_core::Node) -> bool {
-    node.def == "text" && matches!(node.params.get("fontdata"), Some(materialcraft_core::Value::Text(name)) if name == BUILTIN_STROKE_FONT)
-}
-
 pub(super) fn definition() -> NodeDefinition {
     node("text", "Text", ATOMIC)
-        .desc("Draws text with the selected package font or the MaterialCraft-only built-in stroke font. \\n starts a new line.")
+        .desc("Draws text with the selected package font or the built-in stroke font. \\n starts a new line.")
         .atomic()
         .generator()
         .any_in("background", "Background")
@@ -234,11 +230,6 @@ fn raster(context: &CookContext, max_bin: usize) -> Result<CapsuleRaster, String
         .ok_or_else(|| "too many overlapping text strokes".into())
 }
 
-pub(super) fn gpu_geometry(context: &CookContext) -> Option<Vec<u32>> {
-    // Bound the per-pixel shader loop
-    raster(context, CapsuleRaster::MAX_GPU_BIN).ok()?.text_geometry()
-}
-
 fn text(context: &CookContext) -> CookResult {
     // SBS text with no resolved font contributes no coverage
     if context.text("fontdata").is_empty() {
@@ -350,43 +341,15 @@ mod tests {
     fn font_data_is_well_formed() {
         for (c, s) in GLYPHS {
             for t in s.split(' ').filter(|t| !t.is_empty()) {
-                assert!(t.len() % 2 == 0 && t.bytes().all(|b| b.is_ascii_digit()), "{c:?}: {t}");
-                assert!(t.as_bytes().chunks(2).all(|p| p[0] <= b'4' && p[1] <= b'8'), "{c:?}: {t} leaves the grid");
+                let points = t.as_bytes();
+                assert!(points.len() >= 2, "{c:?} has a stroke without a point");
+                assert!(points.len() % 2 == 0 && points.iter().all(u8::is_ascii_digit), "{c:?}: {t}");
+                assert!(points.chunks(2).all(|p| p[0] <= b'4' && p[1] <= b'8'), "{c:?}: {t} leaves the grid");
             }
         }
         for c in ('A'..='Z').chain('a'..='z').chain('0'..='9') {
             assert!(GLYPHS.iter().any(|(g, _)| *g == c), "{c} missing");
         }
-    }
-
-    #[test]
-    fn text_pass_declines_package_fonts_and_excessive_overlap() {
-        let definition = find("text").unwrap();
-        let vars = BTreeMap::new();
-        let geometry = |text: &str, font: &str| {
-            use materialcraft_core::Value;
-            let controls = BTreeMap::from([
-                ("text".into(), Value::Text(text.into())),
-                ("fontdata".into(), Value::Text(font.into())),
-                ("matrix".into(), Value::Float4([0.0; 4])),
-            ]);
-            let params = resolve_params(definition, &controls);
-            gpu_geometry(&CookContext {
-                w: 64,
-                h: 64,
-                seed: 0,
-                format: materialcraft_core::OutputFormat::U16,
-                tile: true,
-                inputs: &[],
-                input_formats: &[],
-                params: &params,
-                resource: &|_| None,
-                vars: &vars,
-            })
-        };
-        assert!(geometry("A", BUILTIN_STROKE_FONT).is_some());
-        assert!(geometry("A", "font").is_none());
-        assert!(geometry(&"W".repeat(MAX_CHARS), BUILTIN_STROKE_FONT).is_none());
     }
 
     #[test]
@@ -428,7 +391,8 @@ mod tests {
         use craft_texture::{Image, Kind};
         use materialcraft_core::Value;
 
-        let params = resolve_params(&definition(), &BTreeMap::from([("color_mode".into(), Value::Bool(true)), ("text".into(), Value::Text("Ab".into()))]));
+        let params =
+            resolve_params(&definition(), &BTreeMap::from([("color_mode".into(), Value::Bool(true)), ("text".into(), Value::Text("Ab".into()))]));
         let background = Image::generate(32, 16, Kind::Color, |x, y| [x as f32 / 31.0, 0.25, y as f32 / 15.0, 0.0]);
         let inputs = [Some(background.clone())];
         let context = CookContext {
@@ -483,7 +447,7 @@ mod tests {
             (0..32).flat_map(|y| (0..32).map(move |x| (x, y))).map(|(x, y)| image.get(x, y, false)[channel]).fold(0.0, f32::max)
         };
 
-        // The default font colour draws white ink
+        // The default font color draws white ink
         let white = cook(true, None);
 
         assert!(brightest(&white, 0) > 0.9 && brightest(&white, 2) > 0.9);
@@ -508,7 +472,7 @@ mod tests {
             }
         }
 
-        // Grayscale output uses the colour's mean: darker than white ink
+        // Grayscale output uses the color's mean: darker than white ink
         let gray = cook(false, Some([1.0, 0.0, 0.0, 1.0]));
 
         assert!(brightest(&gray, 0) < brightest(&cook(false, None), 0));

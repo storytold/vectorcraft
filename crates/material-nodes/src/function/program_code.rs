@@ -1,6 +1,6 @@
 use super::{
-    EvaluationContext, EvaluationState, ValueImageSampler, evaluation_step::EvaluationStep, function_call::CallBindings, instruction::Instruction, operation,
-    value_type,
+    EvaluationContext, EvaluationState, ValueImageSampler, evaluation_step::EvaluationStep, function_call::CallBindings, instruction::Instruction,
+    operation, value_type,
 };
 use materialcraft_core::Value;
 
@@ -150,27 +150,9 @@ impl ProgramCode {
         self.instructions.iter().all(|op| {
             op.definition.id.starts_with("const_")
                 || op.depends_only_on_operands()
-                || (op.definition.id == "get_float2" && matches!(&op.value, Some(Value::Text(name)) if matches!(name.as_str(), "$size" | "$sizelog2")))
+                || (op.definition.id == "get_float2"
+                    && matches!(&op.value, Some(Value::Text(name)) if matches!(name.as_str(), "$size" | "$sizelog2")))
         })
-    }
-
-    /// Count direct sampler instructions per image slot, saturating at u8::MAX.
-    /// Calls and loops may sample an input repeatedly through one instruction.
-    pub fn image_read_counts(&self) -> Option<[u8; crate::MAX_IMAGE_INPUTS]> {
-        let mut reads = [0u8; crate::MAX_IMAGE_INPUTS];
-        for op in &self.instructions {
-            if op.call.is_some() || op.definition.id == "while" {
-                return None;
-            }
-
-            if matches!(op.definition.id, "samplecol" | "samplelum") {
-                let settings = op.value.as_ref().map(value_type::integers).transpose().ok()?;
-                let slot = settings.map_or(0, |settings| settings[0]);
-                let count = reads.get_mut(usize::try_from(slot).ok()?)?;
-                *count = count.saturating_add(1);
-            }
-        }
-        Some(reads)
     }
 
     fn instruction(&self, index: usize) -> Result<&Instruction, String> {
@@ -183,6 +165,7 @@ impl ProgramCode {
 }
 
 impl ProgramCode {
+    #[allow(clippy::cognitive_complexity)] // One arm for each kind of instruction, most of them a few lines.
     pub(super) fn run(
         &self,
         context: &EvaluationContext<'_>,
@@ -296,13 +279,15 @@ impl ProgramCode {
                         if let Some(plan) = reciprocals
                             && !plan.arguments.is_empty()
                         {
-                            let mut values = state.calls.get_mut(&index).map(|child| std::mem::take(&mut child.reciprocal_arguments)).unwrap_or_default();
+                            let mut values =
+                                state.calls.get_mut(&index).map(|child| std::mem::take(&mut child.reciprocal_arguments)).unwrap_or_default();
                             values.clear();
                             values.extend(plan.arguments.iter().map(|factor| factor.read(state)));
                             state.calls.entry(index).or_default().reciprocal_arguments = values;
                         }
                         if !call.assigned_products.is_empty() && context.scope == super::FunctionScope::PixelProcessor {
-                            let mut values = state.calls.get_mut(&index).map(|child| std::mem::take(&mut child.assigned_arguments)).unwrap_or_default();
+                            let mut values =
+                                state.calls.get_mut(&index).map(|child| std::mem::take(&mut child.assigned_arguments)).unwrap_or_default();
                             values.clear();
                             values.extend(call.assigned_products.iter().map(|binding| binding.read(state)));
                             state.calls.entry(index).or_default().assigned_arguments = values;
@@ -315,7 +300,9 @@ impl ProgramCode {
                         let arguments = packed.as_ref().map_or(arguments, std::slice::from_ref);
                         for (i, value) in arguments.iter().enumerate() {
                             let slot = match pattern.map(|plan| &plan.target) {
-                                Some(super::function_call::PatternTarget::Arguments(slots)) => *slots.get(i).ok_or("missing function argument slot")?,
+                                Some(super::function_call::PatternTarget::Arguments(slots)) => {
+                                    *slots.get(i).ok_or("missing function argument slot")?
+                                }
                                 _ => i,
                             };
                             let name = call.inputs.get(slot).ok_or("missing function argument name")?;

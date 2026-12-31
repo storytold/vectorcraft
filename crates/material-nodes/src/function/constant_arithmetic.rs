@@ -19,7 +19,10 @@ pub(super) fn fold(program: &mut ProgramCode) {
         let (inputs, next) = program.instructions.split_at_mut(i);
         let Some(op) = next.first_mut() else { break };
         if !op.literal
-            || !matches!(op.definition.id, "add" | "sub" | "mul" | "mulscalar" | "div" | "mod" | "min" | "max" | "abs" | "neg" | "floor" | "ceil" | "sqrt")
+            || !matches!(
+                op.definition.id,
+                "add" | "sub" | "mul" | "mulscalar" | "div" | "mod" | "min" | "max" | "abs" | "neg" | "floor" | "ceil" | "sqrt"
+            )
         {
             continue;
         }

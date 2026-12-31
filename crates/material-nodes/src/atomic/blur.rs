@@ -15,18 +15,11 @@ pub(super) fn definition() -> NodeDefinition {
 }
 
 fn blur(context: &CookContext) -> CookResult {
-    blur_with(context, &mut |_, _, _| Ok(None))
-}
-
-pub fn blur_with(context: &CookContext, dispatch: &mut super::BlurDispatch<'_>) -> CookResult {
     let intensity = context.f("intensity");
     let (input, source_format) = input_resize::blur_input(context, intensity);
     let passes = resolved_passes(context);
     let [reach_x, reach_y] = passes.map(|axis| axis.reach);
     let tile = passes.map(|axis| axis.tile);
-    if let Some(image) = dispatch(&input, &passes, context.format)? {
-        return Ok(vec![image]);
-    }
 
     let filter = |image: Image, reach, horizontal, source| {
         if reach <= 0.0 {
@@ -46,7 +39,7 @@ pub fn blur_with(context: &CookContext, dispatch: &mut super::BlurDispatch<'_>) 
     Ok(vec![filter(stored, reach_y, false, context.format)])
 }
 
-pub(super) fn resolved_passes(context: &CookContext<'_>) -> [super::BlurAxis; 2] {
+fn resolved_passes(context: &CookContext<'_>) -> [super::BlurAxis; 2] {
     const BASE_RESOLUTION: f32 = 256.0;
     let intensity = context.f("intensity");
     let radius = intensity.max(0.0) * context.w.min(context.h) as f32 / BASE_RESOLUTION;

@@ -23,7 +23,9 @@ pub(super) fn ranges(ends: &[u32], leading: &[Range<u32>], outer_tail: &Range<u3
     let first = receiving_pair(ends, 54, 32, true)?;
     let middle = receiving_pair(ends, 50, 16, false)?;
     let last = receiving_pair(ends, 58, 0, false)?;
-    if first.split_width != SUBTREES || first.pending.len() != SUBTREES || [&middle, &last].iter().any(|pair| pair.split_width != 1 || pair.pending.len() != 1)
+    if first.split_width != SUBTREES
+        || first.pending.len() != SUBTREES
+        || [&middle, &last].iter().any(|pair| pair.split_width != 1 || pair.pending.len() != 1)
     {
         return None;
     }

@@ -20,7 +20,13 @@ impl SiblingOffsets {
             .iter()
             .map(|&start| {
                 // A shallower draw can separate adjacent depth-five subtrees. It stays with the parent.
-                let end = self.starts.iter().filter_map(|level| level.get(level.partition_point(|&offset| offset <= start))).copied().min().unwrap_or(total);
+                let end = self
+                    .starts
+                    .iter()
+                    .filter_map(|level| level.get(level.partition_point(|&offset| offset <= start)))
+                    .copied()
+                    .min()
+                    .unwrap_or(total);
                 start..end
             })
             .collect()
@@ -113,7 +119,8 @@ impl UnderfilledQuadrants {
         groups[Second as usize].extend(second.kept());
         groups[Second as usize].extend(third.deferred());
         groups[Third as usize].extend(third.kept());
-        groups[Middle as usize].extend([(middle_start, middle_pair, middle_used..gap.start), (middle_start, middle_pair, gap.end..middle_pair.total)]);
+        groups[Middle as usize]
+            .extend([(middle_start, middle_pair, middle_used..gap.start), (middle_start, middle_pair, gap.end..middle_pair.total)]);
         groups[Middle as usize].extend(first.deferred());
         groups[Final as usize].extend([(final_start, final_pair, third_used..final_pair.total), (middle_start, middle_pair, gap.clone())]);
 

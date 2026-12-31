@@ -3,13 +3,10 @@ use materialcraft_core::{FunctionGraph, PatternGraph, PatternNodeKind, Value};
 use std::collections::BTreeMap;
 
 mod paired_batches;
-mod probe;
 mod repeated_quadrants;
 mod sparse_quadrants;
 mod terminal_quadrants;
-mod unavailable;
 mod underfilled_quadrants;
-mod unreadable;
 
 fn coverage(shape: i32, x: f32, y: f32, variation: f32) -> f32 {
     let sample = super::shape::prepare(shape, variation);
@@ -46,8 +43,11 @@ fn bell_stamps_keep_signed_samples_until_blending() {
     let variables = BTreeMap::from([("$tiling".into(), Value::Int(0))]);
     for (mode, expected) in [(0, [0xb2f2_8000, 0xb363_46e0]), (1, [0; 2])] {
         let mut graph = PatternGraph::with_root(PatternNodeKind::Quadrant);
-        graph.nodes[0].parameters =
-            BTreeMap::from([("patterntype".into(), Value::Int(5)), ("blendingmode".into(), Value::Int(mode)), ("patternsize".into(), Value::Float2([1.0; 2]))]);
+        graph.nodes[0].parameters = BTreeMap::from([
+            ("patterntype".into(), Value::Int(5)),
+            ("blendingmode".into(), Value::Int(mode)),
+            ("patternsize".into(), Value::Float2([1.0; 2])),
+        ]);
         let image = cook_at_size(graph, &variables, 316163, 64).unwrap().remove(0);
         let samples = [(10, 8), (54, 9)].map(|(x, y)| image.get_gray(x, y, false).to_bits());
         assert_eq!(samples, expected, "blend mode {mode}");
@@ -241,7 +241,8 @@ fn stamp_on_background(graph: PatternGraph, color: bool, gain: f32, background: 
 
 fn assert_stamp_pixel(shape: i32, color: bool, tint: Value, gain: f32, background: f32, expected: [u32; 4]) {
     let mut graph = PatternGraph::with_root(PatternNodeKind::Quadrant);
-    graph.nodes[0].parameters = BTreeMap::from([("patterntype".into(), Value::Int(shape)), ("opacity".into(), tint), ("blendingmode".into(), Value::Int(0))]);
+    graph.nodes[0].parameters =
+        BTreeMap::from([("patterntype".into(), Value::Int(shape)), ("opacity".into(), tint), ("blendingmode".into(), Value::Int(0))]);
     let image = stamp_on_background(graph, color, gain, [background; 4], 7);
     let pixel = image.get(16, 16, false).map(f32::to_bits);
     assert_eq!(&pixel[..image.channels()], &expected[..image.channels()], "shape {shape}, color {color}, opacity {gain}");
@@ -958,7 +959,9 @@ fn a_receiving_tile_batch_can_cross_the_middle_of_its_quadrant() {
     // Parents 28,996 and 24,640 exchange order when the next copy fills
     // the first half of the receiving 256-parent quadrant.
     // Parents 29,824 and 32,596 check the order once that half is full.
-    for (extra, negative, small, expected) in [(167, [90, 64], [8, 64], f32::EPSILON * 0.25), (168, [90, 64], [8, 64], 0.0), (169, [96, 72], [126, 112], 0.0)] {
+    for (extra, negative, small, expected) in
+        [(167, [90, 64], [8, 64], f32::EPSILON * 0.25), (168, [90, 64], [8, 64], 0.0), (169, [96, 72], [126, 112], 0.0)]
+    {
         let value = two_tree_copy_field_readout(negative, small, |group| match group {
             256 => 189,
             309 => 85,
@@ -2074,7 +2077,8 @@ fn an_iterators_seed_settings_apply_to_its_repeated_branch() {
         ]);
     }
     let variables = BTreeMap::from([("$tiling".into(), Value::Int(0))]);
-    for (inherit, seed, left, right) in [(true, 42, 0x3e2a_2edc, 0x3e37_d570), (false, 42, 0x3e2a_2edc, 0x3ec2_59fa), (false, 329779, 0x3f14_0041, 0x3ec2_59fa)]
+    for (inherit, seed, left, right) in
+        [(true, 42, 0x3e2a_2edc, 0x3e37_d570), (false, 42, 0x3e2a_2edc, 0x3ec2_59fa), (false, 329779, 0x3f14_0041, 0x3ec2_59fa)]
     {
         graph.nodes[0].parameters.insert("randominherited".into(), Value::Bool(inherit));
         let image = cook_in_regions(graph.clone(), &variables, seed, [16; 2], [[0.0, 1.0, 0.0, 1.0]; 2], 0.125).unwrap().remove(0);
@@ -2120,10 +2124,13 @@ fn a_nested_iterators_initial_branch_inherits_the_callers_number() {
         graph.nodes[0].parameters.insert("numberadded".into(), Value::Int(outer));
         graph.nodes[1].parameters.insert("numberadded".into(), Value::Int(inner));
         let image = cook_at_dimensions(graph.clone(), &variables, seed, width, height).unwrap().remove(0);
+        assert_eq!(image.data().len(), (width * height) as usize);
+        let left = vec![left; width as usize / 2];
+        let right = vec![right; width as usize / 2];
         for row in image.data().chunks_exact(width as usize) {
             let (a, b) = row.split_at(width as usize / 2);
-            assert!(a.iter().all(|&pixel| pixel == left), "outer {outer}, inner {inner}, initial branch");
-            assert!(b.iter().all(|&pixel| pixel == right), "outer {outer}, inner {inner}, repeated branch");
+            assert_eq!(a, left, "outer {outer}, inner {inner}, initial branch");
+            assert_eq!(b, right, "outer {outer}, inner {inner}, repeated branch");
         }
     }
 }
@@ -2147,6 +2154,7 @@ fn long_pattern_iterations_charge_only_connected_visits() {
         graph.nodes[0].parameters.insert("numberadded".into(), Value::Int(count));
         graph.nodes[0].children = vec![initial, repeated];
         let image = cook_at_size(graph.clone(), &BTreeMap::new(), 452933, 4).unwrap().remove(0);
+        assert_eq!(image.data().len(), 16);
         assert!(image.data().iter().all(|&v| v == expected));
     }
 }
@@ -2225,7 +2233,7 @@ fn render_with_inputs_and_visit_limit(graph: &PatternGraph, inputs: &[Option<cra
         resource: &|_| None,
         vars: &BTreeMap::new(),
     };
-    super::evaluation::cook_with_visit_limit(&context, &[], limit, false)
+    super::evaluation::evaluate(&context, &[], limit, false, None).map(|(image, _)| vec![image])
 }
 
 #[test]
@@ -2650,8 +2658,11 @@ fn a_seeded_branch_offset_keeps_every_scheduled_child() {
     let y = offset.add("rand", &[span], None);
     offset.output = Some(offset.add("vector2", &[x, y], None));
     graph.nodes[9].parameters.insert("branchoffset".into(), Value::Function(Box::new(offset.clone())));
-    graph.nodes[10].parameters =
-        BTreeMap::from([("patterntype".into(), Value::Int(2)), ("patternsize".into(), Value::Float2([96.0, 48.0])), ("opacity".into(), Value::Float(0.125))]);
+    graph.nodes[10].parameters = BTreeMap::from([
+        ("patterntype".into(), Value::Int(2)),
+        ("patternsize".into(), Value::Float2([96.0, 48.0])),
+        ("opacity".into(), Value::Float(0.125)),
+    ]);
     let mut ordinary = graph.clone();
     // An equivalent Sequence uses the general evaluator and leaves the random stream intact.
     let value = offset.output.unwrap();
@@ -2934,7 +2945,8 @@ fn missing_direct_pattern_inputs_use_the_field_default() {
         (FunctionGraph::input("tint", ValueType::Float4), None, 1.0),
     ] {
         let mut graph = PatternGraph::with_root(PatternNodeKind::Quadrant);
-        graph.nodes[0].parameters = BTreeMap::from([("patterntype".into(), Value::Int(2)), ("opacity".into(), Value::Function(Box::new(expression)))]);
+        graph.nodes[0].parameters =
+            BTreeMap::from([("patterntype".into(), Value::Int(2)), ("opacity".into(), Value::Function(Box::new(expression)))]);
         let vars = binding.map(|v| ("strength".into(), Value::Float(v))).into_iter().collect();
         let image = cook_with_variables(graph, &vars, 7).unwrap().remove(0);
         assert_eq!(image.get_gray(8, 8, false), expected);
@@ -2946,16 +2958,22 @@ fn missing_direct_pattern_inputs_use_the_field_default() {
     graph.nodes[0].parameters.insert("numberadded".into(), Value::Function(Box::new(FunctionGraph::input("count", ValueType::Integer))));
     graph.nodes[1].parameters.insert("patterntype".into(), Value::Int(2));
     graph.nodes[1].parameters.insert("patternsize".into(), Value::Function(Box::new(FunctionGraph::input("extent", ValueType::Float2))));
-    assert!(cook(graph).unwrap()[0].data().iter().all(|&value| value == 1.0));
+    let image = cook(graph).unwrap().remove(0);
+    assert_eq!(image.data().len(), 256);
+    assert!(image.data().iter().all(|&value| value == 1.0));
 }
 
 #[test]
 fn a_sibling_can_update_a_binding_declared_by_the_parent() {
     use materialcraft_core::ValueType;
 
-    for (published, initialized, writer_first, expected) in
-        [(None, false, true, 1.0), (Some(0.25), false, true, 0.25), (Some(0.25), true, true, 0.75), (None, true, true, 0.75), (Some(0.25), true, false, 0.5625)]
-    {
+    for (published, initialized, writer_first, expected) in [
+        (None, false, true, 1.0),
+        (Some(0.25), false, true, 0.25),
+        (Some(0.25), true, true, 0.75),
+        (None, true, true, 0.75),
+        (Some(0.25), true, false, 0.5625),
+    ] {
         let mut graph = PatternGraph::with_root(PatternNodeKind::Iterate);
         let writer = graph.add(PatternNodeKind::Quadrant).unwrap();
         let reader = graph.add(PatternNodeKind::Quadrant).unwrap();
@@ -3150,7 +3168,9 @@ fn a_quadrant_only_publishes_writes_from_active_stamp_properties() {
         expression.output = Some(expression.add("sequence", &[write, result], None));
         parent.insert(property.into(), Value::Function(Box::new(expression)));
         graph.nodes[1].parameters.insert("patterntype".into(), Value::Int(2));
-        graph.nodes[1].parameters.insert("opacity".into(), Value::Function(Box::new(FunctionGraph::input("marker", materialcraft_core::ValueType::Float))));
+        graph.nodes[1]
+            .parameters
+            .insert("opacity".into(), Value::Function(Box::new(FunctionGraph::input("marker", materialcraft_core::ValueType::Float))));
         let image = cook_with_variables(graph, &BTreeMap::from([("marker".into(), Value::Float(0.125))]), 19).unwrap().remove(0);
         assert_eq!(image.get_gray(3, 3, false), expected, "pattern {pattern}, property {property}");
     }
@@ -3174,7 +3194,9 @@ fn an_empty_switch_still_runs_its_seed_assignment() {
     advance.output = Some(advance.add("sequence", &[set, zero], None));
     graph.nodes[2].parameters.insert("randomseed".into(), Value::Function(Box::new(advance)));
     graph.nodes[3].parameters.insert("patterntype".into(), Value::Int(2));
-    graph.nodes[3].parameters.insert("opacity".into(), Value::Function(Box::new(FunctionGraph::input("count", materialcraft_core::ValueType::Float))));
+    graph.nodes[3]
+        .parameters
+        .insert("opacity".into(), Value::Function(Box::new(FunctionGraph::input("count", materialcraft_core::ValueType::Float))));
     assert_eq!(cook(graph).unwrap()[0].get_gray(3, 11, false), 1.0);
 }
 
@@ -3198,6 +3220,7 @@ fn iterate_preserves_assignments_from_previous_iterations() {
     graph.nodes[1].parameters.insert("opacity".into(), Value::Function(Box::new(increment)));
     let image = cook(graph).unwrap().remove(0);
 
+    assert_eq!(image.data().len(), 256);
     assert!(image.data().iter().all(|value| *value == 6.0), "expected 1 + 2 + 3, got {:?}", image.mean());
 }
 
@@ -3281,7 +3304,9 @@ fn a_pattern_seed_expression_runs_before_the_stamp_properties() {
     let save = seed.add("set", &[draw], Some(Value::Text("seed_draw".into())));
     let local = seed.add_constant(Value::Int(43));
     seed.output = Some(seed.add("sequence", &[save, local], None));
-    for (inherits, scope_value, expected) in [(true, false, 0x3f4fd146), (false, false, 0x3e98dd54), (true, true, 0x3ed93158), (false, true, 0x3ed93158)] {
+    for (inherits, scope_value, expected) in
+        [(true, false, 0x3f4fd146), (false, false, 0x3e98dd54), (true, true, 0x3ed93158), (false, true, 0x3ed93158)]
+    {
         let mut graph = PatternGraph::with_root(PatternNodeKind::Quadrant);
         let params = &mut graph.nodes[0].parameters;
         params.insert("randominherited".into(), Value::Bool(inherits));
@@ -3416,8 +3441,10 @@ fn image_selectors_use_zero_based_slots_and_override_packed_patterns() {
             };
             node.parameters.insert("imageindex".into(), selector);
         }
-        let parameters =
-            resolve_params(definition, &BTreeMap::from([("pattern".into(), Value::PatternGraph(Box::new(graph))), ("color_mode".into(), Value::Bool(false))]));
+        let parameters = resolve_params(
+            definition,
+            &BTreeMap::from([("pattern".into(), Value::PatternGraph(Box::new(graph))), ("color_mode".into(), Value::Bool(false))]),
+        );
         let context = CookContext {
             input_formats: &[],
             format: materialcraft_core::OutputFormat::F32,
@@ -3519,9 +3546,12 @@ fn bitmap_stamp_filters_use_the_selected_source_level() {
     use materialcraft_core::OutputFormat;
 
     let input = craft_texture::Image::gray(64, 64, |x, y| ((47 * x + 31 * y + 7 * x * y + 13) % 256) as f32 / 255.0).with_integer_sampling(true);
-    for (mode, expected) in
-        [(None, [0x3f4ea0cf, 0x3ecc32cc]), (Some(0), [0x3f4ea0cf, 0x3ecc32cc]), (Some(1), [0x3f5e5ade, 0x3e2cf0ac]), (Some(2), [0x3f62e2e3, 0x3e109090])]
-    {
+    for (mode, expected) in [
+        (None, [0x3f4ea0cf, 0x3ecc32cc]),
+        (Some(0), [0x3f4ea0cf, 0x3ecc32cc]),
+        (Some(1), [0x3f5e5ade, 0x3e2cf0ac]),
+        (Some(2), [0x3f62e2e3, 0x3e109090]),
+    ] {
         let mut stamp = vec![("patternsize", Value::Float2([0.375; 2]))];
         if let Some(mode) = mode {
             stamp.push(("imagefiltering", Value::Int(mode)));
@@ -3532,8 +3562,11 @@ fn bitmap_stamp_filters_use_the_selected_source_level() {
         }
     }
     for (angle, expected) in [(0.0625, 0x3f2f57af), (0.125, 0x3f0b1f8b)] {
-        let stamp =
-            [("patternsize", Value::Float2([0.17, 1.0])), ("frameoffset", Value::Float2([0.07125, -0.0390625])), ("patternrotation", Value::Float(angle))];
+        let stamp = [
+            ("patternsize", Value::Float2([0.17, 1.0])),
+            ("frameoffset", Value::Float2([0.07125, -0.0390625])),
+            ("patternrotation", Value::Float(angle)),
+        ];
         let image = render_bitmap(input.clone(), OutputFormat::U8, [64; 2], &stamp, &[("color_mode", Value::Bool(false))]);
         assert_eq!(image.get_gray(36, 29, false).to_bits(), expected, "angle {angle}");
     }
@@ -3831,7 +3864,10 @@ fn roughness_attenuates_quadrants_by_depth_and_keeps_background() {
                         _ => value + 0.1,
                     };
 
-                    assert!((pixel[channel] - expected).abs() < 1e-6, "roughness={roughness}, depth={depth}, blend={blend}, channel={channel}: {pixel:?}");
+                    assert!(
+                        (pixel[channel] - expected).abs() < 1e-6,
+                        "roughness={roughness}, depth={depth}, blend={blend}, channel={channel}: {pixel:?}"
+                    );
                 }
                 if depth > 0 {
                     assert!((image.get(15, 15, false)[0] - 0.1).abs() < 1e-6);
@@ -3886,6 +3922,7 @@ fn a_full_nine_level_quadtree_renders_one_pattern_per_pixel() {
 
     let images = (definition.cook)(&context).unwrap();
 
+    assert_eq!(images[0].data().len(), 65_536);
     assert!(images[0].data().iter().all(|value| (*value - 1.0).abs() < 1e-6));
 }
 
@@ -3964,9 +4001,7 @@ fn every_visit_draws_its_own_random_numbers() {
     let mut graph = PatternGraph::with_root(PatternNodeKind::Quadrant);
     graph.nodes[0].parameters.insert("patterntype".into(), Value::Int(0));
     let child = graph.add(PatternNodeKind::Quadrant).unwrap();
-    for slot in 0..4 {
-        graph.nodes[0].children[slot] = Some(child);
-    }
+    graph.nodes[0].children.fill(Some(child));
     square(&mut graph, 1);
     let mut function = FunctionGraph::default();
     let range = function.add_constant(Value::Float(1.0));
@@ -4024,14 +4059,50 @@ fn a_pixel_on_the_seam_of_two_patterns_is_drawn_once() {
 }
 
 #[test]
-fn explicit_gpu_mode_reports_a_declined_traversal_without_replaying_on_cpu() {
-    use unavailable::Unavailable;
+fn a_sampled_shape_decides_whether_a_live_input_draws() {
+    use craft_texture::Image;
+    use materialcraft_core::{OutputFormat, ValueType};
 
-    let mut graph = PatternGraph::with_root(PatternNodeKind::Quadrant);
-    let child = graph.add(PatternNodeKind::Quadrant).unwrap();
-    graph.nodes[0].children[0] = Some(child);
-    graph.nodes[1].parameters.insert("patterntype".into(), Value::Int(2));
-    let params = resolve_params(find("fx_map").unwrap(), &BTreeMap::from([("pattern".into(), Value::PatternGraph(Box::new(graph)))]));
+    let mut shape = FunctionGraph::default();
+    let uv = shape.add_constant(Value::Float2([0.5; 2]));
+    let sample = shape.add("samplelum", &[uv], Some(Value::Int2([0, 1])));
+    shape.output = Some(shape.add("toint1", &[sample], None));
+    let vars = BTreeMap::from([("amount".into(), Value::Float(1.0))]);
+    let format = OutputFormat::F32;
+
+    for (level, expected) in [(0.0, false), (2.0, true)] {
+        // Both switch branches are considered, although only the false one executes.
+        let mut pattern = PatternGraph::with_root(PatternNodeKind::Switch);
+        pattern.nodes[0].parameters.insert("switch".into(), Value::Bool(false));
+        pattern.nodes[0].children[1] = Some(pattern.add(PatternNodeKind::Quadrant).unwrap());
+        let leaf = pattern.nodes.last_mut().unwrap();
+        leaf.parameters.insert("patterntype".into(), Value::Function(Box::new(shape.clone())));
+        leaf.parameters.insert("opacity".into(), Value::Function(Box::new(FunctionGraph::input("amount", ValueType::Float))));
+        let params = resolve_params(find("fx_map").unwrap(), &BTreeMap::from([("pattern".into(), Value::PatternGraph(Box::new(pattern)))]));
+        let inputs = [None, Some(Image::gray(8, 8, |_, _| level))];
+        let formats = [format; 2];
+        let context = CookContext {
+            w: 8,
+            h: 8,
+            seed: 1,
+            format,
+            tile: false,
+            inputs: &inputs,
+            input_formats: &formats,
+            params: &params,
+            vars: &vars,
+            resource: &|_| None,
+        };
+
+        let (_, bound) = super::cook_with_image_dependencies(&context, &[], false, None).unwrap();
+
+        assert_eq!(bound, expected, "a level of {level}");
+    }
+}
+
+#[test]
+fn a_set_cancel_flag_ends_the_traversal() {
+    let params = resolve_params(find("fx_map").unwrap(), &BTreeMap::new());
     let vars = BTreeMap::new();
     let context = CookContext {
         w: 8,
@@ -4045,122 +4116,11 @@ fn explicit_gpu_mode_reports_a_declined_traversal_without_replaying_on_cpu() {
         vars: &vars,
         resource: &|_| None,
     };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    assert!(super::cook_with_image_dependencies(&context, &[], false, Some(&cancel)).is_ok());
 
-    assert!(super::cook(&context).is_ok());
-    let result = super::cook_with_material_inputs(&context, &[], false, context.format, &[], Some(&Unavailable), None);
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
 
-    assert!(matches!(result, Err(error) if error.contains("GPU traversal")));
-}
-
-#[test]
-fn unused_device_inputs_do_not_block_cpu_rendering() {
-    use crate::atomic::MaterialImage;
-    use craft_texture::{Image, Kind};
-    use materialcraft_core::OutputFormat;
-    use unreadable::Unreadable;
-
-    let format = OutputFormat::F32;
-    let unused = MaterialImage::new([8, 8], Kind::Gray, format, std::sync::Arc::new(Unreadable), || None);
-    let mut pattern = PatternGraph::with_root(PatternNodeKind::Quadrant);
-    pattern.nodes[0].parameters.insert("patterntype".into(), Value::Int(2));
-    let params = resolve_params(
-        find("fx_map").unwrap(),
-        &BTreeMap::from([("pattern".into(), Value::PatternGraph(Box::new(pattern))), ("color_mode".into(), Value::Bool(false))]),
-    );
-    let vars = BTreeMap::new();
-    let context = CookContext {
-        w: 8,
-        h: 8,
-        seed: 1,
-        format,
-        tile: false,
-        inputs: &[Some(Image::gray(8, 8, |_, _| 0.25)), None],
-        input_formats: &[format; 2],
-        params: &params,
-        vars: &vars,
-        resource: &|_| None,
-    };
-    let expected = super::cook(&context).unwrap().remove(0);
-
-    let (analytic, _, _) = super::cook_with_material_inputs(&context, &[], false, format, &[None, Some(&unused)], None, None).unwrap();
-    let (background, _, _) = super::cook_with_executor(&context, &[], false, format, Some(&unused), None, None).unwrap();
-
-    assert!(unused.host_pending());
-    assert_eq!(analytic.into_host().unwrap().data(), expected.data());
-    assert_eq!(background.into_host().unwrap().data(), expected.data());
-
-    let context = CookContext { inputs: &[], ..context };
-    let wrong_kind = MaterialImage::new([8, 8], Kind::Color, format, std::sync::Arc::new(Unreadable), || None);
-    let host = CookContext { inputs: &[Some(Image::filled(8, 8, Kind::Color, [1.0; 4]))], ..context };
-    let expected = super::cook(&host).unwrap().remove(0);
-    let (result, _, _) = super::cook_with_material_inputs(&context, &[], false, format, &[Some(&wrong_kind)], None, None).unwrap();
-
-    assert!(wrong_kind.host_pending());
-    assert_eq!(result.into_host().unwrap().data(), expected.data());
-    assert!(super::cook_with_material_inputs(&context, &[], false, format, &[Some(&unused)], None, None).is_err());
-}
-
-#[test]
-fn bound_draw_analysis_only_probes_texels_and_keeps_unknown_dependencies() {
-    use crate::atomic::MaterialImage;
-    use craft_texture::Kind;
-    use materialcraft_core::{OutputFormat, ValueType};
-    use probe::Probe;
-    use std::sync::{Arc, atomic::Ordering};
-
-    let mut shape = FunctionGraph::default();
-    let uv = shape.add_constant(Value::Float2([0.5; 2]));
-    let sample = shape.add("samplelum", &[uv], Some(Value::Int2([0, 1])));
-    shape.output = Some(shape.add("toint1", &[sample], None));
-
-    // Exercise the same device read limit across leaves and within a single expression.
-    let mut long_shape = FunctionGraph::default();
-    let mut total = long_shape.add_constant(Value::Float(0.0));
-    for x in 0..32 {
-        let uv = long_shape.add_constant(Value::Float2([x as f32 / 32.0, 0.5]));
-        let sample = long_shape.add("samplelum", &[uv], Some(Value::Int2([0, 1])));
-        total = long_shape.add("add", &[total, sample], None);
-    }
-    long_shape.output = Some(long_shape.add("toint1", &[total], None));
-
-    let vars = BTreeMap::from([("amount".into(), Value::Float(1.0))]);
-    let format = OutputFormat::F32;
-
-    let cases = [
-        (1, &shape, Some(0.0), false, 1),
-        (1, &shape, Some(2.0), true, 1),
-        (1, &shape, None, true, 1),
-        (64, &shape, Some(0.0), true, 64),
-        (1, &long_shape, Some(0.0), true, 32),
-    ];
-    for (leaves, shape, value, expected, samples) in cases {
-        // The probe considers both switch branches. Only the false chain executes.
-        let mut pattern = PatternGraph::with_root(PatternNodeKind::Switch);
-        let mut index = 0;
-        for remaining in (0..leaves).rev() {
-            pattern.nodes[index].parameters.insert("switch".into(), Value::Bool(false));
-            pattern.nodes[index].children[1] = Some(pattern.add(PatternNodeKind::Quadrant).unwrap());
-            let leaf = pattern.nodes.last_mut().unwrap();
-            leaf.parameters.insert("patterntype".into(), Value::Function(Box::new(shape.clone())));
-            leaf.parameters.insert("opacity".into(), Value::Function(Box::new(FunctionGraph::input("amount", ValueType::Float))));
-            if remaining > 0 {
-                pattern.nodes[index].children[0] = Some(pattern.add(PatternNodeKind::Switch).unwrap());
-                index = pattern.nodes.len() - 1;
-            }
-        }
-        let params = resolve_params(find("fx_map").unwrap(), &BTreeMap::from([("pattern".into(), Value::PatternGraph(Box::new(pattern)))]));
-        let context =
-            CookContext { w: 8, h: 8, seed: 1, format, tile: false, inputs: &[], input_formats: &[], params: &params, vars: &vars, resource: &|_| None };
-        let probe = Arc::new(Probe(value, Default::default()));
-        let image = MaterialImage::new([8, 8], Kind::Gray, format, probe.clone(), || None);
-        let (_, bound, _) = super::cook_with_material_inputs(&context, &[], false, format, &[None, Some(&image)], None, None).unwrap();
-
-        assert_eq!(bound, expected, "{leaves} leaves, {value:?}");
-        let reads = probe.1.load(Ordering::Relaxed);
-        assert!(reads > 0);
-        if samples > 1 {
-            assert!(reads < samples, "the dependency probe waited for all {reads} samples");
-        }
-        assert!(image.host_pending());
-    }
+    let result = super::cook_with_image_dependencies(&context, &[], false, Some(&cancel));
+    assert_eq!(result.err().as_deref(), Some(crate::CANCELED));
 }

@@ -12,7 +12,8 @@ pub(super) fn pattern_planning_end(program: &super::ProgramCode) -> usize {
     {
         return instructions.len();
     }
-    let Some(first_call) = instructions.iter().position(|op| op.call.as_ref().is_some_and(|call| call.pattern_access != PatternAccess::Arguments)) else {
+    let Some(first_call) = instructions.iter().position(|op| op.call.as_ref().is_some_and(|call| call.pattern_access != PatternAccess::Arguments))
+    else {
         return instructions.len();
     };
     let Some(root) = instructions.get(program.output) else { return 0 };

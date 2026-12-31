@@ -79,8 +79,16 @@ impl Geometry {
                         let mut nearest = if best == EMPTY { f32::INFINITY } else { self.squared_distance(x, y, best) };
                         let [left, column, right] = xs[x];
                         // Equal distances keep the current winner. Visit opposing axial pairs before diagonal pairs.
-                        let neighbors =
-                            [(right, row), (left, row), (column, below), (column, above), (right, below), (left, above), (right, above), (left, below)];
+                        let neighbors = [
+                            (right, row),
+                            (left, row),
+                            (column, below),
+                            (column, above),
+                            (right, below),
+                            (left, above),
+                            (right, above),
+                            (left, below),
+                        ];
                         for (sx, sy) in neighbors {
                             let Some((sx, sy)) = sx.zip(sy) else { continue };
                             let candidate = sites[sy * width + sx];
@@ -107,7 +115,15 @@ fn attenuate(mut pixel: [f32; 4], gray: bool, weight: f32) -> [f32; 4] {
     pixel
 }
 
-pub(super) fn render(mask: &Image, source: Option<&Image>, radius: f32, tile: [bool; 2], metric: i32, combine: bool, stretched: bool) -> Result<Image, String> {
+pub(super) fn render(
+    mask: &Image,
+    source: Option<&Image>,
+    radius: f32,
+    tile: [bool; 2],
+    metric: i32,
+    combine: bool,
+    stretched: bool,
+) -> Result<Image, String> {
     let (width, height) = (mask.width(), mask.height());
     // Reserve the final coordinate pair as the missing-site marker.
     if width == 0 || height == 0 || width > u32::from(u16::MAX) || height > u32::from(u16::MAX) {
@@ -119,7 +135,9 @@ pub(super) fn render(mask: &Image, source: Option<&Image>, radius: f32, tile: [b
         let result = match source {
             None => Image::filled(width, height, Kind::Gray, [0.0; 4]),
             Some(src) if empty && !tiled => Image::filled(width, height, src.kind(), src.get(0, 0, false)),
-            Some(src) if combine => Image::generate(width, height, src.kind(), |x, y| attenuate(src.get(x.into(), y.into(), false), src.is_gray(), 0.0)),
+            Some(src) if combine => {
+                Image::generate(width, height, src.kind(), |x, y| attenuate(src.get(x.into(), y.into(), false), src.is_gray(), 0.0))
+            }
             Some(src) => src.clone(),
         };
         return Ok(result);

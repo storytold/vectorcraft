@@ -50,7 +50,8 @@ fn transformation(context: &CookContext) -> CookResult {
     }
 
     let nearest = context.i("filtering") == 1;
-    let source_format = context.input_formats.first().copied().unwrap_or(if input.integer_sampling() { OutputFormat::U16 } else { OutputFormat::F32 });
+    let source_format =
+        context.input_formats.first().copied().unwrap_or(if input.integer_sampling() { OutputFormat::U16 } else { OutputFormat::F32 });
     let tiling = context.tiling_axes();
     let centered = offset == [0.0; 2] && matches!(matrix, [1.0 | -1.0, 0.0, 0.0, 1.0 | -1.0] | [0.0, 1.0 | -1.0, 1.0 | -1.0, 0.0]);
     let (input, sample_format) = if centered && !nearest && context.i("mip_mode") == 0 {
@@ -94,7 +95,8 @@ fn resize_intermediate_levels(
 
     // Work backwards so unequal ratios reach the final step together
     while next != source {
-        next = std::array::from_fn(|i| if next[i] > source[i] { next[i].div_ceil(2).max(source[i]) } else { next[i].saturating_mul(2).min(source[i]) });
+        next =
+            std::array::from_fn(|i| if next[i] > source[i] { next[i].div_ceil(2).max(source[i]) } else { next[i].saturating_mul(2).min(source[i]) });
         if next != source {
             levels.push(next);
         }
@@ -410,7 +412,8 @@ mod tests {
     #[test]
     fn matte_uses_the_inputs_storage_even_with_a_float_output() {
         let matte = [0.5, 0.1, -0.312345, 1.144444];
-        let params = resolve_params(&definition(), &BTreeMap::from([("offset".into(), Value::Float2([1.0, 1.0])), ("matte".into(), Value::Color(matte))]));
+        let params =
+            resolve_params(&definition(), &BTreeMap::from([("offset".into(), Value::Float2([1.0, 1.0])), ("matte".into(), Value::Color(matte))]));
         let vars = BTreeMap::new();
         for (format, expected) in [
             (OutputFormat::U8, [127.0 / 255.0, 25.0 / 255.0, 0.0, 1.0]),

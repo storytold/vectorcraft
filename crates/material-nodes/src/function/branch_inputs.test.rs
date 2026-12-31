@@ -105,7 +105,8 @@ fn shared_conditional_draws_follow_their_arm_and_keep_their_original_position() 
     for scope in [FunctionScope::Node, FunctionScope::PixelProcessor, FunctionScope::ValueProcessor, FunctionScope::FxMap] {
         for first in [true, false] {
             let values = BTreeMap::from([("first".into(), Value::Bool(first))]);
-            let ctx = EvaluationContext { scope, size: [16.0; 2], position: [0.03125; 2], images: &[], image_formats: &[], tile: true, variables: &values };
+            let ctx =
+                EvaluationContext { scope, size: [16.0; 2], position: [0.03125; 2], images: &[], image_formats: &[], tile: true, variables: &values };
             for seed in [3, 20] {
                 graph.output = Some(control);
                 let Value::Float3([r1, r2, r3]) = compile(&graph, seed).unwrap().evaluate(&ctx, &mut EvaluationState::default()).unwrap() else {
@@ -147,7 +148,8 @@ fn an_assignment_shared_only_with_the_later_arm_keeps_the_earlier_arms_read() {
     for scope in [FunctionScope::Node, FunctionScope::PixelProcessor, FunctionScope::ValueProcessor, FunctionScope::FxMap] {
         for first in [false, true] {
             let values = BTreeMap::from([("first".into(), Value::Bool(first))]);
-            let ctx = EvaluationContext { scope, size: [16.0; 2], position: [0.03125; 2], images: &[], image_formats: &[], tile: true, variables: &values };
+            let ctx =
+                EvaluationContext { scope, size: [16.0; 2], position: [0.03125; 2], images: &[], image_formats: &[], tile: true, variables: &values };
             for (root, expected) in [(left_result, 0.78125), (right_result, if first { 0.28125 } else { 0.78125 })] {
                 graph.output = Some(root);
                 assert_eq!(
@@ -307,8 +309,15 @@ fn a_pattern_conditional_with_a_literal_test_leaves_unused_draws_for_later() {
 }
 
 fn pattern_sample(graph: &FunctionGraph, seed: u32, variables: &BTreeMap<String, Value>) -> Value {
-    let context =
-        EvaluationContext { scope: FunctionScope::FxMap, position: [0.5; 2], size: [16.0; 2], images: &[], image_formats: &[], tile: true, variables };
+    let context = EvaluationContext {
+        scope: FunctionScope::FxMap,
+        position: [0.5; 2],
+        size: [16.0; 2],
+        images: &[],
+        image_formats: &[],
+        tile: true,
+        variables,
+    };
     compile(graph, seed).unwrap().evaluate(&context, &mut EvaluationState::default()).unwrap()
 }
 
@@ -421,7 +430,8 @@ fn pattern_draws_with_computed_arguments_keep_their_place_across_a_choice() {
         graph.output = Some(graph.add("sequence", &[saved, result], None));
         for (seed, words) in expected {
             for (flag, word) in [false, true].into_iter().zip(words) {
-                let variables = BTreeMap::from([("switch".into(), Value::Bool(flag)), ("weight".into(), Value::Float(0.5)), ("count".into(), Value::Int(7))]);
+                let variables =
+                    BTreeMap::from([("switch".into(), Value::Bool(flag)), ("weight".into(), Value::Float(0.5)), ("count".into(), Value::Int(7))]);
                 assert_eq!(pattern_sample(&graph, seed, &variables), Value::Float(f32::from_bits(word)), "{seed}, {flag}, {called}");
             }
         }

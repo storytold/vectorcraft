@@ -1,4 +1,6 @@
-use super::{FunctionScope, ProgramCode, arithmetic, function_call::PatternTarget, instruction::Instruction, sequence_prefix::Visit, value_type, vector};
+use super::{
+    FunctionScope, ProgramCode, arithmetic, function_call::PatternTarget, instruction::Instruction, sequence_prefix::Visit, value_type, vector,
+};
 use crate::random::FunctionRandom;
 use materialcraft_core::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,7 +42,12 @@ fn apply(instruction: &Instruction, inputs: &[Value], random: &mut FunctionRando
 impl<'a> PatternExpression<'a> {
     /// The optional tint is the common scalar register and the selected branch.
     /// Its Sequence publishes a vector before evaluating that scalar.
-    pub(crate) fn bind(program: &'a ProgramCode, variables: &BTreeMap<String, Value>, assigned: &BTreeSet<&str>, tint: Option<(usize, bool)>) -> Option<Self> {
+    pub(crate) fn bind(
+        program: &'a ProgramCode,
+        variables: &BTreeMap<String, Value>,
+        assigned: &BTreeSet<&str>,
+        tint: Option<(usize, bool)>,
+    ) -> Option<Self> {
         // Large and control-dependent expressions stay with the bounded stack evaluator.
         if program.instructions.len() > 96 {
             return None;
@@ -202,8 +209,8 @@ impl<'a> Builder<'a, '_> {
                         self.fixed(self.variables.get(name)?)?
                     }
                 }
-                "add" | "sub" | "mul" | "mulscalar" | "div" | "mod" | "dot" | "rand" | "neg" | "sqrt" | "sin" | "cos" | "vector2" | "cartesian" | "min"
-                | "max" | "lerp" => {
+                "add" | "sub" | "mul" | "mulscalar" | "div" | "mod" | "dot" | "rand" | "neg" | "sqrt" | "sin" | "cos" | "vector2" | "cartesian"
+                | "min" | "max" | "lerp" => {
                     if op.inputs.len() > 3 {
                         return None;
                     }

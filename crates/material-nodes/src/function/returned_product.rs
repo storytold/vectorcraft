@@ -1,4 +1,6 @@
-use super::{EvaluationState, ProgramCode, arithmetic::flush_subnormal, instruction::Instruction, product_sum::ProductSum, reciprocal::Factor, value_type};
+use super::{
+    EvaluationState, ProgramCode, arithmetic::flush_subnormal, instruction::Instruction, product_sum::ProductSum, reciprocal::Factor, value_type,
+};
 use materialcraft_core::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -134,7 +136,12 @@ pub(super) fn float_width(code: u32) -> usize {
 }
 
 /// Packing and component selection forward a lane without observing its rounded value.
-pub(super) fn forwarded<T: Copy>(op: &Instruction, instructions: &[Instruction], origins: &[[Option<T>; 4]], padding: Option<T>) -> Option<[Option<T>; 4]> {
+pub(super) fn forwarded<T: Copy>(
+    op: &Instruction,
+    instructions: &[Instruction],
+    origins: &[[Option<T>; 4]],
+    padding: Option<T>,
+) -> Option<[Option<T>; 4]> {
     let mut out = [None; 4];
     match (op.definition.id, op.inputs.as_slice()) {
         ("vector2" | "vector3" | "vector4", [left, right]) => {
@@ -212,7 +219,10 @@ pub(super) fn identify(program: &mut ProgramCode, mut returned: BTreeMap<usize, 
                 ("get_float1" | "get_float2" | "get_float3" | "get_float4", [], Some(Value::Text(name))) => assigned.get(name.as_str()).copied(),
                 ("sequence", &[_, last], _) | ("passthrough", &[last], _) => Some(source(last)),
                 ("mulscalar", &[input, scale], _)
-                    if program.instructions.get(scale).is_some_and(|op| op.definition.id == "const_float1" && op.value == Some(Value::Float(1.0))) =>
+                    if program
+                        .instructions
+                        .get(scale)
+                        .is_some_and(|op| op.definition.id == "const_float1" && op.value == Some(Value::Float(1.0))) =>
                 {
                     let lanes = source(input);
                     if lanes.iter().any(Option::is_some) {
@@ -239,7 +249,9 @@ pub(super) fn identify(program: &mut ProgramCode, mut returned: BTreeMap<usize, 
         let lanes_of = |i: usize| origins.get(i).copied().unwrap_or([None; 4]);
         let sides = match (op.definition.id, op.inputs.as_slice()) {
             ("add" | "sub", &[left, right]) => Some([lanes_of(left), lanes_of(right)]),
-            ("lerp", &[_, second, weight]) if program.instructions.get(weight).is_some_and(|w| w.type_code == 256) => Some([lanes_of(second), [None; 4]]),
+            ("lerp", &[_, second, weight]) if program.instructions.get(weight).is_some_and(|w| w.type_code == 256) => {
+                Some([lanes_of(second), [None; 4]])
+            }
             _ => None,
         };
         if width > 0
@@ -272,7 +284,8 @@ pub(super) fn identify(program: &mut ProgramCode, mut returned: BTreeMap<usize, 
             for (i, lane) in lanes.iter_mut().take(width).enumerate() {
                 *lane = Some(products.len());
                 let j = if op.definition.id == "mulscalar" { 0 } else { i };
-                products.push((Source { components: [i as u8, j as u8], operation, ..Source::local([a, b].map(Factor::Register)) }, Reads::default()));
+                products
+                    .push((Source { components: [i as u8, j as u8], operation, ..Source::local([a, b].map(Factor::Register)) }, Reads::default()));
             }
         } else if let Some(exports) = returned.remove(&index) {
             // Two returned lanes can reference the same product. Count their downstream reads together.

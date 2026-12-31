@@ -43,7 +43,13 @@ pub(super) fn project(
                     }
                     None => {
                         let register = original.len() + generated.len();
-                        generated.push(Instruction::new(source.id, catalog::definition("swizzle1")?, vec![index], Some(Value::Int(lane as i32)), 256));
+                        generated.push(Instruction::new(
+                            source.id,
+                            catalog::definition("swizzle1")?,
+                            vec![index],
+                            Some(Value::Int(lane as i32)),
+                            256,
+                        ));
                         register
                     }
                 }
@@ -59,7 +65,12 @@ pub(super) fn project(
 }
 
 /// Pack the scalar results with the ordinary vector instructions, preserving shared registers.
-pub(super) fn pack(op: &Instruction, original_len: usize, channels: &[Option<PatternComponent>; 4], generated: &mut Vec<Instruction>) -> Option<usize> {
+pub(super) fn pack(
+    op: &Instruction,
+    original_len: usize,
+    channels: &[Option<PatternComponent>; 4],
+    generated: &mut Vec<Instruction>,
+) -> Option<usize> {
     let (first, rest) = channels.get(..float_width(op.type_code))?.split_first()?;
     let Some(PatternComponent::Register(mut packed)) = *first else { return None };
     for (channel, (kind, width)) in rest.iter().zip([("vector2", 512), ("vector3", 1024), ("vector4", 2048)]) {

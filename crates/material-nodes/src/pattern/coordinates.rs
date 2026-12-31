@@ -38,7 +38,8 @@ impl PixelPlanes {
         // Even a subpixel stamp interpolates its signed coordinates. Extents too large
         // to resolve half pixels use the ordinary footprint.
         if (0..2).any(|i| {
-            !(0.0..8_388_608.0).contains(&(2.0 * f64::from(frame.radius[i]) / f64::from(pixel_size[i]))) || projected[i].iter().any(|v| !v.is_finite())
+            !(0.0..8_388_608.0).contains(&(2.0 * f64::from(frame.radius[i]) / f64::from(pixel_size[i])))
+                || projected[i].iter().any(|v| !v.is_finite())
         }) {
             return None;
         }
@@ -109,104 +110,8 @@ impl PixelPlanes {
         planes.iter().fold(columns, |span, plane| plane.clip_strip(*origin, span, rows))
     }
 
-    /// Exact positive-u spans for the hard center of a Half bell.
-    pub fn positive_u(&self, y: u32, left: u32, right: u32) -> [u32; 2] {
-        let row = self.unclipped_row(y);
-        std::array::from_fn(|lane| {
-            let lane = lane as u32;
-            let count = (right - left).saturating_sub(lane).div_ceil(2);
-            if count == 0 {
-                return 0;
-            }
-
-            // The plane is monotone within each interpolation lane
-            let positive = |index| row(left + lane + 2 * index)[0] > 0.0;
-            let first = positive(0_u32);
-            let last = positive(count - 1);
-            let (mut lo, mut hi) = (0, count);
-            if first != last {
-                while lo < hi {
-                    let mid = lo + (hi - lo) / 2;
-                    if positive(mid) == first {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-            }
-
-            let (start, end) = match (first, last) {
-                (true, true) => (0, count),
-                (true, false) => (0, lo),
-                (false, true) => (lo, count),
-                (false, false) => (0, 0),
-            };
-            start | (end << 16)
-        })
-    }
-
     pub fn is_aligned(&self) -> bool {
         matches!(self.mapping, Mapping::Aligned { .. })
-    }
-
-    pub fn affine(&self, [x, y]: [u32; 2]) -> [[f32; 3]; 2] {
-        match &self.mapping {
-            Mapping::Aligned { axes, swap } => {
-                let mut terms = [[axes[0].step as f32, 0.0, axes[0].sample(x)], [0.0, axes[1].step as f32, axes[1].sample(y)]];
-                if *swap {
-                    terms.swap(0, 1);
-                }
-                terms
-            }
-            Mapping::Oblique { planes, origin } => planes.each_ref().map(|plane| plane.affine([x, y], *origin)),
-        }
-    }
-
-    /// Preserve interpolation guard bits before texture filtering chooses its discrete tap weights.
-    pub fn gpu_terms(&self) -> [[f32; 12]; 2] {
-        match &self.mapping {
-            Mapping::Aligned { axes, swap } => {
-                let mut terms = std::array::from_fn(|axis| {
-                    let base = axes[axis].base;
-                    let high = base as f32;
-                    [
-                        high,
-                        (base - f64::from(high)) as f32,
-                        if axis == 0 { axes[axis].step as f32 } else { 0.0 },
-                        if axis == 1 { axes[axis].step as f32 } else { 0.0 },
-                        0.0,
-                        0.0,
-                        0.0,
-                        0.0,
-                        axes[axis].negative_bias as f32,
-                        0.0,
-                        0.0,
-                        0.0,
-                    ]
-                });
-                if *swap {
-                    terms.swap(0, 1);
-                }
-                terms
-            }
-            Mapping::Oblique { planes, origin } => planes.each_ref().map(|plane| plane.gpu_terms(*origin)),
-        }
-    }
-
-    pub fn gpu_fixed(&self, size: [u32; 2]) -> Option<[[u32; 16]; 2]> {
-        match &self.mapping {
-            Mapping::Aligned { axes, swap } => {
-                let mut terms = [
-                    fixed_terms(axes[0].base, [axes[0].step, 0.0], [[0.0; 2]; 2], axes[0].negative_bias, true, size, None)?,
-                    fixed_terms(axes[1].base, [0.0, axes[1].step], [[0.0; 2]; 2], axes[1].negative_bias, true, size, None)?,
-                ];
-                if *swap {
-                    terms.swap(0, 1);
-                }
-                Some(terms)
-            }
-            Mapping::Oblique { planes, origin } => Some([planes[0].gpu_fixed(*origin, size)?, planes[1].gpu_fixed(*origin, size)?]),
-        }
     }
 
     pub fn covers_any(&self, bounds: [[u32; 2]; 2], circular: bool) -> bool {
@@ -257,45 +162,6 @@ impl PixelPlanes {
             }
         }
     }
-}
-
-fn fixed_terms(base: f64, step: [f64; 2], pairs: [[f64; 2]; 2], quantum: f64, aligned: bool, size: [u32; 2], origin: Option<[f64; 2]>) -> Option<[u32; 16]> {
-    // The shader shifts one word to recover the interpolation quantum
-    for extra in 0..u32::BITS {
-        let unit = quantum / f64::from(1_u32 << extra);
-        let values = [base, step[0], step[1], pairs[0][0], pairs[0][1], pairs[1][0], pairs[1][1]].map(|value| value / unit);
-        if values.iter().any(|value| !value.is_finite() || value.fract() != 0.0) {
-            continue;
-        }
-
-        // The wider representation rounds additions like the CPU. Leave one bit for rounding carries
-        let maximum = values[0].abs()
-            + values[1].abs() * f64::from(size[0])
-            + values[2].abs() * f64::from(size[1])
-            + values[3..].iter().map(|value| value.abs()).sum::<f64>();
-        let bits = if origin.is_some() { i64::BITS - 2 } else { f64::MANTISSA_DIGITS - 3 };
-        if maximum >= (1_u64 << bits) as f64 || values[3..].iter().any(|value| value.abs() > f64::from(i32::MAX)) {
-            return None;
-        }
-
-        let mut words = [0; 16];
-        for (pair, value) in words[..6].as_chunks_mut::<2>().0.iter_mut().zip(&values[..3]) {
-            let value = *value as i64 as u64;
-            pair.copy_from_slice(&[value as u32, (value >> 32) as u32]);
-        }
-        for (word, value) in words[6..10].iter_mut().zip(&values[3..]) {
-            *word = *value as i32 as u32;
-        }
-        words[10] = (((unit.to_bits() >> 52) & 2047) as i32 - 1023) as u32;
-        words[11] = extra | (u32::from(aligned) << 8);
-        if let Some(origin) = origin {
-            words[11] |= 1 << 9;
-            words[12..14].copy_from_slice(&origin.map(|value| value as u32));
-        }
-        return Some(words);
-    }
-
-    None
 }
 
 impl Triangle {

@@ -1,9 +1,9 @@
-use super::bitmap_placement::BitmapPlacement;
-use super::{ATOMIC, BlurExecution, BlurExecutor, MaterialImage, MaterialInput, MaterialPass, MaterialPlane};
+use super::ATOMIC;
+use super::bitmap_placement::{BitmapPlacement, check_cancel, generate};
 use crate::{CookContext, CookResult, NodeDefinition, node};
 use craft_texture::{Image, Kind};
 use materialcraft_core::OutputFormat;
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::atomic::AtomicBool;
 
 pub(super) fn definition() -> NodeDefinition {
     node("bitmap", "Bitmap", ATOMIC)
@@ -35,8 +35,22 @@ fn bitmap(context: &CookContext) -> CookResult {
     Ok(vec![image])
 }
 
-/// Cook an already decoded resource, including recovery after a failed device submission.
-pub fn bitmap_image(source: Option<Image>, name: &str, [w, h]: [u32; 2], color: bool, tile: bool, format: OutputFormat) -> Result<Image, String> {
+/// Draw a decoded resource at the node size.
+pub fn bitmap_image(source: Option<Image>, name: &str, size: [u32; 2], color: bool, tile: bool, format: OutputFormat) -> Result<Image, String> {
+    bitmap_image_with_cancel(source, name, size, color, tile, format, None)
+}
+
+/// Draw a decoded resource with cancellation during resampling.
+pub fn bitmap_image_with_cancel(
+    source: Option<Image>,
+    name: &str,
+    [w, h]: [u32; 2],
+    color: bool,
+    tile: bool,
+    format: OutputFormat,
+    cancel: Option<&AtomicBool>,
+) -> Result<Image, String> {
+    check_cancel(cancel)?;
     let image = match source {
         Some(image)
             if image.integer_sampling()
@@ -45,9 +59,9 @@ pub fn bitmap_image(source: Option<Image>, name: &str, [w, h]: [u32; 2], color: 
         {
             // The first filtered level converts RGB to its channel mean before storing it.
             let kind = if color { image.kind() } else { Kind::Gray };
-            crate::resize_bound_image(image, (w, h), kind, OutputFormat::U16, format, [false; 2])
+            crate::texture_sampler::resize_bound_bitmap(image, (w, h), kind, format, cancel)?
         }
-        Some(image) => image.resize(w, h, tile),
+        Some(image) => stretch(&image, [w, h], tile, cancel)?,
         None if name.is_empty() => Image::generate_uv(w, h, Kind::Color, |u, v| {
             let c = if ((u * 8.0) as i32 + (v * 8.0) as i32) % 2 == 0 { 0.8 } else { 0.2 };
             [c, c, c, 1.0]
@@ -58,62 +72,32 @@ pub fn bitmap_image(source: Option<Image>, name: &str, [w, h]: [u32; 2], color: 
     Ok(if color { image.to_color() } else { image.to_gray() })
 }
 
-pub(super) fn gpu_bitmap(
-    context: &CookContext<'_>,
-    source: Option<MaterialInput<'_>>,
-    executor: &dyn BlurExecutor,
-    cancel: Option<&AtomicBool>,
-) -> Option<(Kind, Arc<dyn MaterialPlane>, BlurExecution)> {
-    let target = [context.w, context.h];
-    let kind = if context.b("color_mode") { Kind::Color } else { Kind::Gray };
-    let Some(source) = source else {
-        if !context.text("resource").is_empty() {
-            return None;
-        }
-
-        let (plane, execution) = executor.material_pass(&MaterialPass::Bitmap, &[], target, kind, context.format, cancel)?;
-        return Some((kind, plane, execution));
-    };
-
-    let MaterialInput::Host(image) = source else { return None };
-    if !image.is_portable_unorm() {
-        return None;
+fn stretch(image: &Image, [w, h]: [u32; 2], tile: bool, cancel: Option<&AtomicBool>) -> Result<Image, String> {
+    let (w, h) = craft_texture::clamp_size(w, h);
+    let (sw, sh) = (image.width(), image.height());
+    if cancel.is_none() || (sw, sh) == (w, h) {
+        return Ok(image.resize(w, h, tile));
     }
-
-    if !image.integer_sampling() {
-        if super::material_pass::oversized_box(source.size(), target) {
-            return None;
-        }
-
-        // The upload tag leaves the decoded samples and CPU fallback unchanged
-        // LinearBitmap reads raw floats with Image::resize weights
-        let upload = image.clone().with_integer_sampling(true);
-        let pass = MaterialPass::LinearBitmap { tile: context.tile };
-        let (plane, execution) = executor.material_pass(&pass, &[Some(MaterialInput::Host(&upload))], target, kind, context.format, cancel)?;
-        return Some((kind, plane, execution));
+    // Match Image::resize's whole-factor box filter and bilinear coordinates.
+    if w <= sw && h <= sh && sw.is_multiple_of(w) && sh.is_multiple_of(h) {
+        let (fx, fy) = (i64::from(sw / w), i64::from(sh / h));
+        let inv = 1.0 / (fx * fy) as f64;
+        return generate(w, h, image.kind(), cancel, |x, y| {
+            let mut sum = [0.0f64; 4];
+            for j in 0..fy {
+                check_cancel(cancel)?;
+                for i in 0..fx {
+                    let pixel = image.get(i64::from(x) * fx + i, i64::from(y) * fy + j, tile);
+                    for (total, sample) in sum.iter_mut().zip(pixel) {
+                        *total += f64::from(sample);
+                    }
+                }
+            }
+            Ok(sum.map(|value| (value * inv) as f32))
+        });
     }
-
-    // Odd raster filtering and its distinct sampled precision stay with the external image bridge
-    if (source.size() != target || source.kind() == Kind::Color && kind == Kind::Gray) && !source.size().into_iter().chain(target).all(u32::is_power_of_two) {
-        return None;
-    }
-
-    let mut previous = None;
-    let mut stats = None;
-    loop {
-        let input = previous.as_ref().map(MaterialInput::Device).unwrap_or(source);
-        let [w, h] = input.size();
-        let (x, y) = crate::texture_sampler::next_bound_size((w, h), (target[0], target[1]));
-        let last = [x, y] == target;
-
-        // Reduce RGB before the first store, but defer expansion of a gray source to its final level
-        let stored = if last || kind == Kind::Gray { kind } else { input.kind() };
-        let (plane, execution) = executor.material_pass(&MaterialPass::Bitmap, &[Some(input)], [x, y], stored, context.format, cancel)?;
-        crate::pattern::accumulate_execution(&mut stats, execution);
-        if last {
-            return Some((kind, plane, stats?));
-        }
-
-        previous = Some(MaterialImage::new([x, y], stored, context.format, plane, || None));
-    }
+    let resize = image
+        .resize_rows(w, h, tile, craft_texture::resample::ResizeFilter::AreaOrLinear, &craft_texture::Limits::default())
+        .map_err(|error| error.to_string())?;
+    generate(w, h, image.kind(), cancel, |x, y| resize.pixel(x, y).ok_or_else(|| "invalid bitmap sample coordinates".into()))
 }

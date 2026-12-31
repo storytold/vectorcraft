@@ -58,6 +58,7 @@ impl Glyph {
                     // Each bisection quarters the distance between the curve midpoint and the chord.
                     let mut deviation = control.distance(current.midpoint(end)) * 0.5 * pixels_per_unit;
                     let mut segments = 1;
+                    #[allow(clippy::while_float)] // The point budget ends the loop when the deviation is infinite.
                     while deviation > 0.35 {
                         *remaining = remaining.checked_sub(segments).ok_or(budget_error)?;
                         segments *= 2;
@@ -98,8 +99,9 @@ fn shape_line(line: &str, shaper: &Shaper<'_>, plans: &ShapePlanCache) -> Result
                 character_clusters: false,
                 uppercase: false,
             };
-            let run = shape_run(shaper, &input, |ch| ch, |face, dir, script, lang, features| plans.get_or_create(face, None, dir, script, lang, features))
-                .map_err(|e| e.to_string())?;
+            let run =
+                shape_run(shaper, &input, |ch| ch, |face, dir, script, lang, features| plans.get_or_create(face, None, dir, script, lang, features))
+                    .map_err(|e| e.to_string())?;
             glyphs.extend(run);
         }
     }
@@ -262,8 +264,9 @@ pub fn text_with_font(context: &CookContext<'_>, bytes: &[u8]) -> CookResult {
         for glyph in glyphs {
             if let std::collections::btree_map::Entry::Vacant(entry) = cache.entry(glyph.glyph_id) {
                 let path = face.outline(glyph.glyph_id).map_err(|e| e.to_string())?;
-                let simple_contour =
-                    contours.as_ref().is_some_and(|(glyf, loca)| matches!(loca.get_glyf(GlyphId::new(glyph.glyph_id), glyf), Ok(Some(StoredGlyph::Simple(_)))));
+                let simple_contour = contours
+                    .as_ref()
+                    .is_some_and(|(glyf, loca)| matches!(loca.get_glyf(GlyphId::new(glyph.glyph_id), glyf), Ok(Some(StoredGlyph::Simple(_)))));
                 entry.insert(Glyph::new(path, simple_contour, pixels_per_unit, &mut outline_budget)?);
             }
             let ink = cache.get(&glyph.glyph_id).ok_or("missing glyph outline")?;

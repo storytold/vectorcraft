@@ -4,7 +4,15 @@ use materialcraft_core::{FunctionGraph, GraphInstance, GraphPort, Value, ValueTy
 use std::collections::BTreeMap;
 
 fn frame(variables: &BTreeMap<String, Value>) -> EvaluationContext<'_> {
-    EvaluationContext { scope: FunctionScope::PixelProcessor, position: [0.25, 0.75], size: [8.0, 4.0], images: &[], image_formats: &[], tile: true, variables }
+    EvaluationContext {
+        scope: FunctionScope::PixelProcessor,
+        position: [0.25, 0.75],
+        size: [8.0, 4.0],
+        images: &[],
+        image_formats: &[],
+        tile: true,
+        variables,
+    }
 }
 
 #[test]

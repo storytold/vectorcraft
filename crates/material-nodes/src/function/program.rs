@@ -49,6 +49,7 @@ impl Program {
     }
 
     /// Pattern expressions borrow inherited variables and export only their explicit assignments.
+    #[cfg(test)]
     pub(crate) fn evaluate_with_random(
         &self,
         context: &EvaluationContext<'_>,
