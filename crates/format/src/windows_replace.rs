@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use winsafe::co;
 
-use crate::atomic::{RecoveryError, create_private, held_by_other, keep_whole, sync_file, temp_path, verbatim_if_long};
+use crate::atomic::{OverwriteError, RecoveryError, create_private, held_by_other, keep_whole, sync_file, temp_path, verbatim_if_long};
 
 /// How often [`replace_file`] tries a file that another program holds open. A virus scanner opens a
 /// new file for a moment, and `ReplaceFileW` shares the replacement with nobody.
@@ -136,7 +136,8 @@ fn zone_mark(file: &Path) -> PathBuf {
 /// Put the closed file `tmp` in place of `target`, with what [`keep_permissions`] keeps as `target` has
 /// it now: its access control list may have changed while `tmp` was written. A `target` that denies
 /// writing is not replaced. An error leaves `target` as it was and the new content in `tmp`, unless it
-/// names the files that have them ([`crate::names_kept_content`]).
+/// names the files that have them ([`crate::names_kept_content`]). No file is at `target` only after an
+/// error of [`crate::overwrite_cut_short`].
 pub fn put(tmp: &Path, target: &Path) -> io::Result<()> {
     writable(target)?;
     match take_over(target, tmp) {
@@ -163,13 +164,19 @@ fn put_with_backup(tmp: &Path, target: &Path) -> io::Result<()> {
         let _ = std::fs::remove_file(&backup);
         return Ok(());
     };
-    // `ERROR_UNABLE_TO_MOVE_REPLACEMENT_2`: the old file has the backup's name.
-    let moved = std::fs::symlink_metadata(target).is_err() && std::fs::symlink_metadata(&backup).is_ok();
-    if moved && std::fs::rename(&backup, target).is_err() {
-        let why = format!("{e} (the new content is kept in {}, the file as it was in {})", keep_whole(tmp).display(), backup.display());
-        return Err(io::Error::new(e.kind(), RecoveryError(why)));
+    Err(restore(e, tmp, target, &backup))
+}
+
+/// The error for a replacement of `target` that failed with `error`. When the old file has the backup's
+/// name (`ERROR_UNABLE_TO_MOVE_REPLACEMENT_2`), it gets its own name back. When that fails too, no file
+/// is at `target`: the error names both files and is one of [`crate::overwrite_cut_short`].
+fn restore(error: io::Error, tmp: &Path, target: &Path, backup: &Path) -> io::Error {
+    let moved = std::fs::symlink_metadata(target).is_err() && std::fs::symlink_metadata(backup).is_ok();
+    if !moved || std::fs::rename(backup, target).is_ok() {
+        return error;
     }
-    Err(e)
+    let why = format!("{error} (the new content is kept in {}, the file as it was in {})", keep_whole(tmp).display(), backup.display());
+    io::Error::new(error.kind(), OverwriteError(why))
 }
 
 /// `ReplaceFileW`: `replacement` takes the place of `replaced`, which gets the name `backup` when one
@@ -396,6 +403,31 @@ mod tests {
         let kept = dir.join("b.new");
         assert!(error.to_string().contains(&*kept.to_string_lossy()), "{error}");
         assert_eq!(std::fs::read(&kept).unwrap(), b"new");
+        assert!(!crate::overwrite_cut_short(&error), "the file itself was not touched: {error:?}");
+    }
+
+    /// After a replacement that moved the old file away, the old file gets its name back. When it can't,
+    /// the error says that the file is not as it was, and names the old and the new content.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
+    #[test]
+    fn a_file_that_cannot_be_restored_is_reported_as_damaged() {
+        let dir = vectorcraft_testkit::TempDir::new("windows-restore");
+        let (path, tmp, backup) = (dir.join("doc.vectorcraft"), dir.join("a.tmp"), dir.join("a.old"));
+        let failed = || io::Error::from_raw_os_error(1177);
+        std::fs::write(&tmp, b"new").unwrap();
+        std::fs::write(&backup, b"old").unwrap();
+        let restored = restore(failed(), &tmp, &path, &backup);
+        assert!(!crate::names_kept_content(&restored), "{restored:?}");
+        assert_eq!((std::fs::read(&path).unwrap(), std::fs::read(&tmp).unwrap()), (b"old".to_vec(), b"new".to_vec()));
+        std::fs::rename(&path, &backup).unwrap();
+        // No file can get a name in a folder that is not there.
+        let error = restore(failed(), &tmp, &dir.join("missing").join("doc.vectorcraft"), &backup);
+        assert!(crate::overwrite_cut_short(&error), "{error:?}");
+        let kept = dir.join("a.new");
+        for (file, content) in [(&kept, b"new"), (&backup, b"old")] {
+            assert!(error.to_string().contains(&*file.to_string_lossy()), "{error}");
+            assert_eq!(std::fs::read(file).unwrap(), content);
+        }
     }
 
     /// Where no second name of the file can be made, the file itself is replaced, with the same things

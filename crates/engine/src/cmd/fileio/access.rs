@@ -864,8 +864,8 @@ pub(crate) enum Left {
     Unchanged,
     /// The new content, whole: only the folder could not be flushed afterwards.
     Written,
-    /// A part of the new content. The error names where the whole content is kept, and the file as
-    /// it was.
+    /// A part of the new content or, on Windows, no file where there was one. The error names where the
+    /// whole content is kept, and the file as it was.
     Damaged,
 }
 

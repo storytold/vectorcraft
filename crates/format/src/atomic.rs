@@ -72,8 +72,8 @@ impl std::error::Error for NameTakenError {
 }
 
 /// Reports whether a write that failed with `error` had already begun to overwrite the file, which
-/// may then hold neither its old content nor the new one. Every other failed write leaves the file
-/// as it was or, by [`put_in_place`], holding the new content.
+/// may then hold neither its old content nor the new one, or, on Windows, be missing. Every other
+/// failed write leaves the file as it was or, by [`put_in_place`], holding the new content.
 pub fn overwrite_cut_short(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|e| e.is::<OverwriteError>())
 }
@@ -114,8 +114,8 @@ impl std::fmt::Display for RecoveryError {
 
 impl std::error::Error for RecoveryError {}
 
-/// The recovery message of a write that failed while its content was copied into the file itself
-/// ([`overwrite_cut_short`]).
+/// The recovery message of a write that failed while its content was copied into the file itself, or
+/// after the file was moved away ([`overwrite_cut_short`]).
 #[derive(Debug)]
 pub struct OverwriteError(pub String);
 

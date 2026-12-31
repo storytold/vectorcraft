@@ -118,9 +118,9 @@ fn left_in(folder: &Path, stem: &str, may_read: &dyn Fn(&Path) -> bool) -> Vec<L
 
 /// Whole or partial copies of the file at `path` that a save left when it was cut short, newest first:
 /// beside the file, and in the system's temporary folder, where the name alone says which file they
-/// are of. A temporary file counts when it has an `.old` partner. If its process no longer runs,
-/// it also counts if its name has this computer's hash or no `w`. Only folders and files that
-/// `may_read` allows are looked at.
+/// are of. A temporary file counts when it has an `.old` partner, or a `.keep` file beside it or in the
+/// system's temporary folder. If its process no longer runs, it also counts if its name has this
+/// computer's hash or no `w`. Only folders and files that `may_read` allows are looked at.
 pub fn copies_left_by_a_save(path: &Path, may_read: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let target = file_there(path).unwrap_or_else(|_| path.to_path_buf());
     let Some(stem) = temp_stem(&target) else { return Vec::new() };
@@ -131,7 +131,16 @@ pub fn copies_left_by_a_save(path: &Path, may_read: impl Fn(&Path) -> bool) -> V
         left.extend(left_in(&elsewhere, &stem, &may_read));
     }
     let copied: HashSet<_> = left.iter().filter(|l| l.ext == Ext::Old).map(|l| l.save.clone()).collect();
-    left.retain(|l| l.ext != Ext::Tmp || copied.contains(&l.save) || ((l.disposable || l.legacy_unmarked) && !process_runs(l.process)));
+    let is_marked = |l: &Left| {
+        let name = format!("{}.{KEPT_MARK}", l.save);
+        [folder_of(&l.path), elsewhere.as_path()].iter().any(|folder| {
+            let mark = folder.join(&name);
+            may_read(folder) && may_read(&mark) && std::fs::symlink_metadata(&mark).is_ok()
+        })
+    };
+    left.retain(|l| {
+        l.ext != Ext::Tmp || copied.contains(&l.save) || ((l.disposable || l.legacy_unmarked) && !process_runs(l.process)) || is_marked(l)
+    });
     left.sort_by_key(|l| std::cmp::Reverse(l.modified));
     left.into_iter().map(|l| l.path).collect()
 }
@@ -320,10 +329,33 @@ mod tests {
         let probe = dir.join("cased-\u{e4}pfel.probe");
         std::fs::write(&probe, b"").unwrap();
         let found = |name: &str| copies_left_by_a_save(&dir.join(name), |file| file.starts_with(&*dir));
-        assert_eq!(found("cased-\u{e4}pfel.vectorcraft"), [copy.clone()]);
+        assert_eq!(found("cased-\u{e4}pfel.vectorcraft"), std::slice::from_ref(&copy));
         let ignores_case = dir.join("CASED-\u{c4}PFEL.PROBE").exists();
         assert_eq!(found("CASED-\u{c4}PFEL.VECTORCRAFT"), if ignores_case { vec![copy] } else { vec![] });
         assert_eq!(found("cased-other.vectorcraft"), Vec::<PathBuf>::new());
+    }
+
+    /// Content that an error named under its `.tmp` name is found while its process runs, by the mark
+    /// beside it or in the system's temporary folder. A mark that may not be read is not looked at.
+    #[test]
+    fn a_marked_temporary_file_is_found_while_its_process_runs() {
+        let dir = vectorcraft_testkit::TempDir::new("marked-running");
+        let path = dir.join("marked-running.vectorcraft");
+        let written = |n: u32| {
+            let tmp = dir.join(format!(".marked-running.vectorcraft.{}-{n}w{}.tmp", std::process::id(), host_hash()));
+            std::fs::write(&tmp, b"new").unwrap();
+            tmp
+        };
+        let (beside, elsewhere, _unmarked) = (written(1), written(2), written(3));
+        crate::atomic::mark_kept(&beside, crate::atomic::create_private);
+        crate::atomic::mark_kept(&elsewhere, |_| Err(std::io::ErrorKind::PermissionDenied.into()));
+        let all: HashSet<_> = copies_left_by_a_save(&path, |_| true).into_iter().collect();
+        let confined = copies_left_by_a_save(&path, |file| file.starts_with(&*dir) && file != elsewhere);
+        let unread = copies_left_by_a_save(&path, |file| file.extension().is_none_or(|ext| ext != KEPT_MARK));
+        std::fs::remove_file(std::env::temp_dir().join(elsewhere.with_extension(KEPT_MARK).file_name().unwrap())).unwrap();
+        assert_eq!(all, HashSet::from([beside.clone(), elsewhere]));
+        assert_eq!(confined, [beside]);
+        assert_eq!(unread, Vec::<PathBuf>::new());
     }
 
     #[test]
