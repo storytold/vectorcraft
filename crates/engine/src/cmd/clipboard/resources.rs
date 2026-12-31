@@ -1501,8 +1501,11 @@ fn same_art(r: &Relink, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
     same_relinked(r, ours, theirs, same_definition)
 }
 
+/// Compares the art of two definitions.
+type SameArt = fn(&[Arc<Node>], &[Arc<Node>]) -> bool;
+
 /// Is `ours` the same by `same` as `theirs` relinked by `r`, both without their graphic style links?
-fn same_relinked(r: &Relink, ours: &[Arc<Node>], theirs: &[Arc<Node>], same: fn(&[Arc<Node>], &[Arc<Node>]) -> bool) -> bool {
+fn same_relinked(r: &Relink, ours: &[Arc<Node>], theirs: &[Arc<Node>], same: SameArt) -> bool {
     let relinked = |r: &Relink, art: &[Arc<Node>]| -> Vec<Arc<Node>> {
         let mut masks = RelinkedMasks::default();
         art.iter()

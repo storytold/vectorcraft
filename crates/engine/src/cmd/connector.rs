@@ -341,7 +341,7 @@ fn with_stored_routes(doc: &Document, wrap: &mut WrapRefreshBudget) -> Result<Op
         }
     }
     // [`refresh`] routes the connectors on the layers.
-    if let Some(layers) = with_routes(&next.layers, &HashMap::new(), space, &mut masks) {
+    if let Some(layers) = with_routes(&next.layers, &HashMap::new(), space, Some(&mut masks)) {
         next.layers = layers;
         changed = true;
     }
@@ -411,6 +411,54 @@ fn rerouted_tree(art: &Arc<Node>, space: Space, masks: &mut ChangedMasks) -> Opt
 /// [`moved_route`] finds there and in its opacity masks. `None` when it finds none. `masks` is for all the
 /// art of one pass at one size, whose objects go on sharing their opacity masks.
 fn rerouted(roots: &[Arc<Node>], space: Space, masks: &mut ChangedMasks) -> Option<Vec<Arc<Node>>> {
+    let mut found = moved_routes(roots, space, None);
+    let mut next = with_routes(roots, &found.routes, space, Some(masks))?;
+    let mut was = roots.to_vec();
+    // An object that was placed along a new route can turn about its port, which changes the routes there. When
+    // one of those is a guide too, the objects on it are placed again.
+    for _ in 0..found.wires {
+        if !found.guides {
+            break;
+        }
+        let turned = moved_routes(&next, space, Some(&Before { objects: objects_in(&was), late: found.late }));
+        let Some(routed) = with_routes(&next, &turned.routes, space, None) else { break };
+        was = std::mem::replace(&mut next, routed);
+        found = turned;
+    }
+    Some(next)
+}
+
+/// The routes that [`moved_routes`] finds in stored art.
+struct MovedRoutes {
+    /// The new paths of connectors, by id.
+    routes: HashMap<NodeId, PathData>,
+    /// Connectors to route again because of a turn that are on a guide with a new route. They are routed after they
+    /// are placed on it.
+    late: HashSet<NodeId>,
+    /// Whether objects are placed along one of the `routes`.
+    guides: bool,
+    /// The number of attached connectors in the art.
+    wires: usize,
+}
+
+/// Stored art before objects in it were placed along new routes.
+struct Before<'a> {
+    objects: HashMap<NodeId, &'a Node>,
+    /// The connectors that still need a new route ([`MovedRoutes::late`]).
+    late: HashSet<NodeId>,
+}
+
+/// The objects of `roots` that a connector can be attached to, by id.
+fn objects_in(roots: &[Arc<Node>]) -> HashMap<NodeId, &Node> {
+    let mut objects = HashMap::new();
+    for root in roots {
+        add_targets(root, &mut objects);
+    }
+    objects
+}
+
+/// The routes that [`moved_route`] finds in the stored art `roots`, those in its opacity masks left out.
+fn moved_routes(roots: &[Arc<Node>], space: Space, before: Option<&Before>) -> MovedRoutes {
     let mut wires = vec![];
     for root in roots {
         root.walk(&mut |node| {
@@ -424,8 +472,8 @@ fn rerouted(roots: &[Arc<Node>], space: Space, masks: &mut ChangedMasks) -> Opti
     let mut objects = HashMap::new();
     let mut guided = Guided::default();
     if !wires.is_empty() {
+        objects = objects_in(roots);
         for root in roots {
-            add_targets(root, &mut objects);
             guided.add(root, &mut vec![]);
         }
     }
@@ -438,17 +486,22 @@ fn rerouted(roots: &[Arc<Node>], space: Space, masks: &mut ChangedMasks) -> Opti
     }
     let targets = Targets { objects, moving, held, holding };
     let mut routes: HashMap<_, _> = wires
-        .into_iter()
+        .iter()
         .filter(|(node, _)| !circular.contains(&node.id))
-        .filter_map(|(node, connector)| Some((node.id, moved_route(node, connector, &targets, space)?)))
+        .filter_map(|(node, connector)| Some((node.id, moved_route(node, *connector, &targets, space, before)?)))
         .collect();
-    // Place members using their current paths. Route them from their new positions on the next pass.
+    // Place members using their current paths. Route them from their new positions afterward.
     let deferred: Vec<_> =
         routes.keys().copied().filter(|id| guided.0.get(id).is_some_and(|guides| guides.iter().any(|guide| routes.contains_key(guide)))).collect();
+    let mut late = HashSet::new();
     for id in deferred {
-        routes.remove(&id);
+        if routes.remove(&id).is_some_and(|(_, turned)| turned) {
+            late.insert(id);
+        }
     }
-    with_routes(roots, &routes, space, masks)
+    let routes: HashMap<_, _> = routes.into_iter().map(|(id, (route, _))| (id, route)).collect();
+    let guides = guided.0.values().flatten().any(|guide| routes.contains_key(guide));
+    MovedRoutes { routes, late, guides, wires: wires.len() }
 }
 
 /// The objects in stored art that connectors can be attached to.
@@ -637,42 +690,89 @@ fn moving_targets(targets: &HashMap<NodeId, &Node>) -> (HashSet<NodeId>, HashSet
     (moving, held)
 }
 
-/// The route of the connector `node` when a port that it is attached to on one of the moving objects of
-/// `targets` is not at its end, or any port when the connector itself moves along a guide. An end without a
-/// target there, or on a held one ([`Targets::held`]), stays where it is.
-fn moved_route(node: &Node, connector: Connector, targets: &Targets, space: Space) -> Option<PathData> {
-    let [a, b] = ends(node.path_data()?)?.map(|end| space.actual * end);
+/// The route of the connector `node` in stored art. Without `before`, it has a new one when a port that can move
+/// is away from its end, or any port when the connector itself moves along a guide. With `before`, it has a new
+/// one when such a port or the connector itself was turned since then, unless [`Connector::keep_copied_route`] is
+/// set, as on the layers ([`PreparedRoute::change`]). Positions wait for the next pass of [`refresh_stored`],
+/// which measures the symbol boxes again.
+///
+/// A path that differs from its route is no reason by itself: opacity masks and tiles that were turned as a whole
+/// hold connectors that are drawn turned without that mark. Ends without a target or on a held target
+/// ([`Targets::held`]) stay in place. Returns the route and whether a turn prompted it.
+fn moved_route(node: &Node, connector: Connector, targets: &Targets, space: Space, before: Option<&Before>) -> Option<(PathData, bool)> {
+    if connector.keep_copied_route && before.is_some() {
+        return None;
+    }
+    let path = node.path_data()?;
+    let [a, b] = ends(path)?.map(|end| space.actual * end);
     let placed = targets.moving.contains(&node.id);
-    let port = |binding: Option<Binding>, at: Point| {
-        let binding = binding?;
-        let mut target = Cow::Borrowed(*targets.objects.get(&binding.object)?);
-        let follows = targets.moving.contains(&binding.object);
-        let stays = targets.held.contains(&binding.object) && (!follows || targets.holding.contains(&node.id));
+    let turned_itself = before.is_some_and(|before| {
+        let old = before.objects.get(&node.id).filter(|_| placed).and_then(|old| old.path_data());
+        // A move without a turn keeps the shape of the path.
+        let turned = |old: &PathData| {
+            let by = ends(old).zip(ends(path)).map_or(Vec2::ZERO, |([was, _], [now, _])| now - was);
+            !same_path(&old.transformed(Affine::translate(by)), path)
+        };
+        before.late.contains(&node.id) || old.is_some_and(turned)
+    });
+    let resolved = |binding: Binding, objects: &HashMap<NodeId, &Node>| {
+        let mut target = Cow::Borrowed(*objects.get(&binding.object)?);
         if space.actual != Affine::IDENTITY {
             target.to_mut().transform(space.actual, false);
         }
-        let (port, dir) = binding.resolve_on(&target, space.boxes)?;
-        Some(((if stays { at } else { port }, dir), placed || follows))
+        binding.resolve_on(&target, space.boxes)
     };
-    let (start, end) = (port(connector.start, a), port(connector.end, b));
-    let away =
-        |found: Option<((Point, Vec2), bool)>, at: Point| found.is_some_and(|((port, _), moves)| moves && port.distance(at) >= PLACED_ROUNDING);
-    if !away(start, a) && !away(end, b) {
+    let attached = |binding: Option<Binding>, at: Point| {
+        let binding = binding?;
+        let follows = targets.moving.contains(&binding.object);
+        let stays = targets.held.contains(&binding.object) && (!follows || targets.holding.contains(&node.id));
+        let (port, dir) = resolved(binding, &targets.objects)?;
+        let was = before.filter(|_| follows && !stays).and_then(|before| resolved(binding, &before.objects));
+        Some(RouteEnd {
+            port: if stays { at } else { port },
+            dir,
+            away: before.is_none() && (placed || follows) && !stays && port.distance(at) >= PLACED_ROUNDING,
+            turned: turned_itself || was.is_some_and(|(_, was)| dir != was),
+        })
+    };
+    let (start, end) = (attached(connector.start, a), attached(connector.end, b));
+    let any = |is: fn(&RouteEnd) -> bool| [&start, &end].into_iter().flatten().any(is);
+    let (away, turned) = (any(|end| end.away), any(|end| end.turned));
+    if !away && !turned {
         return None;
     }
-    let (a, a_dir) = start.map_or((a, Vec2::ZERO), |(port, _)| port);
-    let (b, b_dir) = end.map_or((b, Vec2::ZERO), |(port, _)| port);
-    let mut path = connector.route.path(a, b, a_dir, b_dir);
-    if space.actual != Affine::IDENTITY {
-        path.transform(space.actual.inverse());
+    let (a, a_dir) = start.map_or((a, Vec2::ZERO), |end| (end.port, end.dir));
+    let (b, b_dir) = end.map_or((b, Vec2::ZERO), |end| (end.port, end.dir));
+    let mut route = connector.route.path(a, b, a_dir, b_dir);
+    if !away && same_path(&route, &path.transformed(space.actual)) {
+        return None;
     }
-    Some(path)
+    if space.actual != Affine::IDENTITY {
+        route.transform(space.actual.inverse());
+    }
+    Some((route, turned))
+}
+
+/// An end of a connector in stored art that is attached to an object there.
+struct RouteEnd {
+    port: Point,
+    /// The direction in which the route leaves the port.
+    dir: Vec2,
+    /// Whether the port can move and is away from the end, checked only without `before`.
+    away: bool,
+    /// Whether the port, or the connector itself, was turned.
+    turned: bool,
 }
 
 /// `nodes` with the paths `routes` for the connectors of those ids, and with the connectors in their opacity
-/// masks routed again ([`rerouted`]). The objects of an Objects on Path group whose path is one of those
-/// connectors follow it. `None` when nothing changes.
-fn with_routes(nodes: &[Arc<Node>], routes: &HashMap<NodeId, PathData>, space: Space, masks: &mut ChangedMasks) -> Option<Vec<Arc<Node>>> {
+/// masks routed again ([`rerouted`]), or left as they are without `masks`. The objects of an Objects on Path
+/// group whose path is one of those connectors follow it. `None` when nothing changes.
+fn with_routes(
+    nodes: &[Arc<Node>],
+    routes: &HashMap<NodeId, PathData>,
+    space: Space,
+    mut masks: Option<&mut ChangedMasks>,
+) -> Option<Vec<Arc<Node>>> {
     let mut changed: Option<Vec<Arc<Node>>> = None;
     for (i, node) in nodes.iter().enumerate() {
         let mut copy: Option<Node> = None;
@@ -686,13 +786,14 @@ fn with_routes(nodes: &[Arc<Node>], routes: &HashMap<NodeId, PathData>, space: S
             set_route(copy, route.clone());
         }
         if let Some(mask) = node.extras().mask.as_deref()
+            && let Some(masks) = masks.as_deref_mut()
             && let Some(art) = masks.changed(&mask.art, |art, masks| rerouted_tree(art, space, masks))
             && let Some(mask) = copy.get_or_insert_with(|| (**node).clone()).extras_mut().mask.as_mut()
         {
             mask.art = art;
         }
         if let Some(children) = node.children()
-            && let Some(children) = with_routes(children, routes, space, masks)
+            && let Some(children) = with_routes(children, routes, space, masks.as_deref_mut())
             && let Some(own) = copy.get_or_insert_with(|| (**node).clone()).children_mut()
         {
             *own = children;
