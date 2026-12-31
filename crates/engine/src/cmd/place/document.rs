@@ -20,14 +20,14 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use craft_geom::{Affine, Rect};
 use vectorcraft_color::cms::{self, Intent, ProfileKind};
 use vectorcraft_doc::links::{hash_bytes, hash_reader};
 use vectorcraft_doc::placed_document::{
     MAX_DEPTH, MAX_PLACED_READS, PREVIEW_MAX, PREVIEW_PX_PER_PT, ReadDocument, caller_number, full_bytes, full_bytes_cached, key_for, link_folder,
-    read, read_cached_file, saved_preview, unread_links,
+    read, read_cached_file, reads_revision, saved_preview, unread_links,
 };
 use vectorcraft_doc::source::{Source as FileSource, SourceError, need_memory};
 use vectorcraft_doc::source_icc::{InkSource, note_inks, watch_inks};
@@ -447,6 +447,8 @@ std::thread_local! {
     pub(crate) static OUTPUT_LOADS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The paths where this thread looked for linked files ([`read_linked_file`]), in order.
     pub(crate) static LINKED_TRIES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Runs once while this thread reads the next linked file ([`read_linked_file`]).
+    static DURING_LINKED_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 /// `p`'s file read again, while it is the file it was read from (how the document model gets it
@@ -460,6 +462,16 @@ pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Vec<u8>> {
     if p.link.hash.as_ref().is_some_and(|expected| other_file_for_output(&path, |_, read| read == expected)) {
         return None;
     }
+    // Taken before the file is read, so that a change during the read makes it out of date. Its age is too:
+    // a write during a long read can give the file the same time.
+    let stamp = p.link.hash.as_ref().and_then(|_| fileio::file_stamp(&path));
+    let settled = stamp.is_some_and(|(_, written)| super::super::links::settled(written).is_some());
+    if let (Some(expected), Some(stamp)) = (&p.link.hash, stamp)
+        && vectorcraft_doc::placed_document::skips_known_files()
+        && is_other_file(&path, stamp, expected)
+    {
+        return None;
+    }
     let bytes = read_linked_file(&path)?;
     let hash = std::cell::OnceCell::new();
     let fingerprint = || hash.get_or_init(|| hash_bytes(&bytes));
@@ -469,7 +481,61 @@ pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Vec<u8>> {
         vectorcraft_doc::placed_document::note_path_hash_for_output(&path, size, || fingerprint().clone());
         expected == fingerprint()
     });
+    if !same {
+        if let Some(stamp) = stamp {
+            note_other_file(&path, (stamp, settled), fingerprint());
+        }
+    } else {
+        forget_other_file(&path, fingerprint);
+    }
     same.then_some(bytes)
+}
+
+/// A file's size and modification time in milliseconds ([`fileio::file_stamp`]).
+type FileStamp = (u64, Option<u64>);
+
+/// The files that were read and were not the ones their placed documents show, by path, each with its
+/// stamp and its fingerprint then.
+static OTHER_FILES: Mutex<BTreeMap<String, (FileStamp, String)>> = Mutex::new(BTreeMap::new());
+
+/// The most files in [`OTHER_FILES`].
+const MAX_OTHER_FILES: usize = 1024;
+
+/// Whether the file at `path`, which has the stamp `stamp` now, was read before with that stamp and has
+/// another fingerprint than `expected`.
+fn is_other_file(path: &str, stamp: FileStamp, expected: &str) -> bool {
+    let files = OTHER_FILES.lock().unwrap_or_else(PoisonError::into_inner);
+    files.get(path).is_some_and(|(at, hash)| *at == stamp && hash != expected)
+}
+
+/// Note that the file read at `path`, which had the stamp `stamp` before the read, has the fingerprint
+/// `hash`. `settled`: whether the stamp tells a later change, since the file was then written long enough
+/// ago ([`super::super::links::settled`]). The file is not noted without that.
+fn note_other_file(path: &str, (stamp, settled): (FileStamp, bool), hash: &str) {
+    let mut files = OTHER_FILES.lock().unwrap_or_else(PoisonError::into_inner);
+    if !settled {
+        files.remove(path);
+        return;
+    }
+    if files.len() >= MAX_OTHER_FILES && !files.contains_key(path) {
+        files.clear();
+    }
+    files.insert(path.to_owned(), (stamp, hash.to_owned()));
+}
+
+/// Let go of what [`note_other_file`] noted of the file at `path`, which was read again and has the fingerprint
+/// `hash`, unless it noted that one: the file can be put back with the size and time of the one it noted.
+/// `hash` is only called for a file that was noted.
+fn forget_other_file<'a>(path: &str, hash: impl FnOnce() -> &'a String) {
+    let files = || OTHER_FILES.lock().unwrap_or_else(PoisonError::into_inner);
+    if !files().contains_key(path) {
+        return;
+    }
+    let hash = hash();
+    let mut files = files();
+    if files.get(path).is_some_and(|(_, noted)| noted != hash) {
+        files.remove(path);
+    }
 }
 
 /// Whether the file at `path` was read for the output being made on this thread
@@ -495,7 +561,12 @@ fn read_linked_file(path: &str) -> Option<Vec<u8>> {
         return None;
     }
     #[cfg(test)]
-    LINKED_TRIES.with_borrow_mut(|tried| tried.push(path.to_owned()));
+    {
+        LINKED_TRIES.with_borrow_mut(|tried| tried.push(path.to_owned()));
+        if let Some(run) = DURING_LINKED_READ.take() {
+            run();
+        }
+    }
     let len = fileio::file_stamp(path).map_or(0, |(len, _)| len);
     let max = file_room(len);
     let failed = || {
@@ -725,7 +796,7 @@ fn read_source(
             spot_psd_settings,
             spot_psd_profile_ids,
             editing_data,
-            whole_preview: is_whole(&read, 0, &mut BTreeSet::new()),
+            whole_preview: is_whole(&read, 0, &mut BTreeMap::new()),
             folder: link_folder(&shown.link.path).to_owned(),
             links: links_files(&read),
         };
@@ -1229,8 +1300,9 @@ pub(crate) fn with_current_previews(d: &Document) -> Cow<'_, Document> {
 /// image with only a preview counts as missing. For a placed document, try to read its file when
 /// only a preview is stored, up to the drawing depth. At the drawing depth limit, a used placed
 /// document with only a preview counts as missing. `seen` tracks each placed file by key and link
-/// folder. More than [`MAX_PLACED_READS`] distinct pairs count as not whole.
-fn is_whole(read: &ReadDocument, depth: usize, seen: &mut BTreeSet<(String, String)>) -> bool {
+/// folder, with the least depth it was checked at: placed less deep, more of what it holds is drawn.
+/// More than [`MAX_PLACED_READS`] distinct pairs count as not whole.
+fn is_whole(read: &ReadDocument, depth: usize, seen: &mut BTreeMap<(String, String), usize>) -> bool {
     if read.is_stand_in() {
         return false;
     }
@@ -1254,17 +1326,18 @@ fn is_whole(read: &ReadDocument, depth: usize, seen: &mut BTreeSet<(String, Stri
         return true;
     }
     placed.into_iter().all(|(file, p)| {
-        if !seen.insert(file) {
+        if seen.get(&file).is_some_and(|checked| *checked <= depth) {
             return true;
         }
+        seen.insert(file, depth);
         let inner = || self::read(&p, &full_bytes(&p, read.doc.images.get(&p.key)?)?);
         seen.len() <= MAX_PLACED_READS && inner().is_some_and(|inner| is_whole(&inner, depth + 1, seen))
     })
 }
 
 /// The preview of `p`'s file (`blob`) in the color settings `cms`, made from the bytes at hand and
-/// remembered while the same read is kept. Otherwise it is made again, and the one remembered is given
-/// only if it can't be made whole. `None` when there is neither.
+/// remembered while the same reads of it and of the files placed in it are kept. Otherwise it is made
+/// again, and the one remembered is given only if it can't be made whole. `None` when there is neither.
 fn current_preview(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>) -> Option<Arc<Vec<u8>>> {
     /// A preview made lately, for the callers that may read the same files.
     struct Made {
@@ -1275,6 +1348,8 @@ fn current_preview(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>) ->
         /// The plug-ins, fonts and stroke trimming it was drawn with.
         drawn_with: [u64; 3],
         read: Weak<ReadDocument>,
+        /// The reads of the files placed in it ([`reads_revision`]).
+        placed_reads: u64,
         preview: Arc<Vec<u8>>,
     }
     /// The most recent one last.
@@ -1288,29 +1363,32 @@ fn current_preview(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>) ->
     let drawn_with =
         [vectorcraft_render::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), vectorcraft_doc::stroke_geometry::trim_key()];
     let is_it = |m: &&Made| m.key == p.key && m.folder == folder && m.caller == caller && m.colors == colors && m.drawn_with == drawn_with;
-    let remembered = made().iter().find(is_it).map(|m| (m.read.clone(), m.preview.clone()));
+    let remembered = made().iter().find(is_it).map(|m| (m.read.clone(), m.placed_reads, m.preview.clone()));
     let bytes = full_bytes_cached(p, blob);
     // Kept for when the file can't be read again whole.
     let mut last = None;
-    if let Some((read, preview)) = remembered {
+    if let Some((read, placed_reads, preview)) = remembered {
         let kept = cms::with_active(cms.clone(), || read_cached_file(p, bytes.as_ref()?));
-        if kept.as_ref().is_some_and(|kept| read.ptr_eq(&Arc::downgrade(kept))) {
+        if placed_reads == reads_revision() && kept.as_ref().is_some_and(|kept| read.ptr_eq(&Arc::downgrade(kept))) {
             note_preview_colors(&p.key, &preview, cms);
             return Some(preview);
         }
-        // A file it links to can have changed since a read that isn't kept any more.
+        // A file it links to can have changed since a read that isn't kept any more, and a file placed in it
+        // can have been read again.
         last = Some(preview);
     }
     let made_again = bytes.and_then(|bytes| {
         cms::with_active(cms.clone(), || {
-            let read = read(p, &bytes).filter(|read| is_whole(read, 0, &mut BTreeSet::new()))?;
+            let read = read(p, &bytes).filter(|read| is_whole(read, 0, &mut BTreeMap::new()))?;
+            // The files placed in it are read now.
+            let placed_reads = reads_revision();
             let failed = vectorcraft_render::decode_failures();
             let preview = preview(&read.doc, &read.art, read.frame)?;
             let whole = !vectorcraft_render::DecodeFailures::since(failed).no_memory_for_inks() && !vectorcraft_doc::cancel::is_cancelled();
-            whole.then(|| (Arc::downgrade(&read), Arc::new(preview)))
+            whole.then(|| (Arc::downgrade(&read), placed_reads, Arc::new(preview)))
         })
     });
-    let Some((read, preview)) = made_again else {
+    let Some((read, placed_reads, preview)) = made_again else {
         let last = last?;
         note_preview_colors(&p.key, &last, cms);
         return Some(last);
@@ -1319,7 +1397,7 @@ fn current_preview(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>) ->
     let mut made = made();
     // The new preview replaces the one for the same file, caller and colors.
     made.retain(|m| !(m.key == p.key && m.folder == folder && m.caller == caller && m.colors == colors));
-    made.push(Made { key: p.key.clone(), folder: folder.to_owned(), caller, colors, drawn_with, read, preview: preview.clone() });
+    made.push(Made { key: p.key.clone(), folder: folder.to_owned(), caller, colors, drawn_with, read, placed_reads, preview: preview.clone() });
     while made.iter().map(|m| m.preview.len()).sum::<usize>() > MOST_BYTES {
         made.remove(0);
     }
@@ -1728,8 +1806,10 @@ fn load_equal_file<'a>(
     let budget = Cell::new(MAX_PLACED_READS);
     let allowance = Some(remaining.unwrap_or(&budget));
     let mut exhausted = false;
-    let mut others = equal_files(places, key).filter(|p| p.key != key).take(MAX_PLACED_READS);
-    let file = others.find_map(|p| load_placed_file(p, preview, at, allowance, art, &mut exhausted)).map(|file| match file {
+    let mut others = equal_files(places, key).filter(|p| p.key != key);
+    let found = others.by_ref().take(MAX_PLACED_READS).find_map(|p| load_placed_file(p, preview, at, allowance, art, &mut exhausted));
+    exhausted |= found.is_none() && others.next().is_some();
+    let file = found.map(|file| match file {
         LoadedPlacedFile::Document(mut file) => {
             file.look_beside(&own.link, at.0);
             LoadedPlacedFile::Document(file)
@@ -1879,11 +1959,16 @@ pub(in crate::cmd) fn warn_placed_previews(count: usize, warnings: &mut Vec<Stri
     }
 }
 
+/// Warns that `count` placed documents are output as their previews, and left out where they have none.
 pub(in crate::cmd) fn warn_placed_preview_limit(count: usize, warnings: &mut Vec<String>) {
     match count {
         0 => {}
-        1 => warnings.push("1 placed document output as its preview: the source search reached its read limit".into()),
-        n => warnings.push(format!("{n} placed documents output as their previews: the source search reached its read limit")),
+        1 => warnings.push(
+            "1 placed document output as its preview: the source search reached its read limit. A document without a preview is left out".into(),
+        ),
+        n => warnings.push(format!(
+            "{n} placed documents output as their previews: the source search reached its read limit. Documents without a preview are left out"
+        )),
     }
 }
 
@@ -2377,13 +2462,13 @@ fn needs_reinsert(d: &Document, parent: Option<NodeId>, index: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::collections::{BTreeSet, HashSet};
+    use std::collections::{BTreeMap, HashSet};
     use std::sync::Arc;
 
     use craft_geom::{Affine, Rect};
     use vectorcraft_brush::{Brush, BrushKind, Scatter};
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::placed_document::{MAX_DEPTH, OutputReads, prime_with_inks, read, unread_links};
+    use vectorcraft_doc::placed_document::{KnownFiles, MAX_DEPTH, OutputReads, prime_with_inks, read, unread_links};
     use vectorcraft_doc::{
         Appearance, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, OpacityMask, PageBox, PlacedDocument, PlacementOptions,
     };
@@ -2476,7 +2561,119 @@ mod tests {
             let outer = placement(&format!("is-whole-outer-{place}"));
             let bytes = Arc::new(format!("outer art, {place}").into_bytes());
             let outer_read = prime_with_inks(&outer, bytes, None, (doc, art, frame));
-            assert_eq!(is_whole(&outer_read, 0, &mut BTreeSet::new()), whole, "the file is placed in: {place}");
+            assert_eq!(is_whole(&outer_read, 0, &mut BTreeMap::new()), whole, "the file is placed in: {place}");
+        }
+    }
+
+    fn placement(key: &str) -> PlacedDocument {
+        PlacedDocument {
+            link: LinkInfo::new(format!("{key}.vectorcraft")),
+            key: key.into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: PlacementOptions::default(),
+        }
+    }
+
+    /// The name and the bytes of a placed file, which are no document.
+    fn file(name: &str) -> (String, ImageBlob) {
+        (name.into(), ImageBlob::new(MIME, format!("the file {name}").into_bytes()))
+    }
+
+    /// Reads `file` as art that shows the placed files `inner` over a square in `color`. The bytes can't be
+    /// read again, so the caller holds the read.
+    fn prime_file(file: &(String, ImageBlob), inner: &[&(String, ImageBlob)], color: Color) -> Arc<vectorcraft_doc::placed_document::ReadDocument> {
+        let mut doc = Document::new(40.0, 20.0);
+        let look = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+        let mut art = vec![Arc::new(Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look))];
+        for (i, (name, blob)) in inner.iter().enumerate() {
+            doc.images.insert(name.clone(), blob.clone());
+            art.push(Arc::new(Node::new(NodeId(2 + i as u64), NodeKind::PlacedDocument(Box::new(placement(name))))));
+        }
+        let read = (doc, Node::group(NodeId(100), art), Rect::new(0.0, 0.0, 40.0, 20.0));
+        prime_with_inks(&placement(&file.0), file.1.bytes.clone(), None, read)
+    }
+
+    /// A file placed at the drawing depth limit is looked into when it is also placed less deep, whichever
+    /// is found first.
+    #[test]
+    fn a_file_placed_less_deep_too_is_checked_for_what_it_shows_there() {
+        for (deep, shared) in [("a", "m"), ("z", "m")] {
+            let named = |part: &str| file(&format!("depth-{deep}-{part}"));
+            let chain: Vec<_> = (1..MAX_DEPTH - 1).map(|i| named(&format!("{deep}{i}"))).collect();
+            let (shared, inner) = (named(shared), named("inner"));
+            let mut missing = Document::new(40.0, 20.0);
+            missing.images.insert("photo".into(), {
+                let mut photo = ImageBlob::new("image/png", crate::tests_links::png(1, 1, crate::tests_links::RED));
+                photo.proxy = Some(photo.bytes.clone());
+                photo
+            });
+            let image = ImageObject {
+                key: "photo".into(),
+                width: 1,
+                height: 1,
+                xf: Affine::IDENTITY,
+                link: Some(LinkInfo::new("missing.png")),
+                placement: PlacementOptions::default(),
+                pixels: None,
+            };
+            let image = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
+            let photo = (missing, image, Rect::new(0.0, 0.0, 40.0, 20.0));
+            let mut held = vec![prime_with_inks(&placement(&inner.0), inner.1.bytes.clone(), None, photo)];
+            held.push(prime_file(&shared, &[&inner], Color::BLACK));
+            for (i, link) in chain.iter().enumerate() {
+                held.push(prime_file(link, &[chain.get(i + 1).unwrap_or(&shared)], Color::BLACK));
+            }
+            let only_deep = prime_file(&named("only-deep"), &[&chain[0]], Color::BLACK);
+            assert!(is_whole(&only_deep, 0, &mut BTreeMap::new()), "CONTROL {deep}: past the depth limit the photo is not drawn");
+            let both = prime_file(&named("both"), &[&chain[0], &shared], Color::BLACK);
+            assert!(!is_whole(&both, 0, &mut BTreeMap::new()), "{deep}: the photo is drawn");
+        }
+    }
+
+    /// A preview is made again once a file placed in it is read again, and is the remembered one until then.
+    #[test]
+    fn a_remembered_preview_follows_a_new_read_of_a_file_placed_in_it() {
+        let (outer, inner) = (file("preview-outer"), file("preview-inner"));
+        let first = prime_file(&inner, &[], Color::rgb(1.0, 0.0, 0.0));
+        let _kept = prime_file(&outer, &[&inner], Color::BLACK);
+        let cms = vectorcraft_color::cms::active();
+        let now = || super::current_preview(&placement(&outer.0), &outer.1, &cms).expect("a preview");
+        let red = now();
+        assert_eq!(now(), red);
+        drop(first);
+        let _second = prime_file(&inner, &[], Color::rgb(0.0, 0.0, 1.0));
+        let blue = now();
+        assert_ne!(blue, red, "the preview shows the new art of the placed file");
+        assert_eq!(now(), blue);
+    }
+
+    /// A search for a file among more equal files than it looks through says that it reached its limit.
+    #[test]
+    fn a_search_that_leaves_equal_files_out_reached_its_limit() {
+        use vectorcraft_doc::placed_document::MAX_PLACED_READS;
+
+        let document = |copies: usize| {
+            let mut d = Document::new(100.0, 100.0);
+            let layer = d.layers[0].id;
+            for i in 0..=copies {
+                let key = if i == 0 { "card".to_owned() } else { format!("card {}", i + 1) };
+                let mut blob = ImageBlob::new("image/png", crate::tests_links::png(1, 1, crate::tests_links::RED));
+                blob.proxy = Some(blob.bytes.clone());
+                d.images.insert(key.clone(), blob);
+                let link = LinkInfo::new(format!("/no-such-folder/{i}/card.vectorcraft"));
+                let id = d.alloc_id();
+                d.insert(Some(layer), i, Node::new(id, NodeKind::PlacedDocument(Box::new(PlacedDocument { link, ..placement(&key) })))).unwrap();
+            }
+            d
+        };
+        let selected = document(0);
+        for (copies, limited) in [(MAX_PLACED_READS, false), (MAX_PLACED_READS + 1, true)] {
+            let (out, _) = super::full_print_documents(&selected, &document(copies), LinkBase::of_files(None, None));
+            assert_eq!(out.placed_preview_hit_read_limit("card"), limited, "{copies} equal files");
         }
     }
 
@@ -2511,6 +2708,106 @@ mod tests {
         assert_eq!(search(b"other"), (1, 1));
         drop(output);
         assert_eq!(search(b"first"), (0, 1), "the next output reads it");
+    }
+
+    /// A linked file that was replaced by another one is not read again for a 3D effect's settings while
+    /// its size and its modification time stay. An output reads it, and so does a placed document that shows
+    /// the file that is there now.
+    #[test]
+    fn a_replaced_file_is_read_again_for_settings_once_it_changes() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let dir = Folder::new("replaced-known");
+        let path = dir.file("card.pdf");
+        let replace = |bytes: &[u8], seconds: u64| {
+            std::fs::write(&path, bytes).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds)).unwrap();
+        };
+        let linked = |bytes: &[u8]| PlacedDocument {
+            link: LinkInfo { hash: Some(super::hash_bytes(bytes)), ..LinkInfo::new(path.as_str()) },
+            key: "replaced-known".into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: PlacementOptions::default(),
+        };
+        // The bytes that the document gets, and how often the file was opened.
+        let read_again = |p: &PlacedDocument| {
+            LINKED_TRIES.take();
+            let bytes = super::read_file_again(p);
+            (bytes, LINKED_TRIES.take().len())
+        };
+        let shown = linked(b"shown");
+        replace(b"other", 1_000_000_000);
+
+        let known = KnownFiles::skip();
+        assert_eq!(read_again(&shown), (None, 1), "the first setting");
+        assert_eq!(read_again(&shown), (None, 0), "the same file");
+        assert_eq!(read_again(&linked(b"other")), (Some(b"other".to_vec()), 1), "the file that is there");
+        let output = OutputReads::begin();
+        assert_eq!(read_again(&shown), (None, 1), "an output");
+        drop(output);
+        replace(b"shown", 1_000_000_010);
+        assert_eq!(read_again(&shown), (Some(b"shown".to_vec()), 1), "a later file of the same size");
+        drop(known);
+        replace(b"other", 1_000_000_020);
+        assert_eq!([read_again(&shown), read_again(&shown)], [(None, 1), (None, 1)], "outside the settings");
+        // The file is put back with the size and time of the other one, and read outside the settings.
+        replace(b"shown", 1_000_000_020);
+        assert_eq!(read_again(&shown), (Some(b"shown".to_vec()), 1), "put back");
+        let _known = KnownFiles::skip();
+        assert_eq!(read_again(&shown), (Some(b"shown".to_vec()), 1), "a setting after that");
+        // The same, with the file read for a placed document that stores no fingerprint of it.
+        replace(b"other", 1_000_000_030);
+        assert_eq!([read_again(&shown), read_again(&shown)], [(None, 1), (None, 0)], "another file");
+        let unmarked = PlacedDocument { link: LinkInfo::new(path.as_str()), key: "replaced-unmarked".into(), ..shown.clone() };
+        assert_eq!(read_again(&unmarked), (Some(b"other".to_vec()), 1), "without a fingerprint");
+        assert_eq!(read_again(&shown), (None, 0), "still the other file");
+        replace(b"shown", 1_000_000_030);
+        assert_eq!(read_again(&unmarked), (Some(b"shown".to_vec()), 1), "put back");
+        assert_eq!(read_again(&shown), (Some(b"shown".to_vec()), 1), "a setting after the read without a fingerprint");
+    }
+
+    /// A linked file that was written less than two seconds before its read began is read again for a 3D
+    /// effect's settings, also when the read ends later than that: a write during the read can give the file
+    /// the same size and time.
+    #[test]
+    fn a_file_written_just_before_a_long_read_is_read_again() {
+        use crate::cmd::links::test_clock;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        const WRITTEN: u64 = 1_000_000_000_000;
+        let dir = Folder::new("replaced-long-read");
+        let path = dir.file("card.pdf");
+        let write = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_millis(WRITTEN)).unwrap();
+        };
+        let shown = PlacedDocument {
+            link: LinkInfo { hash: Some(super::hash_bytes(b"shown")), ..LinkInfo::new(path.as_str()) },
+            key: "replaced-long-read".into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: PlacementOptions::default(),
+        };
+        let _known = KnownFiles::skip();
+        for (before, kept) in [(1_999, false), (2_000, true)] {
+            write(b"other");
+            let clock = test_clock::at(WRITTEN + before);
+            super::DURING_LINKED_READ.set(Some(Box::new(|| test_clock::NOW.set(Some(WRITTEN + 10_000)))));
+            assert_eq!(super::read_file_again(&shown), None, "{before} ms: another file");
+            assert!(super::DURING_LINKED_READ.take().is_none(), "{before} ms: the clock moved during the read");
+            write(b"shown");
+            assert_eq!(super::read_file_again(&shown).is_none(), kept, "{before} ms: the same size and time");
+            drop(clock);
+        }
     }
 
     /// An image in the art of a stored brush counts as a link of the file, also when nothing is stored
@@ -2614,7 +2911,7 @@ mod tests {
             let art = Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(inner)));
             let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
             let read = prime_with_inks(&outer, Arc::new(vec![]), None, (doc, art, frame));
-            is_whole(&read, depth, &mut BTreeSet::new())
+            is_whole(&read, depth, &mut BTreeMap::new())
         };
         assert!(whole("present", 0));
         assert!(!whole("present", MAX_DEPTH - 1));

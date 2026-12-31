@@ -274,8 +274,7 @@ fn threaded_text(doc: &Document, head: NodeId) -> Option<TextObject> {
 /// Type `t` of `doc` as the text item called `name`, without what the type has from its place in the
 /// document and without the paint of its path.
 fn stored_text(doc: &Document, mut t: TextObject, name: String, cmd: &str) -> Result<LibraryText> {
-    t.first_para_continues = false;
-    t.first_para_lead = None;
+    t.set_first_para_continues(false);
     t.polytonic_ends = Default::default();
     t.list_count = 0;
     t.list_level_counts.clear();
@@ -358,7 +357,7 @@ pub(super) fn use_text(s: &mut Session, p: &Value, data: &Value) -> Result<Value
     // Measured in the fonts it is placed with, for the center it is placed on.
     let plain = if place == "withoutStyles" {
         let into = &s.doc()?.doc;
-        let plain = PlainType::of(into);
+        let plain = PlainType::of(into).at_document_size();
         strip_styles(&mut t, &plain);
         measure(into, &mut t);
         Some(Arc::new(plain))

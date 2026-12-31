@@ -610,7 +610,8 @@ pub(crate) fn roots(d: &Document) -> impl Iterator<Item = &Arc<Node>> {
         .chain(d.mounted_art.iter().map(|(n, _)| n))
 }
 
-fn roots_mut(d: &mut Document) -> impl Iterator<Item = &mut Arc<Node>> {
+/// [`roots`], to change them.
+pub(crate) fn roots_mut(d: &mut Document) -> impl Iterator<Item = &mut Arc<Node>> {
     d.layers
         .iter_mut()
         .chain(d.symbols.iter_mut().map(|s| &mut s.art))
@@ -1235,6 +1236,33 @@ pub fn output_reads() -> Option<u64> {
     OUTPUT.with_borrow(|output| output.as_ref().map(|output| output.number))
 }
 
+thread_local! {
+    static KNOWN_FILES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While alive, outside [`OutputReads`], a file on this thread that was read before and is not the one
+/// its placed document shows need not be read again until its size or its modification time changes
+/// ([`skips_known_files`]): for commands that a drag of a setting runs again and again.
+#[must_use]
+pub struct KnownFiles(bool, PhantomData<std::rc::Rc<()>>);
+
+impl KnownFiles {
+    pub fn skip() -> Self {
+        Self(KNOWN_FILES.replace(true), PhantomData)
+    }
+}
+
+impl Drop for KnownFiles {
+    fn drop(&mut self) {
+        KNOWN_FILES.set(self.0);
+    }
+}
+
+/// Whether [`KnownFiles`] is alive on this thread and no output is being made on it.
+pub fn skips_known_files() -> bool {
+    KNOWN_FILES.get() && output_reads().is_none()
+}
+
 /// Whether `p`'s file could not be read again for the output being made on this thread.
 fn failed_for_output(p: &PlacedDocument) -> bool {
     OUTPUT.with_borrow(|output| output.as_ref().is_some_and(|output| !output.failed.is_empty() && output.failed.contains(&file_try(p))))
@@ -1496,14 +1524,15 @@ pub fn read_in_turn(p: &PlacedDocument, blob: &ImageBlob, waits: impl FnOnce()) 
 }
 
 /// The most pairs of buffers [`same_bytes`] remembers.
-const SAME_BYTES_KEPT: usize = 64;
+const SAME_BYTES_KEPT: usize = 4096;
 
 /// Whether `a` and `b` hold the same bytes. Two buffers found equal are remembered while both are
 /// in use, so a large file held by two documents is not compared again in each frame.
 fn same_bytes(a: &Arc<Vec<u8>>, b: &Arc<Vec<u8>>) -> bool {
     type Pair = [std::sync::Weak<Vec<u8>>; 2];
-    static SAME: Mutex<Vec<Pair>> = Mutex::new(Vec::new());
-    // Entries are only pushed and removed: a panic while held leaves it whole.
+    // By the addresses of the two, the lower one first.
+    static SAME: std::sync::LazyLock<Mutex<HashMap<[usize; 2], Pair>>> = std::sync::LazyLock::new(Default::default);
+    // Entries are only added and removed: a panic while held leaves it whole.
     let same = || SAME.lock().unwrap_or_else(PoisonError::into_inner);
     if Arc::ptr_eq(a, b) {
         return true;
@@ -1512,19 +1541,20 @@ fn same_bytes(a: &Arc<Vec<u8>>, b: &Arc<Vec<u8>>) -> bool {
         return false;
     }
     // A buffer's address is not used again while a weak reference to it is kept.
-    let is = |[x, y]: &Pair, a: &Arc<Vec<u8>>, b: &Arc<Vec<u8>>| std::ptr::eq(x.as_ptr(), Arc::as_ptr(a)) && std::ptr::eq(y.as_ptr(), Arc::as_ptr(b));
-    if same().iter().any(|pair| is(pair, a, b) || is(pair, b, a)) {
+    let mut key = [a, b].map(|buffer| Arc::as_ptr(buffer) as usize);
+    key.sort_unstable();
+    if same().contains_key(&key) {
         return true;
     }
     if a != b {
         return false;
     }
     let mut kept = same();
-    kept.retain(|pair| pair.iter().all(|buffer| buffer.strong_count() > 0));
+    kept.retain(|_, pair| pair.iter().all(|buffer| buffer.strong_count() > 0));
     if kept.len() >= SAME_BYTES_KEPT {
-        kept.remove(0);
+        kept.clear();
     }
-    kept.push([Arc::downgrade(a), Arc::downgrade(b)]);
+    kept.insert(key, [Arc::downgrade(a), Arc::downgrade(b)]);
     true
 }
 
@@ -1674,6 +1704,8 @@ struct ReadCaches {
     /// it get the same one.
     numbered: Mutex<Option<Arc<ReadDocument>>>,
     image_places: OnceLock<bool>,
+    objects: OnceLock<usize>,
+    places_files: OnceLock<bool>,
 }
 
 impl Clone for ReadCaches {
@@ -1693,6 +1725,8 @@ impl std::fmt::Debug for ReadCaches {
         f.debug_struct("ReadCaches")
             .field("named", &self.named.each_ref().map(|made| made.get().is_some()))
             .field("image_places", &self.image_places)
+            .field("objects", &self.objects)
+            .field("places_files", &self.places_files)
             .finish_non_exhaustive()
     }
 }
@@ -1716,6 +1750,44 @@ impl ReadDocument {
         } else {
             make()
         }
+    }
+
+    /// How many objects the art and the symbols, patterns, graph designs and stored brushes of the file
+    /// hold, opacity-mask art included.
+    pub fn object_count(&self) -> usize {
+        *self.caches.objects.get_or_init(|| self.art_and_resources().map(|art| art.count_with_masks()).sum())
+    }
+
+    /// The art, then that of the symbols, graph designs, patterns and stored brushes of the file. The read
+    /// has the art of the brushes mounted ([`Document::mounted_art`]).
+    fn art_and_resources(&self) -> impl Iterator<Item = &Arc<Node>> {
+        let doc = &self.doc;
+        std::iter::once(&self.art)
+            .chain(doc.symbols.iter().map(|s| &s.art))
+            .chain(doc.graph_designs.iter().map(|g| &g.art))
+            .chain(doc.patterns.iter().flat_map(|p| &p.art))
+            .chain(doc.mounted_art.iter().map(|(art, _)| art))
+    }
+
+    /// Visit the placed documents in the art and in the symbols, graph designs, patterns and stored brushes
+    /// of the file, opacity-mask art included.
+    pub fn visit_placed<'a>(&'a self, mut f: impl FnMut(&'a PlacedDocument)) {
+        for art in self.art_and_resources() {
+            walk_all(art, &mut |n| {
+                if let NodeKind::PlacedDocument(p) = &n.kind {
+                    f(p);
+                }
+            });
+        }
+    }
+
+    /// Whether [`Self::visit_placed`] visits any.
+    pub fn places_files(&self) -> bool {
+        *self.caches.places_files.get_or_init(|| {
+            let mut any = false;
+            self.visit_placed(|_| any = true);
+            any
+        })
     }
 
     /// Whether the art, or that of a symbol it shows, holds objects that can place images of their own.
@@ -2704,6 +2776,14 @@ impl Cache {
         own.into_iter().map(|x| x.e.clone()).collect()
     }
 
+    /// The full reads of `p`'s file, from any bytes, that show what the calling thread's own read would
+    /// ([`Entry::shows`]).
+    fn files(&self, p: &PlacedDocument) -> Vec<Arc<ReadDocument>> {
+        let Some(kept) = self.entries.get(&(p.key.clone(), false)) else { return vec![] };
+        let now: LazyCell<Arc<Cms>> = LazyCell::new(cms::active);
+        kept.iter().filter(|x| x.shows(Some(p), &now)).map(|x| x.e.clone()).collect()
+    }
+
     /// Mark `read` used, so that it is the one [`Self::last`] gives.
     fn mark_used(&mut self, read: &Arc<ReadDocument>) {
         self.clock += 1;
@@ -3246,6 +3326,20 @@ fn is_read_of(kept: &ReadDocument, by_path: Option<&PlacedDocument>, blob: &Imag
 /// stored in their own document when this lookup misses, rather than reuse an unchecked preview.
 pub fn read_cached_file(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument>> {
     prepared_read(&p.key, Some(bytes)).or_else(|| cache().get(&p.key, false, bytes, Some(p)))
+}
+
+/// [`read_cached_file`], else a read made from another buffer that holds the same bytes, for the canvas
+/// and what samples it: a file placed in a document and also in another file placed there has a buffer
+/// in each, and only one read of the two is kept.
+pub fn read_cached_same_file(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument>> {
+    if let Some(read) = read_cached_file(p, bytes) {
+        return Some(read);
+    }
+    // Compared without the lock.
+    let kept = cache().files(p);
+    let read = kept.into_iter().find(|read| same_bytes(&read.bytes, bytes))?;
+    cache().mark_used(&read);
+    Some(read)
 }
 
 /// Keep `read` (what [`Loader`] gives), just read from `bytes` for `p` (when it was placed), so
@@ -4586,13 +4680,20 @@ impl Document {
     /// [`read`] instead, and the art that effects and live objects make of them with
     /// [`crate::SymbolBoxes::placed_resources`].)
     pub fn with_placed_art(&self) -> Cow<'_, Document> {
-        self.collect_placed_art(Some(MAX_PLACED_READS), None, false).0
+        self.collect_placed_art(Some(MAX_PLACED_READS), None, false, None).0
+    }
+
+    /// [`Self::with_placed_art`] for the objects that show the placed documents of `keys`: a file that
+    /// only other objects of the layers place is not read or mounted. The files placed in symbols, graph
+    /// designs, patterns and brushes are.
+    pub fn with_placed_art_of(&self, keys: &HashSet<String>) -> Cow<'_, Document> {
+        self.collect_placed_art(Some(MAX_PLACED_READS), None, false, Some(keys)).0
     }
 
     /// [`Self::with_placed_art`] with the template sublayers that drawing leaves out of the art and
     /// its resources: what [`Self::placed_as_groups`] makes editable groups from.
     pub fn with_editable_placed_art(&self) -> Cow<'_, Document> {
-        self.collect_placed_art(Some(MAX_PLACED_READS), None, true).0
+        self.collect_placed_art(Some(MAX_PLACED_READS), None, true, None).0
     }
 
     /// Whether the placed documents of `key` show nothing in this document, whose files are mounted
@@ -4605,7 +4706,7 @@ impl Document {
     /// one, in [`Self::with_placed_art`], or with `editable` in [`Self::with_editable_placed_art`],
     /// because they are [`MAX_DEPTH`] files deep or past the first [`MAX_PLACED_READS`].
     pub fn placed_past_limits(&self, editable: bool) -> usize {
-        let (mounted, _) = self.collect_placed_art(Some(MAX_PLACED_READS), None, editable);
+        let (mounted, _) = self.collect_placed_art(Some(MAX_PLACED_READS), None, editable, None);
         // Mounting notes each of them under the name of its preview.
         let made_here = |key: &str| key.starts_with(RESOURCE_PREFIX) && key.ends_with("/preview") && !self.placed_preview_read_limit.contains(key);
         mounted.placed_preview_read_limit.iter().filter(|key| made_here(key)).count()
@@ -4719,22 +4820,31 @@ impl Document {
     /// inspection reached its cumulative nested placement limit. Bitmap drawing reads directly.
     pub fn with_bitmap_placed_art(&self) -> (Cow<'_, Document>, bool) {
         const MAX_BITMAP_INSPECTION_PLACEMENTS: usize = 4096;
-        self.collect_placed_art(None, Some(MAX_BITMAP_INSPECTION_PLACEMENTS), false)
+        self.collect_placed_art(None, Some(MAX_BITMAP_INSPECTION_PLACEMENTS), false, None)
     }
 
+    /// With `keys`, the placed documents in the layers that have another key are left out.
     fn collect_placed_art(
         &self,
         nested_read_limit: Option<usize>,
         nested_inspection_limit: Option<usize>,
         editable: bool,
+        keys: Option<&HashSet<String>>,
     ) -> (Cow<'_, Document>, bool) {
         let mut placements = Vec::new();
         let mut seen = BTreeSet::new();
-        self.visit_placed(|_, p| {
-            if seen.insert(p.key.clone()) {
-                placements.push(p.clone());
-            }
-        });
+        // The layers are the first roots.
+        for (i, root) in roots(self).enumerate() {
+            let wanted = keys.filter(|_| i < self.layers.len());
+            walk_all(root, &mut |n| {
+                if let NodeKind::PlacedDocument(p) = &n.kind
+                    && wanted.is_none_or(|keys| keys.contains(&p.key))
+                    && seen.insert(p.key.clone())
+                {
+                    placements.push(PlacedDocument::clone(p));
+                }
+            });
+        }
         if let Some(dependencies) = self.placed_reads.dependencies() {
             let art: Vec<_> = roots(self).map(Arc::as_ref).collect();
             placements.extend(dependencies(self, &art).into_iter().filter(|p| seen.insert(p.key.clone())));
@@ -5165,6 +5275,37 @@ impl Document {
         let numbered = (2usize..).map(|n| format!("{key}~{n}")).filter(|key| !self.images.contains_key(key));
         // Each number passed over is that of a name or an image, so one is free.
         std::iter::once(key.to_owned()).chain(numbered).map(|key| prefix(&key)).find(free).unwrap_or_else(|| prefix(key))
+    }
+
+    /// Whether swatch `w` is the document's own, as it was when [`Self::separate_placed_swatches`] told
+    /// its swatches from those of the files that are mounted here. Every swatch is, before that.
+    pub fn is_own_swatch(&self, w: &Swatch) -> bool {
+        self.placed_reads.own_swatches.as_ref().is_none_or(|own| own.get(&w.name) == Some(w))
+    }
+
+    /// Maps mounted images to their spot plate renames. Plates follow private swatch names or take an
+    /// unused name to print in process inks when their swatch link is dropped.
+    pub fn private_image_plates(&self, images: &BTreeSet<String>) -> BTreeMap<String, BTreeMap<String, String>> {
+        let mut out = BTreeMap::new();
+        for (key, links) in self.placed_reads.swatch_links.iter() {
+            let start = self.mounted_prefix(key);
+            for image in images.range(start.clone()..).take_while(|image| image.starts_with(&start)) {
+                let Some(blob) = self.images.get(image) else { continue };
+                let private = |(plate, _): (String, [f32; 4])| {
+                    let mut link = Some(plate.clone());
+                    links.relink(&mut link);
+                    if link.is_none() && self.swatch(&plate).is_some() {
+                        link = Some(self.free_swatch_name(&format!("{start}plate/{plate}")));
+                    }
+                    link.filter(|name| *name != plate).map(|name| (plate, name))
+                };
+                let names: BTreeMap<String, String> = blob.spot_plates().into_iter().filter_map(private).collect();
+                if !names.is_empty() {
+                    out.insert(image.clone(), names);
+                }
+            }
+        }
+        out
     }
 
     /// The read retained by this prepared document for the placement.
@@ -8972,7 +9113,7 @@ pub(crate) mod tests {
         assert_eq!(previews, 1);
         assert_eq!(output.placed_preview_read_limit.len(), 1);
 
-        let (capped, incomplete) = d.collect_placed_art(None, Some(12), false);
+        let (capped, incomplete) = d.collect_placed_art(None, Some(12), false, None);
         assert!(incomplete);
         assert!(capped.placed_preview_read_limit.is_empty());
         assert_eq!(children.iter().filter(|child| capped.images.contains_key(&format!("{}pixel", prefix(&child.key)))).count(), 12);
@@ -9806,6 +9947,13 @@ pub(crate) mod tests {
             assert!(Arc::ptr_eq(&read(p, &bytes).unwrap(), own), "{}: kept", p.link.path);
             assert!(Arc::ptr_eq(&read_cached(p).unwrap(), own), "{}: found", p.link.path);
         }
+        // For the canvas, also from another buffer with the same bytes.
+        let copy = Arc::new(bytes.to_vec());
+        assert!(read_cached_file(&here, &copy).is_none(), "another buffer");
+        for (p, own) in [(&here, &first), (&there, &second), (&beside, &first)] {
+            assert!(Arc::ptr_eq(&read_cached_same_file(p, &copy).unwrap(), own), "{}: the same bytes", p.link.path);
+        }
+        assert!(read_cached_same_file(&here, &Arc::new(b"leaf: other files".to_vec())).is_none(), "other bytes");
 
         // The resources mounted in a document are those of the file it places, not those read last.
         for (p, own) in [(&there, &second), (&here, &first)] {

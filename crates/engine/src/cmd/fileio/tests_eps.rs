@@ -939,6 +939,31 @@ fn legacy_ai_counts_fonts_in_the_backdrop_of_a_flattened_image() {
     }
 }
 
+/// Type in the opacity mask of an image shapes its pixels, so its missing font counts once the image is
+/// flattened, unless the mask is disabled or the image is left out.
+#[test]
+fn legacy_ai_counts_fonts_in_the_opacity_mask_of_a_flattened_image() {
+    const MASK: &str = "No Such Family In Image Mask";
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (disabled, transparent, named) in [(false, "flatten", 1), (true, "flatten", 0), (false, "omit", 0)] {
+        let mut s = session(400.0, 200.0, 1);
+        place_red(&mut s, &red_png(160, 70, |_| 128), [30.0, 35.0, 160.0, 70.0]);
+        let image = s.doc().unwrap().selection.objects[0];
+        let text = json!({"x": 60, "y": 85, "text": "Ab", "size": 40, "font": MASK});
+        let text = s.execute("text.create", &text).unwrap()["id"].as_u64().unwrap();
+        s.execute("transparency.makeOpacityMask", &json!({"ids": [image, text], "clip": false, "invert": false})).unwrap();
+        s.edit("Mask", |d, _| {
+            d.node_mut(image).unwrap().extras_mut().mask.as_mut().unwrap().disabled = disabled;
+            Ok(())
+        })
+        .unwrap();
+        let export = json!({"format": "ai", "aiVersion": "7", "outlineText": false, "transparentImages": transparent});
+        let r = s.execute("document.export", &export).unwrap();
+        let found = warnings(&r).iter().filter(|w| w.contains(MASK)).count();
+        assert_eq!(found, named, "disabled: {disabled}, {transparent}: {:?}", warnings(&r));
+    }
+}
+
 /// With hidden objects left out, a legacy .ai writes the hidden members of a symbol only for the
 /// instances on hidden layers, whatever other layers are hidden.
 #[test]

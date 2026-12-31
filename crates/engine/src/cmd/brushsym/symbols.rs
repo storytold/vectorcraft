@@ -347,7 +347,7 @@ pub(super) fn symbol_list(s: &mut Session, _: &Value) -> Result<Value> {
 /// Store `art` ([`normalize`]d, of natural size `size`) as symbol `name`, which becomes the
 /// current symbol.
 pub(crate) fn store_symbol(d: &mut Document, art: &Node, name: &str, size: (f64, f64)) {
-    let art = d.reid_with_connectors(art);
+    let art = d.reid_stored(art);
     d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
     set_natural_size(d, name, Some(size));
     d.unknown.insert(CURRENT_SYMBOL.into(), json!(name));
@@ -371,7 +371,7 @@ pub(crate) fn set_symbol(d: &mut Document, name: &str, art: &Node) -> std::resul
     if d.symbol_edit.as_ref().is_some_and(|e| e.symbol == name) {
         return Err(format!("symbol `{name}` is being edited"));
     }
-    let mut art = Arc::new(d.reid_with_connectors(art));
+    let mut art = Arc::new(d.reid_stored(art));
     Document::drop_ruler_guides(&mut art);
     crate::cmd::mockup::lay_stored(&mut art)?;
     // Art from a client holds type without its layout.
@@ -396,7 +396,7 @@ fn replace_with_instance(d: &mut Document, ids: &[NodeId], name: &str, xf: Affin
     }
     let id = d.alloc_id();
     let mut instance = Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf });
-    crate::cmd::textwrap::share_wrap(d, &mut instance, ids);
+    note_dropped(crate::cmd::textwrap::share_wrap(d, &mut instance, ids));
     if separate(d, ids) {
         return Ok(d.wrap(ids, |_| instance)?);
     }
@@ -905,7 +905,7 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
         if editing {
             crate::cmd::symboledit::finish(d, sel);
         }
-        let art = d.reid_with_connectors(&art);
+        let art = d.reid_stored(&art);
         if let Some(sym) = d.symbols.iter_mut().find(|x| x.name == name) {
             sym.art = Arc::new(art);
         }
@@ -1393,7 +1393,8 @@ impl Settled {
     }
 
     /// A copy of `n` with its instances of `names` expanded at every level. The objects keep their ids, and
-    /// the art of an instance has the text wrap options of the instance. `convert` makes paths of the own
+    /// the art of an instance has the text wrap options of the instance, or its members have them when they
+    /// share options. `convert` makes paths of the own
     /// paint of the groups around the instances ([`before_stored`]). `None` when `n` holds no such instance,
     /// and when the copies would make too many objects or take more than [`MAX_DELETE_ROUNDS`] rounds.
     fn of(&mut self, d: &Document, n: &Node, names: &[String], convert: bool) -> Option<Node> {
@@ -1450,7 +1451,10 @@ fn expand_level(d: &mut Document, n: &mut Node, names: &[String], left: &mut u64
         let Some(mut art) = expanded_instance(d, n, solid) else { return Some(false) };
         // `d` has no layers to find the role of the instance in.
         art.set_clipping_path(n.is_clipping_path());
-        set_wrap_alone(&mut art, n.extras().wrap);
+        // Members that share options take those of the instance when it is expanded in its turn.
+        if !art.replace_shared_text_wrap(n) {
+            set_wrap_alone(&mut art, n.extras().wrap);
+        }
         art.visible &= n.visible;
         art.id = n.id;
         *n = art;
@@ -1642,7 +1646,7 @@ pub(super) fn symbol_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let nine = d.symbol_nine_slice(&name);
     let pixel = d.symbol_pixel_aligned(&name);
     s.edit("Duplicate Symbol", |d, _| {
-        let art = d.reid_with_connectors(&sym.art);
+        let art = d.reid_stored(&sym.art);
         d.symbols.push(Symbol { dynamic: sym.dynamic, name: new.clone(), art: Arc::new(art) });
         set_natural_size(d, &new, Some(size));
         d.set_symbol_registration(&new, reg);
@@ -3040,6 +3044,47 @@ mod tests {
             d.node(id).unwrap().walk(&mut |n| found += usize::from(n.extras().raised_copy));
             assert_eq!(found, marks, "in a compound shape: {compound}");
         }
+    }
+
+    /// Type runs into each of two disks in a nested symbol, but the disks together have too many anchors to
+    /// join. When Delete Symbol expands both symbols, each disk takes the options of the outer instance.
+    #[test]
+    fn deleting_nested_symbols_gives_each_member_the_options_it_supports() {
+        const INTO: vectorcraft_doc::TextWrap = vectorcraft_doc::TextWrap { offset: -5.0, invert: false };
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        s.edit("Store", |d, _| {
+            let mut disk = |x: f64| {
+                let corner = |a: f64| Point::new(x + 40.0 * a.cos(), 100.0 + 40.0 * a.sin());
+                let corners: Vec<Point> = (0..500).map(|i| corner(f64::from(i) / 500.0 * std::f64::consts::TAU)).collect();
+                let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                let mut n = Node::path(d.alloc_id(), craft_geom::PathData::new(vec![craft_geom::SubPath::polyline(&corners, true)]), look);
+                n.extras_mut().wrap = Some(NEAR);
+                Arc::new(n)
+            };
+            let disks = vec![disk(100.0), disk(300.0)];
+            let inner = Node::group(d.alloc_id(), disks);
+            let mut instance = |symbol: &str, wrap| {
+                let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+                n.extras_mut().wrap = Some(wrap);
+                n
+            };
+            let (nested, placed) = (instance("Inner", NEAR), instance("Outer", INTO));
+            let outer = Node::group(d.alloc_id(), vec![Arc::new(nested)]);
+            for (name, art) in [("Inner", inner), ("Outer", outer)] {
+                d.symbols.push(Symbol { name: name.into(), dynamic: false, art: Arc::new(art) });
+            }
+            d.insert(d.default_layer(), 0, placed).map(drop).map_err(Into::into)
+        })
+        .unwrap();
+
+        let reply = s.execute("symbol.delete", &json!({"names": ["Outer", "Inner"]})).unwrap();
+
+        let mut wraps = vec![];
+        s.doc().unwrap().doc.walk(|n| wraps.extend(n.path_data().map(|_| n.extras().wrap)));
+        assert_eq!(wraps, [Some(INTO); 2]);
+        assert_eq!(reply["warning"], Value::Null);
     }
 
     /// The copies that Delete Symbol measures have the art of each instance under the id of the instance, and

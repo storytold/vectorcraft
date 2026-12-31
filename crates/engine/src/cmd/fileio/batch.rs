@@ -271,6 +271,9 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let item_docs = start.iter().filter(|st| s.libraries.opened(st)).map(|st| st.uid).collect();
     let outer_stash = s.batch_stash.replace(BatchStash { remembers_each_paint, item_docs, ..BatchStash::of(&start) });
     let mut grouped = Vec::new();
+    if s.previewing && outer_stash.is_none() {
+        s.preview_effect_origins.clear();
+    }
     let mut live_cmds = (!s.previewing && !keep_shape_selection && s.action_studio_recording()).then(LiveSteps::default);
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
@@ -390,8 +393,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             s.paint.clone_from(&saved.0);
             s.put_gradient_marks(gradient_marks);
             s.active_appearance_item = appearance_item;
-            // A `view.capsLock` step in the live preview left the host's override flag alone.
-            s.caps_lock_set = caps_lock.1;
+            // Canceling the live preview put the Caps Lock state back, and the preview left the host's override flag alone.
+            (s.caps_lock, s.caps_lock_set) = caps_lock;
             if let Some(before) = active.and_then(|i| start.get(i))
                 && let Some(st) = s.docs.iter_mut().find(|d| d.uid == before.uid)
             {
@@ -893,7 +896,14 @@ fn run_steps(
         // Record restoration before a tab switch when the step can run after the departing
         // selection is restored. New Document from State reads art and history, but no selection.
         s.batch_step_prefix = opens_or_activates(&id).then(Vec::new);
-        let pre_effect_rel = live_cmds.as_ref().and_then(|_| crate::cmd::actionstudio::relative_effect_params(s, &id, &params));
+        // Taken before the step runs: it, or a later step, can select other art.
+        let relative = |s: &Session| crate::cmd::actionstudio::relative_effect_params(s, &id, &params);
+        let pre_effect_rel = live_cmds.as_ref().and_then(|_| relative(s));
+        if s.previewing
+            && let Some(relative) = relative(s)
+        {
+            s.preview_effect_origins.push((results.len(), c["params"].clone(), relative));
+        }
         s.restoring_selection = restored;
         let step = crate::file_access::confine(no_files.as_ref(), || {
             if s.replaying() && c[PREVIEW_OUTPUT_RECORDED] == true {

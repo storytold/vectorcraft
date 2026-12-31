@@ -71,7 +71,7 @@ pub use cmd::{FONT_REFLOW_SELECTION_WARNING, KEPT_SHAPES, NOT_WRAPPED_AGAIN};
 pub use craft_pathops::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, simplify_level_tolerance};
 pub use interaction::{ARTBOARD_OFF_DRAWING_AREA_ERR, OFF_DRAWING_AREA_ERR};
 pub use journal::Journal;
-pub use tooling::{ScreenSample, ShownDocument, TEXT_EDIT_OUTSIDE_ONE_FRAME, UiRequest, ViewInfo};
+pub use tooling::{ScreenSample, ShownDocument, TEXT_EDIT_OUTSIDE_ONE_FRAME, UiRequest, ViewInfo, smart_guides_active};
 /// DWG drawings are converted in a child process: a program calls `dwg::serve_if_asked` first in
 /// `main` and `dwg::use_own_worker` at startup.
 pub use vectorcraft_cad::dwg;
@@ -250,6 +250,13 @@ pub struct Session {
     replaying: bool,
     /// Set while a tool or its dialog draws ([`Session::set_drawn_by_hand`]).
     drawn_by_hand: bool,
+    /// The steps of the batch that the open interaction previews that give an SVG filter's origin: their index,
+    /// their params, and those with the origin relative to the object they ran on
+    /// ([`cmd::actionstudio::relative_effect_params`]). Dropped with that preview, and once its commit is recorded.
+    preview_effect_origins: Vec<(usize, Value, Value)>,
+    /// Set while the `links.update` runs that a requested look at the linked files ends with
+    /// ([`Session::ask_link_update`]), which Action Studio records as `links.updateChanged`.
+    updating_changed_links: bool,
     /// Set when a command that draws a shape was journaled outside saved steps
     /// ([`Session::take_shape_drawn`]).
     shape_drawn: bool,
@@ -733,9 +740,10 @@ pub struct Session {
     pub(crate) font_search: Option<cmd::fontfiles::FontSearch>,
     /// Open documents whose Type selection ended during font reflow before a caller could report it.
     font_reflow_selection_lost: std::collections::HashSet<u64>,
-    /// Open documents whose area type kept the wrap shapes it had when their type was last measured, each
-    /// with its warning ([`Session::take_type_wrap_warning`]).
-    type_wrap_warnings: std::collections::HashMap<u64, &'static str>,
+    /// Open documents whose area type kept the wrap shapes it had when their type was measured, each
+    /// with its warning ([`Session::take_type_wrap_warning`]). A Revert that replaces the document leaves
+    /// its warning behind.
+    type_wrap_warnings: std::collections::HashMap<action_art::DocumentKey, &'static str>,
     /// The last search for the files of linked images and placed documents (`links.findFiles`),
     /// until another starts; dropping it stops it.
     pub(crate) link_search: Option<cmd::linkfiles::LinkSearch>,
@@ -760,13 +768,16 @@ pub struct Session {
     pub(crate) newer_link_updates: std::collections::HashMap<u64, std::collections::BTreeSet<u64>>,
     /// The stamps being taken on a worker thread ([`Session::start_link_scan`]).
     pub link_scan: Option<link_watch::LinkScan>,
+    /// The contents of linked files being compared with their links on a look's worker thread.
+    pub(crate) link_comparison: Option<link_watch::LinkComparison>,
     /// The documents whose changed linked files the next look reads again whatever Update Links says
     /// ([`Session::ask_link_update`]).
     pub(crate) link_update_asked: std::collections::BTreeSet<u64>,
     /// Result of the last desktop DCS plate content check.
     pub(crate) plate_scan: Option<link_watch::PlateScan>,
-    /// The Links panel asks for plate content checks while it is being shown.
-    pub(crate) plate_scan_requested: bool,
+    /// Whether a desktop view of the links was shown since the last look, so that the next look compares
+    /// the contents of linked files and plate files with their links.
+    pub(crate) link_checks_requested: bool,
     /// Recovered print artwork retained between desktop Preflight panel refreshes.
     pub(crate) preflight_print_art: cmd::print::PreviewArtCache,
     /// The Global Edit Options Start Global Edit matches with (`select.globalEditOptions`); not

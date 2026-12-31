@@ -121,6 +121,7 @@ impl Exporter<'_> {
         let nowhere = Rect::new(f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         let clear = faded.is_some_and(|fl| fl.opacity <= 0.0);
         let shown = Some(text_page.filter(|_| !clear).unwrap_or(nowhere));
+        let typed = plain.as_deref().map_or_else(|| Cow::Owned(t.plain_text()), Cow::Borrowed);
         for (i, run) in t.runs.iter().enumerate() {
             let stroked = run.style.has_stroke();
             let mut outlined = TypePaths::default();
@@ -143,38 +144,53 @@ impl Exporter<'_> {
             let fill = &run.style.fill;
             // Colour bitmap glyphs (emoji) real text doesn't write: all of them, or those it leaves.
             let mut images: Option<Vec<usize>> = None;
+            let mut as_outlines = false;
             let overprint = PaintOverprint::Character(run.style.overprint_fill);
             overprint.draw_non_contour(self, s, fill, BlendMode::Normal, |ex, s| {
                 s.push_transform(&text_space);
-                // The outlines left to fill as paths: all of them, or those real text leaves.
-                let outlines = match plain.as_deref().filter(|_| !fill.is_none() && !ex.area_paint(fill, true)) {
-                    Some(text) => {
-                        let (mut left, unwritten) = ex.glyph_text(s, &layout, &glyphs, i, text, fill, None, shown, Some(false), faded.is_some());
-                        images = Some(unwritten);
-                        left.extend(run_bars.iter());
-                        if faded.is_some() {
-                            faded_rest.extend(left.iter());
-                            left = BezPath::new();
-                        }
-                        Cow::Owned(left)
-                    }
-                    None if fill.is_none() => Cow::Borrowed(outlined.fill()),
-                    None => Cow::Borrowed(outlined.fill_with_stroke()),
-                };
-                let style = (1.0, BlendMode::Normal, overprint);
-                let rule = krilla::paint::FillRule::NonZero;
                 let page = text_page.unwrap_or(page);
-                if let Some(path) = ex.art_path(s, &outlines, 0.0, shown.filter(|_| ex.paint_shows(fill, 1.0)))
-                    && !ex.area(s, (&path, &outlines), rule, fill, style, layout.bounds, outlines.bounding_box(), true, page)
-                {
-                    if let Some(paint) = ex.paint(s, fill, layout.bounds) {
-                        ex.fill_path(s, (&outlines, &path), Fill { paint, opacity: NormalizedF32::ONE, rule }, opaque_paint(fill), page);
-                    } else {
-                        ex.paint_past_limits(s, fill, outlines.bounding_box(), shown);
-                    }
-                }
+                as_outlines = ex.fills_outlines(fill, glyphs.of(i).map(|(_, g)| g));
+                ex.without_ink(
+                    s,
+                    fill,
+                    |ex, ms, g| ex.fade(ms, g, layout.bounds, outlined.fill().bounding_box(), true, page),
+                    |ex, s, fill| {
+                        // The outlines left to fill as paths: all of them, or those real text leaves.
+                        let outlines = match plain.as_deref().filter(|_| !fill.is_none() && !as_outlines) {
+                            Some(text) => {
+                                let (mut left, unwritten) =
+                                    ex.glyph_text(s, &layout, &glyphs, i, text, fill, None, shown, Some(false), faded.is_some());
+                                images = Some(unwritten);
+                                left.extend(run_bars.iter());
+                                if faded.is_some() {
+                                    faded_rest.extend(left.iter());
+                                    left = BezPath::new();
+                                }
+                                Cow::Owned(left)
+                            }
+                            None if fill.is_none() => Cow::Borrowed(outlined.fill()),
+                            None => Cow::Borrowed(outlined.fill_with_stroke()),
+                        };
+                        let style = (1.0, BlendMode::Normal, overprint);
+                        let rule = krilla::paint::FillRule::NonZero;
+                        if let Some(path) = ex.art_path(s, &outlines, 0.0, shown.filter(|_| ex.paint_shows(fill, 1.0)))
+                            && !ex.area(s, (&path, &outlines), rule, fill, style, layout.bounds, outlines.bounding_box(), true, page)
+                        {
+                            if let Some(paint) = ex.paint(s, fill, layout.bounds) {
+                                ex.fill_path(s, (&outlines, &path), Fill { paint, opacity: NormalizedF32::ONE, rule }, opaque_paint(fill), page);
+                            } else {
+                                ex.paint_past_limits(s, fill, outlines.bounding_box(), shown);
+                            }
+                        }
+                    },
+                );
                 s.pop();
             });
+            // Type drawn as outlines alone doesn't reach the text writer, which warns of the glyphs whose
+            // colors are left out.
+            if plain.is_none() || (fill.is_none() && stroked) {
+                self.warn_of_unused_colors_in(&layout, glyphs.of(i), &typed);
+            }
             // They paint themselves, whatever the fill.
             let images = images.unwrap_or_else(|| glyphs.of(i).map(|(gi, _)| gi).collect());
             s.push_transform(&text_space);
@@ -192,11 +208,11 @@ impl Exporter<'_> {
             }
             s.pop();
             // Characters with neither fill nor stroke (a scanned page's recognized text), or whose
-            // fill is drawn as art (a dithered gradient's image, a pattern: outlines, not text),
+            // fill is drawn as art ([`Self::fills_outlines`]: a dithered gradient's image, a pattern),
             // are still text: written invisible (rendering mode 3), so they can still be selected
             // and searched.
             let unpainted = fill.is_none() && !run.style.has_stroke();
-            if let Some(text) = plain.as_deref().filter(|_| unpainted || self.area_paint(fill, true)) {
+            if let Some(text) = plain.as_deref().filter(|_| unpainted || as_outlines) {
                 self.invisible = true;
                 crate::forms::form(s, Mark::Invisible, |s| {
                     s.push_transform(&text_space);
@@ -205,10 +221,11 @@ impl Exporter<'_> {
                     self.glyph_text(s, &layout, &glyphs, i, text, &Paint::solid(Color::gray(0.0)), None, None, None, false);
                     s.pop();
                 });
-            } else if let Some(text) = plain.as_deref().filter(|_| glyphs.of(i).any(|(_, g)| g.bend.is_some())) {
-                // Glyphs bent along a path were drawn as their outlines (text is set straight):
-                // they are written again as invisible text, straight where they stand, so they can
-                // still be selected, searched and copied.
+            } else if let Some(text) = plain.as_deref().filter(|_| glyphs.of(i).any(|(_, g)| written_unseen(g))) {
+                // Glyphs bent along a path were drawn as their outlines (text is set straight), and
+                // those that show another glyph's picture as images: they are written again as
+                // invisible text, straight where they stand, so they can still be selected,
+                // searched and copied.
                 self.invisible = true;
                 crate::forms::form(s, Mark::Invisible, |s| {
                     s.push_transform(&text_space);
@@ -273,6 +290,36 @@ impl Exporter<'_> {
         }
     }
 
+    /// Whether `fill` fills the outlines of a run's characters (`glyphs`), over which they are written as
+    /// invisible text: an area paint ([`Self::area_paint`]), or a gradient without ink drawn through a soft
+    /// mask ([`Self::without_ink`]) in a run with color glyphs. Those paint themselves, whatever the fill, so
+    /// they are drawn after the outlines and not as text in that mask.
+    /// [`Self::may_fill_outlines`] is the part of this that does not depend on the art around the type.
+    fn fills_outlines<'g>(&mut self, fill: &Paint, mut glyphs: impl Iterator<Item = &'g PositionedGlyph>) -> bool {
+        if self.area_paint(fill, true) {
+            return true;
+        }
+        if !self.may_fill_outlines(fill, glyphs.any(paints_itself)) {
+            return false;
+        }
+        let Paint::Gradient(g) = fill else { return false };
+        if self.inkless_blend(g) != Some(true) {
+            return false;
+        }
+        // Invisible text skips color glyphs.
+        if let Tagging::Inside(tag) = &mut self.tagging {
+            tag.written = false;
+        }
+        true
+    }
+
+    /// Whether [`Self::fills_outlines`] can be true for `fill` in a run, with color glyphs or not
+    /// (`colored`), whatever the overprint and blend mode it is drawn in.
+    fn may_fill_outlines(&self, fill: &Paint, colored: bool) -> bool {
+        let masks = colored && self.holds_groups() && self.file_images_keep_inks();
+        self.area_paint(fill, true) || (masks && matches!(fill, Paint::Gradient(g) if self.gradient_without_ink(g) == Some(true)))
+    }
+
     /// Start the type object `n` (`t` laid out as `layout`) in the structure tree, for
     /// [`Self::end_tag`] to end → [`Exporter::tagging`] as it was. `None` with that off, or where
     /// the type can't be marked. `real`: its characters are written as text where their fonts
@@ -318,8 +365,8 @@ impl Exporter<'_> {
     }
 
     /// End the type object that [`Self::start_tag`] started, `outer` being what it returned. When
-    /// its characters aren't all written as text in character order, are bent along a path, or
-    /// stand in an inline graphic, its element spells them all out ([`shown_text`]).
+    /// its characters aren't all written as text in character order, are bent along a path, show
+    /// another glyph's picture, or stand in an inline graphic, its element spells them all out ([`shown_text`]).
     fn end_tag(&mut self, s: &mut Surface, outer: Tagging, id: NodeId, t: &TextObject, layout: &TextLayout) {
         let Tagging::Inside(shown) = std::mem::replace(&mut self.tagging, outer) else { return };
         match &mut self.tagging {
@@ -419,23 +466,30 @@ impl Exporter<'_> {
                 AppearanceItem::Fill(fl) if fl.visible => {
                     let overprint = PaintOverprint::object(fl.overprint, fl.opacity);
                     overprint.draw_non_contour(self, s, &fl.paint, fl.blend, |ex, s| {
-                        let style = (fl.opacity, fl.blend, overprint);
-                        let rule = krilla::paint::FillRule::NonZero;
-                        if ex.area(s, (path, bp), rule, &fl.paint, style, tb, bp.bounding_box(), true, page) {
-                            return;
-                        }
-                        let Some(paint) = ex.paint(s, &fl.paint, tb) else {
-                            ex.paint_past_limits(s, &fl.paint, bp.bounding_box(), (fl.opacity > 0.0).then_some(page));
-                            return;
-                        };
-                        let bl = fl.blend != BlendMode::Normal;
-                        if bl {
-                            s.push_blend_mode(blend(fl.blend));
-                        }
-                        ex.fill_path(s, (bp, path), Fill { paint, opacity: norm(fl.opacity), rule }, opaque_paint(&fl.paint), page);
-                        if bl {
-                            s.pop();
-                        }
+                        ex.without_ink(
+                            s,
+                            &fl.paint,
+                            |ex, ms, g| ex.fade(ms, g, tb, bp.bounding_box(), true, page),
+                            |ex, s, own| {
+                                let style = (fl.opacity, fl.blend, overprint);
+                                let rule = krilla::paint::FillRule::NonZero;
+                                if ex.area(s, (path, bp), rule, own, style, tb, bp.bounding_box(), true, page) {
+                                    return;
+                                }
+                                let Some(paint) = ex.paint(s, own, tb) else {
+                                    ex.paint_past_limits(s, own, bp.bounding_box(), (fl.opacity > 0.0).then_some(page));
+                                    return;
+                                };
+                                let bl = fl.blend != BlendMode::Normal;
+                                if bl {
+                                    s.push_blend_mode(blend(fl.blend));
+                                }
+                                ex.fill_path(s, (bp, path), Fill { paint, opacity: norm(fl.opacity), rule }, opaque_paint(own), page);
+                                if bl {
+                                    s.pop();
+                                }
+                            },
+                        );
                     });
                 }
                 AppearanceItem::Stroke(st) if st.visible && !st.paint.is_none() && st.width > 0.0 => {
@@ -453,10 +507,12 @@ impl Exporter<'_> {
     /// text in their fonts, embedded (in text space; `text` is the plain text followed by
     /// [`BREAK_HYPHENS`], the characters the glyphs stand for, which make the text selectable and
     /// searchable) → the outlines of the glyphs left to draw as paths:
-    /// those of fonts that can't be embedded, and missing glyphs. Glyphs sharing a font, a frame
+    /// those of fonts that can't be embedded, missing glyphs, and glyphs whose font would draw them
+    /// in colours the layout leaves out ([`looks_as_laid_out`]). Glyphs sharing a font, a frame
     /// (size, scale, rotation) and a layout line are written together. Colour glyphs (bitmap emoji,
     /// COLR, SVG), where `shown` is given, are written as text too, which draws their images or layers; the
-    /// indices of those it can't write or draw (SVG glyphs) are returned with the outlines. The
+    /// indices of those it can't write or draw (SVG glyphs, and bitmaps that are another glyph's
+    /// picture) are returned with the outlines. The
     /// hyphen the layout adds where it breaks a line inside a word ([`break_hyphen`]) is written
     /// as the character its glyph stands for, on its own after the glyphs before it. The glyphs of
     /// a list marker are written as the marker's characters ([`marker_chars`]), apart from the
@@ -470,8 +526,10 @@ impl Exporter<'_> {
     /// text is then filled, then stroked).
     ///
     /// `bent`: `Some(false)` writes the glyphs bent along a path ([`vectorcraft_text::GlyphBend`])
-    /// as outlines, not text (text is set straight); `Some(true)` writes only those, as text where
-    /// they stand straight; `None` writes all of them as text.
+    /// as outlines, not text (text is set straight), and leaves those that show another glyph's
+    /// picture to be drawn; `Some(true)` writes only those two ([`written_unseen`]), as text where
+    /// they stand straight; `None` writes all of them as text. With any `bent`, a pass without
+    /// `shown` leaves out glyphs the font itself paints, except those that show another glyph's picture.
     ///
     /// `stands_in`: the text stands in for the object's own paint, drawn as outlines otherwise: a
     /// line it leaves out ([`Self::draw_glyph_line`]) comes back as its glyphs' outlines too.
@@ -515,13 +573,18 @@ impl Exporter<'_> {
         };
         for (gi, g) in glyphs.of(run) {
             let coloured = g.image.is_some() || g.colour.is_some();
-            if coloured && shown.is_none() {
+            // Invisible text leaves out the glyphs that would show in it (their font's own glyphs
+            // hold their colours).
+            if coloured && shown.is_none() && !shows_other_glyph(g) {
                 continue;
             }
-            match (bent, g.bend.is_some()) {
+            match (bent, written_unseen(g)) {
                 (Some(false), true) => {
                     // The invisible text pass handles these glyphs.
                     rest.extend(g.outline.iter());
+                    if coloured {
+                        unwritten.push(gi);
+                    }
                     continue;
                 }
                 (Some(true), false) => continue,
@@ -548,14 +611,12 @@ impl Exporter<'_> {
                 }
             };
             let marker_at = in_marker.map(|m| m.glyphs.start);
-            // Spaces are written too (text extraction needs them); control characters and soft
-            // hyphens draw nothing.
-            let blank = g.outline.elements().is_empty() && !coloured;
             // Characters before the start of an open path are not drawn, spaces included.
-            if g.off_path || (blank && !ch.is_some_and(|c| c.is_whitespace() && !c.is_control())) {
+            let characters = in_marker.map_or(text, |m| m.text.as_str()).get(range.clone()).unwrap_or_default();
+            if g.off_path || draws_nothing(g, characters) {
                 continue;
             }
-            let font = if g.gid != 0 && ch.is_some() { self.font(g.font_id) } else { None };
+            let font = ch.and_then(|_| self.text_font(g));
             let Some((font, upem)) = font.filter(|(_, upem)| has_a_text_size(g, *upem)) else {
                 rest.extend(g.outline.iter());
                 if coloured {
@@ -727,8 +788,8 @@ impl Exporter<'_> {
     }
 
     /// Whether glyph `g` (index `gi` of `layout`) is written as text by [`Self::glyph_text`],
-    /// not left as an outline: its font can be embedded, it isn't missing or an SVG glyph, and it
-    /// stands for characters (a kashida stands for none), as a list marker's or a line-break
+    /// not left as an outline: its font can be embedded and draws it as laid out
+    /// ([`looks_as_laid_out`]), it isn't an SVG glyph, and it stands for characters (a kashida stands for none), as a list marker's or a line-break
     /// hyphen's glyphs do. Glyphs that draw nothing count, and so do those without a size that text
     /// can be written at ([`has_a_text_size`]), whose outlines are painted beside the others' text.
     fn writes_as_text(&mut self, layout: &TextLayout, gi: usize, g: &vectorcraft_text::PositionedGlyph) -> bool {
@@ -779,9 +840,57 @@ impl Exporter<'_> {
         };
         let filled = own.map(|fill| filled_with(t, &fill.paint));
         let t = filled.as_ref().unwrap_or(t);
-        vectorcraft_effects::type_beside_text(n, t, &layout, &items, &mut |run, gi, g| {
-            plain && !self.area_paint(&run.style.fill, true) && as_text(gi, g)
-        })
+        // The runs whose fill can be drawn on the characters' outlines.
+        let colored: HashSet<usize> = layout.glyphs.iter().filter(|g| paints_itself(g)).map(|g| g.run).collect();
+        let outlined: HashSet<usize> =
+            t.runs.iter().enumerate().filter(|(i, run)| self.may_fill_outlines(&run.style.fill, colored.contains(i))).map(|(i, _)| i).collect();
+        vectorcraft_effects::type_beside_text(n, t, &layout, &items, &mut |_, gi, g| plain && !outlined.contains(&g.run) && as_text(gi, g))
+    }
+
+    /// The font that writes glyph `g` as text, as [`Self::font`] gives it; `None` for a glyph that
+    /// text doesn't show as laid out ([`looks_as_laid_out`]), with a warning unless it is a missing one.
+    fn text_font(&mut self, g: &PositionedGlyph) -> Option<(krilla::text::Font, f64)> {
+        if looks_as_laid_out(g) {
+            return self.font(g.font_id);
+        }
+        self.warn_of_unused_colors(g);
+        None
+    }
+
+    /// Warn that glyph `g`, which doesn't look as its font has it ([`looks_as_laid_out`]), has colors that
+    /// are left out. A missing glyph has none.
+    fn warn_of_unused_colors(&mut self, g: &PositionedGlyph) {
+        if g.gid != 0
+            && let Some(face) = vectorcraft_text::FontDb::global().face_by_id(g.font_id)
+        {
+            self.warn(format!(
+                "the font “{} {}” has color glyphs that are too large or can't be used: their characters are left out of the text, and any outlines they have are drawn where they show",
+                face.family, face.style
+            ));
+        }
+    }
+
+    /// Warn of the colors left out ([`Self::warn_of_unused_colors`]) for those of `glyphs` (of `layout`,
+    /// with their indices) that show in the page. `text` is the type's plain text. A list marker's glyphs
+    /// and the hyphens of broken lines stand for characters of their own.
+    fn warn_of_unused_colors_in<'g>(&mut self, layout: &TextLayout, glyphs: impl Iterator<Item = (usize, &'g PositionedGlyph)>, text: &str) {
+        let mut marker: Option<(usize, Vec<Option<std::ops::Range<usize>>>)> = None;
+        for (gi, g) in glyphs.filter(|(_, g)| !g.off_path && !looks_as_laid_out(g)) {
+            let characters = if let Some(m) = (g.len == 0).then(|| layout.marker_of(gi)).flatten() {
+                if marker.as_ref().is_none_or(|(start, _)| *start != m.glyphs.start) {
+                    marker = Some((m.glyphs.start, marker_chars(layout, m)));
+                }
+                let range = marker.as_ref().and_then(|(start, chars)| chars.get(gi.checked_sub(*start)?).cloned().flatten());
+                range.and_then(|r| m.text.get(r))
+            } else if let Some(hyphen) = break_hyphen(g) {
+                BREAK_HYPHENS.get(hyphen)
+            } else {
+                text.get(g.byte..g.byte + g.len)
+            };
+            if !draws_nothing(g, characters.unwrap_or_default()) {
+                self.warn_of_unused_colors(g);
+            }
+        }
     }
 
     /// The font of face `id` for real text and its units per em; `None` (with a warning) when its
@@ -846,10 +955,53 @@ fn is_svg_glyph(g: &vectorcraft_text::PositionedGlyph) -> bool {
     vectorcraft_text::FontDb::global().is_svg_glyph(g.font_id, g.gid)
 }
 
+/// Does `g` show a bitmap that its font keeps for another glyph, perhaps mirrored? The PDF writer
+/// doesn't draw one as a font's glyph: its text would show the font's plain outline, if it has one.
+fn shows_other_glyph(g: &PositionedGlyph) -> bool {
+    g.image.as_ref().is_some_and(|image| image.from_other_glyph)
+}
+
+/// Does text show glyph `g` as the layout has it? Not a missing glyph, nor one laid out as its
+/// outline whose font has COLR layers or a bitmap for it that the layout leaves out: the PDF writer
+/// draws the font's own layers or bitmap in text, invisible text included.
+fn looks_as_laid_out(g: &PositionedGlyph) -> bool {
+    let coloured = g.image.is_some() || g.colour.is_some();
+    g.gid != 0 && (coloured || !vectorcraft_text::FontDb::global().has_layers_or_bitmap(g.font_id, g.gid))
+}
+
+/// Is there nothing to write or draw for glyph `g`, which stands for `characters`? So it is for
+/// control and format characters (soft hyphens too) and glyphs with no ink. Not for spaces, which text
+/// extraction needs, nor for a glyph without an outline whose colours the layout leaves out
+/// ([`looks_as_laid_out`]): its characters are missing from what shows.
+fn draws_nothing(g: &PositionedGlyph, characters: &str) -> bool {
+    if g.image.is_some() || g.colour.is_some() || !g.outline.elements().is_empty() {
+        return false;
+    }
+    let Some(first) = characters.chars().next().filter(|c| !c.is_control()) else { return true };
+    if first.is_whitespace() {
+        return false;
+    }
+    if g.gid == 0 || looks_as_laid_out(g) {
+        return true;
+    }
+    // Shapers put the space's glyph in place of a format character, which can follow a letter that has
+    // a glyph of its own. A letter that the font gives the space's glyph too is missing.
+    let letter = characters.chars().find(|c| !vectorcraft_text::is_format_control(*c));
+    characters.chars().any(vectorcraft_text::is_format_control)
+        && vectorcraft_text::FontDb::global()
+            .face_by_id(g.font_id)
+            .is_some_and(|face| face.glyph_for(' ') == g.gid && letter.is_none_or(|c| face.glyph_for(c) != g.gid))
+}
+
+/// Is `g` drawn beside the text, its characters written as invisible text?
+fn written_unseen(g: &PositionedGlyph) -> bool {
+    g.bend.is_some() || shows_other_glyph(g)
+}
+
 /// Whether glyph `g` (index `gi` of `layout`) can be written as text where its font can be embedded
 /// ([`Exporter::writes_as_text`]).
 fn stands_for_characters(layout: &TextLayout, gi: usize, g: &PositionedGlyph) -> bool {
-    g.gid != 0 && !is_svg_glyph(g) && (g.len > 0 || layout.marker_of(gi).is_some() || break_hyphen(g).is_some())
+    looks_as_laid_out(g) && !is_svg_glyph(g) && (g.len > 0 || layout.marker_of(gi).is_some() || break_hyphen(g).is_some())
 }
 
 /// Whether glyph `g`, from a font of `upem` units per em, has a size that text can be written at: its
@@ -963,7 +1115,7 @@ fn glyphs_in_reading_order(layout: &TextLayout, runs: usize) -> bool {
     let glyphs = ByRun::new(&layout.glyphs, runs, |g| g.run);
     let mut previous = None;
     for (_, g) in (0..runs).flat_map(|i| glyphs.of(i)).filter(|(_, g)| !g.off_path) {
-        if g.bend.is_some() {
+        if written_unseen(g) {
             return false;
         }
         if g.len > 0 {
@@ -1084,6 +1236,11 @@ fn fill_stroke_text<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout, placed
     // the outline route strokes the type.
     let untrimmed = || layout.glyphs.iter().all(|g| vectorcraft_effects::stroke::is_plain_along_placed(&(t.xf * g.outline.clone()), st, placed));
     (eligible && untrimmed() && !glyphs_overlap(layout, st, width)).then_some((fl, st, width))
+}
+
+/// Is `g` a color glyph, which paints itself whatever the fill of its characters?
+fn paints_itself(g: &PositionedGlyph) -> bool {
+    g.image.is_some() || g.colour.is_some()
 }
 
 /// `t` with all of its characters filled with `paint`, without overprint.

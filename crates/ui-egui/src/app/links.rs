@@ -152,14 +152,15 @@ impl VectorcraftApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn report_link_scan_warnings(&mut self, result: &serde_json::Value) {
-        self.show_background_warnings(crate::io::save::notes_of(result));
+        self.show_background_warnings(crate::io::save::notes_of(result), false);
     }
 
     /// Shows `notes`, warnings that background work found, in the status bar: the first, with
-    /// " (+N)" for the others, and every one in its hover. They replace the earlier notes, except
-    /// the print failures that pending print batches still track, which follow them.
+    /// " (+N)" for the others, and every one in its hover. The notes of the message shown until now
+    /// follow them with `keep_shown`. Otherwise they replace the earlier notes, except the print
+    /// failures that pending print batches still track, which follow them.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn show_background_warnings(&mut self, mut notes: Vec<String>) {
+    pub(super) fn show_background_warnings(&mut self, mut notes: Vec<String>, keep_shown: bool) {
         use crate::io::save::show_with_notes;
         if let Some(first) = notes.first() {
             let status = match notes.len() - 1 {
@@ -168,10 +169,14 @@ impl VectorcraftApp {
             };
             // Pending print batches need the tracked failures and their submission counts.
             // Rebuild indexes after the warnings.
-            let previous = self.ui.status_notes.take().map(|(_, notes)| notes).unwrap_or_default();
+            let (shown, previous) = self.ui.status_notes.take().unwrap_or_default();
+            let keep_all = keep_shown && shown == self.ui.status;
             let tracked = std::mem::take(&mut self.ui.script_print_failure_notes);
-            let kept: std::collections::BTreeMap<_, _> =
-                tracked.iter().filter_map(|(_, index)| previous.get(*index).map(|note| (*index, note.clone()))).collect();
+            let kept: std::collections::BTreeMap<_, _> = if keep_all {
+                previous.into_iter().enumerate().collect()
+            } else {
+                tracked.iter().filter_map(|(_, index)| previous.get(*index).map(|note| (*index, note.clone()))).collect()
+            };
             let positions: std::collections::BTreeMap<_, _> = kept
                 .into_iter()
                 .map(|(old, note)| {
@@ -182,7 +187,14 @@ impl VectorcraftApp {
                 .collect();
             // Keep arrival order for the print callback's oldest-failure eviction.
             let tracked = tracked.into_iter().filter_map(|(id, index)| positions.get(&index).map(|index| (id, *index))).collect();
+            // The kept startup notes keep the script names and errors that are shown as they are.
+            let mut previous_text = std::mem::take(&mut self.ui.status_startup_note_text);
+            let mut startup_text = vec![None; notes.len()];
+            for (old, index) in positions {
+                startup_text[index] = previous_text.get_mut(old).and_then(Option::take);
+            }
             show_with_notes(self, status, notes);
+            self.ui.status_startup_note_text = startup_text;
             self.ui.script_print_failure_notes = tracked;
         }
     }

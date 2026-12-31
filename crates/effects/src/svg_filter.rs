@@ -349,13 +349,11 @@ fn written_len(s: &str) -> usize {
 ///
 /// `None` when SVG 1.1 can't hold the filter: an `feBlend` mode SVG 1.1 lacks (`overlay` and the
 /// others in [`LATER_BLEND_MODES`]); an `feDropShadow` whose `flood-color` isn't a color, such as
-/// `currentColor` (resvg draws it black), in a filter with `primitiveUnits="objectBoundingBox"`
-/// (where resvg fills an `feFlood` without a subregion over the object's box alone), or that reads a
-/// result whose subregion may not be the filter's region ([`uncut_results`]: the primitives written for
-/// it would not all be cut there); more than [`MAX_PRIMITIVES`] primitives once the shadows are
-/// expanded; or a form too long for import ([`is_short_enough_written`]). SVG output then leaves the
-/// filter out like other pixel effects, and exports that turn such effects into images draw the
-/// object as an image.
+/// `currentColor` (resvg draws it black), or that reads a result whose subregion may not be the
+/// filter's region ([`uncut_results`]: the primitives written for it would not all be cut there);
+/// more than [`MAX_PRIMITIVES`] primitives once the shadows are expanded; or a form too long for
+/// import ([`is_short_enough_written`]). SVG output then leaves the filter out like other pixel
+/// effects, and exports that turn such effects into images draw the object as an image.
 fn svg11(xml: &str) -> Option<String> {
     use std::collections::HashSet;
     let (wrapped, _) = wrap(xml);
@@ -365,7 +363,6 @@ fn svg11(xml: &str) -> Option<String> {
     let is_shadow = |n: &roxmltree::Node| n.tag_name().name() == "feDropShadow";
     let shadows = primitives.iter().filter(|n| is_shadow(n)).count();
     if primitives.len() + 4 * shadows > MAX_PRIMITIVES
-        || (shadows > 0 && f.attribute("primitiveUnits").is_some_and(|u| u.trim() == "objectBoundingBox"))
         || primitives.iter().any(|n| is_shadow(n) && n.attribute("flood-color").is_some_and(|c| color(c).is_none()))
     {
         return None;
@@ -1195,7 +1192,7 @@ pub fn filters_of(doc: &roxmltree::Document, text: &str, room: usize, taken: imp
 /// it uses that an ancestor declares (other than `xlink`, which [`check`] declares) declared on it.
 pub fn element_xml(n: roxmltree::Node, text: &str) -> Option<String> {
     let xml = text.get(n.range())?;
-    let name_end = 1 + xml.get(1..)?.find(|c: char| c.is_whitespace() || c == '>' || c == '/')?;
+    let name_end = name_end(xml)?;
     let own = attribute_names(xml.get(name_end..)?);
     let mut declared = String::new();
     for ns in n.namespaces() {
@@ -1208,6 +1205,12 @@ pub fn element_xml(n: roxmltree::Node, text: &str) -> Option<String> {
         declared.push_str(&format!(" {attr}=\"{uri}\""));
     }
     Some(format!("{}{declared}{}", xml.get(..name_end)?, xml.get(name_end..)?))
+}
+
+/// Where the element name of `xml`, the text of an element, ends: after its namespace prefix, if any, and
+/// its local name.
+fn name_end(xml: &str) -> Option<usize> {
+    Some(1 + xml.get(1..)?.find(|c: char| c.is_whitespace() || c == '>' || c == '/')?)
 }
 
 /// The attribute names of a start tag, `rest` the text after its element name: names, then `=`
@@ -1231,15 +1234,271 @@ fn attribute_names(rest: &str) -> Vec<&str> {
     }
 }
 
-/// The primitives of filter `xml` as usvg reads them (their `Debug` forms), to tell filters with
-/// the same primitives apart.
-pub fn primitive_forms(xml: &str) -> Option<Vec<String>> {
+/// The side of the square object that [`filter_form`] reads a filter on, in user units.
+const FORM_SIDE: f32 = 10.0;
+
+/// What a length of a primitive is a fraction of in units of the object's box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Along {
+    /// The box's width.
+    X,
+    /// The box's height.
+    Y,
+    /// The mean of both.
+    Both,
+}
+
+/// A primitive as usvg reads it on an object.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrimitiveForm {
+    /// Its `Debug` form, without the lengths that units of the object's box scale. It starts with the
+    /// name of its kind.
+    pub look: String,
+    lengths: Vec<(f32, Along)>,
+}
+
+impl PrimitiveForm {
+    fn of(kind: &usvg::filter::Kind) -> Self {
+        use usvg::filter::Kind;
+        let (look, lengths) = match kind {
+            Kind::GaussianBlur(b) => {
+                (format!("GaussianBlur({:?})", b.input()), vec![(b.std_dev_x().get(), Along::X), (b.std_dev_y().get(), Along::Y)])
+            }
+            Kind::Offset(o) => (format!("Offset({:?})", o.input()), vec![(o.dx(), Along::X), (o.dy(), Along::Y)]),
+            Kind::DropShadow(s) => (
+                format!("DropShadow({:?}, {:?}, {:?})", s.input(), s.color(), s.opacity()),
+                vec![(s.dx(), Along::X), (s.dy(), Along::Y), (s.std_dev_x().get(), Along::X), (s.std_dev_y().get(), Along::Y)],
+            ),
+            Kind::Morphology(m) => {
+                (format!("Morphology({:?}, {:?})", m.input(), m.operator()), vec![(m.radius_x().get(), Along::X), (m.radius_y().get(), Along::Y)])
+            }
+            Kind::DisplacementMap(d) => (
+                format!("DisplacementMap({:?}, {:?}, {:?}, {:?})", d.input1(), d.input2(), d.x_channel_selector(), d.y_channel_selector()),
+                vec![(d.scale(), Along::Both)],
+            ),
+            other => (format!("{other:?}"), vec![]),
+        };
+        Self { look, lengths }
+    }
+
+    /// Is this what the primitive that [`filter_form`] read as `written` becomes on the object it was
+    /// read on? `box_size` is the width and height of that object's box when the filter's primitives are
+    /// in units of it.
+    fn reads_as(&self, written: &Self, box_size: Option<(f32, f32)>) -> bool {
+        let same = |((drawn, _), (written, along)): (&(f32, Along), &(f32, Along))| {
+            let Some((w, h)) = box_size else { return drawn == written };
+            let side = match along {
+                Along::X => w,
+                Along::Y => h,
+                Along::Both => (w + h) / 2.0,
+            };
+            let expected = written / FORM_SIDE * side;
+            (expected - drawn).abs() <= 1e-5 * expected.abs().max(drawn.abs())
+        };
+        self.look == written.look && self.lengths.len() == written.lengths.len() && self.lengths.iter().zip(&written.lengths).all(same)
+    }
+}
+
+/// A filter as usvg reads it on an object, to tell filters with the same primitives apart.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FilterForm {
+    pub primitives: Vec<PrimitiveForm>,
+    /// The name of each primitive's result, which the inputs of the later ones refer to.
+    results: Vec<String>,
+    /// Which of the primitives work in linear light.
+    linear: Vec<bool>,
+    region: Rect,
+    /// The subregion of each primitive.
+    subregions: Vec<Rect>,
+}
+
+impl FilterForm {
+    pub fn of(filter: &usvg::filter::Filter) -> Self {
+        let rect = |r: usvg::NonZeroRect| Rect::new(r.left().into(), r.top().into(), r.right().into(), r.bottom().into());
+        Self {
+            primitives: filter.primitives().iter().map(|p| PrimitiveForm::of(p.kind())).collect(),
+            results: filter.primitives().iter().map(|p| p.result().to_string()).collect(),
+            linear: filter.primitives().iter().map(|p| p.color_interpolation() == usvg::filter::ColorInterpolation::LinearRGB).collect(),
+            region: rect(filter.rect()),
+            subregions: filter.primitives().iter().map(|p| rect(p.rect())).collect(),
+        }
+    }
+
+    /// Are the primitives those that the filter [`filter_form`] read as `written` has on this one's object?
+    /// `box_size` is the width and height of the object's box when that filter's primitives are in units
+    /// of it.
+    pub fn has_primitives_of(&self, written: &Self, box_size: Option<(f32, f32)>) -> bool {
+        self.results == written.results
+            && self.primitives.len() == written.primitives.len()
+            && self.primitives.iter().zip(&written.primitives).all(|(drawn, written)| drawn.reads_as(written, box_size))
+    }
+
+    /// Do its primitives work in the color spaces of those of `written`?
+    pub fn has_color_spaces_of(&self, written: &Self) -> bool {
+        self.linear == written.linear
+    }
+
+    /// Is the region the one that the filter [`filter_form`] read as `written` has on this one's object?
+    /// `object` is the object's box when that filter's region is in units of it.
+    pub fn has_region_of(&self, written: &Self, object: Option<Rect>) -> bool {
+        is_rect_of(self.region, written.region, object)
+    }
+
+    /// Are the subregions of the primitives those that the filter [`filter_form`] read as `written` has on
+    /// this one's object? `object` is the object's box when that filter's region and primitives are both in
+    /// units of it, and `None` when both are in user units. With one of each, the sides that a primitive
+    /// leaves out are in other units than the ones it sets.
+    pub fn has_subregions_of(&self, written: &Self, object: Option<Rect>) -> bool {
+        self.subregions.len() == written.subregions.len()
+            && self.subregions.iter().zip(&written.subregions).all(|(drawn, written)| is_rect_of(*drawn, *written, object))
+    }
+
+    /// Is the subregion of each primitive the filter's region, as it is when no primitive sets a side?
+    pub fn fills_region(&self) -> bool {
+        self.subregions.iter().all(|r| is_rect_of(*r, self.region, None))
+    }
+}
+
+/// Is `r`, up to the rounding of single precision, the rectangle `w` that [`filter_form`] read? `object` is the
+/// box of the object of `r` when `w` is in units of it.
+fn is_rect_of(r: Rect, w: Rect, object: Option<Rect>) -> bool {
+    let along = |r: [f64; 2], w: [f64; 2], b: Option<[f64; 2]>| {
+        let expected = b.map_or(w, |[from, to]| w.map(|v| from + v / f64::from(FORM_SIDE) * (to - from)));
+        let far = r.into_iter().chain(b.unwrap_or_default()).map(f64::abs).fold(0.0, f64::max);
+        // Rounding moves a side by one or two steps of single precision, and by a few more from a box.
+        let most = if b.is_some() { 8e-7 } else { 2.4e-7 };
+        r.iter().zip(expected).all(|(a, e)| (a - e).abs() <= most * far)
+    };
+    along([r.x0, r.x1], [w.x0, w.x1], object.map(|b| [b.x0, b.x1])) && along([r.y0, r.y1], [w.y0, w.y1], object.map(|b| [b.y0, b.y1]))
+}
+
+/// Filter `xml` as usvg reads it on a square object of [`FORM_SIDE`] at the origin.
+pub fn filter_form(xml: &str) -> Option<FilterForm> {
+    read_on_form(xml).map(|f| FilterForm::of(&f))
+}
+
+/// When usvg reads a primitive as a clear flood.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ClearWhen {
+    /// Only when its subregion has no area.
+    WithoutArea,
+    /// Also with an area, such as a flood without opacity or lighting without a light source.
+    Always,
+    /// An `feTile`: also when the subregion of the primitive with this index, which it repeats, has no area in
+    /// the filter's region.
+    Tiling(usize),
+}
+
+/// When each primitive of a filter reads as a clear flood. usvg gives one whose subregion has no area a clear
+/// flood and the filter's region, which another primitive can have too. The sides that a primitive sets tell
+/// most of these apart.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClearPrimitives(Vec<(ClearWhen, WrittenSides)>);
+
+impl ClearPrimitives {
+    /// Those of filter `xml`, whose primitives are in user units. It reads the filter with a subregion that
+    /// has an area on every primitive.
+    pub fn of(xml: &str) -> Option<Self> {
+        let (wrapped, head) = wrap(xml);
+        let doc = roxmltree::Document::parse(&wrapped).ok()?;
+        let f = filter_element(&doc).ok()?;
+        let primitives = primitives_of(f);
+        let mut edits = vec![];
+        set_attributes(f, head, region_attributes(Rect::new(0.0, 0.0, 1.0, 1.0))?, &mut edits)?;
+        for n in &primitives {
+            let sides = SIDES.into_iter().zip(["0", "0", "1", "1"]).map(|(k, v)| (k, v.to_string())).collect();
+            set_attributes(*n, head, sides, &mut edits)?;
+        }
+        let read = read_on_form(&edited(xml, edits)?)?;
+        if read.primitives().len() != primitives.len() {
+            return None;
+        }
+        let results = results_of(&primitives);
+        let when = |(i, (n, p)): (usize, (&roxmltree::Node, &usvg::filter::Primitive))| {
+            let when = if is_clear(p.kind()) {
+                ClearWhen::Always
+            } else if n.tag_name().name() == "feTile" {
+                read_by(&results, i, n.attribute("in")).map_or(ClearWhen::WithoutArea, ClearWhen::Tiling)
+            } else {
+                ClearWhen::WithoutArea
+            };
+            (when, written_sides(*n))
+        };
+        Some(Self(primitives.iter().zip(read.primitives()).enumerate().map(when).collect()))
+    }
+
+    /// The subregion of each primitive of `filter`, which is this filter on an object: `None` for one without
+    /// an area. `None` when `filter` has another number of primitives.
+    pub fn subregions(&self, filter: &usvg::filter::Filter) -> Option<Vec<Option<usvg::NonZeroRect>>> {
+        if filter.primitives().len() != self.0.len() {
+            return None;
+        }
+        let region = filter.rect();
+        let mut found: Vec<Option<usvg::NonZeroRect>> = Vec::with_capacity(self.0.len());
+        for (p, (when, sides)) in filter.primitives().iter().zip(&self.0) {
+            let only_without_area = match when {
+                ClearWhen::WithoutArea => true,
+                ClearWhen::Always => false,
+                ClearWhen::Tiling(j) => found.get(*j).copied().flatten().is_some_and(|tile| overlap(tile, region)),
+            };
+            let without_area = is_clear(p.kind()) && p.rect() == region && (only_without_area || !can_be(sides, region));
+            found.push((!without_area).then(|| p.rect()));
+        }
+        Some(found)
+    }
+}
+
+/// Is `kind` a flood that paints nothing?
+fn is_clear(kind: &usvg::filter::Kind) -> bool {
+    matches!(kind, usvg::filter::Kind::Flood(flood) if flood.opacity().get() <= 0.0)
+}
+
+/// The sides of a subregion in the order of [`SIDES`], a percentage as [`Length::Box`]. `None` for a side that
+/// is left out or relative to the font.
+type WrittenSides = [Option<Length>; 4];
+
+/// The sides that primitive `n` sets, in user units or as shares of the viewport.
+fn written_sides(n: roxmltree::Node) -> WrittenSides {
+    let read = |v: &str| Some(region_length(Some(v), f64::NAN, true)).filter(|l| !matches!(l, Length::Box(share) if share.is_nan()));
+    SIDES.map(|k| n.attribute(k).and_then(read))
+}
+
+/// Can a subregion with `sides` be `r` in some viewport? Not when its width or height is zero or less, when a
+/// side in user units is another one, or when a position and a size in percentages have another ratio.
+fn can_be(sides: &WrittenSides, r: usvg::NonZeroRect) -> bool {
+    let along = |from: Option<Length>, size: Option<Length>, start: f32, end: f32| {
+        let (start, end) = (f64::from(start), f64::from(end));
+        let slack = 1e-5 * start.abs().max(end.abs());
+        let near = |a: f64, b: f64| (a - b).abs() <= slack;
+        let sized = match size {
+            Some(Length::User(v)) => v > 0.0 && near(v, end - start),
+            Some(Length::Box(share)) => share > 0.0,
+            None => true,
+        };
+        let placed = match (from, size) {
+            (Some(Length::User(v)), _) => near(v, start),
+            (Some(Length::Box(at)), Some(Length::Box(share))) => near(at / share * (end - start), start),
+            _ => true,
+        };
+        sized && placed
+    };
+    let [x, y, width, height] = *sides;
+    along(x, width, r.left(), r.right()) && along(y, height, r.top(), r.bottom())
+}
+
+/// Do `a` and `b` share an area?
+fn overlap(a: usvg::NonZeroRect, b: usvg::NonZeroRect) -> bool {
+    a.left().max(b.left()) < a.right().min(b.right()) && a.top().max(b.top()) < a.bottom().min(b.bottom())
+}
+
+/// [`filter_form`], as usvg's filter.
+fn read_on_form(xml: &str) -> Option<Arc<usvg::filter::Filter>> {
     let drawn = with_id(xml, DRAWN_ID)?;
     let svg = format!(
-        "<svg xmlns=\"{SVG_NS}\" xmlns:xlink=\"{XLINK_NS}\" width=\"10\" height=\"10\"><defs>{drawn}</defs><rect width=\"10\" height=\"10\" filter=\"url(#{DRAWN_ID})\"/></svg>"
+        "<svg xmlns=\"{SVG_NS}\" xmlns:xlink=\"{XLINK_NS}\" width=\"{FORM_SIDE}\" height=\"{FORM_SIDE}\"><defs>{drawn}</defs><rect width=\"{FORM_SIDE}\" height=\"{FORM_SIDE}\" filter=\"url(#{DRAWN_ID})\"/></svg>"
     );
     let tree = usvg::Tree::from_str(&svg, &options()).ok()?;
-    Some(first_filter(tree.root())?.primitives().iter().map(|p| format!("{:?}", p.kind())).collect())
+    first_filter(tree.root())
 }
 
 /// Is filter `xml` within the limits of [`SvgFilter::fits`]? Checked before the text is copied.
@@ -1321,7 +1580,8 @@ type Edits = Vec<(usize, usize, String)>;
 /// Add the changes that set attributes `set` on element `n` of a wrapped filter ([`wrap`], `head`
 /// the length of what comes before the filter) to `edits`.
 fn set_attributes(n: roxmltree::Node, head: usize, set: Attributes, edits: &mut Edits) -> Option<()> {
-    let name_end = n.range().start.checked_sub(head)? + 1 + n.tag_name().name().len();
+    let written = n.document().input_text().get(n.range())?;
+    let name_end = n.range().start.checked_sub(head)? + name_end(written)?;
     for (k, v) in set {
         match n.attributes().find(|a| a.name() == k && a.namespace().is_none()) {
             Some(a) => {
@@ -1360,15 +1620,152 @@ fn region_attributes(region: Rect) -> Option<Attributes> {
     Some(std::iter::once(units).chain(sides.map(|(k, v)| (k, v.to_string()))).collect())
 }
 
-/// Filter `xml`, whose element is written without a namespace prefix (a rebuilt one, [`rebuilt`], is), with
-/// `region`, in user units, as its region. `None` when `region` isn't finite or `xml` isn't one filter element.
-/// It doesn't check that the filter can be drawn ([`check`]).
-pub fn with_user_region(xml: &str, region: Rect) -> Option<String> {
+/// Filter `xml` with `region` as its region, and each side of its primitives' subregions that has a unit
+/// ([`measured_sides`]) as a number, both in user units. `subregions` holds the subregion of each primitive,
+/// `None` for one without an area, or nothing to leave them all as written. A primitive without an area gets a
+/// width of zero when a side of it has a unit. Returns `None` when `region` isn't finite, `xml` isn't one filter
+/// element, or `subregions` are not as many as its primitives. It doesn't check that the filter can be drawn
+/// ([`check`]).
+pub fn with_user_regions(xml: &str, region: Option<Rect>, subregions: &[Option<usvg::NonZeroRect>]) -> Option<String> {
     let (wrapped, head) = wrap(xml);
     let doc = roxmltree::Document::parse(&wrapped).ok()?;
+    let f = filter_element(&doc).ok()?;
     let mut edits = vec![];
-    set_attributes(filter_element(&doc).ok()?, head, region_attributes(region)?, &mut edits)?;
+    if let Some(region) = region {
+        set_attributes(f, head, region_attributes(region)?, &mut edits)?;
+    }
+    if !subregions.is_empty() {
+        let primitives = primitives_of(f);
+        if primitives.len() != subregions.len() {
+            return None;
+        }
+        for (n, r) in primitives.into_iter().zip(subregions) {
+            let Some(r) = r else {
+                if measured_sides(n).next().is_some() {
+                    set_attributes(n, head, vec![("width", "0".to_string())], &mut edits)?;
+                }
+                continue;
+            };
+            let sides = [r.x(), r.y(), r.width(), r.height()];
+            let set = SIDES.into_iter().zip(sides).filter(|(k, _)| measured_sides(n).any(|m| m == *k)).map(|(k, v)| (k, v.to_string())).collect();
+            set_attributes(n, head, set, &mut edits)?;
+        }
+    }
     edited(xml, edits)
+}
+
+/// The attributes of a region or a subregion.
+const SIDES: [&str; 4] = ["x", "y", "width", "height"];
+
+/// The sides of the subregion of primitive `n` whose length has a unit, such as a percentage of the viewport,
+/// and that usvg reads. A width or height of zero or less is not among them: it disables the primitive in any
+/// unit.
+pub fn measured_sides(n: roxmltree::Node) -> impl Iterator<Item = &'static str> {
+    let measured = move |k: &&'static str| {
+        let length = n.attribute(*k).and_then(|v| <svgtypes::Length as std::str::FromStr>::from_str(v).ok());
+        length.is_some_and(|l| l.unit != svgtypes::LengthUnit::None && (l.number > 0.0 || matches!(*k, "x" | "y")))
+    };
+    SIDES.into_iter().filter(measured)
+}
+
+/// Filter `xml` (a rebuilt one, [`rebuilt`]) whose primitives are in units of the object's box, with `region`
+/// and the lengths that usvg measures against that box written in user units for an object whose box is `b`.
+/// `None` when `b` has no size, or when a side of the region or of a subregion is not finite.
+fn in_user_units(xml: &str, region: Rect, b: Rect) -> Option<String> {
+    if !(b.width() > 0.0 && b.height() > 0.0) {
+        return None;
+    }
+    let (wrapped, head) = wrap(xml);
+    let doc = roxmltree::Document::parse(&wrapped).ok()?;
+    let f = filter_element(&doc).ok()?;
+    let mut set = region_attributes(region)?;
+    set.push(("primitiveUnits", "userSpaceOnUse".to_string()));
+    let mut edits = vec![];
+    set_attributes(f, head, set, &mut edits)?;
+    for n in primitives_of(f) {
+        set_attributes(n, head, user_lengths(n, b)?, &mut edits)?;
+    }
+    edited(xml, edits)
+}
+
+/// Filter `xml` (a rebuilt one, [`rebuilt`]) whose primitives are in units of the object's box, with each side
+/// that an `feFlood` or `feImage` leaves out set to that of `region`, the filter's region in those units. That is
+/// the default in Filter Effects (<https://www.w3.org/TR/filter-effects-1/#FilterPrimitiveSubRegion>), but some
+/// SVG viewers take the object's box for these two. `None` when a side of `region` isn't finite.
+fn with_region_sides(xml: &str, region: [f64; 4]) -> Option<String> {
+    if !region.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let (wrapped, head) = wrap(xml);
+    let doc = roxmltree::Document::parse(&wrapped).ok()?;
+    let f = filter_element(&doc).ok()?;
+    let mut edits = vec![];
+    for n in primitives_of(f).into_iter().filter(|n| matches!(n.tag_name().name(), "feFlood" | "feImage")) {
+        let left_out = |k: &str| n.attribute(k).and_then(boxes_of).is_none();
+        let set = SIDES.into_iter().zip(region).filter(|(k, _)| left_out(k)).map(|(k, v)| (k, v.to_string())).collect();
+        set_attributes(n, head, set, &mut edits)?;
+    }
+    edited(xml, edits)
+}
+
+/// How many boxes `v`, a side of a region or a subregion in units of the object's box, is as usvg reads it: a
+/// percentage as that share of the box, and a length with another unit as its number of user units. `None` when
+/// `v` isn't a length: usvg then ignores the side.
+fn boxes_of(v: &str) -> Option<f64> {
+    use svgtypes::LengthUnit as Unit;
+    let l = <svgtypes::Length as std::str::FromStr>::from_str(v).ok()?;
+    // A filter holds no font size, so usvg measures em and ex against that of its options.
+    let em = || f64::from(options().font_size);
+    let per_unit = match l.unit {
+        Unit::None | Unit::Px => 1.0,
+        Unit::Percent => return Some(l.number / 100.0),
+        Unit::Em => em(),
+        Unit::Ex => em() / 2.0,
+        Unit::In => 96.0,
+        Unit::Cm => 96.0 / 2.54,
+        Unit::Mm => 96.0 / 25.4,
+        Unit::Pt => 96.0 / 72.0,
+        Unit::Pc => 16.0,
+    };
+    Some(l.number * per_unit)
+}
+
+/// The lengths of primitive `n` in units of the box `b` as attributes in user units ([`in_user_units`]).
+/// `None` when a side of its subregion is not finite there.
+fn user_lengths(n: roxmltree::Node, b: Rect) -> Option<Attributes> {
+    let (w, h) = (b.width(), b.height());
+    let mut set: Attributes = vec![];
+    for (k, from, size) in [("x", b.x0, w), ("y", b.y0, h), ("width", 0.0, w), ("height", 0.0, h)] {
+        if let Some(boxes) = n.attribute(k).and_then(boxes_of) {
+            let v = from + boxes * size;
+            if !v.is_finite() {
+                return None;
+            }
+            set.push((k, v.to_string()));
+        }
+    }
+    let pair = |k: &str| match numbers(n.attribute(k)?)?.as_slice() {
+        [v] => Some((*v, *v)),
+        [x, y] => Some((*x, *y)),
+        _ => None,
+    };
+    for k in ["stdDeviation", "kernelUnitLength"] {
+        if let Some((x, y)) = pair(k) {
+            set.push((k, format!("{} {}", x * w, y * h)));
+        }
+    }
+    if n.tag_name().name() == "feMorphology" {
+        // usvg reads a radius of zero, a negative one and none at all as 1.
+        let (x, y) = pair("radius").filter(|(x, y)| *x >= 0.0 && *y >= 0.0).unwrap_or((1.0, 1.0));
+        let radius = |v: f64| if v == 0.0 { 1.0 } else { v };
+        set.push(("radius", format!("{} {}", radius(x) * w, radius(y) * h)));
+    }
+    for (k, size) in [("dx", w), ("dy", h), ("scale", (w + h) / 2.0)] {
+        if let Some(v) = n.attribute(k).and_then(|v| <svgtypes::Number as std::str::FromStr>::from_str(v).ok()) {
+            set.push((k, (v.0 * size).to_string()));
+        }
+    }
+    Some(set)
 }
 
 /// The canvas a filter runs on, for writing its lengths so that resvg, which draws in whole
@@ -1677,9 +2074,8 @@ fn repeat_edges(canvas: &mut tiny_skia::Pixmap, cells: Rect) {
 /// a coarser canvas? `true` when a primitive takes a size from the box
 /// (`primitiveUnits="objectBoundingBox"`) or from the region (an `feImage`, an `feTurbulence` that
 /// stitches its tiles, and one with only one of `x` and `width` or of `y` and `height`, whose other
-/// side comes from the results it reads or the region), and when
-/// usvg reads the region otherwise than [`region_length`] does: a length with a unit in the
-/// object's box, and a value with a space in it.
+/// side comes from the results it reads or the region), and when a side of the region is a length with a
+/// unit in the object's box or has a space in it.
 fn fitted(f: roxmltree::Node, user: bool) -> bool {
     let sized_by_region = |n: roxmltree::Node| {
         let one_of = |at: &str, size: &str| n.has_attribute(at) != n.has_attribute(size);
@@ -1707,13 +2103,16 @@ enum Length {
 }
 
 /// A length of a filter region, whose default is the fraction `default`: in the object's bounding
-/// box (`user` false), a fraction or a percentage of the box, the default for anything else; in
-/// user space, a number or an absolute length (px, pt, pc, in, cm, mm) in user units. In user
+/// box (`user` false), as many boxes as usvg reads ([`boxes_of`]), and the default for anything else; in user
+/// space, a number or an absolute length (px, pt, pc, in, cm, mm) in user units. In user
 /// space a percentage, a length in em or ex, and a missing or unreadable length are measured
 /// against the object's box as well (the effect has no viewport or font of its own): a
 /// percentage as that share of the box, the others as the default.
 fn region_length(v: Option<&str>, default: f64, user: bool) -> Length {
     let Some(v) = v.map(str::trim) else { return Length::Box(default) };
+    if !user {
+        return Length::Box(boxes_of(v).filter(|n| n.is_finite()).unwrap_or(default));
+    }
     // Relative to the font (before the number is read: `e` also starts an exponent).
     if v.ends_with("em") || v.ends_with("ex") {
         return Length::Box(default);
@@ -1721,16 +2120,14 @@ fn region_length(v: Option<&str>, default: f64, user: bool) -> Length {
     let split = v.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))).unwrap_or(v.len());
     let (number, unit) = v.split_at(split);
     let Some(number) = number.parse::<f64>().ok().filter(|n| n.is_finite()) else { return Length::Box(default) };
-    let per_unit = match (unit.trim(), user) {
-        ("", false) => return Length::Box(number),
-        ("%", _) => return Length::Box(number * 0.01),
-        (_, false) => return Length::Box(default),
-        ("" | "px", true) => 1.0,
-        ("pt", true) => 96.0 / 72.0,
-        ("pc", true) => 16.0,
-        ("in", true) => 96.0,
-        ("cm", true) => 96.0 / 2.54,
-        ("mm", true) => 96.0 / 25.4,
+    let per_unit = match unit.trim() {
+        "%" => return Length::Box(number * 0.01),
+        "" | "px" => 1.0,
+        "pt" => 96.0 / 72.0,
+        "pc" => 16.0,
+        "in" => 96.0,
+        "cm" => 96.0 / 2.54,
+        "mm" => 96.0 / 25.4,
         _ => return Length::Box(default),
     };
     Length::User(number * per_unit)
@@ -1758,6 +2155,9 @@ pub struct SvgFilterFx {
     blur: f64,
     /// `primitiveUnits="objectBoundingBox"`: those lengths are fractions of the object's box.
     box_units: bool,
+    /// Does it have an `feDropShadow` in those units? SVG output writes such a filter in user units: a
+    /// viewer's box leaves out the strokes, and has no size for a level line.
+    boxed_shadow: bool,
     /// Does resvg need the object's box and the region as they are ([`fitted`])?
     fitted: bool,
     needs_input: bool,
@@ -1999,13 +2399,30 @@ impl SvgFilterFx {
         };
         let (window, blur) = (largest(&["radius", "kernelUnitLength"]), largest(&["stdDeviation"]));
         let box_units = f.attribute("primitiveUnits").is_some_and(|u| u.trim() == "objectBoundingBox");
+        let boxed_shadow = box_units && f.children().any(|n| n.tag_name().name() == "feDropShadow");
         let fitted = fitted(f, user);
         let scale = scale_param(p);
         let under = under_source(f, head).map(Box::new);
         let cut = cut_of(f);
         let needs_input = needs_input(f);
         let blurs = blurs_result(f);
-        Some(Self { xml, scale, origin: origin_param(p), axes, region, measured, window, blur, box_units, fitted, needs_input, blurs, under, cut })
+        Some(Self {
+            xml,
+            scale,
+            origin: origin_param(p),
+            axes,
+            region,
+            measured,
+            window,
+            blur,
+            box_units,
+            boxed_shadow,
+            fitted,
+            needs_input,
+            blurs,
+            under,
+            cut,
+        })
     }
 
     /// The filter's user space → the document: moved to `origin`, scaled by `scale`, along `axes`.
@@ -2034,6 +2451,15 @@ impl SvgFilterFx {
         Rect::new(x0, y0, x0 + len(w, b.width()), y0 + len(h, b.height()))
     }
 
+    /// [`Self::region_in`] in units of the box `b`, as `x`, `y`, `width` and `height`.
+    fn region_in_boxes(&self, b: Rect) -> [f64; 4] {
+        let [x, y, w, h] = self.region;
+        [(x, b.x0, b.width()), (y, b.y0, b.height()), (w, 0.0, b.width()), (h, 0.0, b.height())].map(|(l, from, size)| match l {
+            Length::User(v) => (v - from) / size,
+            Length::Box(k) => k,
+        })
+    }
+
     /// The part of `region` (the filter's, in its user space) that its last primitive's subregion
     /// keeps, without a size when the two don't meet.
     fn cut_in(&self, region: Rect) -> Rect {
@@ -2048,15 +2474,43 @@ impl SvgFilterFx {
         if !self.measured {
             return Some(xml.to_string());
         }
-        with_user_region(xml, self.region_in(b))
+        with_user_regions(xml, Some(self.region_in(b)), &[])
     }
 
     /// The filter as SVG output writes it, in its user space ([`Self::to_doc`]), for an object
     /// whose box in that user space is `user_box`: in its SVG 1.1 form ([`svg11`]), `None` when SVG
-    /// 1.1 can't hold it ([`Self::writes_as_svg11`]).
+    /// 1.1 can't hold it ([`Self::writes_as_svg11`]). The lengths of a filter with a shadow in units of
+    /// that box are written in user units ([`in_user_units`]) when SVG import reads the result.
     pub fn written_xml(&self, user_box: Rect) -> Option<String> {
-        let out = self.with_region(&self.svg11_form()?, user_box)?;
-        is_short_enough_written(&out, 0).then_some(out)
+        self.written_xml_on(user_box, Some(user_box))
+    }
+
+    /// [`Self::written_xml`] for an object whose box without its strokes, which an SVG viewer measures, is
+    /// `viewer_box`. When that is not `user_box`, the lengths of a shadow are in user units also when they are
+    /// past what SVG import reads, and `None` when they can't be written so. Lengths of a shadow that stay in
+    /// units of the box come with floods and images that fill the region ([`with_region_sides`]), if those fit
+    /// in the length limit.
+    pub fn written_xml_on(&self, user_box: Rect, viewer_box: Option<Rect>) -> Option<String> {
+        let form = self.svg11_form()?;
+        let (w, h) = (1e-6 * user_box.width(), 1e-6 * user_box.height());
+        let near = |v: Rect| {
+            [(v.x0 - user_box.x0, w), (v.x1 - user_box.x1, w), (v.y0 - user_box.y0, h), (v.y1 - user_box.y1, h)]
+                .iter()
+                .all(|(d, most)| d.abs() <= *most)
+        };
+        let same_box = viewer_box.is_some_and(near);
+        let has_size = user_box.width() > 0.0 && user_box.height() > 0.0;
+        if self.boxed_shadow && has_size {
+            let out = in_user_units(&form, self.region_in(user_box), user_box).filter(|out| is_short_enough_written(out, 0));
+            // In units of the box, a viewer that measures another box would draw another shadow.
+            if !same_box || out.as_ref().is_some_and(|out| check(out).is_ok()) {
+                return out;
+            }
+        }
+        let out = self.with_region(&form, user_box)?;
+        let short = |out: &String| is_short_enough_written(out, 0);
+        let sized = if self.boxed_shadow && has_size { with_region_sides(&out, self.region_in_boxes(user_box)) } else { None };
+        sized.filter(short).or_else(|| Some(out).filter(short))
     }
 
     /// Can SVG 1.1 output write the filter as a `<filter>` element ([`svg11`]) that SVG import
@@ -2117,10 +2571,11 @@ impl SvgFilterFx {
         self.blurs
     }
 
-    /// Is its region in user space measured against the object's box ([`region_length`])? SVG
-    /// output keeps such a filter as a filter only when no other raster effect comes before it.
+    /// Does SVG output measure it against the object's box: is its region in user space such a one
+    /// ([`region_length`]), or does it have a shadow in units of that box? SVG output keeps such a filter
+    /// as a filter only when no other raster effect comes before it.
     pub fn measured(&self) -> bool {
-        self.measured
+        self.measured || self.boxed_shadow
     }
 
     /// Is the filter's user space the document's, only moved: one unit a point, its axes the

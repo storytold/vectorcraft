@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{ChangedMasks, Node, NodeId, TextObject, TextRun};
 use vectorcraft_render::effects::{stroke, whole_geometry_work};
 
+use crate::action_art::document_of;
+
 use super::{
     Arc, Clipboard, Color, CommandInfo, DocState, Document, DrawMode, EngineError, GradientPaint, Journal, NodeKind, PaintDefaults, Prefs, Result,
     Session, ViewInfo, cmd, command_specs, file_access,
@@ -161,6 +163,8 @@ impl Session {
             suppress_step_subject: false,
             replaying: false,
             drawn_by_hand: false,
+            updating_changed_links: false,
+            preview_effect_origins: Vec::new(),
             shape_drawn: false,
             prefs_resets: Vec::new(),
             setter: vectorcraft_doc::process_setting::Setter::unique(),
@@ -314,9 +318,10 @@ impl Session {
             link_stamps: Default::default(),
             newer_link_updates: Default::default(),
             link_scan: None,
+            link_comparison: None,
             link_update_asked: Default::default(),
             plate_scan: None,
-            plate_scan_requested: false,
+            link_checks_requested: false,
             preflight_print_art: Default::default(),
             global_edit_options: Default::default(),
             select_similar: crate::cmd::SIMILAR[0].0,
@@ -794,7 +799,8 @@ impl Session {
         // The document can be in the back, or no command can be under way.
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
         st.change_unsaved(|doc| {
-            let before = (cmd::repeater::stored_art_has_wrap(doc) || !doc.graph_designs.is_empty()).then(|| doc.clone());
+            let compared = cmd::tile_fit::has_fitted_tiles(doc) || cmd::repeater::stored_art_has_wrap(doc) || !doc.graph_designs.is_empty();
+            let before = compared.then(|| doc.clone());
             let doc = Arc::make_mut(doc);
             let mut masks = ChangedMasks::default();
             for tree in text_trees_mut(doc) {
@@ -809,6 +815,8 @@ impl Session {
             }
             if let Some(before) = &before {
                 refit_graphs(before, doc);
+                // The graphs in tiles and symbols have their new size now.
+                cmd::tile_fit::follow_measuring(before, doc);
             }
         });
         if st.interaction.is_none() {
@@ -928,7 +936,7 @@ impl Session {
         // forget pending warnings for documents that really closed.
         if self.batch_stash.is_none() {
             self.font_reflow_selection_lost.retain(|uid| self.docs.iter().any(|st| st.uid == *uid));
-            self.type_wrap_warnings.retain(|uid, _| self.docs.iter().any(|st| st.uid == *uid));
+            self.type_wrap_warnings.retain(|key, _| self.docs.iter().any(|st| document_of(st) == *key));
         }
         let (changed, waits, selection_lost) = self.poll_fonts_inner(true, remap_selection);
         self.note_font_reflow_selection_loss(selection_lost);
@@ -954,8 +962,8 @@ impl Session {
     /// type was last measured in changed fonts, for the window's status bar and the replies of commands
     /// that change the fonts.
     pub fn take_type_wrap_warning(&mut self) -> Option<&'static str> {
-        let uid = self.active()?.uid;
-        self.type_wrap_warnings.remove(&uid)
+        let key = document_of(self.active()?);
+        self.type_wrap_warnings.remove(&key)
     }
 
     /// [`Session::poll_fonts`] without telling the active tool → (whether the type of the
@@ -1016,11 +1024,12 @@ impl Session {
             match crate::guard::catch_panic(|| measure_document(st, now)) {
                 Ok((changed, warning)) => {
                     active_changed |= changed && self.active == Some(index);
-                    let uid = st.uid;
+                    let key = document_of(st);
                     if let Some(warning) = warning {
-                        self.type_wrap_warnings.insert(uid, warning);
-                    } else if changed {
-                        self.type_wrap_warnings.remove(&uid);
+                        self.type_wrap_warnings.insert(key, warning);
+                    } else if changed && self.type_wrap_warnings.contains_key(&key) && cmd::textwrap::wrapped_now(&st.doc) {
+                        // Other changed type says nothing of the shapes that the warning is about.
+                        self.type_wrap_warnings.remove(&key);
                     }
                 }
                 Err(_) => st.measuring_failed(kept, now),
@@ -1256,7 +1265,7 @@ impl Session {
         if self.batch_stash.is_none() {
             self.forget_concept_jobs(uid);
             self.font_reflow_selection_lost.remove(&uid);
-            self.type_wrap_warnings.remove(&uid);
+            self.type_wrap_warnings.retain(|key, _| key.0 != uid);
         }
         // Fonts from the document's own files that another open document is drawn in stay with that one.
         cmd::documentfonts::hand_over(&mut self.docs, index);
@@ -1462,6 +1471,7 @@ fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> (bool, Option<&'
     if d.mask_edit.is_some() {
         cmd::maskedit::sync(d);
     }
+    cmd::tile_fit::follow_measuring(&before, d);
     (true, warning)
 }
 
@@ -1661,6 +1671,7 @@ fn clipboard_in_fonts_now(clip: &Clipboard) -> Option<Clipboard> {
     if !d.text_threads.is_empty() {
         cmd::fileio::reflow_threads_keeping_file_fonts(&before, &mut d);
     }
+    cmd::tile_fit::follow_measuring(&before, &mut d);
     Some(Clipboard { rewrapped_designs, read_warnings, ..clip.with_type_of(d) })
 }
 
@@ -1722,11 +1733,18 @@ fn sample_repeaters(
 ) -> Result<Option<Arc<Document>>> {
     let mut sampled = doc.clone();
     let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
-    super::edit::refresh_repeater_dependents(&mut sampled, selection, inline, doc, &HashSet::new(), &mut wrap, Some(inputs))?;
-    if Arc::ptr_eq(&sampled, doc) {
-        return Ok(None);
+    // A tile that fits a variant made again here can be in the art that a Repeater samples.
+    for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+        super::edit::refresh_repeater_dependents(&mut sampled, selection, inline, doc, &HashSet::new(), &mut wrap, Some(inputs))?;
+        if Arc::ptr_eq(&sampled, doc) {
+            return Ok(None);
+        }
+        let settled = sampled.clone();
+        cmd::refresh_symbol_variants(doc, &mut sampled, &mut wrap)?;
+        if !cmd::tile_fit::follow_edit(&settled, &mut sampled) {
+            break;
+        }
     }
-    cmd::refresh_symbol_variants(doc, &mut sampled, &mut wrap)?;
     if let (Some(before), Some(after)) = (&doc.symbol_edit, &mut Arc::make_mut(&mut sampled).symbol_edit) {
         after.changed = before.changed;
     }

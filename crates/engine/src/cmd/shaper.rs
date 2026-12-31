@@ -1076,6 +1076,7 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn expand(s: &mut Session, p: &Value) -> Result<Value> {
     let id = target(s, p, "shaper.expand")?;
+    // test-lint: allow kept-box the box of a Shaper Group does not hold the original shapes, which are removed
     s.edit_keeping_template_sources("Expand Shaper Group", &[id], |d, sel| {
         let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
         n.extras_mut().shaper = None;
@@ -1101,8 +1102,8 @@ fn holder(d: &Document, source: NodeId) -> Option<NodeId> {
 
 /// Take each of `shapes` (group, original shape) out of its Shaper Group and put it just above that
 /// group; the shapes taken out are selected, alone when `only`, else along with what was
-/// selected. A shape has the text wrap options of its group when the group has some
-/// ([`Node::text_wrap_to_give`]). [`refresh`] then computes each group's result again, or removes a
+/// selected. A shape has the text wrap options of its group when the group has some for it
+/// ([`Node::text_wrap_to_give`], [`Node::gives_text_wrap_to`]). [`refresh`] then computes each group's result again, or removes a
 /// group that holds no shape any more. Construction mode ends when one of those groups was in it.
 fn take_out(s: &mut Session, shapes: &[(NodeId, NodeId)], only: bool) -> Result<()> {
     let sources: Vec<NodeId> = {
@@ -1118,7 +1119,8 @@ fn take_out(s: &mut Session, shapes: &[(NodeId, NodeId)], only: bool) -> Result<
         let before = d.clone();
         d.keep_template_sources(&taken, |d| -> Result<()> {
             for (group, source) in order {
-                let wrap = d.node(group).and_then(|g| g.text_wrap_to_give(d.node(source)));
+                let takes = |g: &&Node| d.node(source).is_some_and(|n| g.gives_text_wrap_to(n));
+                let wrap = d.node(group).filter(takes).and_then(|g| g.text_wrap_to_give(d.node(source)));
                 let node = Node::with_text_wrap(&d.remove(source)?, wrap);
                 let (parent, index, _) = d.position(group).ok_or(EngineError::NoNode(group))?;
                 d.insert(parent, index + 1, Arc::unwrap_or_clone(node))?;

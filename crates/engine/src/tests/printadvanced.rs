@@ -332,6 +332,34 @@ fn simulated_character_outlines_keep_the_knockout_of_a_blend_without_solids() {
     }
 }
 
+/// Discard White Overprint leaves no ink in the steps between two white keys, so the blend stays live
+/// and takes nothing of the artwork limit. A yellow key gives the steps ink.
+#[test]
+fn simulated_character_outlines_leave_a_blend_of_discarded_white_live() {
+    let white = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    for stroked in [false, true] {
+        for (last, discard, live) in [(&white, true, true), (&white, false, false), (&yellow, true, false)] {
+            let mut doc = Document::new(200.0, 100.0);
+            doc.setup.discard_white_overprint = discard;
+            let keys = [&white, last].map(|paint| {
+                let mut key = text(&mut doc, false, &[]);
+                let NodeKind::Text(t) = &mut key.kind else { panic!("expected text") };
+                let style = &mut t.runs[0].style;
+                (style.fill, style.stroke) = if stroked { (Paint::None, paint.clone()) } else { (paint.clone(), Paint::None) };
+                (style.stroke_width, style.overprint_fill, style.overprint_stroke) = (2.0, !stroked, stroked);
+                Arc::new(key)
+            });
+            let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(2), ..Default::default() };
+            let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) });
+            insert(&mut doc, blend);
+            let original = doc.clone();
+            let kept = outline_simulated_characters("file.print", &mut doc, 1000).map(|()| doc == original).unwrap();
+            assert_eq!(kept, live, "stroked={stroked} discard={discard} last={last:?}");
+        }
+    }
+}
+
 #[test]
 fn simulated_character_outlines_skip_overset_symbol_ink() {
     use vectorcraft_doc::TextKind;
@@ -3567,13 +3595,16 @@ fn simulated_character_outlines_keep_the_marks_of_steps_of_converted_blends_apar
     insert(&mut doc, placed);
 
     let (_, fills) = printed_marks_and_fills(&mut doc, &blue);
-    let (mut blends, mut type_kept) = (0, 0);
+    let (mut blends, mut type_kept, mut marked) = (0, 0, 0);
     doc.layers[0].walk(&mut |n| {
         blends += usize::from(matches!(n.kind, NodeKind::Blend { .. }));
         // The type of the blend prints no simulated ink, so it is not outlined.
-        type_kept += usize::from(matches!(n.kind, NodeKind::Text(_)));
+        if let NodeKind::Text(t) = &n.kind {
+            type_kept += 1;
+            marked += usize::from(t.type_path_paint.as_ref().is_some_and(|look| look.has_crop_marks()));
+        }
     });
-    assert_eq!((blends, type_kept), (0, 5), "the blend is a group of its keys and steps");
+    assert_eq!((blends, type_kept, marked), (0, 5, 5), "the blend is a group of its keys and steps, whose type has its marks");
     assert!(!fills.is_empty(), "the fill paints the letters");
     for fill in fills {
         assert!(fill.width() < CROP_MARKED_FRAME.width() / 2.0, "the fill does not paint the frame: {fill:?}");

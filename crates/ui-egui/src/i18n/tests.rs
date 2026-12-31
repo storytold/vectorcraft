@@ -274,7 +274,8 @@ fn embedded_names_are_each_catalogs_language_name_row() {
 fn embedded_catalogs_are_compressed_and_unpack_to_their_source() {
     for code in ["de", "ja"] {
         let (_, bytes, len) = packed(code);
-        let source = std::fs::read_to_string(format!("{}/src/i18n/{code}.tsv", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let file = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join(format!("src/i18n/{code}.tsv"));
+        let source = std::fs::read_to_string(file).unwrap();
         assert_eq!(len, source.len(), "{code}");
         assert!(bytes.len() * 2 < len, "{code}: {} bytes embedded for {len}", bytes.len());
         assert_eq!(unpack(bytes, len).as_deref(), Ok(source.as_str()), "{code}");
@@ -1162,7 +1163,7 @@ pub fn tl_literals() -> std::collections::BTreeSet<String> {
 /// The templates of the browser app's statuses that a plain row translates before a file's name goes in
 /// (`apps/vectorcraft-web/src/read_budget.rs`).
 fn web_templates() -> Vec<String> {
-    let web = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/vectorcraft-web/src");
+    let web = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../apps/vectorcraft-web/src");
     let files = rust_sources(vec![web]);
     let calls =
         |code: &str| calls_of(&without_comments(code), "translate").iter().filter_map(|args| literal_argument(args.first()?)).collect::<Vec<_>>();
@@ -1177,7 +1178,7 @@ fn plural_literals() -> std::collections::BTreeSet<String> {
 /// The sources of this crate and of the dialogs' crate without their test code. The crates' `lib.rs` files, which
 /// declare the macros, are left out.
 fn interface_sources() -> Vec<String> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR"));
     let files = rust_sources(vec![dir.join("src"), dir.join("../ui-dialogs/src")]);
     files.into_iter().filter(|(path, _)| !path.ends_with("lib.rs")).map(|(_, code)| code).collect()
 }
@@ -1448,7 +1449,7 @@ struct UndoScan {
 
 /// The undo step names and templates in [`UNDO_CRATES`] (see [`undo_labels`]).
 fn undo_scan() -> UndoScan {
-    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let crates = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut out = std::collections::BTreeSet::new();
     let mut templates = std::collections::BTreeSet::new();
     let mut formatted = std::collections::BTreeSet::new();
@@ -2098,6 +2099,7 @@ fn toggled_labels() -> Vec<String> {
         "view.livePaintGaps",
         "view.curvatureComb",
         "view.fontMetricGuides",
+        "view.objectCenters",
         "view.artboards",
         "view.template",
         "view.rulers",
@@ -2322,7 +2324,7 @@ fn reported_messages() -> std::collections::BTreeSet<String> {
 /// The sentences in the sources of the font crate, the engine's font commands and the Create Font window: the errors,
 /// warnings and outline findings that the window shows.
 fn font_sentences() -> std::collections::BTreeSet<String> {
-    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let crates = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("..");
     let of_fonts = |path: &std::path::Path, parent: &std::path::Path, start: &str| {
         path.strip_prefix(parent).is_ok_and(|rest| rest.to_str().is_some_and(|rest| rest.starts_with(start)))
     };
@@ -2472,7 +2474,7 @@ fn untranslated_report_checks_unread_art_kinds() {
 /// translates it: the literals and constants at each place that records one.
 #[test]
 fn every_recorded_unread_kind_is_registered() {
-    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let crates = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("..");
     let records = ["unreadable(", "unread_object(", "unread_box(", "unsupported.insert(", "hidden_unread.insert(", "mark_unread("];
     let files = rust_sources(vec![crates.join("eps-read/src/import")]);
     let mut consts: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
@@ -2593,7 +2595,7 @@ fn untranslated_report_includes_mesh_conversion_refusals() {
 /// to name have an `@msg` row in every complete-message catalog.
 #[test]
 fn banner_and_recovery_messages_are_translated_in_every_complete_catalog() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/cmd/addons/cutting/banner.rs");
+    let path = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../engine/src/cmd/addons/cutting/banner.rs");
     let code = std::fs::read_to_string(&path).unwrap_or_default();
     let mut messages = source_messages(&without_test_modules(&code), &[("bad(", 1)], &std::collections::BTreeMap::new());
     assert!(messages.len() >= 11, "scan found only {} banner messages: {messages:?}", messages.len());
@@ -3618,7 +3620,7 @@ fn tool_statuses() -> std::collections::BTreeSet<String> {
 /// The message literals after `markers`, and the others [`source_messages`] finds, in the crates
 /// `names`.
 fn marked_literals_in(names: &[&str], markers: &[&'static str]) -> std::collections::BTreeSet<String> {
-    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let crates = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut out = std::collections::BTreeSet::new();
     let mut files = vec![];
     let mut stack: Vec<_> = names.iter().map(|c| crates.join(c).join("src")).collect();

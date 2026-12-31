@@ -4651,6 +4651,25 @@ fn pngs_count_the_steps_that_a_smooth_color_blend_makes_in_a_turned_symbol() {
     assert_png_objects(&clip.to_document(), &clip.nodes[0], false, 4 + 1000, "turned");
 }
 
+/// The counts of symbol art are kept by its address, so the budget holds the art: a later document's art can not
+/// take the address and count as this art.
+#[test]
+fn the_budget_holds_the_symbol_art_that_it_counted_by_address() {
+    use super::budget::SymbolBudget;
+    use vectorcraft_doc::BlendSpacing;
+
+    let mut clip = doubling_symbols(0);
+    clip.symbols[0].art = Arc::new(blend(3, vec![small_square(1, 0.0), small_square(2, 200.0)], BlendSpacing::SmoothColor));
+    clip.nodes[0].appearance.items.push(fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+    let art = Arc::downgrade(&clip.symbols[0].art);
+    let mut budget = SymbolBudget::with_room(1_000_000);
+    assert!(budget.room_for(&clip.to_document(), &clip.nodes[0]).is_ok_and(|objects| objects > 3));
+    drop(clip);
+    assert!(art.upgrade().is_some(), "the budget holds the art");
+    drop(budget);
+    assert!(art.upgrade().is_none(), "nothing else does");
+}
+
 /// Repeats and Align to Path turn the blends in them, whose bars then make the most steps there can be.
 #[test]
 fn pngs_count_the_steps_of_blends_that_a_repeat_or_align_to_path_turns() {

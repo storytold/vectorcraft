@@ -12,7 +12,7 @@ use vectorcraft_color::{
 use vectorcraft_doc::appearance::stroke_paint_bounds;
 use vectorcraft_doc::node::flattens;
 use vectorcraft_doc::{Document, GraphicStyle, Node, NodeKind, StrokeGradientMode, TextObject};
-pub(crate) use vectorcraft_engine_art::{unplaced, unplaced_in_shape};
+pub(crate) use vectorcraft_engine_art::{fitted_to_labels, unplaced, unplaced_in_shape};
 use vectorcraft_tools::SwatchPlace;
 use vectorcraft_tools::params::color_json;
 
@@ -1228,6 +1228,8 @@ pub(crate) fn place_as(paint: &Paint, p: &Value, swatch: bool, bounds: Option<Re
             }
             return Paint::Gradient(g);
         }
+        // A swatch comes before a gradient given with it, whose aspect then is not read.
+        None if super::paint::names_swatch(p) => None,
         None => p.get("gradient").and_then(|g| g.get("aspect")).cloned(),
         Some(_) => return paint.clone(),
     };
@@ -1625,7 +1627,7 @@ fn keep_label_gradient(d: &mut Document, id: NodeId, stroke: bool) -> bool {
     if !matches!(kept, Paint::Gradient(_)) || styles.any(|st| paint(st) != kept) {
         return false;
     }
-    let kept = unplaced_in_shape(&kept);
+    let kept = fitted_to_labels(&kept);
     super::graph::capture_label_styles(d, &[id], &|st| {
         if stroke {
             if st.stroke_width == 0.0 {

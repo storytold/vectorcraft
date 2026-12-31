@@ -7062,6 +7062,23 @@ fn a_tile_sized_to_its_art_fits_a_graph_whose_design_is_measured() {
     }
 }
 
+/// A tile with Size Tile to Art on that has another rectangle than its graph, as one from a file can, keeps it once the
+/// columns take the proportions of a design whose type is measured in other fonts.
+#[test]
+fn a_tile_that_does_not_fit_its_graph_stays_when_a_design_is_measured() {
+    let (mut s, id) = graph_of_narrow_tags("column");
+    s.execute("graph.column", &json!({"id": id.0, "design": "Tag", "columnType": "uniform"})).unwrap();
+    put_graph_in(&mut s, id, "pattern");
+    s.execute("pattern.options", &json!({"name": "Chart", "sizeTileToArt": true})).unwrap();
+    let pattern = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).pattern_mut("Chart").unwrap();
+    pattern.tile = pattern.tile.inflate(5.0, 5.0);
+    let was = pattern.clone();
+    measure_in_fonts_now(&mut s);
+    let now = s.doc().unwrap().doc.pattern("Chart").unwrap();
+    assert_ne!(now.art, was.art, "CONTROL: the graph is drawn again");
+    assert_eq!(now.tile, was.tile);
+}
+
 /// With Size Tile to Art on, a tile that shows a graph only in a symbol, directly or through another symbol, fits the
 /// symbol once the graph fits a design whose type is measured in other fonts, and once the design is deleted. So does the
 /// tile that canceling pattern editing brings back.
@@ -11672,6 +11689,48 @@ fn a_radial_gradient_of_a_style_on_labels_keeps_its_aspect_ratio_and_focal_point
         oval(&label_run_style(&s, id, "Axes", "0").fill, "drawn again");
         s.execute(&format!("{kind}.setAttrs"), &json!({"name": "Oval", key: {"fill": before}})).unwrap();
         assert_eq!(label_run_style(&s, id, "Axes", "0").fill, before, "{kind}: the label follows the style");
+    }
+}
+
+/// `paint.setGradientGeom` places the gradient that a style gives graph labels. In the style's own aspect ratio and focal
+/// point, the labels still follow the style. A round gradient is the labels' own and stays when the style changes.
+#[test]
+fn a_placed_gradient_on_labels_is_their_own_only_in_another_shape() {
+    for (kind, key) in [("charStyle", "attrs"), ("paraStyle", "charAttrs")] {
+        for round in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+            let id = graph(&mut s, "column");
+            let source = s.execute("text.create", &json!({"x": 600, "y": 600, "text": "Source"})).unwrap()["id"].as_u64().unwrap();
+            let gradient = json!({"kind": "radial", "aspect": 25, "focalOffset": [0.4, 0]});
+            s.execute("paint.setFill", &json!({"ids": [source], "gradient": gradient})).unwrap();
+            let NodeKind::Text(t) = &s.doc().unwrap().doc.node(NodeId(source)).unwrap().kind else { panic!("not text") };
+            let mut style = json!({"name": "Oval", "attrs": {}});
+            style[key] = json!({"fill": t.runs[0].style.fill});
+            s.execute(&format!("{kind}.new"), &style).unwrap();
+            let before = label_run_style(&s, id, "Axes", "4").fill;
+            let label = text_id(&s, id, "Axes", "4");
+            s.execute(&format!("{kind}.apply"), &json!({"name": "Oval", "ids": [label.0]})).unwrap();
+
+            let (aspect, focal) = if round { (100, json!(null)) } else { (25, json!([140, 100])) };
+            let place = json!({"ids": [label.0], "start": [100, 100], "end": [200, 100], "aspect": aspect, "focal": focal});
+            s.execute("paint.setGradientGeom", &place).unwrap();
+            // Every label of the kind takes what the graph keeps.
+            s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
+            s.execute(&format!("{kind}.setAttrs"), &json!({"name": "Oval", key: {"fill": before}})).unwrap();
+
+            let what = format!("{kind}, round: {round}");
+            for text in ["4", "0"] {
+                let fill = label_run_style(&s, id, "Axes", text).fill;
+                if round {
+                    let Paint::Gradient(g) = &fill else { panic!("{what}, {text}: {fill:?}") };
+                    let on = g.resolve(craft_geom::Rect::new(0.0, 0.0, 200.0, 100.0));
+                    assert_eq!((on.aspect, on.focal), (1.0, None), "{what}, {text}: the labels' own gradient");
+                } else {
+                    assert_eq!(fill, before, "{what}, {text}: the labels follow the style");
+                }
+            }
+        }
     }
 }
 
