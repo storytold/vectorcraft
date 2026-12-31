@@ -34,6 +34,24 @@ const MAX_AROUND: usize = 16;
 /// The box checks and outline elements that finding the part around each part of one image may take.
 const AROUND_WORK: usize = 100_000_000;
 
+/// How a part lies in the crop it was traced from.
+#[derive(Clone, Copy)]
+pub(super) struct InCrop {
+    /// Whether the crop holds all of it, and it is not all around the scanned area.
+    pub(super) whole: bool,
+    /// Whether what the crop cuts off of it goes on in the scanned area.
+    pub(super) goes_on: bool,
+    /// Whether it lies across a side of the scanned area inside the image.
+    pub(super) across: bool,
+    /// Whether it reaches past the scanned area on all four sides.
+    pub(super) all_around: bool,
+}
+
+impl InCrop {
+    /// A part of an image that is traced whole.
+    pub(super) const WHOLE: Self = Self { whole: true, goes_on: false, across: false, all_around: false };
+}
+
 /// The letters in the other ink of an image, in the pixels they were traced from.
 #[derive(Default)]
 pub(super) struct Groups {
@@ -43,6 +61,10 @@ pub(super) struct Groups {
     pub(super) limited: bool,
     /// Whether a part that may be a letter goes on past a crop edge inside the image.
     pub(super) goes_on: bool,
+    /// Whether a letter lies across a side of the scanned area, or may do so when a limit leaves that open.
+    pub(super) across: bool,
+    /// Whether only the scanned area was traced, so that a letter across its side is not in the groups.
+    pub(super) alone: bool,
     /// Whether the area scan assigns this ink the lighter tone in the source image, if it separates two tones.
     pub(super) light: Option<bool>,
 }
@@ -53,12 +75,14 @@ impl Groups {
         matches!((self.light, previous), (Some(light), Some(previous)) if light != previous)
     }
 
-    /// Keeps the earlier groups if only the wider crop hits a limit, and reports parts that go on past the kept crop.
+    /// Keeps the earlier groups if only the wider crop hits a limit, and reports parts that go on past the kept crop
+    /// and a letter that the side of the scanned area cuts off from groups traced from the area alone.
     pub(super) fn keep_round(&mut self, other: Self, first: bool) {
         if first || self.limited || !other.limited {
             *self = other;
         } else {
-            self.limited = self.goes_on;
+            self.across |= other.across;
+            self.limited = self.goes_on || (self.alone && self.across);
         }
     }
 
@@ -232,14 +256,15 @@ fn parts_in_other_ink(raster: &tr::Raster, ink: Ink, first: &[BezPath], traced: 
 /// one part of `first` are a group. A part with two or more shapes of the first ink directly in it that
 /// may be letters is paper or a label and is left out. A free-standing group stays clear of the
 /// raster edge. Each group needs a whole letter at least [`LEAST_HEIGHT`] high that is more than a
-/// solid shape ([`is_solid_shape`]), so dots and stems join before this check. `keep` takes whole
-/// parts and reports those that can continue into a wider crop.
-pub(super) fn letters(raster: &tr::Raster, ink: Ink, first: &[BezPath], keep: impl Fn(Rect) -> (bool, bool)) -> Result<Groups> {
+/// solid shape ([`is_solid_shape`]), so dots and stems join before this check. `keep` tells how the part
+/// with a box lies in `raster`: whole parts are read, and those that can continue into a wider crop or lie
+/// across a side of the scanned area are reported.
+pub(super) fn letters(raster: &tr::Raster, ink: Ink, first: &[BezPath], keep: impl Fn(Rect) -> InCrop) -> Result<Groups> {
     letters_within(raster, ink, first, keep, AROUND_WORK)
 }
 
 /// [`letters`], with at most `work` steps to find the part around each part ([`around`]).
-pub(super) fn letters_within(raster: &tr::Raster, ink: Ink, first: &[BezPath], keep: impl Fn(Rect) -> (bool, bool), work: usize) -> Result<Groups> {
+pub(super) fn letters_within(raster: &tr::Raster, ink: Ink, first: &[BezPath], keep: impl Fn(Rect) -> InCrop, work: usize) -> Result<Groups> {
     letters_inner(raster, ink, first, None, keep, work)
 }
 
@@ -249,9 +274,25 @@ pub(super) fn letters_from_outlines(
     ink: Ink,
     first: &[BezPath],
     traced: Vec<BezPath>,
-    keep: impl Fn(Rect) -> (bool, bool),
+    keep: impl Fn(Rect) -> InCrop,
 ) -> Result<Groups> {
     letters_inner(raster, ink, first, Some(traced), keep, AROUND_WORK)
+}
+
+/// Whether one of `letters` shows that they are lettering: it is at least [`LEAST_HEIGHT`] high and more than a
+/// solid shape.
+fn show_lettering(letters: &[BezPath]) -> bool {
+    letters.iter().any(|p| p.bounding_box().height() >= LEAST_HEIGHT && !is_solid_shape(p))
+}
+
+/// Whether a hole in one of `first`, the parts of the first ink, lies across a side of the scanned area. It may be
+/// a letter in the other ink.
+fn hole_across(first: &[BezPath], keep: impl Fn(Rect) -> InCrop) -> bool {
+    first.iter().filter(|part| keep(part.bounding_box()).across).any(|part| {
+        let contours: Vec<Rect> = part.subpaths().map(|contour| contour.bounding_box()).collect();
+        let outer = contours.iter().map(|b| b.area()).fold(0.0, f64::max);
+        contours.iter().any(|b| b.area() < outer && keep(*b).across)
+    })
 }
 
 fn letters_inner(
@@ -259,10 +300,10 @@ fn letters_inner(
     ink: Ink,
     first: &[BezPath],
     traced: Option<Vec<BezPath>>,
-    keep: impl Fn(Rect) -> (bool, bool),
+    keep: impl Fn(Rect) -> InCrop,
     mut work: usize,
 ) -> Result<Groups> {
-    let limited = || Ok(Groups { limited: true, ..Groups::default() });
+    let limited = || Ok(Groups { limited: true, across: hole_across(first, &keep), ..Groups::default() });
     let Some(others) = parts_in_other_ink(raster, ink, first, traced)? else { return limited() };
     if others.is_empty() {
         return Ok(Groups::default());
@@ -280,30 +321,44 @@ fn letters_inner(
     let inside = Rect::new(1.0, 1.0, f64::from(raster.width) - 1.0, f64::from(raster.height) - 1.0);
     let (mut out, mut cropped) = (Groups::default(), false);
     let mut by_ground: BTreeMap<Option<usize>, Vec<BezPath>> = BTreeMap::new();
+    // The groups with a part across a side of the scanned area.
+    let mut crossing = HashSet::new();
     for (i, (part, ground)) in others.into_iter().zip(grounds).enumerate() {
         cropped |= ground.is_none() && !inside.contains_rect(part.bounds);
         if paper.contains(&i) {
             continue;
         }
-        let (kept, goes_on) = keep(part.bounds);
-        out.goes_on |= goes_on;
-        if kept {
+        let lies = keep(part.bounds);
+        out.goes_on |= lies.goes_on;
+        if lies.whole {
+            if lies.across {
+                crossing.insert(ground);
+            }
             by_ground.entry(ground).or_default().push(part.path);
         }
     }
     if cropped {
         by_ground.remove(&None);
     }
-    let mut room = MAX_PARTS.saturating_sub(first.iter().filter(|part| keep(part.bounds).0).count());
-    for parts in by_ground.into_values() {
+    let mut room = MAX_PARTS.saturating_sub(first.iter().filter(|part| keep(part.bounds).whole).count());
+    // The parts of groups that do not fit which are still grouped, to tell whether they are lettering.
+    let mut unread = MAX_PARTS;
+    for (ground, parts) in by_ground {
         vectorcraft_doc::cancel::check()?;
+        let across = crossing.contains(&ground);
+        // A letter across the side of the area is reported also when its group does not fit.
+        if across && !out.across && parts.len() > room {
+            out.across = parts.len() > unread || show_lettering(&without_specks(grouped(parts.clone())));
+            unread = unread.saturating_sub(parts.len());
+        }
         // Limit the raw parts by whole rows so grouping has bounded work and keeps dots with stems.
         let (parts, cut) = kept_parts(parts, room)?;
         out.limited |= cut;
         // A group that holds no letter takes its room too: grouping its parts is the work this limits.
         room = room.saturating_sub(parts.len());
         let letters = without_specks(grouped(parts));
-        if letters.iter().any(|p| p.bounding_box().height() >= LEAST_HEIGHT && !is_solid_shape(p)) {
+        if show_lettering(&letters) {
+            out.across |= across;
             out.groups.push(reading_order(letters));
         }
     }
