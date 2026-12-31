@@ -64,7 +64,7 @@ thread_local! {
 }
 
 /// The objects of `ids`, in their order, that a blend which can draw its keys away from where they are stored
-/// holds at any depth. The canvas draws the others where they are stored.
+/// holds at any depth. No blend moves the objects left out.
 pub fn held_by_placing_blends(doc: &Document, ids: impl IntoIterator<Item = NodeId>) -> Vec<NodeId> {
     let mut placing = Placing::new(doc);
     ids.into_iter().filter(|id| placing.holds(*id)).collect()

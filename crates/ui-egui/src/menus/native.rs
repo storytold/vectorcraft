@@ -68,7 +68,7 @@ pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
     app.services.native_menu = Some(menu);
 }
 
-/// The model brought up to date, and [`stated`] with the answers its last rebuild got: each command's check runs once for both.
+/// The model brought up to date, and [`stated`] with the answers of its last rebuild that still hold ([`refreshed_checks`]).
 fn read(app: &mut VectorcraftApp, ctx: &egui::Context) -> MenuBar {
     let mut checks = refreshed_checks(app, ctx);
     stated(app, &mut checks)
@@ -128,39 +128,81 @@ mod tests {
 
     use super::*;
 
+    /// Runs a menu check while the shared catalogs and proof switches stay stable.
+    fn with_steady_menus<T>(mut run: impl FnMut() -> T) -> T {
+        let fonts = vectorcraft_text::FontDb::global();
+        let _steady = (vectorcraft_text::test_fonts::steady_fonts(fonts), vectorcraft_plugins::steady::steady_plugins());
+        let generations = || {
+            let proof = vectorcraft_render::proof::view();
+            (
+                crate::i18n::current(),
+                crate::menus::plugin_revision(),
+                fonts.generation(),
+                fonts.installed_fonts_ready(),
+                crate::scripts_menu::revision(),
+                crate::dialogs::proof_setup::saved_revision(),
+                proof.proof_colors,
+                proof.overprint,
+                proof.setup.target,
+            )
+        };
+        (0..20)
+            .find_map(|_| {
+                let before = generations();
+                let out = run();
+                (generations() == before).then_some(out)
+            })
+            .unwrap_or_else(|| panic!("shared menu inputs kept changing"))
+    }
+
     /// The system menus read the answers that the model's rebuild got: a selection of many objects is not checked again
     /// for them, and the items show it.
     #[test]
     fn the_system_menus_ask_no_command_that_the_model_asked() {
-        fn is_enabled(nodes: &[Node], id: &str) -> bool {
-            nodes.iter().any(|node| match node {
-                Node::Item(it) => it.command.id == id && it.enabled,
-                Node::Submenu { children, .. } => is_enabled(children, id),
-                _ => false,
-            })
-        }
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        let ctx = crate::testing::ui_context();
-        read(&mut app, &ctx);
-        for x in [0, 20] {
-            app.run("shape.rectangle", json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap();
-        }
-        app.run("select.all", json!({})).unwrap();
-        crate::menus::state::WHY_OFF_ASKED.with_borrow_mut(Vec::clear);
-        let bar = read(&mut app, &ctx);
-        let asked = crate::menus::state::WHY_OFF_ASKED.take();
+        let (selected, asked, empty, asked_again) = with_steady_menus(|| {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            let ctx = crate::testing::ui_context();
+            read(&mut app, &ctx);
+            for x in [0, 20] {
+                app.run("shape.rectangle", json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap();
+            }
+            app.run("select.all", json!({})).unwrap();
+            crate::menus::state::WHY_OFF_ASKED.with_borrow_mut(Vec::clear);
+            let selected = read(&mut app, &ctx);
+            let asked = crate::menus::state::WHY_OFF_ASKED.take();
+            // The frame's start rebuilds the model, then the system menus read it at the frame's end.
+            app.run("select.none", json!({})).unwrap();
+            crate::menus::model::refresh(&mut app, &ctx);
+            crate::menus::state::WHY_OFF_ASKED.with_borrow_mut(Vec::clear);
+            let empty = read(&mut app, &ctx);
+            (selected, asked, empty, crate::menus::state::WHY_OFF_ASKED.take())
+        });
         for id in ["ui.expandDialog", "object.group", "object.envelope.release"] {
             assert_eq!(asked.iter().filter(|a| *a == id).count(), 1, "{id}");
         }
-        let can_group = |bar: &MenuBar| bar.menus.iter().any(|menu| is_enabled(&menu.children, "object.group"));
-        assert!(can_group(&bar), "the selected rectangles can be grouped");
-        // The frame's start rebuilds the model before its input, and the system menus are read at the frame's end.
-        app.run("select.none", json!({})).unwrap();
-        crate::menus::model::refresh(&mut app, &ctx);
-        crate::menus::state::WHY_OFF_ASKED.with_borrow_mut(Vec::clear);
-        let bar = read(&mut app, &ctx);
-        assert!(!crate::menus::state::WHY_OFF_ASKED.take().iter().any(|id| id == "object.group"), "asked again");
-        assert!(!can_group(&bar), "nothing is selected to group");
+        let can_group = |bar: &MenuBar| bar.items().into_iter().any(|it| it.command.id == "object.group" && it.enabled);
+        assert!(can_group(&selected), "the selected rectangles can be grouped");
+        assert!(!asked_again.iter().any(|id| id == "object.group"), "asked again");
+        assert!(!can_group(&empty), "nothing is selected to group");
+    }
+
+    /// Save dims when a save completes after the frame rebuilt the menu model.
+    #[test]
+    fn the_system_menu_sees_a_save_completed_after_the_model_rebuild() {
+        let bar = with_steady_menus(|| {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+            app.run("file.new", json!({})).unwrap();
+            app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+            app.session.doc_mut().unwrap().path = Some("saved.vectorcraft".into());
+            let ctx = crate::testing::ui_context();
+            assert!(crate::menus::state::enabled(&app, "file.save"));
+            crate::menus::model::refresh(&mut app, &ctx);
+            app.session.doc_mut().unwrap().mark_saved();
+            read(&mut app, &ctx)
+        });
+        let items = bar.items();
+        let save = items.iter().find(|it| it.command.id == "file.save").unwrap();
+        assert!(!save.enabled, "Save dims after the document is saved");
     }
 }

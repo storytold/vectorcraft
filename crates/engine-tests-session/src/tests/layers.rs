@@ -1055,6 +1055,29 @@ fn alt_drag_copies_rows_and_the_selected_art_moves_between_layers() {
     assert_eq!(s.doc().unwrap().selection.objects, vec![a, g], "it stays selected");
 }
 
+/// Only the copy of a compound path's member takes the compound path's wrap.
+#[test]
+fn copying_mixed_rows_only_gives_the_compound_members_copy_its_wrap() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let member = rect(&mut s, 0.0);
+    let other_member = rect(&mut s, 40.0);
+    run(&mut s, "select.set", json!({"ids": [member.0, other_member.0]}));
+    let compound = id(&run(&mut s, "object.compoundPath.make", json!({})));
+    let plain = rect(&mut s, 80.0);
+    run(&mut s, "object.textWrap.make", json!({"ids": [compound.0]}));
+    let wrap = node(&s, compound).extras().wrap;
+    assert!(wrap.is_some());
+    let originals = [compound, member, other_member, plain].map(|id| (node(&s, id), parent(&s, id)));
+
+    let copies = ids(&run(&mut s, "layer.move", json!({"ids": [member.0, plain.0], "target": layer.0, "place": "inside", "copy": true})));
+    let [member_copy, plain_copy] = copies[..] else { panic!("expected two copies") };
+    assert_eq!(node(&s, member_copy).extras().wrap, wrap);
+    assert_eq!(node(&s, plain_copy).extras().wrap, None);
+    assert_eq!([member_copy, plain_copy].map(|id| parent(&s, id)), [Some(layer); 2]);
+    assert_eq!([compound, member, other_member, plain].map(|id| (node(&s, id), parent(&s, id))), originals);
+}
+
 /// #8237: a copy may go above or below a row it copies, so a lone layer, the top layer dragged up
 /// and the bottom one dragged down can be copied. A move there, or a copy inside the row, is still
 /// refused.

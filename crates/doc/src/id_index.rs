@@ -122,10 +122,9 @@ impl Paths {
     pub(crate) fn node_in<'a>(&self, layers: &'a [Arc<Node>], id: NodeId) -> Option<&'a Node> {
         self.placed_in(layers, id).map(|(_, node)| node)
     }
-    /// The id of the node that holds the node [`Paths::node_in`] finds: `Some(None)` for a top-level layer, and `None`
-    /// when `node_in` finds no node, so the caller has to look the id up another way.
+    /// The parent of `id` using either cached path: `Some(None)` for a top-level layer, or `None` if neither path works.
     pub(crate) fn parent_in(&self, layers: &[Arc<Node>], id: NodeId) -> Option<Option<NodeId>> {
-        self.placed_in(layers, id).map(|(parent, _)| parent.map(|p| p.id))
+        self.placed_in(layers, id).or_else(|| self.added_place_in(layers, id)).map(|(parent, _)| parent.map(|p| p.id))
     }
     /// The node of [`Paths::node_in`] and, before it, the node that holds it: `Some((None, node))` for a top-level layer.
     /// `None` as for `node_in`.
@@ -193,13 +192,19 @@ impl Paths {
     /// The node with `id` in `layers` at the path [`Paths::added`] has for it, found without copying
     /// the path: `None` when there is none or the node there does not have the id.
     pub(crate) fn added_node_in<'a>(&self, layers: &'a [Arc<Node>], id: NodeId) -> Option<&'a Node> {
+        self.added_place_in(layers, id).map(|(_, node)| node)
+    }
+    /// The added node and its parent, found by borrowing the cached path.
+    fn added_place_in<'a>(&self, layers: &'a [Arc<Node>], id: NodeId) -> Option<(Option<&'a Node>, &'a Node)> {
         let added = self.added.read().ok()?;
         let (first, rest) = added.get(&id)?.split_first()?;
         let mut node: &Node = layers.get(*first)?;
+        let mut parent = None;
         for &i in rest {
+            parent = Some(node);
             node = node.children()?.get(i)?;
         }
-        (node.id == id).then_some(node)
+        (node.id == id).then_some((parent, node))
     }
     /// Keep `path`, which a walk found for `id`, when the table doesn't have `id`. Past
     /// [`ADDED_PATHS`] ids, the kept paths are let go first.

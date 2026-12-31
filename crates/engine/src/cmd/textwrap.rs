@@ -487,7 +487,8 @@ pub(crate) fn wrap_objects(
 ) -> std::result::Result<NodeId, vectorcraft_doc::DocError> {
     let to = ids.last().and_then(|id| d.parent_of(*id));
     let mut leaving = Leaving::new(d, to);
-    let wraps: Vec<Option<TextWrap>> = ids.iter().map(|id| wrap_to_take_along(d, *id, leaving.live_from(*id)?, to)).collect();
+    let mut outlines = HashMap::new();
+    let wraps: Vec<_> = ids.iter().map(|id| wrap_to_take_along_among(d, *id, leaving.live_from(*id)?, to, &mut outlines)).collect();
     d.wrap(ids, |nodes| {
         let taken = nodes.into_iter().zip(wraps).map(|(n, wrap)| if wrap.is_some() { Node::with_text_wrap(&n, wrap) } else { n });
         make(taken.collect())

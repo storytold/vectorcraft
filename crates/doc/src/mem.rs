@@ -211,7 +211,11 @@ type AddressHasher = BuildHasherDefault<IdHasher>;
 struct Counted {
     bytes: HashMap<usize, usize, AddressHasher>,
     /// Those that both versions of an object hold in the same place, which count on neither side.
-    on_both: Vec<usize>,
+    on_both: HashSet<usize, AddressHasher>,
+    /// The last shared appearance, so a run using it needs only one set insertion.
+    last_shared_appearance: Option<usize>,
+    /// The last shared anchor chunk, so repeated copies of a small path skip the set.
+    last_shared_chunk: Option<usize>,
 }
 
 impl Counted {
@@ -449,7 +453,11 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut Counted) -> usize {
     let mut b = ALLOC + ARC + size_of::<Node>();
     b += n.name.as_ref().map_or(0, String::capacity);
     if other.is_some_and(|m| Shared::ptr_eq(&m.appearance, &n.appearance)) {
-        counted.on_both.push(appearance_address(n));
+        let at = appearance_address(n);
+        if counted.last_shared_appearance != Some(at) {
+            counted.on_both.insert(at);
+            counted.last_shared_appearance = Some(at);
+        }
     } else {
         counted.bytes.entry(appearance_address(n)).or_insert_with(|| ALLOC + ARC + appearance_heap_bytes(&n.appearance));
     }
@@ -457,7 +465,10 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut Counted) -> usize {
     let mut there = other.into_iter().flat_map(anchor_chunks);
     for (at, capacity) in anchor_chunks(n) {
         if there.next().is_some_and(|(other_at, _)| other_at == at) {
-            counted.on_both.push(at);
+            if counted.last_shared_chunk != Some(at) {
+                counted.on_both.insert(at);
+                counted.last_shared_chunk = Some(at);
+            }
         } else {
             counted.bytes.insert(at, chunk + capacity * size_of::<Anchor>());
         }
