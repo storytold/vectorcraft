@@ -10,7 +10,9 @@ use craft_geom::{Affine, Rect, Vec2};
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::placed_document::{FileArt, start_brush_spaces};
 use vectorcraft_doc::swatches::{node_paints, override_paints, walk_with_masks};
-use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, PatternDef, PlacedDocument, Scaling, SymbolBoxes, symbol_overrides};
+use vectorcraft_doc::{
+    Appearance, Document, Effect, LayoutObject, Node, NodeId, NodeKind, PatternDef, PlacedDocument, Scaling, SymbolBoxes, symbol_overrides,
+};
 
 use crate::OutlineHook;
 use crate::reshape::{SymbolNodes, instance_as_art};
@@ -546,7 +548,7 @@ impl<'a> LiveInstances<'a> {
             if grid_source {
                 // The grid arranges the square that stands for the instance, even when its art
                 // reaches farther than that square or the nine-slice guides cut it.
-                art.extras_mut().layout_box = n.geometric_bounds();
+                art.extras_mut().layout_object = Some(Box::new(LayoutObject::new(Arc::new(Node::clone(n)))));
             }
             *n = art;
         } else if self.grid_sources
@@ -1763,7 +1765,7 @@ mod mask_tests {
         let NodeKind::Repeat(spec) = &grid.kind else { panic!("a grid") };
         let art = &spec.repeated()[0];
         assert!(!holds_instance(art));
-        assert_eq!(art.extras().layout_box, square);
+        assert_eq!(art.extras().layout_object.as_ref().and_then(|o| o.placed().geometric_bounds()), square);
         assert_eq!(spec.transforms(Some(&doc)), transforms);
         let mut shadow = false;
         art.walk(&mut |n| shadow |= n.appearance.effects.iter().any(|e| e.id == "stylize.dropShadow"));

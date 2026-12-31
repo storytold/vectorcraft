@@ -1264,10 +1264,10 @@ impl Node {
 
     /// Moves what `a` moves in the node's extras: a dimension's measurement, a flare's center and
     /// end point, the place a generator's art is drawn again at, with what `sc` scales, the axes a
-    /// graph's art is drawn along (also when the boxes keep their angles, as in a shear), the boxes
-    /// a path stands for between 9-slice guides and in a repeat, the box and the art that its
-    /// gradients follow, the group whose bounds its effects use, and the transform an open parametric
-    /// slice keeps in its object data.
+    /// graph's art is drawn along (also when the boxes keep their angles, as in a shear), the box
+    /// a path stands for between 9-slice guides, the box and the art that its gradients follow, the
+    /// group whose bounds its effects use, the object by which a repeat lays it out, and the transform
+    /// an open parametric slice keeps in its object data.
     fn transform_extras(&mut self, a: Affine, sc: &Scaling, masks: &mut TransformedMasks) {
         let Some(e) = self.extras_if_any() else { return };
         if let Some(graph) = &mut e.graph {
@@ -1285,7 +1285,7 @@ impl Node {
         if let Some(attrs) = &mut e.attrs {
             crate::shape_data::transform(&mut attrs.data, a);
         }
-        for b in [&mut e.slicing_box, &mut e.layout_box, &mut e.gradient_box].into_iter().flatten() {
+        for b in [&mut e.slicing_box, &mut e.gradient_box].into_iter().flatten() {
             *b = a.transform_rect_bbox(*b);
         }
         if let Some(art) = &mut e.gradient_art {
@@ -1293,6 +1293,9 @@ impl Node {
         }
         if let Some(whole) = &mut e.measured_as {
             Arc::make_mut(whole).transform_scaled(a, sc, masks);
+        }
+        if let Some(object) = &mut e.layout_object {
+            object.transform(a);
         }
     }
 

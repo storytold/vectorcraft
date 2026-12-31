@@ -17,12 +17,11 @@ use vectorcraft_doc::cancel;
 use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, MAX_SYMBOL_NODES};
 use vectorcraft_doc::marks::{MarkedFramesLeftOut, outset};
 use vectorcraft_doc::overprint::{DiscardWhite, any_overprints, clear_overprints, darken_overprints};
-use vectorcraft_doc::pattern::repeat_source_box;
 use vectorcraft_doc::random_transform::{settle_own, takes_own_shares};
 use vectorcraft_doc::symbol_overrides::repaints;
 use vectorcraft_doc::{
-    CharStyle, Document, ImageBlob, ImageObject, InlineBounds, InlinePlacement, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeId, NodeKind,
-    RepeatKind, SymbolBoxes, TextObject, live,
+    CharStyle, Document, ImageBlob, ImageObject, InlineBounds, InlinePlacement, Knockout, LayerColor, LayoutObject, MAX_INLINE_DEPTH, Node, NodeId,
+    NodeKind, SymbolBoxes, TextObject, live,
 };
 use vectorcraft_eps::Level;
 use vectorcraft_pdf::{DocumentColors, OutputMode, PrintOverprints, PrintSettings};
@@ -852,7 +851,7 @@ impl<'a> CharacterOutlines<'a> {
             self.replace(child, placed, depth, members)?;
         }
         live::keep_envelope_source(node, source);
-        keep_layout_boxes(node, &repeated, self.doc);
+        keep_layout_objects(node, &repeated);
         Ok(())
     }
 
@@ -1259,7 +1258,7 @@ impl<'a> CharacterOutlines<'a> {
             live::keep_envelope_source(Arc::make_mut(node), source);
         }
         if !repeated.is_empty() {
-            keep_layout_boxes(Arc::make_mut(node), &repeated, self.doc);
+            keep_layout_objects(Arc::make_mut(node), &repeated);
         }
         Ok(())
     }
@@ -1391,36 +1390,33 @@ impl<'a> CharacterOutlines<'a> {
     }
 }
 
-/// The source of `node`, a Repeat, to give to [`keep_layout_boxes`] once print has replaced the type and the
-/// symbol instances in it. Empty for other nodes, and for a Repeater that measures its source along turned axes,
-/// where the upright box of an object is larger than the object.
+/// The source of `node`, a Repeat, to give to [`keep_layout_objects`] once print has replaced the type and the
+/// symbol instances in it. Empty for other nodes.
 ///
 /// Limitation: a hex grid, a Template that fits named sources to its areas, and a Repeater that places its
-/// sources one at a time measure the source by its art, which has no layout box, so they measure type by its
+/// sources one at a time measure the source by the art that print puts in it, so they measure type by its
 /// letters in print.
 fn repeat_source(node: &Node) -> Vec<Arc<Node>> {
     let NodeKind::Repeat(repeat) = &node.kind else { return Vec::new() };
-    let turned = matches!(&repeat.kind, RepeatKind::Repeater(grid) if grid.source_frame() != Affine::IDENTITY);
-    if turned { Vec::new() } else { repeat.source.clone() }
+    repeat.source.clone()
 }
 
-/// Lay out the copies of `node`, a Repeat, by the boxes of `source`, the objects it held before print replaced
-/// some of them: a Repeat measures type by its layout and a symbol instance as a square, not by the art they
-/// draw. `doc` has the symbols.
-fn keep_layout_boxes(node: &mut Node, source: &[Arc<Node>], doc: &Document) {
+/// Lay out the copies of `node`, a Repeat, by `source`, the objects it held before print replaced some of
+/// them: a Repeat measures type by its layout and a symbol instance as a square, not by the art they draw.
+fn keep_layout_objects(node: &mut Node, source: &[Arc<Node>]) {
     for (before, drawn) in source.iter().zip(node.children_mut().into_iter().flatten()) {
-        keep_layout_box(before, drawn, doc);
+        keep_layout_object(before, drawn);
     }
 }
 
-/// [`keep_layout_boxes`] for one object. The members of a group keep boxes of their own, except where the
-/// group's fill or stroke became art among them: the group then has the box. A Repeat and an envelope in it
-/// are measured by the sources that they keep.
-fn keep_layout_box(before: &Arc<Node>, drawn: &mut Arc<Node>, doc: &Document) {
+/// [`keep_layout_objects`] for one object. The members of a group keep objects of their own, except where the
+/// group's fill or stroke became art among them: the group is then measured as a whole. A Repeat and an
+/// envelope in it are measured by the sources that they keep.
+fn keep_layout_object(before: &Arc<Node>, drawn: &mut Arc<Node>) {
     if Arc::ptr_eq(before, drawn) || matches!(before.kind, NodeKind::Repeat(_) | NodeKind::Envelope { .. }) {
         return;
     }
-    let replaced = before.extras().layout_box.is_some()
+    let replaced = before.extras().layout_object.is_some()
         || before.clips()
         || std::mem::discriminant(&before.kind) != std::mem::discriminant(&drawn.kind)
         || before.children().map(Vec::len) != drawn.children().map(Vec::len)
@@ -1428,14 +1424,26 @@ fn keep_layout_box(before: &Arc<Node>, drawn: &mut Arc<Node>, doc: &Document) {
     if !replaced {
         let drawn = Arc::make_mut(drawn).children_mut();
         for (before, drawn) in before.children().into_iter().flatten().zip(drawn.into_iter().flatten()) {
-            keep_layout_box(before, drawn, doc);
+            keep_layout_object(before, drawn);
         }
         return;
     }
-    let measured = repeat_source_box(before, doc);
-    if measured != repeat_source_box(drawn, doc) {
-        Arc::make_mut(drawn).extras_mut().layout_box = measured;
+    if **before != **drawn {
+        Arc::make_mut(drawn).extras_mut().layout_object = Some(measured_object(before));
     }
+}
+
+/// The object by which a Repeat measures `node`. For a clip group it holds the clipping path alone, which gives
+/// the box of the group.
+fn measured_object(node: &Arc<Node>) -> Box<LayoutObject> {
+    if let Some(object) = &node.extras().layout_object {
+        return object.clone();
+    }
+    let object = match node.clipping_path() {
+        Some(path) => Arc::new(Node::new(node.id, NodeKind::Group { children: vec![Arc::clone(path)], clip: true })),
+        None => Arc::clone(node),
+    };
+    Box::new(LayoutObject::new(object))
 }
 
 /// The groups in `root` that enclose the 9-slice cells of the objects with the ids `sliced`: every member of

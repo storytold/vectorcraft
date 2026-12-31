@@ -2500,11 +2500,11 @@ fn simulated_character_outlines_keep_the_art_of_a_projected_solid_flat() {
 /// A Repeat lays out its copies by the layout box of type and by the square that stands for a symbol
 /// instance. Print gives it the letters and the symbol art, and the copies stay where they are on the canvas,
 /// on the page and in a symbol, also when the source is in a group, a blend or a clip group, when the fill of
-/// a group around it becomes art, and when type already has a layout box. A Radial Repeat places its copies by
+/// a group around it becomes art, and when type is already measured as another object. A Radial Repeat places its copies by
 /// the middle of that box.
 #[test]
 fn simulated_character_outlines_keep_the_copies_of_a_repeat_in_place() {
-    use vectorcraft_doc::{BlendSpacing, BlendSpec, RepeatSpec};
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, LayoutObject, RepeatSpec};
     use vectorcraft_render::effects::has_own_paint;
 
     /// An instance of a symbol of `glyph` and a square beside it.
@@ -2518,8 +2518,9 @@ fn simulated_character_outlines_keep_the_copies_of_a_repeat_in_place() {
         let mut glyph = text(doc, true, &[]);
         match source {
             "type" => glyph,
-            "type with a layout box" => {
-                glyph.extras_mut().layout_box = Some(Rect::new(0.0, 0.0, 30.0, 40.0));
+            "type measured as another object" => {
+                let measured = patch(doc, "Measured", Color::BLACK, Rect::new(0.0, 0.0, 30.0, 40.0));
+                glyph.extras_mut().layout_object = Some(Box::new(LayoutObject::new(Arc::new(measured))));
                 glyph
             }
             "symbol" | "symbol in a Radial Repeat" => chip_instance(doc, glyph),
@@ -2533,7 +2534,8 @@ fn simulated_character_outlines_keep_the_copies_of_a_repeat_in_place() {
                 let marked = crop_marked_text(doc, true);
                 let placed = chip_instance(doc, marked);
                 let mut beside = patch(doc, "Beside", Color::BLACK, Rect::new(0.0, 0.0, 12.0, 12.0));
-                beside.extras_mut().layout_box = Some(Rect::new(0.0, 0.0, 12.0, 40.0));
+                let measured = patch(doc, "Measured", Color::BLACK, Rect::new(0.0, 0.0, 12.0, 40.0));
+                beside.extras_mut().layout_object = Some(Box::new(LayoutObject::new(Arc::new(measured))));
                 let mut group = Node::group(doc.alloc_id(), vec![Arc::new(beside), Arc::new(placed)]);
                 group.appearance = Appearance::basic(Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0)), Paint::None, 0.0).into();
                 group
@@ -2560,7 +2562,7 @@ fn simulated_character_outlines_keep_the_copies_of_a_repeat_in_place() {
     }
     let sources = [
         "type",
-        "type with a layout box",
+        "type measured as another object",
         "symbol",
         "symbol in a Radial Repeat",
         "symbol in a group",
@@ -2609,17 +2611,99 @@ fn simulated_character_outlines_keep_the_copies_of_a_repeat_in_place() {
     }
 }
 
-/// Type in a Repeater whose axes are turned is still measured along those axes by its letters, as its upright
-/// box is larger than the type. A Repeat in a Repeat gets no box of its own: its source keeps one, by which
-/// both lay out their copies.
+/// A Repeat around a Grid turns its source, and the Grid lays out its copies again by the turned type or symbol
+/// instance. In print the Grid measures the object that its art stands for, turned the same way, also when the
+/// object is turned, sheared or flipped itself and when a second Repeat turns the first one.
 #[test]
-fn simulated_character_outlines_give_no_box_to_turned_and_nested_repeat_sources() {
+fn simulated_character_outlines_keep_the_copies_of_a_turned_grid_in_place() {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    /// The copies of the Grid in `node` as the first copy of the Repeats around it draws them.
+    fn drawn_grid(node: &Node, doc: &Document) -> Vec<Affine> {
+        let mut outermost = None;
+        node.walk(&mut |n| {
+            if let NodeKind::Repeat(repeat) = &n.kind
+                && outermost.is_none()
+            {
+                outermost = Some(repeat.clone());
+            }
+        });
+        let repeat = outermost.expect("a live Repeat");
+        if matches!(repeat.kind, RepeatKind::Grid { .. }) {
+            return repeat.transforms(Some(doc));
+        }
+        drawn_grid(&repeat.expand(Some(doc))[0], doc)
+    }
+    /// A Grid of type, or of an instance of a square symbol with type, placed by `xf`, in a one-copy Radial
+    /// Repeat for each of `turns`.
+    fn turned_grid(doc: &mut Document, of_symbol: bool, xf: Affine, turns: &[f64]) -> Node {
+        let mut glyph = text(doc, true, &[]);
+        let source = if of_symbol {
+            let square = patch(doc, "Square", Color::BLACK, Rect::new(-10.0, -10.0, 10.0, 10.0));
+            let art = Node::group(doc.alloc_id(), vec![Arc::new(square), Arc::new(glyph)]);
+            define(doc, "Square", art);
+            instance(doc, "Square instance", "Square", xf)
+        } else {
+            glyph.transform(xf, false);
+            glyph
+        };
+        let mut repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(source)], 5.0, 7.0)));
+        for &turn in turns {
+            let mut radial = RepeatSpec::radial(vec![Arc::new(repeat)], 1, None);
+            let RepeatKind::Radial { start_angle, end_angle, .. } = &mut radial.kind else { panic!("a Radial Repeat") };
+            (*start_angle, *end_angle) = (turn, turn);
+            repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(radial));
+        }
+        repeat
+    }
+
+    let placements = [
+        ("turned", craft_geom::rotate_deg(45.0)),
+        ("sheared", Affine::new([1.0, 0.0, 0.5, 1.0, 0.0, 0.0])),
+        ("flipped", craft_geom::rotate_deg(30.0) * Affine::scale_non_uniform(-1.0, 1.0)),
+    ];
+    for of_symbol in [true, false] {
+        for (placed, xf) in placements {
+            for turns in [&[-45.0][..], &[-45.0, 30.0]] {
+                let case = format!("{placed}, symbol: {of_symbol}, turns: {turns:?}");
+                let mut doc = Document::new(300.0, 100.0);
+                let repeat = turned_grid(&mut doc, of_symbol, xf, turns);
+                let shown = drawn_grid(&repeat, &doc);
+                assert_eq!(shown.len(), 9, "{case}");
+                insert(&mut doc, repeat);
+
+                outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+                doc.layers[0].walk(&mut |n| {
+                    assert!(!matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. }), "{case}: art in place of {n:?}");
+                });
+                let printed = drawn_grid(&doc.layers[0], &doc);
+                assert_eq!(printed.len(), shown.len(), "{case}");
+                for (copy, canvas) in printed.iter().zip(&shown) {
+                    let off = (copy.translation() - canvas.translation()).hypot();
+                    assert!(off < 1e-6, "{case}: {copy:?} in print, {canvas:?} on the canvas");
+                }
+                if of_symbol && placed == "turned" && turns.len() == 1 {
+                    // The square is upright again, so the pitch is its width and the spacing.
+                    let pitch = (printed[1].translation() - printed[0].translation()).hypot();
+                    assert!((pitch - 25.0).abs() < 1e-6, "{case}: {pitch}");
+                }
+            }
+        }
+    }
+}
+
+/// Type in a Repeater is measured as the type also along turned axes, so its copies stay where the canvas has
+/// them. A Repeat in a Repeat is not measured as another object: its source is, and by that both lay out their
+/// copies.
+#[test]
+fn simulated_character_outlines_measure_turned_and_nested_repeat_sources_as_type() {
     use vectorcraft_doc::{RepeatKind, RepeatSpec};
 
     let repeat_of = |node: &Node| {
         let NodeKind::Repeat(repeat) = &node.kind else { panic!("a live Repeat: {node:?}") };
         repeat.clone()
     };
+    let measured = |node: &Node| node.extras().layout_object.as_ref().and_then(|o| o.placed().geometric_bounds());
     for angle in [0.0, 45.0] {
         let mut doc = Document::new(300.0, 100.0);
         let glyph = text(&mut doc, true, &[]);
@@ -2628,12 +2712,19 @@ fn simulated_character_outlines_give_no_box_to_turned_and_nested_repeat_sources(
         let mut repeater = RepeatSpec::repeater(vec![Arc::new(glyph)], Arc::new(boundary));
         let RepeatKind::Repeater(grid) = &mut repeater.kind else { panic!("a Repeater") };
         grid.angle = angle;
+        let shown = repeater.transforms(Some(&doc));
+        assert!(shown.len() > 1, "axes turned by {angle}: {shown:?}");
         let repeater = Node::new(doc.alloc_id(), NodeKind::Repeat(repeater));
         insert(&mut doc, repeater);
         outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
         let printed = repeat_of(&doc.layers[0].children().unwrap()[0]);
-        let kept = printed.repeated()[0].extras().layout_box;
-        assert_eq!(kept, square.filter(|_| angle == 0.0), "axes turned by {angle}");
+        assert_eq!(measured(&printed.repeated()[0]), square, "axes turned by {angle}");
+        let copies = printed.transforms(Some(&doc));
+        assert_eq!(copies.len(), shown.len(), "axes turned by {angle}");
+        for (copy, canvas) in copies.iter().zip(&shown) {
+            let off = (copy.translation() - canvas.translation()).hypot();
+            assert!(off < 1e-6, "axes turned by {angle}: {copy:?} in print, {canvas:?} on the canvas");
+        }
     }
 
     let mut doc = Document::new(300.0, 100.0);
@@ -2644,8 +2735,8 @@ fn simulated_character_outlines_give_no_box_to_turned_and_nested_repeat_sources(
     insert(&mut doc, outer);
     outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
     let nested = repeat_of(&doc.layers[0].children().unwrap()[0]).repeated()[0].clone();
-    assert_eq!(nested.extras().layout_box, None);
-    assert_eq!(repeat_of(&nested).repeated()[0].extras().layout_box, square);
+    assert_eq!(measured(&nested), None);
+    assert_eq!(measured(&repeat_of(&nested).repeated()[0]), square);
 }
 
 /// An envelope maps from the square that stands for a symbol instance, here past the top left corner of the

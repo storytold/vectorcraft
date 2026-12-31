@@ -1846,6 +1846,15 @@ impl<'a> NestedCount<'a> {
         NestedCount { follows_copies: true, ..count }
     }
 
+    /// A walk that measures the object of a [`crate::LayoutObject`], with the charges and the symbol art of
+    /// this one. It shares no measurements, which are known by address: a placed object is dropped once it is
+    /// measured, and other art can take its address.
+    fn for_placed_object(&self) -> NestedCount<'a> {
+        let &NestedCount { template_symbols, work_from, follows_copies, stops_when_refused, charge_layout, .. } = self.geometry();
+        let count = NestedCount::with_charge(None, charge_layout).with_template_symbols(template_symbols).taking_work_from(work_from);
+        NestedCount { follows_copies, stops_when_refused, ..count }
+    }
+
     fn with_template_symbols(mut self, symbols: Option<&'a SymbolBoxes<'a>>) -> Self {
         if let Some(geometry) = &mut self.geometry_counts {
             geometry.template_symbols = symbols;
@@ -2825,11 +2834,11 @@ fn resets_envelope_frame(content: &[Arc<Node>], transform: Affine) -> bool {
 /// `interrupted` when a nested layout or the shared measurement allowance stopped early; the
 /// bounds returned at the document's own axes are then the nested layouts' estimates.
 fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_type: Option<bool>, interrupted: &Cell<bool>) -> Option<Rect> {
-    // A placed Grid can replace a symbol instance by a group while keeping its layout square.
+    // Art in place of type or a symbol instance is measured as the object it stands for.
     if blank_type.is_none()
-        && let Some(b) = n.extras().layout_box
+        && let Some(object) = &n.extras().layout_object
     {
-        return Some(m.transform_rect_bbox(b));
+        return measured_node_bounds(&object.placed(), m, &count.for_placed_object(), None, interrupted);
     }
     match &n.kind {
         // The Warp measures moving art into its axes before evaluating live layouts. In
@@ -2968,15 +2977,6 @@ fn overlap_member_bounds(clip: &Arc<Node>, m: Affine, count: &NestedCount, blank
     } else {
         members.into_iter().reduce(|a, b| a.union(b))
     }
-}
-
-/// The box of `node` by which a Repeat without a hex grid lays out the copies of its source: type has its
-/// layout box, symbol instances are squares, and [`crate::NodeExtras::layout_box`] stands for the art that has
-/// one. The nested Repeats that fit symbol art measure the art of the symbols of `doc`.
-pub fn repeat_source_box(node: &Arc<Node>, doc: &Document) -> Option<Rect> {
-    let symbols = doc.symbol_boxes();
-    let count = NestedCount::new(None).with_template_symbols(Some(&symbols));
-    measured_node_bounds(node, Affine::IDENTITY, &count, None, &Cell::new(false))
 }
 
 /// The bounds of source art in `m`: with `symbol_art`, symbol instances are measured by the art of
@@ -4122,7 +4122,7 @@ impl RepeatSpec {
                 let symbols = doc.symbol_boxes();
                 let mut instances = false;
                 for n in self.repeated() {
-                    n.walk(&mut |c| instances |= matches!(c.kind, NodeKind::SymbolInstance { .. }) || c.extras().layout_box.is_some());
+                    n.walk(&mut |c| instances |= matches!(c.kind, NodeKind::SymbolInstance { .. }) || c.extras().layout_object.is_some());
                 }
                 let authored = || self.repeated().iter().filter_map(|n| n.geometric_bounds_with(&symbols)).reduce(|a, b| a.union(b));
                 self.copies_bounds(|| if instances { authored() } else { self.source_bounds() }, &symbols)
