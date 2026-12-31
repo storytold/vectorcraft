@@ -436,7 +436,7 @@ impl GlyphRun {
     /// The box of what the glyphs and the stroke over them paint. The stroke is measured with its joins,
     /// caps and miter limit, as the document measures a path's ([`StrokeLayer::bounds_on`]), at the one
     /// weight type has ([`type_stroke`]). Where the file's pen isn't a circle in the document, the box
-    /// holds what the file's stroke paints too ([`Self::ink`]).
+    /// holds what the file's stroke paints too ([`Self::ink`]). A dashed stroke counts as a solid one.
     pub(super) fn painted_box(&self) -> Rect {
         let glyphs = kurbo::Shape::bounding_box(&self.path);
         let Some(p) = &self.stroke else { return glyphs };

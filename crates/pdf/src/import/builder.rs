@@ -1862,10 +1862,11 @@ impl<'p> Builder<'p> {
 
     /// The box of what a line of type paints ([`LineFacts::painted`]): `glyphs`, its painted glyphs with
     /// their strokes, and `ink`, the ink of all its glyphs. A glyph whose stroke cannot reach past the
-    /// page's crop box is measured by how far it may reach. `None` for stroked type that `xf` slants: the
-    /// pen of its characters' stroke leans with them, unlike the file's.
-    fn painted_box(&self, xf: Affine, glyphs: &[GlyphRun], ink: &[Rect]) -> Option<Rect> {
-        if crate::import_lines::slants(xf) && glyphs.iter().any(|glyph| glyph.stroke.is_some()) {
+    /// page's crop box is measured by how far it may reach. For stroked type that `xf` slants, the box
+    /// is measured only when `round_stroke` is present and the object's stroke keeps the file's round
+    /// pen. A character stroke's pen leans with the letters.
+    fn painted_box(&self, xf: Affine, glyphs: &[GlyphRun], ink: &[Rect], round_stroke: Option<Rect>) -> Option<Rect> {
+        if round_stroke.is_none() && crate::import_lines::slants(xf) && glyphs.iter().any(|glyph| glyph.stroke.is_some()) {
             return None;
         }
         let painted = |glyph: &GlyphRun| {
@@ -3109,7 +3110,7 @@ impl<'p> Builder<'p> {
                         None
                     };
                 let replaced = self.replaced_fills(&glyphs, opacity);
-                facts.painted = measured.then(|| self.painted_box(t.xf, &glyphs, &facts.ink)).flatten();
+                facts.painted = measured.then(|| self.painted_box(t.xf, &glyphs, &facts.ink, round_stroke)).flatten();
                 self.push_line(t, opacity, facts, strokes, (round_stroke, replaced));
                 if !over.is_empty() {
                     self.note_covering_outlines(&glyphs, &over);

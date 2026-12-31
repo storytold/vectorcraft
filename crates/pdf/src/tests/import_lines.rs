@@ -705,7 +705,7 @@ fn type_is_clipped_to_the_page_by_what_it_paints() {
         "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >>",
         "0 0 5 5 re f BT /F1 10 Tf 20 1.5 Td (HHH) Tj ET",
     );
-    let state = format!("/ExtGState << /H << /ca 0.5 >> >> /XObject << /X0 {} 0 R >> {SOURCE_SANS_H}", first_extra(1));
+    let state = format!("/ExtGState << /H << /ca 0.5 >> /K << /ca 0.5 /CA 0.5 >> >> /XObject << /X0 {} 0 R >> {SOURCE_SANS_H}", first_extra(1));
     let clipped = |content: &str, crop: CropTo| {
         let page = PdfPage { resources: state.clone(), ..PdfPage::new(100.0, 100.0, content) };
         let bytes = vectorcraft_testkit::pdf::pdf_with(&[page], &[&group], None);
@@ -717,6 +717,7 @@ fn type_is_clipped_to_the_page_by_what_it_paints() {
     };
     let stroked = |y: f64, pen: &str| format!("0 0 1 RG 2 w {pen} BT 2 Tr /F1 10 Tf 20 {y} Td (HHH) Tj ET");
     let replaced = |text: &str| format!("/Span << /ActualText ({text}) >> BDC BT /F1 10 Tf 20 1.5 Td (HHH) Tj ET EMC");
+    let stroked_replacement = |y: f64| format!("/H gs 0 0 1 RG 2 w /Span << /ActualText (HHH) >> BDC BT 2 Tr /F1 10 Tf 20 {y} Td (HHH) Tj ET EMC");
     for (what, content, want) in [
         ("letters on the page", "BT /F1 10 Tf 20 1.5 Td (HHH) Tj ET".to_string(), 0),
         ("letters past the edge", "BT /F1 10 Tf 20 -1 Td (HHH) Tj ET".to_string(), 1),
@@ -724,10 +725,14 @@ fn type_is_clipped_to_the_page_by_what_it_paints() {
         ("dashed strokes on the page", stroked(1.5, "[3 2] 0 d"), 0),
         ("strokes past the edge", stroked(0.5, ""), 1),
         ("slanted letters on the page", "BT /F1 10 Tf 1 0 0.5 1 20 1.5 Tm (HHH) Tj ET".to_string(), 0),
+        ("strokes on slanted letters", "0 0 1 RG 2 w BT 2 Tr /F1 10 Tf 1 0 0.5 1 20 1.5 Tm (HHH) Tj ET".to_string(), 0),
+        ("strokes on slanted letters past the edge", "0 0 1 RG 2 w BT 2 Tr /F1 10 Tf 1 0 0.5 1 20 0.5 Tm (HHH) Tj ET".to_string(), 1),
         // The pen leans with the letters, so the box of the line tells.
-        ("strokes on slanted letters", "0 0 1 RG 2 w BT 2 Tr /F1 10 Tf 1 0 0.5 1 20 1.5 Tm (HHH) Tj ET".to_string(), 1),
+        ("see-through strokes on slanted letters", "/K gs 0 0 1 RG 2 w BT 2 Tr /F1 10 Tf 1 0 0.5 1 20 1.5 Tm (HHH) Tj ET".to_string(), 1),
         ("a group on the page", "/H gs /X0 Do".to_string(), 0),
         ("replacement text that the glyphs draw", replaced("HHH"), 0),
+        ("strokes taken off replacement text on the page", stroked_replacement(1.5), 0),
+        ("strokes taken off replacement text past the edge", stroked_replacement(0.5), 1),
         // Its letters are not those the file draws, so the box of the line tells.
         ("other replacement text", replaced("WWW"), 1),
     ] {

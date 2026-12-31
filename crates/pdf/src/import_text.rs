@@ -892,7 +892,7 @@ pub(crate) struct LineFacts {
     /// The box of what its glyphs and the strokes over them paint, those taken off the line
     /// ([`TextLine::split_strokes`]) included. Of a glyph within the page's crop box it may tell more.
     /// `None` for a line whose text isn't all [drawn by outlines](TextLine::outlines_draw_text), for
-    /// slanted type with strokes, and without ink.
+    /// slanted type whose strokes stay on its characters, and for a line without ink.
     pub painted: Option<Rect>,
     /// [`TextLine::turned_ink`].
     pub ink_turned: Vec<OrientedBox>,
