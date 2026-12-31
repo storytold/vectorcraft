@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 use vectorcraft_color::value::color_is_finite;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::TypeStyles;
-use vectorcraft_doc::{ColorMode, Document, LockedArtboards, Node, NodeId, NodeKind, Scaling, TextKind, TextObject, TextRun, TransformedMasks};
+use vectorcraft_doc::{
+    ColorMode, Document, LockedArtboards, Node, NodeId, NodeKind, Scaling, TextKind, TextObject, TextRun, TraceMade, TransformedMasks,
+};
 
 use crate::inspect::char_stroke_scale;
 
@@ -30,9 +32,10 @@ use super::wand::{fill_of, similar_paint, stroke_of};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
 
 /// Hard cap on conditions in a [`SearchQuery`].
-pub const MAX_CONDITIONS: usize = 5;
+pub const MAX_CONDITIONS: usize = 3;
 
 const NUM_EPS: f64 = 1e-6;
+const MAX_SHAPE_REPLACEMENT_OBJECTS: usize = 250_000;
 const OPACITY_EPS: f64 = 1e-4;
 const OPACITY_RANGE: (f64, f64) = (0.0, 100.0);
 
@@ -46,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Search Art and Text",
             [],
             None,
-            "{query: {scope?: {kind: \"document\"|\"selection\"}|{kind: \"artboard\", index}, conditions: [{field, op, value}], joiners?: [\"and\"|\"or\"], includeLockedHidden?: bool, roots?: [id]}} (1..=5 conditions, joiners.len() == conditions.len()-1; value is {kind: \"text\", pattern, matchCase?, wholeWord?} | {kind: \"color\", color: color|null, tolerance?} | {kind: \"number\"|\"font\"|\"name\"|\"objectType\"|\"path\", value}) → {matched, ids}",
+            "{query: {scope?: {kind: \"document\"|\"selection\"}|{kind: \"artboard\", index}, conditions: [{field, op, value}], joiners?: [\"and\"|\"or\"], includeLockedHidden?: bool, roots?: [id]}} (1..=3 conditions, joiners.len() == conditions.len()-1; value is {kind: \"text\", pattern, matchCase?, wholeWord?} | {kind: \"color\", color: color|null, tolerance?} | {kind: \"number\"|\"font\"|\"name\"|\"objectType\"|\"path\", value}) → {matched, ids}",
             has_doc,
             cmd_search
         ),
@@ -435,7 +438,7 @@ impl SearchCondition {
     }
 }
 
-/// Complete multi-condition search query (`1..=5` conditions, `AND` binds tighter than `OR`).
+/// Complete multi-condition search query (`1..=3` conditions, `AND` binds tighter than `OR`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SearchQuery {
     #[serde(default)]
@@ -549,12 +552,18 @@ pub fn validate_text_regex(pattern: &str, match_case: bool, whole_word: bool) ->
     if pattern.is_empty() {
         return Ok(());
     }
-    let expr = if whole_word { format!(r"\b(?:{pattern})\b") } else { pattern.to_string() };
-    let re = RegexBuilder::new(&expr).case_insensitive(!match_case).build().map_err(|e| format!("Invalid regex: {e}"))?;
-    if re.find("").is_some_and(|m| m.is_empty()) {
-        return Err("Regex must not match an empty string".to_string());
-    }
+    compile_text_regex(pattern, match_case, whole_word).map_err(|e| format!("Invalid regex: {e}"))?;
     Ok(())
+}
+
+fn compile_text_regex(pattern: &str, match_case: bool, whole_word: bool) -> std::result::Result<regex::Regex, String> {
+    let expr = if whole_word { format!(r"\b(?:{pattern})\b") } else { pattern.to_string() };
+    let re = RegexBuilder::new(&expr).case_insensitive(!match_case).build().map_err(|e| e.to_string())?;
+    let hir = regex_syntax::ParserBuilder::new().case_insensitive(!match_case).build().parse(&expr).map_err(|e| e.to_string())?;
+    if hir.properties().minimum_len().unwrap_or(0) == 0 {
+        return Err("regex may match an empty string".into());
+    }
+    Ok(re)
 }
 
 fn compile_condition(cond: &SearchCondition, cmd: &str) -> Result<CompiledCond> {
@@ -562,12 +571,7 @@ fn compile_condition(cond: &SearchCondition, cmd: &str) -> Result<CompiledCond> 
     match (&cond.field, &cond.value) {
         (ConditionField::Text, ConditionValue::Text { pattern, match_case, whole_word }) => {
             let regex = if cond.op == ConditionOp::Regex && !pattern.is_empty() {
-                let expr = if *whole_word { format!(r"\b(?:{pattern})\b") } else { pattern.clone() };
-                let re = RegexBuilder::new(&expr).case_insensitive(!*match_case).build().map_err(|e| bad(cmd, format!("invalid regex: {e}")))?;
-                if re.find("").is_some_and(|m| m.is_empty()) {
-                    return Err(bad(cmd, "regex must not match an empty string"));
-                }
-                Some(re)
+                Some(compile_text_regex(pattern, *match_case, *whole_word).map_err(|e| bad(cmd, format!("invalid regex: {e}")))?)
             } else {
                 None
             };
@@ -1393,6 +1397,10 @@ fn fit_transform(from: craft_geom::Rect, to: craft_geom::Rect) -> Option<craft_g
     Some(craft_geom::Affine::translate((tc.x, tc.y)) * craft_geom::Affine::scale(s) * craft_geom::Affine::translate((-fc.x, -fc.y)))
 }
 
+fn exceeds_shape_replacement_limit(objects_per_copy: usize, targets: usize) -> bool {
+    objects_per_copy.saturating_mul(targets) > MAX_SHAPE_REPLACEMENT_OBJECTS
+}
+
 /// Points a copied tree's id references at the copies: an Objects on Path record names its path
 /// and members by id, and fitted text names the path it follows. References to objects outside
 /// the copied tree keep their ids.
@@ -1405,6 +1413,16 @@ fn remap_copied_refs(node: &mut Node, renamed: &HashMap<NodeId, NodeId>) {
     if let Some(on_path) = node.extras_if_any().and_then(|e| e.objects_on_path.as_mut()) {
         on_path.rename(renamed);
     }
+    if let Some(connector) = node.extras_if_any().and_then(|e| e.connector.as_mut()) {
+        for binding in [&mut connector.start, &mut connector.end].into_iter().flatten() {
+            if let Some(id) = renamed.get(&binding.object) {
+                binding.object = *id;
+            }
+        }
+    }
+    if let Some(made) = node.trace_made() {
+        node.set_trace_made(&TraceMade::of(renamed.iter().filter_map(|(from, to)| made.contains(*from).then_some(*to))));
+    }
     if let NodeKind::Text(t) = &mut node.kind
         && let Some(fitted) = &mut t.fitted
         && let Some(new_path) = renamed.get(&fitted.path)
@@ -1416,6 +1434,9 @@ fn remap_copied_refs(node: &mut Node, renamed: &HashMap<NodeId, NodeId>) {
             remap_copied_refs(std::sync::Arc::make_mut(child), renamed);
         }
     }
+    if let Some(mask) = node.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
+        remap_copied_refs(std::sync::Arc::make_mut(&mut mask.art), renamed);
+    }
 }
 
 fn has_protected_descendant(node: &Node, locks: &LockedArtboards<'_>) -> bool {
@@ -1425,8 +1446,21 @@ fn has_protected_descendant(node: &Node, locks: &LockedArtboards<'_>) -> bool {
         .any(|child| !child.visible || child.locked || child.is_template() || locks.holds_id(child.id) || has_protected_descendant(child, locks))
 }
 
-fn reuse_replacement_ids(source: &Node, replacement: &mut Node, target: &Node, renamed: &mut HashMap<NodeId, NodeId>) {
-    renamed.insert(source.id, target.id);
+fn is_clipping_target(doc: &Document, id: NodeId) -> bool {
+    let Some(node) = doc.node(id) else { return false };
+    node.is_clipping_path()
+        || doc.ancestry(id).into_iter().flatten().any(|ancestor| ancestor != id && doc.node(ancestor).is_some_and(|parent| parent.clips_by(node)))
+}
+
+fn reuse_replacement_ids(
+    source: &Node,
+    replacement: &mut Node,
+    target: &Node,
+    copied_ids: &mut HashMap<NodeId, NodeId>,
+    source_ids: &mut HashMap<NodeId, NodeId>,
+) {
+    copied_ids.insert(replacement.id, target.id);
+    source_ids.insert(source.id, target.id);
     replacement.id = target.id;
     if std::mem::discriminant(&source.kind) != std::mem::discriminant(&target.kind) {
         return;
@@ -1436,9 +1470,30 @@ fn reuse_replacement_ids(source: &Node, replacement: &mut Node, target: &Node, r
     {
         if source_children.len() == replacement_children.len() && source_children.len() == target_children.len() {
             for ((source, replacement), target) in source_children.iter().zip(replacement_children).zip(target_children) {
-                reuse_replacement_ids(source, std::sync::Arc::make_mut(replacement), target, renamed);
+                reuse_replacement_ids(source, std::sync::Arc::make_mut(replacement), target, copied_ids, source_ids);
             }
         }
+    }
+}
+
+fn restore_fitted_links(source: &Node, replacement: &mut Node, source_ids: &HashMap<NodeId, NodeId>) {
+    if let (NodeKind::Text(source_text), NodeKind::Text(replacement_text)) = (&source.kind, &mut replacement.kind) {
+        replacement_text.fitted = source_text.fitted.clone().map(|mut fitted| {
+            if let Some(id) = source_ids.get(&fitted.path) {
+                fitted.path = *id;
+            }
+            fitted
+        });
+    }
+    if let (Some(source_children), Some(replacement_children)) = (source.children(), replacement.children_mut()) {
+        for (source, replacement) in source_children.iter().zip(replacement_children) {
+            restore_fitted_links(source, std::sync::Arc::make_mut(replacement), source_ids);
+        }
+    }
+    if let Some(mask) = replacement.extras_if_any().and_then(|e| e.mask.as_deref_mut())
+        && let Some(source_mask) = source.extras().mask.as_deref()
+    {
+        restore_fitted_links(&source_mask.art, std::sync::Arc::make_mut(&mut mask.art), source_ids);
     }
 }
 
@@ -1456,18 +1511,26 @@ fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], templa
     let is_plain_path_template = matches!(template.kind, NodeKind::Path { guide: false, .. });
 
     let matched = matches.len();
-    if template.count_with_masks().saturating_mul(matched) > 250_000 {
-        return Err(bad(cmd, "the replacements would hold more than 250000 objects"));
+    if exceeds_shape_replacement_limit(template.count_with_masks(), matched) {
+        return Err(bad(cmd, format!("the replacements would hold more than {MAX_SHAPE_REPLACEMENT_OBJECTS} objects")));
     }
     let mut updated = 0usize;
     let mut skipped = 0usize;
     super::overprint::edit_counted(s, "Search & Replace", |d: &mut Document| {
         let template_ancestry = d.ancestry(NodeId(template_id)).unwrap_or_default();
-        for info in matches {
+        let ancestries: HashMap<NodeId, Vec<NodeId>> = matches.iter().map(|info| (info.id, d.ancestry(info.id).unwrap_or_default())).collect();
+        let mut ordered_matches: Vec<&NodeMatchInfo> = matches.iter().collect();
+        ordered_matches.sort_by_key(|info| ancestries.get(&info.id).map_or(0, Vec::len));
+        let mut replaced_ancestors = HashSet::new();
+        for info in ordered_matches {
             if info.id.0 == template_id {
                 continue;
             }
-            let target_ancestry = d.ancestry(info.id).unwrap_or_default();
+            let target_ancestry = ancestries.get(&info.id).cloned().unwrap_or_default();
+            if target_ancestry.iter().any(|id| replaced_ancestors.contains(id)) {
+                skipped += 1;
+                continue;
+            }
             if target_ancestry.contains(&NodeId(template_id)) || template_ancestry.contains(&info.id) {
                 skipped += 1;
                 continue;
@@ -1483,6 +1546,10 @@ fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], templa
             }
             let protected = d.node(info.id).is_some_and(|n| has_protected_descendant(n, &d.locked_artboards()));
             if protected {
+                skipped += 1;
+                continue;
+            }
+            if is_clipping_target(d, info.id) {
                 skipped += 1;
                 continue;
             }
@@ -1504,28 +1571,24 @@ fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], templa
                 skipped += 1;
                 continue;
             };
-            let fitted_link = match &template.kind {
-                NodeKind::Text(t) => t.fitted.clone(),
-                _ => None,
-            };
             let mut replacement = d.reid_with_connectors(&template);
             let mut masks = TransformedMasks::default();
             transform_node(&mut replacement, xf, Scaling::default(), true, &mut masks);
             if let Some(target) = d.node_mut(info.id) {
-                let mut renamed = HashMap::new();
-                reuse_replacement_ids(&template, &mut replacement, target, &mut renamed);
+                let mut copied_ids = HashMap::new();
+                let mut source_ids = HashMap::new();
+                reuse_replacement_ids(&template, &mut replacement, target, &mut copied_ids, &mut source_ids);
                 replacement.visible = target.visible;
                 replacement.locked = target.locked;
                 replacement.set_clipping_path(target.is_clipping_path());
-                if let (NodeKind::Text(t), Some(fitted)) = (&mut replacement.kind, fitted_link) {
-                    t.fitted = Some(fitted);
-                }
-                remap_copied_refs(&mut replacement, &renamed);
+                remap_copied_refs(&mut replacement, &copied_ids);
+                restore_fitted_links(&template, &mut replacement, &source_ids);
                 // An identical replacement changes nothing: leave the object and the undo
                 // history alone instead of counting an update.
                 if *target != replacement {
                     *target = replacement;
                     updated += 1;
+                    replaced_ancestors.insert(info.id);
                 }
             }
         }
@@ -2421,8 +2484,18 @@ mod tests {
     #[test]
     fn rejects_regexes_that_match_empty_text() {
         assert!(validate_text_regex("^", true, false).is_err());
+        assert!(validate_text_regex("^", true, true).is_err());
+        assert!(validate_text_regex(r"\b", true, false).is_err());
+        assert!(validate_text_regex(r"\b", true, true).is_err());
         assert!(validate_text_regex("a*", true, false).is_err());
         assert!(validate_text_regex("cat", true, false).is_ok());
+    }
+
+    #[test]
+    fn shape_copy_limit_uses_saturating_total_object_count() {
+        assert!(!exceeds_shape_replacement_limit(250_000, 1));
+        assert!(exceeds_shape_replacement_limit(1_000, 1_000));
+        assert!(exceeds_shape_replacement_limit(usize::MAX, 2));
     }
 
     #[test]
@@ -2452,6 +2525,59 @@ mod tests {
         assert_eq!(locked_out["matched"], json!(1));
         assert_eq!(locked_out["selectedId"], Value::Null);
         assert_eq!(locked_out["bounds"], Value::Null);
+    }
+
+    #[test]
+    fn selection_search_excludes_groups_on_locked_artboards() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let child = NodeId(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 40, "height": 30})).unwrap()["id"].as_u64().unwrap());
+        let group = NodeId(s.execute("object.group", &json!({"ids": [child.0]})).unwrap()["id"].as_u64().unwrap());
+        s.execute("object.setProps", &json!({"ids": [group.0], "name": "Locked group"})).unwrap();
+        s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+        let query = SearchQuery {
+            scope: SearchScope::Selection,
+            roots: Some(vec![group.0]),
+            conditions: vec![SearchCondition {
+                field: ConditionField::Name,
+                op: ConditionOp::Equals,
+                value: ConditionValue::Name { value: "Locked group".into() },
+            }],
+            ..Default::default()
+        };
+        assert!(evaluate_query(&s, &query).unwrap().is_empty());
+        let result = execute_search_replace(&mut s, &query, &ReplaceAction::Name("Changed".into())).unwrap();
+        assert_eq!(result, SearchReplaceResult { matched: 0, updated: 0, skipped: 0 });
+        assert_eq!(s.doc().unwrap().doc.node(group).unwrap().name.as_deref(), Some("Locked group"));
+    }
+
+    #[test]
+    fn search_skips_guide_paths_while_guides_are_locked() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let id = NodeId(s.execute("shape.line", &json!({"x1": 20, "y1": 20, "x2": 80, "y2": 20})).unwrap()["id"].as_u64().unwrap());
+        s.execute("object.setProps", &json!({"ids": [id.0], "name": "Guide path"})).unwrap();
+        s.edit("Mark guide", |d, _| {
+            if let NodeKind::Path { guide, .. } = &mut d.node_mut(id).unwrap().kind {
+                *guide = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let query = SearchQuery {
+            conditions: vec![SearchCondition {
+                field: ConditionField::Name,
+                op: ConditionOp::Equals,
+                value: ConditionValue::Name { value: "Guide path".into() },
+            }],
+            ..Default::default()
+        };
+        assert_eq!(evaluate_query(&s, &query).unwrap(), vec![id]);
+        s.menu.guides_locked = true;
+        assert!(evaluate_query(&s, &query).unwrap().is_empty());
+        let result = execute_search_replace(&mut s, &query, &ReplaceAction::Name("Changed".into())).unwrap();
+        assert_eq!(result.matched, 0);
+        assert_eq!(s.doc().unwrap().doc.node(id).unwrap().name.as_deref(), Some("Guide path"));
     }
 
     #[test]
@@ -2579,6 +2705,59 @@ mod tests {
     }
 
     #[test]
+    fn shape_replacement_remaps_internal_connector_bindings() {
+        use vectorcraft_doc::connector::{Binding, Connector, Port, Route};
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let left = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+        let right = NodeId(s.execute("shape.rectangle", &json!({"x": 50, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+        let wire = NodeId(s.execute("shape.line", &json!({"x1": 30, "y1": 20, "x2": 50, "y2": 20})).unwrap()["id"].as_u64().unwrap());
+        s.edit("Bind template connector", |d, _| {
+            d.node_mut(wire).unwrap().extras_mut().connector = Some(Connector {
+                route: Route::Straight,
+                start: Some(Binding { object: left, port: Port::Right }),
+                end: Some(Binding { object: right, port: Port::Left }),
+                keep_copied_route: false,
+            });
+            Ok(())
+        })
+        .unwrap();
+        let template = NodeId(s.execute("object.group", &json!({"ids": [left.0, right.0, wire.0]})).unwrap()["id"].as_u64().unwrap());
+        let target = NodeId(s.execute("shape.rectangle", &json!({"x": 100, "y": 10, "width": 100, "height": 60})).unwrap()["id"].as_u64().unwrap());
+        let query = SearchQuery {
+            scope: SearchScope::Selection,
+            roots: Some(vec![target.0]),
+            conditions: vec![SearchCondition {
+                field: ConditionField::Type,
+                op: ConditionOp::Is,
+                value: ConditionValue::ObjectType { value: ObjectKind::Path },
+            }],
+            ..Default::default()
+        };
+        let result = execute_search_replace(&mut s, &query, &ReplaceAction::Shape(template.0)).unwrap();
+        assert_eq!(result.updated, 1);
+        let mut copied_ids = HashSet::new();
+        let replacement = s.doc().unwrap().doc.node(target).unwrap();
+        replacement.walk(&mut |n| {
+            copied_ids.insert(n.id);
+        });
+        let connector = {
+            let mut found = None;
+            replacement.walk(&mut |n| {
+                if let Some(connector) = n.extras().connector {
+                    found = Some(connector);
+                }
+            });
+            found.expect("copied connector")
+        };
+        assert!(copied_ids.contains(&connector.start.unwrap().object));
+        assert!(copied_ids.contains(&connector.end.unwrap().object));
+        assert_ne!(connector.start.unwrap().object, left);
+        assert_ne!(connector.end.unwrap().object, right);
+    }
+
+    #[test]
     fn shape_replacement_preserves_target_clipping_roles() {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
@@ -2603,11 +2782,39 @@ mod tests {
             }],
             ..Default::default()
         };
-        execute_search_replace(&mut s, &query, &ReplaceAction::Shape(template.0)).unwrap();
+        let result = execute_search_replace(&mut s, &query, &ReplaceAction::Shape(template.0)).unwrap();
+        assert_eq!(result, SearchReplaceResult { matched: 2, updated: 1, skipped: 1 });
         let doc = &s.doc().unwrap().doc;
         assert!(doc.node(clipped_target).unwrap().is_clipping_path());
         assert!(!doc.node(plain_target).unwrap().is_clipping_path());
         assert!(doc.node(template).unwrap().is_clipping_path());
+    }
+
+    #[test]
+    fn shape_replacement_skips_unmarked_first_clipping_child() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let clip = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap());
+        s.execute("object.setProps", &json!({"ids": [clip.0], "name": "Implicit clip"})).unwrap();
+        let painted = NodeId(s.execute("shape.rectangle", &json!({"x": 50, "y": 10, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap());
+        let holder = NodeId(s.execute("object.group", &json!({"ids": [clip.0, painted.0]})).unwrap()["id"].as_u64().unwrap());
+        s.edit("Make clipping group", |d, _| {
+            d.node_mut(holder).unwrap().set_clips(true);
+            Ok(())
+        })
+        .unwrap();
+        let template = NodeId(s.execute("shape.ellipse", &json!({"x": 100, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+        let query = SearchQuery {
+            conditions: vec![SearchCondition {
+                field: ConditionField::Name,
+                op: ConditionOp::Equals,
+                value: ConditionValue::Name { value: "Implicit clip".into() },
+            }],
+            ..Default::default()
+        };
+        let result = execute_search_replace(&mut s, &query, &ReplaceAction::Shape(template.0)).unwrap();
+        assert_eq!(result, SearchReplaceResult { matched: 1, updated: 0, skipped: 1 });
+        assert!(matches!(s.doc().unwrap().doc.node(clip).unwrap().kind, NodeKind::Path { .. }));
     }
 
     #[test]
@@ -2625,23 +2832,13 @@ mod tests {
         let protected = NodeId(s.execute("object.group", &json!({"ids": [protected_child.0]})).unwrap()["id"].as_u64().unwrap());
         s.edit("Hide group child", |d, _| {
             d.node_mut(protected_child).unwrap().visible = false;
+            d.node_mut(protected_child).unwrap().locked = true;
             Ok(())
         })
         .unwrap();
-        s.execute("paint.setFill", &json!({"ids": [target.0, protected.0], "color": "#ff0000"})).unwrap();
         let query = SearchQuery {
-            conditions: vec![SearchCondition {
-                field: ConditionField::FillColor,
-                op: ConditionOp::Is,
-                value: ConditionValue::Color { color: Some(Color::from_hex("#ff0000").unwrap()), tolerance: 0.0 },
-            }],
-            ..Default::default()
-        };
-        let result = execute_search_replace(&mut s, &query, &ReplaceAction::Shape(template.0)).unwrap();
-        assert_eq!(result, SearchReplaceResult { matched: 2, updated: 1, skipped: 1 });
-        assert_eq!(s.doc().unwrap().doc.node(protected_child).unwrap().visible, false);
-
-        let all_groups = SearchQuery {
+            scope: SearchScope::Selection,
+            roots: Some(vec![target.0, protected.0]),
             conditions: vec![SearchCondition {
                 field: ConditionField::Type,
                 op: ConditionOp::Is,
@@ -2649,8 +2846,12 @@ mod tests {
             }],
             ..Default::default()
         };
+        let result = execute_search_replace(&mut s, &query, &ReplaceAction::Shape(template.0)).unwrap();
+        assert_eq!(result, SearchReplaceResult { matched: 2, updated: 1, skipped: 1 });
+        assert_eq!(s.doc().unwrap().doc.node(protected_child).unwrap().visible, false);
+
         let undo_before_repeat = s.doc().unwrap().history.undo.len();
-        let repeated = execute_search_replace(&mut s, &all_groups, &ReplaceAction::Shape(template.0)).unwrap();
+        let repeated = execute_search_replace(&mut s, &query, &ReplaceAction::Shape(template.0)).unwrap();
         assert_eq!(repeated.updated, 0);
         assert_eq!(s.doc().unwrap().history.undo.len(), undo_before_repeat);
     }
@@ -2690,6 +2891,28 @@ mod tests {
         let descendant_result = execute_search_replace(&mut s, &descendant_query, &ReplaceAction::Shape(template.0)).unwrap();
         assert_eq!(descendant_result, SearchReplaceResult { matched: 1, updated: 0, skipped: 1 });
         assert!(matches!(s.doc().unwrap().doc.node(child).unwrap().kind, NodeKind::Path { .. }));
+    }
+
+    #[test]
+    fn replacing_a_matched_ancestor_skips_its_descendant_matches() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let child = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+        let target = NodeId(s.execute("object.group", &json!({"ids": [child.0]})).unwrap()["id"].as_u64().unwrap());
+        let template = NodeId(s.execute("shape.ellipse", &json!({"x": 100, "y": 10, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap());
+        let query = SearchQuery {
+            scope: SearchScope::Selection,
+            roots: Some(vec![target.0]),
+            conditions: vec![
+                SearchCondition { field: ConditionField::Type, op: ConditionOp::Is, value: ConditionValue::ObjectType { value: ObjectKind::Group } },
+                SearchCondition { field: ConditionField::Type, op: ConditionOp::Is, value: ConditionValue::ObjectType { value: ObjectKind::Path } },
+            ],
+            joiners: vec![LogicOp::Or],
+            ..Default::default()
+        };
+        let result = execute_search_replace(&mut s, &query, &ReplaceAction::Shape(template.0)).unwrap();
+        assert_eq!(result, SearchReplaceResult { matched: 2, updated: 1, skipped: 1 });
+        assert!(s.doc().unwrap().doc.node(child).is_none());
     }
 
     #[test]

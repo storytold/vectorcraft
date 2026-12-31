@@ -1,5 +1,5 @@
 //! Minimalist **Advanced Search & Replace** panel: progressive-disclosure floating/dockable
-//! panel supporting 1–5 conditions with `AND` / `OR` precedence (`AND` binds tighter than `OR`)
+//! panel supporting 1–3 conditions with `AND` / `OR` precedence (`AND` binds tighter than `OR`)
 //! across both text and vector object attributes.
 //!
 //! Backed by `edit.search`, `edit.searchSelect`, and structured `edit.findReplace` in
@@ -485,7 +485,7 @@ impl SearchReplaceUi {
         self.conditions.len() < MAX_CONDITIONS
     }
 
-    /// Appends a new condition row (up to `MAX_CONDITIONS = 5`) linked with `AND`.
+    /// Appends a new condition row (up to `MAX_CONDITIONS`) linked with `AND`.
     pub fn add_condition(&mut self) {
         if !self.can_add_condition() {
             return;
@@ -1333,96 +1333,100 @@ fn show_replace_section(ui: &mut Ui, panel: &mut SearchReplaceUi, ctx: ReplaceSe
     let replace_entries: Vec<Entry<ReplaceField>> = ReplaceField::ALL.into_iter().map(|f| Entry::new(f, tl!(f.label()))).collect();
     let mut selected_replace = panel.replace_field;
     let mut changed = None;
-    Text::new(tl!("Replace with")).role(TypeRole::Caption).show(ui);
-    Row::new().fill_width().wrap(false).id_salt("sr-rep-row").show(ui, |ui, _| {
-        Select::new(tl!("Replace with"), Bind::bound(&mut selected_replace), &replace_entries)
-            .look(SelectLook::Caption)
-            .id_salt("sr-rep-field")
-            .show(ui);
-        changed = (selected_replace != panel.replace_field).then_some(selected_replace);
+    Field::new(tl!("Replace with")).id_salt("sr-rep-field-wrapper").show(ui, |ui, _| {
+        Row::new().fill_width().wrap(false).id_salt("sr-rep-row").show(ui, |ui, _| {
+            Select::new(tl!("Replace with"), Bind::bound(&mut selected_replace), &replace_entries)
+                .look(SelectLook::Caption)
+                .id_salt("sr-rep-field")
+                .show(ui);
+            changed = (selected_replace != panel.replace_field).then_some(selected_replace);
 
-        match panel.replace_field {
-            ReplaceField::None => {}
-            ReplaceField::Text => {
-                let out = TextField::new(tl!("Replacement text"), Bind::bound(&mut panel.replace_text))
-                    .role(TypeRole::Caption)
-                    .compact()
-                    .submits()
-                    .placeholder(tl!("Replacement text…"))
-                    .sizing(Sizing::FillWidth)
-                    .id_salt("sr-rep-text")
-                    .show(ui);
-                if out.submitted {
-                    *submitted = true;
+            match panel.replace_field {
+                ReplaceField::None => {}
+                ReplaceField::Text => {
+                    let out = TextField::new(tl!("Replacement text"), Bind::bound(&mut panel.replace_text))
+                        .role(TypeRole::Caption)
+                        .compact()
+                        .submits()
+                        .placeholder(tl!("Replacement text…"))
+                        .sizing(Sizing::FillWidth)
+                        .id_salt("sr-rep-text")
+                        .show(ui);
+                    if out.submitted {
+                        *submitted = true;
+                    }
+                }
+                ReplaceField::FillColor | ReplaceField::StrokeColor => {
+                    let field = ColorField::SearchReplace { row: 0, replace: true };
+                    show_color_well(ui, field, panel.replace_color, active_color_field, "sr-rep-cw", color_actions);
+                }
+                ReplaceField::StrokeWeight => {
+                    let out = NumberField::length(tl!("New Stroke Weight"), Bind::bound(&mut panel.replace_number), lengths)
+                        .size(ControlSize::Sm)
+                        .range(0.0..=1000.0)
+                        .id_salt("sr-rep-sw")
+                        .show(ui);
+                    if out.submitted {
+                        *submitted = true;
+                    }
+                }
+                ReplaceField::Opacity => {
+                    let out = NumberField::new(tl!("New Opacity %"), Bind::bound(&mut panel.replace_number))
+                        .size(ControlSize::Sm)
+                        .range(0.0..=100.0)
+                        .unit("%")
+                        .id_salt("sr-rep-op")
+                        .show(ui);
+                    if out.submitted {
+                        *submitted = true;
+                    }
+                }
+                ReplaceField::Font => {
+                    Select::new(tl!("New Font"), Bind::bound(&mut panel.replace_font), fonts)
+                        .look(SelectLook::Caption)
+                        .id_salt("sr-rep-font")
+                        .show(ui);
+                }
+                ReplaceField::FontSize => {
+                    let out = NumberField::length(tl!("New Font Size"), Bind::bound(&mut panel.replace_number), lengths)
+                        .size(ControlSize::Sm)
+                        .range(0.1..=1296.0)
+                        .id_salt("sr-rep-fs")
+                        .show(ui);
+                    if out.submitted {
+                        *submitted = true;
+                    }
+                }
+                ReplaceField::Name => {
+                    let out = TextField::new(tl!("New Name"), Bind::bound(&mut panel.replace_name))
+                        .role(TypeRole::Caption)
+                        .compact()
+                        .submits()
+                        .placeholder(tl!("New name…"))
+                        .sizing(Sizing::FillWidth)
+                        .id_salt("sr-rep-name")
+                        .show(ui);
+                    if out.submitted {
+                        *submitted = true;
+                    }
+                }
+                ReplaceField::Shape => {
+                    if Button::new(tl!("Capture Selection"))
+                        .variant(Variant::SECONDARY)
+                        .text_role(TypeRole::Caption)
+                        .enabled(has_single_selection)
+                        .tooltip(tl!("Capture the selected shape to fit into each match"))
+                        .id_salt("sr-rep-shape-cap")
+                        .show(ui)
+                        .clicked()
+                    {
+                        *capture_shape = true;
+                    }
+                    let label = panel.replace_shape_label.clone().unwrap_or_else(|| tl!("No shape captured").to_string());
+                    Text::new(label).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
                 }
             }
-            ReplaceField::FillColor | ReplaceField::StrokeColor => {
-                let field = ColorField::SearchReplace { row: 0, replace: true };
-                show_color_well(ui, field, panel.replace_color, active_color_field, "sr-rep-cw", color_actions);
-            }
-            ReplaceField::StrokeWeight => {
-                let out = NumberField::length(tl!("New Stroke Weight"), Bind::bound(&mut panel.replace_number), lengths)
-                    .size(ControlSize::Sm)
-                    .range(0.0..=1000.0)
-                    .id_salt("sr-rep-sw")
-                    .show(ui);
-                if out.submitted {
-                    *submitted = true;
-                }
-            }
-            ReplaceField::Opacity => {
-                let out = NumberField::new(tl!("New Opacity %"), Bind::bound(&mut panel.replace_number))
-                    .size(ControlSize::Sm)
-                    .range(0.0..=100.0)
-                    .unit("%")
-                    .id_salt("sr-rep-op")
-                    .show(ui);
-                if out.submitted {
-                    *submitted = true;
-                }
-            }
-            ReplaceField::Font => {
-                Select::new(tl!("New Font"), Bind::bound(&mut panel.replace_font), fonts).look(SelectLook::Caption).id_salt("sr-rep-font").show(ui);
-            }
-            ReplaceField::FontSize => {
-                let out = NumberField::length(tl!("New Font Size"), Bind::bound(&mut panel.replace_number), lengths)
-                    .size(ControlSize::Sm)
-                    .range(0.1..=1296.0)
-                    .id_salt("sr-rep-fs")
-                    .show(ui);
-                if out.submitted {
-                    *submitted = true;
-                }
-            }
-            ReplaceField::Name => {
-                let out = TextField::new(tl!("New Name"), Bind::bound(&mut panel.replace_name))
-                    .role(TypeRole::Caption)
-                    .compact()
-                    .submits()
-                    .placeholder(tl!("New name…"))
-                    .sizing(Sizing::FillWidth)
-                    .id_salt("sr-rep-name")
-                    .show(ui);
-                if out.submitted {
-                    *submitted = true;
-                }
-            }
-            ReplaceField::Shape => {
-                if Button::new(tl!("Capture Selection"))
-                    .variant(Variant::SECONDARY)
-                    .text_role(TypeRole::Caption)
-                    .enabled(has_single_selection)
-                    .tooltip(tl!("Capture the selected shape to fit into each match"))
-                    .id_salt("sr-rep-shape-cap")
-                    .show(ui)
-                    .clicked()
-                {
-                    *capture_shape = true;
-                }
-                let label = panel.replace_shape_label.clone().unwrap_or_else(|| tl!("No shape captured").to_string());
-                Text::new(label).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
-            }
-        }
+        });
     });
     changed
 }
@@ -1663,7 +1667,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     }
                 }
 
-                // Footer metadata row under conditions: `+ Add condition (N/5)` or `Max 5 conditions`,
+                // Footer metadata row under conditions: `+ Add condition (N/3)` or `Max 3 conditions`,
                 // plus muted live precedence summary on the right when 2+ conditions exist.
                 Row::new().fill_width().align(RowAlign::SpaceBetween).wrap(true).id_salt("sr-meta-row").show(ui, |ui, _| {
                     if panel.can_add_condition() {
@@ -1949,9 +1953,9 @@ mod tests {
 
         let app = VectorcraftApp::new(s, Default::default());
         let mut panel = Panel::showing(app, show);
-        // Header text is removed; options remain. Default state shows "+ Add condition (1/5)" and no Highlight button.
+        // Header text is removed; options remain. Default state shows "+ Add condition (1/3)" and no Highlight button.
         let names = panel.names();
-        assert!(names.iter().any(|n| n == "+ Add condition (1/5)"), "missing add link in {names:?}");
+        assert!(names.iter().any(|n| n == "+ Add condition (1/3)"), "missing add link in {names:?}");
         assert!(names.iter().any(|n| n == "0 matches"), "missing match badge in {names:?}");
         assert!(!names.iter().any(|n| n == "Highlight"), "Highlight should be hidden until enabled via panel menu");
 
@@ -2060,6 +2064,46 @@ mod tests {
         assert!(panel.build_replace().unwrap_err().contains("number"));
         panel.replace_field = ReplaceField::FontSize;
         assert!(panel.build_replace().unwrap_err().contains("number"));
+    }
+
+    #[test]
+    fn panel_caps_conditions_at_three() {
+        let mut panel = SearchReplaceUi::default();
+        assert!(panel.can_add_condition());
+        panel.add_condition();
+        panel.add_condition();
+        assert_eq!(panel.conditions.len(), 3);
+        assert!(!panel.can_add_condition());
+        panel.add_condition();
+        assert_eq!(panel.conditions.len(), 3);
+    }
+
+    #[test]
+    fn captured_shape_is_cleared_after_document_switch() {
+        use crate::tests::panel_harness::Panel;
+
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let app = VectorcraftApp::new(session, Default::default());
+        let mut panel = Panel::showing(app, show);
+        panel.frame();
+        let old_uid = panel.app().session.doc().unwrap().uid;
+        {
+            let state = &mut panel.app().ui.search_replace_panel;
+            state.replace_field = ReplaceField::Shape;
+            state.replace_shape_id = Some(123);
+            state.replace_shape_label = Some("Captured template".into());
+            state.replace_shape_doc = Some(old_uid);
+            state.conditions[0].text = "needle".into();
+        }
+        panel.app().session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        panel.app().session.execute("text.create", &json!({"x": 20, "y": 40, "text": "needle"})).unwrap();
+        panel.frame();
+        let state = &panel.app().ui.search_replace_panel;
+        assert_eq!(state.replace_shape_id, None);
+        assert_eq!(state.replace_shape_label, None);
+        assert_eq!(state.replace_shape_doc, None);
+        assert!(!panel.enabled("Replace All"));
     }
 
     #[test]
