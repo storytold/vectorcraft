@@ -21,6 +21,7 @@ pub(crate) fn navigation(p: &Prefs) -> NavigationOptions {
     options.touch_gestures = p.touch_gestures;
     options.overscroll = true;
     options.flick_panning = false;
+    options.grabbing_hand = true;
     options
 }
 
