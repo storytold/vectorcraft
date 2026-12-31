@@ -178,6 +178,7 @@ pub fn from_app(app: &VectorcraftApp) -> AppSettings {
     if app.object_dialogs.guide_grid.as_ref().is_some_and(|open| open.shows_hidden_guides()) {
         ui.view.guides = false;
     }
+    crate::workspaces::options::prepare_save(&mut ui);
     AppSettings { ui }
 }
 

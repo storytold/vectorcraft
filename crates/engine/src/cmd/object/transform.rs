@@ -1363,10 +1363,11 @@ pub(crate) fn along_constrain_angle(dx: f64, dy: f64, deg: f64) -> (f64, f64) {
 pub(crate) use vectorcraft_tools::nudge_step;
 
 /// Returns the page offsets for art and anchors, then for ruler guides, with y down.
-/// Uses the keyboard increment and constrain angle unless `gridDelta` gives the offsets.
+/// Uses the keyboard increment of `s` ([`Session::keyboard_increment`]) and its constrain angle
+/// unless `gridDelta` gives the offsets.
 /// Returns an error for a nonnumeric `dx` or `dy`, a non-boolean `big` or `fine`,
 /// or a `gridDelta` other than an array of two finite numbers.
-pub fn nudge_distance(prefs: &crate::Prefs, p: &Value) -> Result<(Vec2, Vec2)> {
+pub fn nudge_distance(s: &Session, p: &Value) -> Result<(Vec2, Vec2)> {
     check_numbers(p, &["dx", "dy"], "object.nudge")?;
     check_switches(p, &["big", "fine"], "object.nudge")?;
     // The canvas records its resolved grid displacement so actions replay the move independently
@@ -1378,10 +1379,10 @@ pub fn nudge_distance(prefs: &crate::Prefs, p: &Value) -> Result<(Vec2, Vec2)> {
             .ok_or_else(|| bad("object.nudge", "gridDelta must be [dx, dy] with finite numbers"))?;
         return Ok((delta.to_vec2(), delta.to_vec2()));
     }
-    let k = nudge_step(prefs.keyboard_increment, bool_or(p, "big", false), bool_or(p, "fine", false));
+    let k = nudge_step(s.keyboard_increment(), bool_or(p, "big", false), bool_or(p, "fine", false));
     let (dx, dy) = (f64_or(p, "dx", 0.0) * k, f64_or(p, "dy", 0.0) * k);
     // Guides keep to the page's axes; art and anchors move along the constrain angle's.
-    let (ax, ay) = along_constrain_angle(dx, dy, prefs.constrain_angle);
+    let (ax, ay) = along_constrain_angle(dx, dy, s.prefs.constrain_angle);
     Ok((Vec2::new(ax, ay), Vec2::new(dx, dy)))
 }
 
@@ -1390,7 +1391,7 @@ pub fn nudge_distance(prefs: &crate::Prefs, p: &Value) -> Result<(Vec2, Vec2)> {
 pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.nudge")?;
     check_switches(p, &["interpolate"], "object.nudge")?;
-    let (Vec2 { x: dx, y: dy }, Vec2 { x: gx, y: gy }) = nudge_distance(&s.prefs, p)?;
+    let (Vec2 { x: dx, y: dy }, Vec2 { x: gx, y: gy }) = nudge_distance(s, p)?;
     let objects = transforms_objects(p);
     let with = p.get("with").is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty));
     let mesh_points = crate::cmd::given(p, "meshPoints").is_some();
