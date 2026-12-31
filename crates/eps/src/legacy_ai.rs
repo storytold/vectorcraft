@@ -2194,7 +2194,7 @@ struct Around {
 
 /// Art outside the layers that an object shows.
 #[derive(Clone, PartialEq, Eq, Hash)]
-enum Shown {
+enum ShownArt {
     Symbol(String),
     Pattern(String),
     /// The file placed under this key.
@@ -2210,7 +2210,7 @@ struct WrittenObjects<'a> {
     /// The objects still to visit. The last value: an object is written also when it is hidden itself, as
     /// the root of a symbol's art is.
     left: Vec<(Arc<Node>, Around, bool)>,
-    seen: HashSet<(Shown, Around)>,
+    seen: HashSet<(ShownArt, Around)>,
     /// The brush tiles added: the key of the placed file that the brush is from, if any, its name and the
     /// number of the tile ([`vectorcraft_brush::Brush::drawn_art`]).
     strokes: HashSet<(Option<Arc<str>>, String, usize, Around)>,
@@ -2243,12 +2243,12 @@ impl WrittenObjects<'_> {
     fn add_shown_by(&mut self, n: &Node, around: Around) {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, xf } => {
-                self.add(Shown::Symbol(symbol.clone()), Around { redrawn: around.redrawn || !keeps_corners(*xf), ..around });
+                self.add(ShownArt::Symbol(symbol.clone()), Around { redrawn: around.redrawn || !keeps_corners(*xf), ..around });
             }
-            NodeKind::PlacedDocument(p) => self.add(Shown::File(p.key.clone()), around),
+            NodeKind::PlacedDocument(p) => self.add(ShownArt::File(p.key.clone()), around),
             NodeKind::Text(_) if around.as_paths => {
                 for symbol in vectorcraft_effects::inline_symbols(n) {
-                    self.add(Shown::Symbol(symbol.to_owned()), around);
+                    self.add(ShownArt::Symbol(symbol.to_owned()), around);
                 }
             }
             _ => {}
@@ -2266,21 +2266,21 @@ impl WrittenObjects<'_> {
     /// Adds the art of the pattern that `paint` is of.
     fn add_pattern(&mut self, paint: &Paint, around: Around) {
         if let Paint::Pattern { pattern, .. } = paint {
-            self.add(Shown::Pattern(pattern.clone()), around);
+            self.add(ShownArt::Pattern(pattern.clone()), around);
         }
     }
 
     /// Adds the art of `shown`, once for each way that the objects around it are written.
-    fn add(&mut self, shown: Shown, around: Around) {
+    fn add(&mut self, shown: ShownArt, around: Around) {
         if !self.seen.insert((shown.clone(), around)) {
             return;
         }
         let art: Vec<Arc<Node>> = match &shown {
-            Shown::Symbol(name) => self.symbols.get(name.as_str()).map(|art| (*art).clone()).into_iter().collect(),
-            Shown::Pattern(name) => self.doc.pattern(name).map_or_else(Vec::new, |def| def.art.clone()),
-            Shown::File(key) => self.doc.placed_file_art(key).map(Arc::new).into_iter().collect(),
+            ShownArt::Symbol(name) => self.symbols.get(name.as_str()).map(|art| (*art).clone()).into_iter().collect(),
+            ShownArt::Pattern(name) => self.doc.pattern(name).map_or_else(Vec::new, |def| def.art.clone()),
+            ShownArt::File(key) => self.doc.placed_file_art(key).map(Arc::new).into_iter().collect(),
         };
-        let root = !matches!(shown, Shown::Pattern(_));
+        let root = !matches!(shown, ShownArt::Pattern(_));
         self.left.extend(art.into_iter().map(|art| (art, around, root)));
     }
 
