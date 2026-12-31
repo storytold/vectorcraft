@@ -14365,9 +14365,12 @@ library, for a style whose only brushed strokes are in its pattern tiles too. Li
 space, so each object gets them at the same place relative to its bounds.
 
 Painted and Sketched (`painted-sketched`) holds Washed Blue, Bristle Ochre, Pastel Heather, Charcoal Shade, Ink
-Contour, Wet Ink and Fine Pen. Each is a solid fill (Charcoal Shade adds a 6 pt stroke, Ink Contour a 2 pt one and Wet Ink
-an 8 pt one) under one object effect that repaints fill and stroke together: `artistic.sponge`, `artistic.paintDaubs`, `artistic.roughPastels`,
-`sketch.charcoal`, `brushStrokes.inkOutlines`, `brushStrokes.sumiE` and `sketch.graphicPen`, in that order. The
+Contour, Wet Ink and Fine Pen. Each is a solid fill (Ink Contour adds a 2 pt stroke) under one object effect that
+repaints fill and stroke together: `artistic.sponge`, `artistic.paintDaubs`, `artistic.roughPastels`,
+`sketch.graphicPen`, `brushStrokes.inkOutlines`, `artistic.smudgeStick` and `sketch.graphicPen`, in that order.
+Charcoal Shade and Fine Pen draw black strokes on white, and the others keep the color of their fill on any shape. A file
+or `.vcstyles` library from VectorCraft 0.27 or earlier opens with the current look of Washed Blue, Bristle Ochre, Charcoal
+Shade, Ink Contour, Wet Ink and Damp Paper (Textures) where an appearance is exactly the style's earlier one. The
 colors and effect settings are VectorCraft's own. These are raster effects, so the document's raster effects
 resolution sets how fine they draw.
 
@@ -23517,7 +23520,8 @@ With a color adjustment such as `adjust.hueSaturation` in the list, it makes one
 On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before
 making the raster image. If baking moves the shadow onto each copy, Rasterize can use its own options when it is
 the only visible raster effect left in the path's own list and its grid fits within 64 million pixels and 32,768 pixels
-per side. A geometry effect on a visible fill or stroke can keep the shadow on the parent alongside Rasterize.
+per side. The shadow moves onto each copy also when a visible fill or stroke has a geometry effect of its own, unless
+the path has Crop Marks too. A shadow listed after the Transform effect stays on the parent alongside Rasterize.
 Expand Appearance finishes that path's combined effects with Document Raster Effects Settings. With a white document
 raster-effects background, the document's raster clipping mask off, and transparent Bitmap Rasterize, Expand
 Appearance fills the gap with white. PDF and SVG leave it transparent when they use Rasterize's own options.
