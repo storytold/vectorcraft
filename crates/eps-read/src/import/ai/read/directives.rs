@@ -2603,7 +2603,7 @@ mod tests {
         use crate::import::ai::style::{ArtStyle, StyleItem};
         let square = "0 0 m\n0 9 L\n9 9 L\n9 0 L\n";
         let art = format!("u\n0 0 0 0 1 0 0 Xa\n{square}f\nU\n%_{}\n%_n\n1 (Red) XW\n", square.trim_end().replace('\n', "\n%_"));
-        let red = vectorcraft_doc::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let red = super::super::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
         let style = ArtStyle { plain: true, simple: true, items: vec![StyleItem::Fill(red)], counted: 1, ..Default::default() };
         (art, style)
     }

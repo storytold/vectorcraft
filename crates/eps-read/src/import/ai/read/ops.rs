@@ -7974,7 +7974,7 @@ mod tests {
 
     /// A reader with room for the styles of objects to have `room` parts in all, and with the style "Two" of a
     /// red fill below a blue one, which paths take, and the style "Unread", which no object takes.
-    fn reader_of_styles(room: usize) -> Reader<'static> {
+    fn reader_of_styles(room: usize) -> Box<Reader<'static>> {
         use crate::import::ai::style::{ArtStyle, StyleItem};
         let mut reader = Reader::new(&[]);
         reader.style_room = super::super::types::StyleRoom::of(room);
