@@ -562,13 +562,18 @@ fn the_caret_of_joined_letters_stands_on_their_drawn_baseline() {
 }
 
 /// Under Gravity the caret's baseline touches the bent baseline of a joined letter at its middle, with
-/// every Align to Path setting, and the caret before the letter stands at the end of that baseline.
+/// every Align to Path setting, and the caret before the letter stands at the end of that baseline. The
+/// letters on the S-curve are over the middle of the path, where it passes through its center.
 #[test]
 fn the_caret_under_gravity_stands_on_the_bent_baseline() {
     let (db, text) = (block_letters(), "سلم سلم");
-    for path in paths() {
+    let mut s_curve = kurbo::BezPath::new();
+    s_curve.move_to((0.0, 100.0));
+    s_curve.curve_to((300.0, -200.0), (600.0, 400.0), (900.0, 100.0));
+    let s_curve = craft_geom::PathData::from_bezpath(&s_curve);
+    for (path, start) in paths().into_iter().map(|path| (path, 0.35)).chain([(s_curve, 0.47)]) {
         for align in PathAlign::ALL {
-            let mut t = blocks_on_path(text, &path, 0.35, PathEffect::Gravity);
+            let mut t = blocks_on_path(text, &path, start, PathEffect::Gravity);
             t.path_align = align;
             let l = layout(&db, &t);
             let letters: Vec<&PositionedGlyph> = l.glyphs.iter().filter(|g| g.bend.is_some()).collect();

@@ -1183,6 +1183,13 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
             {
                 last.outline = bent;
                 last.bend = Some(bend);
+                // The caret's baseline touches the bent one at its middle, also close to the center,
+                // where the bent edges point another way than those of `pre`.
+                if matches!(edges, BendEdges::Center(_)) {
+                    let half = g.adv * 0.5;
+                    let (p, down) = bend_edge(&ap, s + half * bend.step / bend.advance, edges, stretch);
+                    last.origin += p + down * rise - pre * Point::new(half, 0.0);
+                }
             }
         }
         x += step;
