@@ -226,9 +226,10 @@ packages only; the 32-bit ones are built by hand with `-Arch x86`.
   the app icon, so no WiX stock art ships. `msiexec /qn` still installs silently, with the desktop
   shortcut unless `INSTALLDESKTOPSHORTCUT=""` is passed. Building needs the WiX UI and Util
   extensions: `wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2`.
-- The ARM64 build is cross-compiled on the x64 runner. `.github/workflows/windows-arm64.yml`
-  installs that MSI on a Windows 11 ARM64 runner, checks that both installed programs are ARM64,
-  runs `vectorcraft-cli --version` natively and uninstalls.
+- Releases build the ARM64 packages on `windows-11-arm`. `.github/workflows/windows-arm64.yml`
+  tests an MSI of its own, cross-compiled on an x64 runner: it installs that MSI on a Windows 11
+  ARM64 runner, checks that both installed programs are ARM64, runs `vectorcraft-cli --version`
+  natively and uninstalls.
 - **Signing:** `packaging/windows/sign.ps1` signs both `.exe` files and then the `.msi` with
   `signtool` (SHA-256, RFC 3161 timestamp), using whichever material is present:
   1. a `.pfx` certificate (`WINDOWS_CERTIFICATE`, base64, and `WINDOWS_CERTIFICATE_PASSWORD`), or
