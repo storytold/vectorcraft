@@ -634,7 +634,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - an area type frame edits as a path: direction handles, live corners, and anchors added or removed with the Pen: written in the open pull request [#11453](https://github.com/storytold/vectorcraft/pull/11453), not in `main` yet;
 
-- Type on a path has the Gravity effect, which points the vertical edges at the path's center. A glyph stands as with Rainbow wherever the line from the center runs along the path, including everywhere on a straight path. Every effect keeps joined letters together. With 3D Ribbon, Stair Step and Gravity, each joined word stands as one block with the middle of its baseline on the path. Gravity leans the whole block from that point. See `crates/text/src/tests/path_effects.rs`.
+- Type on a path has the Gravity effect, which points the vertical edges at the path's center. A glyph stands as with Rainbow when the middle of its baseline is at the center or the line from the center runs along the path or nearly so. Every effect keeps joined letters together. With 3D Ribbon, Stair Step and Gravity, each joined word stands as one block with the middle of its baseline on the path. Gravity leans the whole block from that point. See `crates/text/src/tests/path_effects.rs`.
 
 - keeping font sizes when a group is scaled is a request, not a documented feature, and is not counted;
 

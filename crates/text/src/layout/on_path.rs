@@ -42,7 +42,7 @@ const BEND_PIECES: usize = 32;
 const BEND_MAX_ELEMENTS: usize = 8192;
 
 /// The equal stretches of the path under a glyph whose turns are measured to bend it.
-const TURN_STRETCHES: usize = 4;
+const TURN_STRETCHES: usize = 16;
 
 /// `outline` (text space, placed straight by `pre`, which takes the glyph's pen space there) bent
 /// along `ap` as `bend` says ([`GlyphBend`]), held within `stretch` of it (from, to) when given;
@@ -69,9 +69,11 @@ fn bend_outline(outline: &BezPath, pre: Affine, ap: &ArcPath, bend: &GlyphBend, 
     // How far the path turns under the glyph; none: it lies straight already. The turns of its
     // stretches are added up, so a stretch that turns back does not cancel the one before it.
     let direction = |i: usize| ap.at(hold(from + under * i as f64 / TURN_STRETCHES as f64)).1;
-    let turn: f64 = (0..TURN_STRETCHES)
+    let mut prev = direction(0);
+    let turn: f64 = (1..=TURN_STRETCHES)
         .map(|i| {
-            let (a, b) = (direction(i), direction(i + 1));
+            let b = direction(i);
+            let a = std::mem::replace(&mut prev, b);
             a.cross(b).atan2(a.dot(b)).abs()
         })
         .sum();
@@ -151,10 +153,9 @@ fn bend_outline(outline: &BezPath, pre: Affine, ap: &ArcPath, bend: &GlyphBend, 
         .then_some(out)
 }
 
-/// Do the letters of glyph `g`'s script join, so that it meets the glyphs beside it? Inline art, and
-/// a character that Character Rotation turns, stand on their own.
+/// Glyphs in joining scripts join their neighbors. Spaces, inline art, and turned glyphs stand on their own.
 fn joins(g: &SGlyph) -> bool {
-    g.cursive && !g.ch.is_whitespace() && g.inline.is_none() && g.turn.is_none()
+    g.cursive && !g.ch.is_whitespace() && !g.is_space() && g.inline.is_none() && g.turn.is_none()
 }
 
 /// Does `effect` keep joined letters together by bending each one along the path?
@@ -212,12 +213,6 @@ struct BendMetrics {
     stretch: Option<(f64, f64)>,
 }
 
-/// Is `g` a mark: a glyph without a width of its own, in the font or once shaped? The tracking, manual
-/// kerning and Insert Aki its advance holds are no width of its own.
-fn is_mark(g: &SGlyph) -> bool {
-    g.face.advance(g.gid) == 0.0 || (g.adv - g.spacing).abs() <= 1e-9
-}
-
 /// Checks whether a glyph's step stays on one subpath and does not cross the compound path's wrap.
 fn on_one_subpath(ap: &ArcPath, ends: &[f64], s: f64, step: f64) -> bool {
     let (from, to) = (s + step * 1e-6, s + step * (1.0 - 1e-6));
@@ -226,9 +221,9 @@ fn on_one_subpath(ap: &ArcPath, ends: &[f64], s: f64, step: f64) -> bool {
             && (!ap.is_closed() || (0.0..ap.len()).contains(&(wrap_distance(ap, from) + (to - from)))))
 }
 
-/// The bend metrics of each of the glyphs `placed` from `s0`. A mark has those of the nearest letter in
-/// its cluster, or a step and an advance of 1 without one. `None` for a glyph whose letter crosses from
-/// one subpath to another, which is not bent.
+/// Computes bend metrics for the glyphs `placed` from `s0`. A mark takes the metrics of the nearest
+/// letter in its cluster, or a step and an advance of 1 without one. Glyphs whose letter crosses
+/// subpaths get `None`.
 fn bend_metrics(placed: &[(&SGlyph, f64)], ap: &ArcPath, ends: &[f64], s0: f64) -> Vec<Option<BendMetrics>> {
     let mut metrics = Vec::with_capacity(placed.len());
     let mut x = 0.0;
@@ -245,7 +240,7 @@ fn bend_metrics(placed: &[(&SGlyph, f64)], ap: &ArcPath, ends: &[f64], s0: f64) 
                     stretch: subpath_stretch(ap, ends, s + step * 0.5),
                 })
             };
-            let bend = if is_mark(g) {
+            let bend = if g.mark {
                 letter.map_or_else(|| at(1.0, 1.0), |j: usize| metrics[j])
             } else {
                 let bend = at(step, g.adv);
@@ -289,6 +284,43 @@ fn joined_blocks(placed: &[(&SGlyph, f64)], s0: f64, joins_in: impl Fn(&SGlyph, 
         at += along;
     }
     blocks
+}
+
+/// How the effect keeps joined glyphs together, for each glyph on the path; both are empty for type
+/// without joining letters.
+#[derive(Default)]
+struct JoinedLayout {
+    /// With 3D Ribbon, Stair Step and Gravity ([`joined_blocks`]).
+    blocks: Vec<Option<InBlock>>,
+    /// With Rainbow and Skew ([`bend_metrics`]).
+    bends: Vec<Option<BendMetrics>>,
+}
+
+/// The [`JoinedLayout`] of the glyphs `placed` from `s0`, each with its step along the path. `hides`:
+/// the glyphs before the path's start draw nothing and are in no block. Without an `effect`, as in
+/// vertical type, joined glyphs are not kept together.
+fn joined_layout<'a>(
+    placed: impl Iterator<Item = (&'a SGlyph, f64)> + Clone,
+    path: &PathData,
+    ap: &ArcPath,
+    paras: &[Range<usize>],
+    s0: f64,
+    hides: bool,
+    effect: Option<PathEffect>,
+) -> JoinedLayout {
+    let Some(effect) = effect.filter(|_| placed.clone().any(|(g, _)| joins(g))) else {
+        return JoinedLayout::default();
+    };
+    let ends = subpath_ends(path);
+    let placed: Vec<_> = placed.collect();
+    if bends_joined(effect) {
+        JoinedLayout { bends: bend_metrics(&placed, ap, &ends, s0), ..JoinedLayout::default() }
+    } else {
+        let blocks = joined_blocks(&placed, s0, |g, middle| {
+            (joins(g) && !(hides && middle < 0.0)).then(|| (paras.partition_point(|p| p.start <= g.byte), subpath_at(ap, &ends, middle)))
+        });
+        JoinedLayout { blocks, ..JoinedLayout::default() }
+    }
 }
 
 /// The least sine of the angle between the path and a glyph's vertical edges under Gravity (about
@@ -952,16 +984,9 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
             PathAlign::Center => h.center * em,
         }
     };
-    // The blocks of joined glyphs, each within a paragraph (no glyph stands for the break between
-    // two) and on one subpath. Glyphs before the start of an open path draw nothing and are in no
-    // block.
-    let placed: Vec<(&SGlyph, f64)> = sg.iter().zip(steps.iter().copied()).take(fit).collect();
+    let placed = sg.iter().zip(steps.iter().copied()).take(fit);
     let hides = lead && !ap.is_closed();
-    let ends = subpath_ends(path);
-    let blocks = joined_blocks(&placed, s0, |g, middle| {
-        (in_block(g) && !(hides && middle < 0.0)).then(|| (paras.partition_point(|p| p.start <= g.byte), subpath_at(&ap, &ends, middle)))
-    });
-    let bends = (bends_joined(t.path_effect) && !vertical).then(|| bend_metrics(&placed, &ap, &ends, s0)).unwrap_or_default();
+    let JoinedLayout { blocks, bends } = joined_layout(placed, path, &ap, paras, s0, hides, (!vertical).then_some(t.path_effect));
     let frame = |s: f64, step: f64, advance: f64, rise: f64, block: Option<InBlock>| {
         let (at, from) = block.unwrap_or((s + step * 0.5, -advance * 0.5));
         let (p, dir) = ap.at(at);
@@ -1048,8 +1073,8 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
         // A glyph of a script whose letters join is bent along a curved path (Rainbow and Skew), so
         // its joining strokes meet its neighbours' instead of standing off the curve.
         if !hidden
-            && joins(g)
             && let Some(Some(BendMetrics { step, advance, stretch })) = bends.get(i).copied()
+            && joins(g)
         {
             let bend = GlyphBend { s, step, advance, rise, upright: t.path_effect == PathEffect::Skew };
             if let Some(last) = cx.out.glyphs.last_mut()
@@ -1087,8 +1112,8 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
 #[cfg(test)]
 mod tests {
     use super::{
-        Affine, ArcPath, BEND_MAX_ELEMENTS, BezPath, GlyphBend, PathData, PathEl, Point, Vec2, bend_outline, gravity, longest_start_tried,
-        subpath_at, subpath_ends,
+        Affine, ArcPath, BEND_MAX_ELEMENTS, BezPath, GlyphBend, PathData, PathEl, Point, Vec2, bend_metrics, bend_outline, gravity,
+        longest_start_tried, subpath_at, subpath_ends,
     };
     use craft_geom::{Rect, shapes};
 
@@ -1204,6 +1229,50 @@ mod tests {
             let off = |down: f64| ap.nearest(*p - Vec2::new(0.0, down)).map_or(f64::NAN, |s| ap.at(s).0.distance(*p - Vec2::new(0.0, down)));
             assert!(off(0.0) < 0.1 || off(h) < 0.1, "{p:?} lies on neither edge");
         }
+    }
+
+    #[test]
+    fn an_outline_follows_a_short_bend_between_straights() {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.line_to((10.5, 0.0));
+        path.curve_to((11.5, -1.5), (13.5, -1.5), (14.5, 0.0));
+        path.line_to((80.0, 0.0));
+        let ap = ArcPath::new(&PathData::from_bezpath(&path));
+        let bend = GlyphBend { s: 0.0, step: 64.0, advance: 64.0, rise: 0.0, upright: true };
+        let bent = bend_outline(&block(64.0, 10.0), Affine::IDENTITY, &ap, &bend, None).expect("the short curve bends the outline");
+        let ink = kurbo::Shape::bounding_box(&bent);
+        assert!(ink.y0 < -0.8, "{ink:?}");
+        assert_eq!(ink.y1, 10.0);
+    }
+
+    #[test]
+    fn bend_metrics_use_the_nearest_letter_for_a_mark() {
+        let mut glyphs = Vec::new();
+        crate::shape::shape_range(
+            crate::FontDb::global(),
+            "A",
+            0..1,
+            &[(0..1, &vectorcraft_doc::CharStyle::default())],
+            &[],
+            &crate::features::OtFeatures::default(),
+            &[unicode_bidi::Level::ltr()],
+            &mut glyphs,
+        );
+        let [base] = glyphs.as_slice() else { panic!("expected one glyph") };
+        let left = super::SGlyph { adv: 8.0, mark: false, ..base.clone() };
+        let right = super::SGlyph { adv: 16.0, mark: false, ..base.clone() };
+        let mark = super::SGlyph { adv: 3.0, mark: true, ..base.clone() };
+        let ap = ArcPath::new(&shapes::ellipse(Rect::new(0.0, 0.0, 200.0, 200.0)));
+        let metrics = |placed: &[(&super::SGlyph, f64)]| {
+            bend_metrics(placed, &ap, &[], 0.0).into_iter().map(|m| m.map(|m| (m.step, m.advance, m.stretch))).collect::<Vec<_>>()
+        };
+        assert_eq!(metrics(&[(&mark, 2.0)]), [Some((1.0, 1.0, None))]);
+        assert_eq!(metrics(&[(&mark, 2.0), (&right, 12.0)]), [Some((12.0, 16.0, None)); 2]);
+        assert_eq!(
+            metrics(&[(&left, 6.0), (&mark, 2.0), (&right, 12.0)]),
+            [Some((6.0, 8.0, None)), Some((6.0, 8.0, None)), Some((12.0, 16.0, None))]
+        );
     }
 
     /// A mark, which has no advance and draws off its pen, goes where its letter's bend takes a part

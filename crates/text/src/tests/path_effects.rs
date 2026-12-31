@@ -444,6 +444,22 @@ fn joined_letters_meet_with_every_effect() {
     }
 }
 
+#[test]
+fn stair_step_splits_joined_words_at_a_zero_width_space() {
+    let db = block_letters();
+    let slope = craft_geom::PathData::from_bezpath(&kurbo::Line::new((0.0, 0.0), (300.0, 300.0)).to_path(1e-3));
+    let mut t = blocks_on_path("سلم\u{200b}سلم", &slope, 0.0, PathEffect::StairStep);
+    t.para.justify = vectorcraft_doc::Justify::Left;
+    let l = layout(&db, &t);
+    let levels: Vec<_> = l.glyphs.iter().filter(|g| !g.outline.elements().is_empty()).map(|g| g.origin.y).collect();
+    let first = 1.5 * BLOCK * std::f64::consts::FRAC_1_SQRT_2;
+    let second = 4.5 * BLOCK * std::f64::consts::FRAC_1_SQRT_2;
+    assert_eq!(levels.len(), 6);
+    for (actual, expected) in levels.into_iter().zip([first, first, first, second, second, second]) {
+        assert!((actual - expected).abs() < 1e-6, "expected {expected}, got {actual}");
+    }
+}
+
 /// The caret before a joined letter stands on the baseline the letter is drawn on, with every effect
 /// that places a word as one block and every Align to Path setting.
 #[test]
@@ -580,19 +596,23 @@ fn a_mark_at_a_seam_stays_with_its_letter() {
     }
 }
 
-/// Tracking on a mark changes its step while its bend still uses its letter's ratio, also for a mark
-/// that has an advance in the font, which shaping takes away.
+/// A mark takes its letter's bend ratio with tracking and Desired Glyph Scaling, even if shaping
+/// removes a nonzero advance from the mark.
 #[test]
 fn a_mark_with_tracking_uses_its_letters_bend_ratio() {
-    for (effect, mark_advance) in [(PathEffect::Rainbow, 0.0), (PathEffect::Skew, 0.0), (PathEffect::Rainbow, 250.0)] {
+    for (effect, mark_advance, scaling) in
+        [(PathEffect::Rainbow, 0.0, 100.0), (PathEffect::Skew, 0.0, 100.0), (PathEffect::Rainbow, 250.0, 100.0), (PathEffect::Rainbow, 250.0, 150.0)]
+    {
         let db = block_letters_with(500.0, mark_advance);
         let mut t = blocks_on_path("ᠠ\u{0301}", &circle(60.0), 0.25, effect);
         t.runs[0].style.tracking = 125.0;
+        t.para.justification.glyph_scaling = [scaling; 3];
         t.path_spacing = 20.0;
         let l = layout(&db, &t);
         let [letter, mark] = l.glyphs.as_slice() else { panic!("{effect:?}: expected a letter and a mark") };
         assert_eq!(letter.byte, mark.byte);
-        assert!((mark.advance - 3.0).abs() < 1e-6, "{effect:?}: {}", mark.advance);
+        assert!((letter.advance - BLOCK * scaling / 100.0).abs() < 1e-6, "{effect:?}: {}", letter.advance);
+        assert!((mark.advance - 3.0 * scaling / 100.0).abs() < 1e-6, "{effect:?}: {}", mark.advance);
         let a = letter.bend.expect("the letter bends");
         let b = mark.bend.expect("the mark bends");
         assert!((a.step - a.advance).abs() > 0.5, "{effect:?}: Spacing changes the letter's step");

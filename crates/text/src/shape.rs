@@ -34,6 +34,8 @@ pub(crate) struct SGlyph {
     pub run: usize,
     /// Advance in points (tracking, manual kerning and horizontal scale applied).
     pub adv: f64,
+    /// The glyph was shaped without an advance of its own, as a mark on its cluster's letter is.
+    pub mark: bool,
     /// The tracking `adv` holds after the glyph's character, in points: on the last glyph of its
     /// cluster, 0 on the others. An aligned line leaves its last character's out of its width
     /// ([`crate::layout`]).
@@ -388,8 +390,7 @@ pub(crate) fn hyphen_source(g: &SGlyph) -> Option<(&Arc<FontFace>, u32)> {
 /// cluster (zero source length) for a line broken inside a word. Without a face that has a hyphen
 /// it is glyph 0 with no advance, which the layout doesn't draw.
 pub(crate) fn hyphen_glyph(g: &SGlyph) -> SGlyph {
-    let mut h = g.clone();
-    (h.gid, h.adv) = (0, 0.0);
+    let mut h = SGlyph { gid: 0, adv: 0.0, mark: false, ..g.clone() };
     if let Some((face, gid)) = hyphen_source(g) {
         // The glyph's scale holds its face's units per em.
         let units = g.face.upem / face.upem;
@@ -2072,6 +2073,7 @@ fn inline_glyph(
         len: range.len().max(1),
         run,
         adv: if adv.is_finite() { adv } else { 0.0 },
+        mark: false,
         tracking: if adv.is_finite() { tracking } else { 0.0 },
         dx: 0.0,
         dy: 0.0,
@@ -2670,6 +2672,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
         let (mut tracked, mut spacing) = (0.0, 0.0);
         let (mut aki_shift, mut aki_in_adv) = (0.0, 0.0);
         let invisible = ch == SOFT_HYPHEN || ch == '\u{2028}';
+        let mark = adv == 0.0;
         if invisible {
             adv = 0.0;
         } else {
@@ -2702,6 +2705,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             len: end.saturating_sub(cl).max(1),
             run,
             adv,
+            mark,
             tracking: tracked,
             dx,
             dy,
