@@ -1,14 +1,15 @@
 //! The shapes that a Pathfinder panel operation takes from the selected objects, and how many they give.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect, shapes};
 use craft_pathops::{self as po, PathfinderOp};
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, WovenPart};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, TextObject, WovenPart};
 use vectorcraft_flatten::outline::each_leaf;
 use vectorcraft_render::effects::{self, SymbolArtBudget};
 
@@ -426,6 +427,32 @@ pub enum OperandTaker {
 /// The most inline graphics that [`count_shapes`] looks into.
 const MAX_COUNTED_GRAPHICS: usize = 256;
 
+/// The most answers that [`draws_bars`] keeps.
+const MAX_KEPT_BARS: usize = 16;
+
+/// Does the laid-out `t` draw an underline or strikethrough of a run that is not an inline graphic? The last
+/// answers are kept, as the panel asks every frame.
+fn draws_bars(t: &TextObject) -> bool {
+    use vectorcraft_text::{FontDb, LayoutStamp};
+
+    thread_local! {
+        static KEPT: RefCell<VecDeque<(LayoutStamp, TextObject, bool)>> = const { RefCell::new(VecDeque::new()) };
+    }
+    let stamp = LayoutStamp::now();
+    let kept = KEPT.with_borrow(|kept| kept.iter().find(|(s, text, _)| *s == stamp && text == t).map(|(.., draws)| *draws));
+    if let Some(draws) = kept {
+        return draws;
+    }
+    let db = FontDb::global();
+    let bars = vectorcraft_text::decorations(&vectorcraft_text::layout(db, t), db, t);
+    let draws = bars.iter().any(|(run, _)| t.runs.get(*run).is_some_and(|r| r.inline.is_none()));
+    KEPT.with_borrow_mut(|kept| {
+        kept.truncate(MAX_KEPT_BARS - 1);
+        kept.push_front((stamp, t.clone(), draws));
+    });
+    draws
+}
+
 #[cfg(test)]
 pub(crate) fn shape_count(d: &Document, n: &Node, taker: OperandTaker) -> usize {
     count_shapes(d, n, taker, &[], false)
@@ -493,12 +520,7 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
         match &t.kind {
             TextKind::Point => true,
             TextKind::OnPath { .. } => false,
-            // Only type without a letter is laid out here, as the panel asks every frame.
-            TextKind::Area { .. } => {
-                let db = vectorcraft_text::FontDb::global();
-                let bars = vectorcraft_text::decorations(&vectorcraft_text::layout(db, t), db, t);
-                bars.iter().any(|(run, _)| t.runs.get(*run).is_some_and(|r| r.inline.is_none()))
-            }
+            TextKind::Area { .. } => draws_bars(t),
         }
     }
     /// Count `leaf`, a leaf shape or a live object or symbol instance that counts as one.

@@ -1048,21 +1048,31 @@ fn objects_besides(nodes: &[Arc<Node>], ids: &HashSet<NodeId>) -> Vec<Arc<Node>>
 }
 
 /// `nodes` through the last object whose id is in `ids`, in the order that a bake takes them. Of what follows
-/// it, only what `shows_file` tells stays, as the art of placed files is baked before all the layers.
-fn through_last(nodes: &[Arc<Node>], ids: &HashSet<NodeId>, shows_file: &dyn Fn(&Node) -> bool) -> Vec<Arc<Node>> {
+/// it, only what `shows_file` tells stays, without its own effects, as the art of placed files is baked before all
+/// the layers. `clip` is the clipping path among `nodes`, which stays.
+fn through_last(nodes: &[Arc<Node>], clip: Option<NodeId>, ids: &HashSet<NodeId>, shows_file: &dyn Fn(&Node) -> bool) -> Vec<Arc<Node>> {
     let last = nodes.iter().rposition(|n| ids.contains(&n.id));
     let keep = |(at, n): (usize, &Arc<Node>)| {
-        if last.is_some_and(|last| at < last) {
+        if last.is_some_and(|last| at < last) || clip == Some(n.id) {
             return Some(n.clone());
         }
-        if last != Some(at) && !shows_file(n) {
+        let follows = last != Some(at);
+        if follows && !shows_file(n) {
             return None;
         }
         let mut kept = n.clone();
-        if is_plain_container(n)
+        if follows {
+            let kept = Arc::make_mut(&mut kept);
+            kept.appearance.items.clear();
+            kept.appearance.effects.clear();
+            if kept.extras().mask.as_ref().is_some_and(|m| !shows_file(&m.art)) {
+                kept.extras_mut().mask = None;
+            }
+        }
+        if is_plain_container(&kept)
             && let Some(children) = n.children()
         {
-            let children = through_last(children, ids, shows_file);
+            let children = through_last(children, n.clipping_path().map(|c| c.id), ids, shows_file);
             if let Some(all) = Arc::make_mut(&mut kept).children_mut() {
                 *all = children;
             }
@@ -1137,7 +1147,7 @@ pub(super) fn loses_effect_in(doc: &Document, shown: &Document, held: HeldArt) -
     let after_other_art = || {
         let ids = ids_with_masks(shown);
         let symbols = symbols_with_files(doc);
-        let baked = cut_to_layers(doc, through_last(&doc.layers, &ids, &|n| shows_placed_file(n, &symbols)));
+        let baked = cut_to_layers(doc, through_last(&doc.layers, None, &ids, &|n| shows_placed_file(n, &symbols)));
         let written = held.written_layers();
         incomplete(&baked, written) && !incomplete(&cut_to_layers(&baked, objects_besides(&baked.layers, &ids)), written)
     };
