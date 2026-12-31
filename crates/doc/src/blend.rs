@@ -7217,8 +7217,11 @@ fn turned_steps_box(
             Some(steps) => {
                 let step_box = |j: usize| {
                     let place = step_position(spec, railed, j, steps);
-                    let step = measure(&steps_of.step(place)?, true)?;
-                    Some(moved.map_or(step, |moved| moved.place_box(place.0, step)))
+                    let step = steps_of.step(place)?;
+                    match moved {
+                        Some(moved) => moved.place_step(place.0, step, measure),
+                        None => measure(&step, true),
+                    }
                 };
                 (1..=steps).filter_map(step_box).reduce(|x, y| x.union(y))
             }
@@ -7232,7 +7235,7 @@ fn turned_steps_box(
     }
     // Only counted steps are measured where the spine puts them.
     match moved.filter(|_| steps.is_none() || rest.is_none()) {
-        Some(moved) => reach.map(|b| moved.spread(b)),
+        Some(moved) => reach.map(|b| moved.spread_steps(pair, b, measure)),
         None => reach,
     }
 }
@@ -7672,13 +7675,21 @@ impl PlacedSteps<'_> {
             let end = position(j);
             let colors: Vec<f64> = split_at_switch(start.1, end.1).into_iter().flat_map(|(x, y)| [x, y]).collect();
             // The strokes change from one color position to the other while the art moves.
-            let painted = |t: f64| colors.iter().filter_map(|&tc| measure(&self.step((t, tc)), true)).reduce(|x, y| x.union(y));
+            let measured = |t: f64| {
+                let boxes = colors.iter().filter_map(|&tc| {
+                    let step = self.step((t, tc));
+                    let painted = measure(&step, true)?;
+                    Some(moved.map_or((painted, 0.0), |moved| moved.shape_and_paint(&step, painted, measure)))
+                });
+                boxes.reduce(|(x, p), (y, q)| (x.union(y), p.max(q)))
+            };
             for (from, to) in split_at_switch(start.0, end.0) {
-                let Some((first, last)) = painted(from).zip(painted(to)) else { continue };
-                let room = self.turn_room([(from, first), (to, last)], frame);
+                let Some(((first, before), (last, after))) = measured(from).zip(measured(to)) else { continue };
+                let paint = before.max(after);
+                let room = self.turn_room([(from, first), (to, last)].map(|(t, b)| (t, b.inflate(paint, paint))), frame);
                 let boxes = [first, last].map(|b| b.inflate(room, room));
                 let steps = moved.map_or_else(|| boxes[0].union(boxes[1]), |moved| moved.over_stretch([from, to], boxes));
-                reach = craft_geom::union_opt(reach, Some(steps));
+                reach = craft_geom::union_opt(reach, Some(steps.inflate(paint, paint)));
             }
             start = end;
         }
@@ -7730,8 +7741,14 @@ fn placed_steps_box(
         *left -= work * steps;
         let step_box = |j: usize| {
             let place = step_position(placing.0, placing.1, j, steps);
-            let painted = placed.iter().filter_map(|steps_of| measure(&steps_of.step(place), true)).reduce(|x, y| x.union(y))?;
-            Some(moved.map_or(painted, |moved| moved.place_box(place.0, painted)))
+            let boxes = placed.iter().filter_map(|steps_of| {
+                let step = steps_of.step(place);
+                match moved {
+                    Some(moved) => moved.place_step(place.0, step, measure),
+                    None => measure(&step, true),
+                }
+            });
+            boxes.reduce(|x, y| x.union(y))
         };
         return (1..=steps).filter_map(step_box).reduce(|x, y| x.union(y));
     }
@@ -10441,20 +10458,38 @@ impl MovedSteps<'_> {
         self.rail.reference.is_some()
     }
 
-    /// The boxes of the shapes of keys `a` and `b`, whose boxes with their paint are `painted`, and how far the paint
-    /// reaches past them, for steps that turn in a frame that stretches one direction more than another: the frame
-    /// stretches a shape and leaves the width of its strokes, so only the shape turns with it. Otherwise `painted`
-    /// and 0. `measure` is as in [`uneven_reach`].
+    /// Whether the steps turn in a frame that stretches one direction more than another. The frame stretches a shape
+    /// and leaves the width of its strokes, so only the shape turns with it.
+    fn parts_paint(&self) -> bool {
+        self.turns() && stretch_ratio(self.frame) > 1.0 + 1e-6
+    }
+
+    /// The box of the shape of `n`, whose box with its paint is `painted`, and how far the paint reaches past it, in
+    /// a frame that parts the two ([`Self::parts_paint`]). Otherwise `painted` and 0. `measure` is as in
+    /// [`uneven_reach`].
+    fn shape_and_paint(&self, n: &Node, painted: Rect, measure: &impl Fn(&Node, bool) -> Option<Rect>) -> (Rect, f64) {
+        let shape = if self.parts_paint() { measure(n, false) } else { None };
+        shape.map_or((painted, 0.0), |shape| (shape, reach_past(shape, painted)))
+    }
+
+    /// [`Self::shape_and_paint`] of keys `a` and `b`, with the farther reach of the two.
     fn shapes_and_paint(&self, (a, b): (&Node, &Node), painted: (Rect, Rect), measure: &impl Fn(&Node, bool) -> Option<Rect>) -> ((Rect, Rect), f64) {
-        if !self.turns() || stretch_ratio(self.frame) <= 1.0 + 1e-6 {
-            return (painted, 0.0);
+        let (first, before) = self.shape_and_paint(a, painted.0, measure);
+        let (second, after) = self.shape_and_paint(b, painted.1, measure);
+        ((first, second), before.max(after))
+    }
+
+    /// The visual box of `step`, the step at `t` or an object in it, where the spine puts and turns it. `measure` is as
+    /// in [`uneven_reach`].
+    fn place_step(&self, t: f64, mut step: Node, measure: &impl Fn(&Node, bool) -> Option<Rect>) -> Option<Rect> {
+        let Some((raw, base)) = self.rail.spot(self.pair, t) else { return measure(&step, true) };
+        let (place, arriving) = self.rail.place_at(raw);
+        let turn = self.rail.turn(self.pair, t, raw, arriving);
+        if turn.abs() <= 1e-12 {
+            return measure(&step, true).map(|b| b + (self.frame * place - self.frame * base));
         }
-        let (Some(first), Some(second)) = (measure(a, false), measure(b, false)) else { return (painted, 0.0) };
-        let past = |shape: Rect, painted: Rect| {
-            let before = (shape.x0 - painted.x0).max(shape.y0 - painted.y0);
-            before.max(painted.x1 - shape.x1).max(painted.y1 - shape.y1).max(0.0)
-        };
-        ((first, second), past(first, painted.0).max(past(second, painted.1)))
+        step.transform(Affine::rotate_about(turn, place) * Affine::translate(place - base), false);
+        measure(&step, true).map(|b| self.grown(b, self.drift_room(turn)))
     }
 
     /// The box around `b`, the box of the step at `t` in the measuring frame, once the spine has moved the step and
@@ -10530,6 +10565,25 @@ impl MovedSteps<'_> {
         let stretches = (1..=self.stretches).map(|j| self.over_stretch([place(j - 1), place(j)], [b, b]));
         stretches.reduce(|x, y| x.union(y)).unwrap_or(b)
     }
+
+    /// [`Self::spread`] of `b`, the box of the steps of `pair` with their paint. In a frame that parts the two
+    /// ([`Self::parts_paint`]), what reaches past the shapes of the keys is also taken as paint, which does not turn.
+    /// `measure` is as in [`uneven_reach`].
+    fn spread_steps(&self, pair: &Lerp, b: Rect, measure: &impl Fn(&Node, bool) -> Option<Rect>) -> Rect {
+        let spread = self.spread(b);
+        if !self.parts_paint() {
+            return spread;
+        }
+        let Some(shapes) = craft_geom::union_opt(measure(&pair.a, false), measure(&pair.b, false)) else { return spread };
+        let paint = reach_past(shapes, b);
+        spread.union(self.spread(shapes).inflate(paint, paint))
+    }
+}
+
+/// How far `painted` reaches past `shape` on the side where it reaches farthest.
+fn reach_past(shape: Rect, painted: Rect) -> f64 {
+    let before = (shape.x0 - painted.x0).max(shape.y0 - painted.y0);
+    before.max(painted.x1 - shape.x1).max(painted.y1 - shape.y1).max(0.0)
 }
 
 #[cfg(test)]
@@ -24292,10 +24346,18 @@ mod tests {
         let squares = |places: [f64; 3]| group_of(places.map(live).to_vec());
         let bend = [(50.0, 5.0), (150.0, -195.0), (250.0, 5.0)];
         let crossing = turning_blend(squares([0.0, 90.0, 0.0]), squares([200.0, 200.0, 290.0]), &bend, 9);
+        // The one step stands on the upright part, and its center is 22.5 pt off the line between the keys. It is the
+        // farthest left of the art.
+        let left = [(50.0, 5.0), (-100.0, 5.0), (-100.0, 305.0), (250.0, 305.0)];
+        let farthest_left = turning_blend(squares([0.0, 90.0, 0.0]), squares([200.0, 200.0, 290.0]), &left, 1);
+        let step = blend_parts(&farthest_left).and_then(|(keys, spec)| blend_expand(keys, spec).get(1)?.geometric_bounds());
+        let step = step.expect("the step has bounds");
+        assert!(step.x0 < -120.0, "{step:?} reaches farther past the spine than a step whose center is on the line");
         let rows = [
             ("keys with a blend", turning_blend(nested(0.0), nested(200.0), &TURNING_BEND, 9), 9),
             ("a short jog", on_jog, 6),
             ("a center off the line", crossing, 9),
+            ("a center off the line on an upright part", farthest_left, 1),
         ];
         let d = crate::Document::new(100.0, 100.0);
         let symbols = d.symbol_boxes();
@@ -24318,22 +24380,24 @@ mod tests {
     }
 
     /// A frame that keeps only the height of the art shows how far a bar that turns upright on the spine reaches, for
-    /// steps that are measured one by one and for keys that hold a blend.
+    /// steps that are measured one by one, for counted steps between live objects and for keys that hold a blend.
     #[test]
     fn a_blends_box_in_a_flat_frame_holds_the_steps_that_turn_upright() {
         let nested =
             |x: f64| group_of(vec![bar(x), blend_of(filled_square(x + 19.5, 4.5, 1.0), filled_square(x + 19.5, 4.5, 1.0), BlendSpacing::Steps(1))]);
-        // The second of the three steps stands on the upright part.
-        let stairs = [(20.0, 5.0), (120.0, 5.0), (120.0, 105.0), (220.0, 105.0)];
+        let live = |x: f64| Node::new(NodeId(2), NodeKind::Intertwine { children: vec![Arc::new(bar(x))] });
+        // The second of the three steps stands on the upright part, which is shorter than the bar.
+        let stairs = [(20.0, 5.0), (120.0, 5.0), (120.0, 25.0), (220.0, 25.0)];
         let d = crate::Document::new(100.0, 100.0);
         let symbols = d.symbol_boxes();
         let flat = Affine::new([0.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-        for (what, blend) in
-            [("bars", turning_blend(bar(0.0), bar(200.0), &stairs, 3)), ("nested blends", turning_blend(nested(0.0), nested(200.0), &stairs, 3))]
+        for (what, a, b) in [("bars", bar(0.0), bar(200.0)), ("live objects", live(0.0), live(200.0)), ("nested blends", nested(0.0), nested(200.0))]
         {
+            let blend = turning_blend(a, b, &stairs, 3);
             let (keys, spec) = blend_parts(&blend).expect("the blend has keys");
             let step = blend_expand(keys, spec).get(2).and_then(|step| step.visual_bounds()).expect("the second step has bounds");
             assert!((step.height() - 40.0).abs() < 1e-6, "{what}: {step:?} stands upright");
+            assert!(step.y0 < -4.0 && step.y1 > 34.0, "{what}: {step:?} reaches past the spine and the keys");
             let bounds = blend.bounds_in_frame(&symbols, flat, true).expect("the blend has bounds in the frame");
             assert!(bounds.width().abs() <= 1e-9, "{what}: {bounds:?} has zero width");
             assert!(bounds.y0 <= step.y0 + 1e-6 && bounds.y1 >= step.y1 - 1e-6, "{what}: {bounds:?} holds the height of {step:?}");
@@ -24345,9 +24409,9 @@ mod tests {
     #[test]
     fn a_blends_box_in_a_compressed_frame_holds_the_strokes_of_turned_steps() {
         let live = |x: f64, y: f64| {
-            let corners = [(x, y), (x + 40.0, y), (x + 40.0, y + 10.0), (x, y + 10.0)].map(|(x, y)| Point::new(x, y));
-            let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
-            let bar = Node::path(NodeId(3), PathData::single(SubPath::polyline(&corners, true)), look);
+            let mut bar = polygon(&[(x, y), (x + 40.0, y), (x + 40.0, y + 10.0), (x, y + 10.0)], Color::BLACK);
+            // The spine has room for the reach of the stroke, which is half its width with round joins.
+            bar.appearance = Appearance { items: vec![round_stroke(Paint::solid(Color::BLACK), 10.0, None)], ..Appearance::default() }.into();
             Node::new(NodeId(2), NodeKind::Intertwine { children: vec![Arc::new(bar)] })
         };
         // The one step stands in the middle of the upright part, the farthest right of the art.
@@ -24359,10 +24423,61 @@ mod tests {
         let (keys, spec) = blend_parts(&blend).expect("the blend has keys");
         let drawn = blend_expand(keys, spec);
         assert_eq!(drawn.len(), 3, "two keys and a step");
+        // The spine ends at 12 pt in the frame, and the room for the stroke at 17 pt.
+        let step = measure(&drawn[1]);
+        assert!(step.x1 > 17.4, "{step:?} reaches past the spine and its room for the stroke");
         let bounds = measure(&blend).inflate(1e-6, 1e-6);
         for object in &drawn {
             let object = measure(object);
             assert!(bounds.contains_rect(object), "{bounds:?} holds {object:?}");
+        }
+    }
+
+    /// Steps whose corners turn and steps that show placed art of another size are measured apart from the keys. In a
+    /// frame that compresses the width of the art, their boxes have the whole stroke of an upright step, with a count
+    /// of the steps and without one.
+    #[test]
+    fn steps_measured_apart_from_the_keys_keep_their_strokes_in_a_compressed_frame() {
+        let stroke = StrokeLayer { join: LineJoin::Miter, miter_limit: 4.0, ..StrokeLayer::new(Paint::solid(Color::BLACK), 10.0) };
+        let look = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+        let stroked = |mut n: Node| {
+            n.appearance = look.clone().into();
+            n
+        };
+        // The sides of the second bar lean a little.
+        let leaning = polygon(&[(-0.1, 0.0), (39.9, 0.0), (40.1, 10.0), (0.1, 10.0)], Color::BLACK);
+        // Both images are 40 pt wide and 10 pt high. The step between them shows the second one, 60 pt wide.
+        let images = [image_at(10, Affine::scale_non_uniform(4.0, 1.0)), image_at(20, Affine::scale_non_uniform(2.0, 0.5))];
+        // The keys lie on each other, and the steps between the second and the third stand on the upright part.
+        let spine = [(20.0, 5.0), (120.0, 5.0), (120.0, 55.0), (120.0, 205.0)];
+        let spec = BlendSpec { orientation: BlendOrientation::AlignToPath, key_anchors: vec![0, 2, 3], ..along(&spine, 1) };
+        let d = crate::Document::new(100.0, 100.0);
+        let symbols = d.symbol_boxes();
+        let frame = Affine::new([0.1, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let measure = |n: &Node, visual: bool| n.bounds_in_frame(&symbols, frame, visual);
+        let inner = paint_outset(Some(&symbols));
+        for (what, keys, placed) in [("paths", [bar(0.0), leaning], false), ("images", images, true)] {
+            let [a, b] = keys.map(&stroked);
+            let pair = Lerp::new(&a, &b, (None, None));
+            let rail = Rail::new(&[a.clone(), a, b].map(Arc::new), &spec).expect("the blend has a spine");
+            let curve_lengths = rail.spine.curve_lengths();
+            let mut step = pair.at(0.5);
+            let (_, base) = rail.spot(1, 0.5).expect("the spine has a place for the step");
+            let drift = (center_of(&step) - base).hypot();
+            rail.place(&mut step, 1, 0.5);
+            let step = measure(&step, true).expect("the step has bounds");
+            assert!(step.x1 > 17.4, "{what}: {step:?} has the whole stroke right of the spine");
+            let moved = MovedSteps { rail: &rail, pair: 1, frame, drift, hidden: 0.0, stretches: 16, curve_lengths: &curve_lengths };
+            for steps in [Some(1), None] {
+                let mut left = STEP_ANCHOR_WORK;
+                let bounds = if placed {
+                    placed_steps_box(&pair, (&spec, true), (steps, Some(&moved), frame), &mut left, &measure)
+                } else {
+                    turned_steps_box(&pair, (&spec, true), (steps, Some(&moved)), &mut left, &inner, &measure)
+                };
+                let bounds = bounds.expect("the steps have bounds").inflate(1e-6, 1e-6);
+                assert!(bounds.contains_rect(step), "{what}, counted {steps:?}: {bounds:?} holds {step:?}");
+            }
         }
     }
 

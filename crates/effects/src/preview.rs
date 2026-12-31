@@ -6122,6 +6122,43 @@ mod tests {
         }
     }
 
+    /// When the union takes more work than is left, the outline has the contours one after the other, and the measure
+    /// counts as limited. Contours without area, such as those of a straight line, are not in a united outline.
+    #[test]
+    fn a_painted_outline_that_is_not_united_marks_the_measure_as_limited() {
+        use vectorcraft_doc::Symbol;
+        use vectorcraft_doc::color::Color;
+
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let square = craft_geom::shapes::rectangle(Rect::new(-20.0, -20.0, 20.0, 20.0));
+        let mut doc = Document::new(300.0, 300.0);
+        doc.symbols.push(Symbol { name: "Square".into(), art: Arc::new(Node::path(NodeId(1), square.clone(), look.clone())), dynamic: false });
+        let mut even_odd = Node::path(NodeId(2), square, look.clone());
+        if let NodeKind::Path { rule, .. } = &mut even_odd.kind {
+            *rule = FillRule::EvenOdd;
+        }
+        let ends = [Point::new(-90.0, -10.0), Point::new(-60.0, 10.0)];
+        let line = Node::path(NodeId(2), PathData::single(craft_geom::SubPath::polyline(&ends, false)), look);
+        let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::translate((20.0, 0.0)) });
+        // The left edge of the outline and whether it covers 10 pt, where the square path and the instance overlap,
+        // united and not.
+        for (what, path, united, appended) in [("a square", even_odd, (-20.0, true), (-20.0, false)), ("a line", line, (0.0, true), (-90.0, true))] {
+            let group = Node::group(NodeId(4), vec![Arc::new(path), Arc::new(instance.clone())]);
+            for (limited, (left, covered)) in [(false, united), (true, appended)] {
+                let symbols = doc.symbol_boxes();
+                let drawn = Drawn::new(&symbols);
+                let outline = || drawn.painted_outline(&group).expect("the group has an outline");
+                let (outline, rule) = if limited { vectorcraft_three_d::within_geometry_work(0, outline) } else { outline() };
+                assert_eq!(symbols.bounds_work_limit_hit(), limited, "{what}");
+                let bounds = PathData::from_bezpath(&outline).bounds().expect("the outline has bounds");
+                assert!((bounds.x0 - left).abs() < 1e-6, "{what}, limited {limited}: {bounds:?} starts at {left}");
+                let winding = outline.winding(Point::new(10.0, 0.0));
+                let inside = if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 };
+                assert_eq!(inside, covered, "{what}, limited {limited}");
+            }
+        }
+    }
+
     #[test]
     fn a_painted_outline_keeps_an_even_odd_symbols_hole_open() {
         use vectorcraft_doc::Symbol;
