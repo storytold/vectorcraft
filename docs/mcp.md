@@ -5465,6 +5465,9 @@ Scribble's `angle` is in degrees counterclockwise from level: at 30, the default
 changes; the angles of other effects do not turn. Actions recorded when the angle turned clockwise play with it. Any
 word but `clockwise` and `counterclockwise`, the default, is refused for every effect. A batch, also one of saved steps,
 is refused for it before its first step runs, also when the word is in a step of an `action.batch` inside it.
+`effect.setParams` with `puckerBloatAmount: "half"` halves the `amount` in `params` for each Pucker & Bloat it changes;
+the amounts of other effects stay. Actions recorded when an anchor moved half the amount play with it. Any word but
+`half` and `full`, the default, is refused in the same way.
 `effect.apply` and `effect.setParams` accept `onArt: true` on a whole path or compound path (`item: null`) that is not a
 guide or clipping path. A new effect there has `onArt: true` unless `params` gives `onArt: false`. On a fill or stroke, on
 other objects and in an effect saved without the option, it is off. When `params` leave `onArt` out, `effect.apply` takes
@@ -11957,7 +11960,7 @@ already walks Image Trace. Short agent entry points:
   `stepIndex` from 0, and `batchStep` is the command's place in a `command.batch` step), and `unknownCount`, how many
   there are; the status bar names the first and the count, with control characters replaced and long names cut at 80
   characters. These are VectorCraft's own rules. An action set file (`.vcactions`) is JSON:
-  `{"format": "vcactions", "version": 1 to 14, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?, "dialog"?}], "automaticAlignTo"?}]}`, each step
+  `{"format": "vcactions", "version": 1 to 15, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?, "dialog"?}], "automaticAlignTo"?}]}`, each step
   a command id and its params as `command.batch` takes them, or a stop: the command `action.stop` with
   `{message, allowContinue}`. A Select Object step is the command `select.byNote` with `{note, caseSensitive,
   wholeWord}`, and a Select Path step is the command `select.storedPath` with `{id, fingerprint}`. A View or Window
@@ -11965,7 +11968,10 @@ already walks Image Trace. Short agent entry points:
   `window.panel`, `window.workspace` and the others `ui.action.insertMenuItem` takes) with the item's params.
   `excluded: true` preserves a step but omits it from playback;
   an absent or false flag includes the step. `dialog: true` shows the step's dialog when the action plays
-  (`ui.action.stepDialogs`). Files with a `paint.setFill`, `paint.lastColor`, `paint.sampleColor` or
+  (`ui.action.stepDialogs`). Files with a step that applies a Pucker & Bloat with an `amount` past 100 either way, or
+  with an `effect.setParams` step that gives an `angle` without `scribbleAngle: "clockwise"` or an `amount` without
+  `puckerBloatAmount: "half"`, use version 15, so older builds refuse the file instead of playing a Pucker & Bloat or a
+  Scribble another way. Other files with a `paint.setFill`, `paint.lastColor`, `paint.sampleColor` or
   `transparency.set` step that has `meshPoints` use version 14, so older builds, which don't read that list, refuse
   the file. Other files with an
   `object.repeater.make` step whose `createMode` is non-null use version 13,
@@ -11974,7 +11980,7 @@ already walks Image Trace. Short agent entry points:
   use version 12, so older builds refuse the file instead of ignoring the choice. Files with a Window menu step use
   version 12 too, and other files with a step whose `dialog` is true use version 11, so older builds refuse the file.
   Other files with an `object.repeater.make` step whose `data` is non-null use version 10. Other files with an `edit.clear` step that has `meshPoints`
-  use version 9. Versions 9, 10, 12, 13 and 14 count excluded steps and steps inside `command.batch` or `action.batch`.
+  use version 9. Versions 9, 10, 12, 13, 14 and 15 count excluded steps and steps inside `command.batch` or `action.batch`.
   Other files with an `edit.clear` step whose `points` is a nonempty array use version 8. That parameter removes outline anchors from
   top object envelopes. Other files with an action whose `automaticAlignTo` is true, or with an
   `object.align` step (excluded, or inside a `command.batch` or `action.batch` step, too) whose `to` is `"auto"`, use
@@ -11988,8 +11994,15 @@ already walks Image Trace. Short agent entry points:
   Saving a step loaded as clockwise omits `scribbleAngle` again and keeps its angle number unchanged. Other
   `effect.setParams` steps with an `angle` are saved with `scribbleAngle: "counterclockwise"`. An explicit
   `scribbleAngle: null` loads and saves as null and plays counterclockwise, so taking the null out of a file turns the
-  angle the other way. A file with another `format` or a `version` other than
-  1 to 14, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a Window menu step whose params are neither an object, null nor left out (null and left out play as `{}`), a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
+  angle the other way. A step that applies a Pucker & Bloat holds its `amount` doubled in the file, because earlier
+  versions move an anchor half as far, and loading halves it: a step recorded with `amount` 40 is saved with 80. An
+  `amount` past 100 either way is saved as it is, with `puckerBloatAmount: "full"` beside the step's `params`. With any other word there the amount is
+  loaded as it is, and the step is refused when it plays. An
+  `effect.setParams` step with an `amount` and no `puckerBloatAmount` loads with `puckerBloatAmount: "half"`, and saving
+  it omits the word again and keeps the number unchanged. Other `effect.setParams` steps with an `amount` are saved with
+  `puckerBloatAmount: "full"`. An explicit `puckerBloatAmount: null` in one loads and saves as null and plays as `full`.
+  The preferences hold these steps as the file does. A file with another `format` or a `version` other than
+  1 to 15, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a Window menu step whose params are neither an object, null nor left out (null and left out play as `{}`), a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
   refused, and no set is added. So is a file whose set `ui.actionSet.save` would write larger than 8 MiB (a file with
   less white space, a set name that gets a number, or an `.aia` set), with the error `the action set would be larger
   than 8 MiB`. The Actions panel menu's Save Actions… and Load Actions… run these; Load Actions… is
