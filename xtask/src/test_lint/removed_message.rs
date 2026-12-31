@@ -27,8 +27,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use super::{
-    File, Hit, Rule, allows, changed_files, enclosing_open, git, in_regions, is_allowed, is_ident, is_scanned, is_test_file, literals_in, loops,
-    mask, matching, parallel, read_small, split_args, texts_at, unescape,
+    File, Hit, Rule, allows, changed_files, enclosing_open, git, git_search, in_regions, is_allowed, is_ident, is_scanned, is_test_file, literals_in,
+    loops, mask, matching, parallel, read_small, split_args, texts_at, unescape,
 };
 
 /// The fewest words of a message. The code can put a shorter one together from single words.
@@ -61,7 +61,7 @@ pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit
 
     let mut hits = vec![];
     let mut kept = BTreeSet::new();
-    let named: Vec<String> = files_with(root, &removed).into_iter().collect();
+    let named: Vec<String> = files_with(root, &removed)?.into_iter().collect();
     for (tested, given) in parallel::map(&named, |path| read_small(root, path).map(|text| uses(path, &text, &removed)).unwrap_or_default()) {
         hits.extend(tested);
         kept.extend(given);
@@ -104,17 +104,16 @@ fn is_message(text: &str) -> bool {
 }
 
 /// The files of the work tree that have one of the messages, without the Markdown files.
-fn files_with(root: &Path, removed: &Removed) -> BTreeSet<String> {
+fn files_with(root: &Path, removed: &Removed) -> Result<BTreeSet<String>, String> {
     let texts: Vec<&str> = removed.keys().map(String::as_str).collect();
     let mut found = BTreeSet::new();
     for texts in texts.chunks(GREPPED) {
         let mut args = vec!["grep", "--untracked", "-l", "-z", "-I", "-F"];
         args.extend(texts.iter().flat_map(|text| ["-e", text]));
-        // Git fails when no file has one of them.
-        let list = git(root, &args).unwrap_or_default();
+        let list = git_search(root, &args)?;
         found.extend(list.split('\0').filter(|path| !path.is_empty() && !path.ends_with(".md")).map(str::to_owned));
     }
-    found
+    Ok(found)
 }
 
 /// The hits of `src` when nothing gives its messages, each with its message, and the messages of `removed`

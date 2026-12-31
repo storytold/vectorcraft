@@ -1567,7 +1567,7 @@ fn route_gate_changed(
 /// A `short-limit` hit also counts if the local or the constant that it reads got a shorter time, or if
 /// the test starts to need the outcome.
 /// An `unlisted-param` or `missing-param` hit also counts if an import gave the name of a function that runs
-/// commands to one that needs them to succeed.
+/// commands to one that needs them to succeed, or if the parameters of the command are others.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
         hit.rule,
@@ -2225,8 +2225,18 @@ fn read_all(root: &Path, paths: &[String]) -> Result<Vec<(String, String)>, Stri
 // ---- Git: the base and the changed lines ----
 
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+    git_ending(root, args, &[0])
+}
+
+/// [`git`] for `grep` and `check-ignore`, which exit with 1 when they find nothing.
+fn git_search(root: &Path, args: &[&str]) -> Result<String, String> {
+    git_ending(root, args, &[0, 1])
+}
+
+/// What Git prints for `args` when it exits with one of `codes`.
+fn git_ending(root: &Path, args: &[&str], codes: &[i32]) -> Result<String, String> {
     let out = Command::new("git").current_dir(root).args(args).output().map_err(|e| format!("git {}: {e}", args.join(" ")))?;
-    if !out.status.success() {
+    if !out.status.code().is_some_and(|code| codes.contains(&code)) {
         return Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())

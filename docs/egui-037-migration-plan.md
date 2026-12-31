@@ -1159,8 +1159,8 @@ Record the exact test name, command, expected/actual and the reverted diff in ev
 
 Add a UI-frame harness before touching production code. Proposed:
 
-- `apps/vectorcraft-cli` gains an optional `ui-perf` feature/dependency on `vectorcraft-ui-egui` and
-  <!-- test-lint: allow stale-path a file that the plan proposes --> `apps/vectorcraft-cli/src/perf_ui.rs`, invoked as `vectorcraft-cli perf --ui --frames 1200 --json PATH`.
+- `apps/vectorcraft-cli` gains an optional `ui-perf` feature/dependency on `vectorcraft-ui-egui` and <!-- test-lint: allow stale-path a file that the plan proposes -->
+  `apps/vectorcraft-cli/src/perf_ui.rs`, invoked as `vectorcraft-cli perf --ui --frames 1200 --json PATH`.
 - It builds a deterministic `Session` with `perf::synthetic(50_000)`, installs `theme::install_fonts` and the same
   `craft-fonts`/interface fonts as production, and runs a **version-neutral** frame driver on a fixed
   `egui::Context`: baseline 0.36.2 calls `VectorcraftApp::logic` then `ui` inside `run_ui` and `logic` inside

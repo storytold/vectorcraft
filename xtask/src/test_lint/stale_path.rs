@@ -9,20 +9,23 @@
 //! reports a path that the work tree does not have when
 //!
 //! - the base has it, so the change moved or deleted it, on whichever line of whichever page it stands;
-//! - or the change adds the path to the page or edits its line.
+//! - or the change adds the path to the page or edits its line. A line that comes from a page which the change
+//!   deletes or renames is not a new one.
 //!
 //! It does not report a path of a crate that the repository never had, such as one of craft-libs, or one with
 //! the name of a `craft-` repository or crate just before or after it. It leaves out code blocks, paths
 //! that Git ignores, paths with a `*` or a `{…}`, and folders inside a crate. It does not read the comments of
 //! the source files, or check that a test which the page names is in the file.
 //!
-//! `cargo xtask test-lint --all` lists every such path. To keep one, as in a page about the past, write
-//! `<!-- test-lint: allow stale-path <reason> -->` on its line or on the line above.
+//! `cargo xtask test-lint --all` lists every such path in the crates and folders that the repository has. To
+//! keep one, as in a page about the past, write `<!-- test-lint: allow stale-path <reason> -->` before it on its
+//! line, or at the end of the line above. A line of a paragraph that starts with a comment ends the paragraph,
+//! and Markdown shows the rest of that line without its formatting.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
-use super::{ALLOW, Hit, MAX_FILE, Rule, git, parallel, read_git_blob_verbatim, read_small};
+use super::{ALLOW, Hit, MAX_FILE, Rule, git, git_search, parallel, read_git_blob_verbatim, read_small, texts_at};
 
 /// The folders whose folders are the crates of the workspace.
 const CRATES: [&str; 2] = ["crates", "apps"];
@@ -30,6 +33,8 @@ const CRATES: [&str; 2] = ["crates", "apps"];
 /// How many bytes before and after a path can name the repository that it belongs to.
 const BEFORE: usize = 80;
 const AFTER: usize = 20;
+/// How many paths one `git check-ignore` reads.
+const CHECKED: usize = 100;
 
 /// The files of a tree.
 struct Tree(BTreeSet<String>);
@@ -57,11 +62,18 @@ impl Tree {
 pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit>, String> {
     let list = git(root, &["ls-tree", "-r", "-z", "--name-only", base])?;
     let before = Tree(list.split('\0').filter(|path| !path.is_empty()).map(str::to_owned).collect());
-    let counts = |line: &str, path: &str, old: Option<&str>| before.has(path) || !old.is_some_and(|old| old.lines().any(|before| before == line));
+    let now: HashSet<&String> = files.iter().collect();
+    let gone: Vec<String> = before.0.iter().filter(|path| path.ends_with(".md") && !now.contains(path)).cloned().collect();
+    let gone = texts_at(root, base, &gone)?;
+    let moved: HashSet<&str> = gone.values().flat_map(|text| named(text)).map(|(_, line, _)| line).collect();
+    // Not a line that was in a code block or under an allow comment.
+    let was_there =
+        |line: &str, old: Option<&str>| moved.contains(line) || old.is_some_and(|old| named(old).iter().any(|(_, before, _)| *before == line));
+    let counts = |line: &str, path: &str, old: Option<&str>| before.has(path) || !was_there(line, old);
     hits(root, files, &before, &|page| read_git_blob_verbatim(root, base, page, MAX_FILE), &counts)
 }
 
-/// Every path of the pages that has no file.
+/// Every path of the pages that has no file, in the crates and folders that the work tree has.
 pub(super) fn all(root: &Path, files: &[String]) -> Result<Vec<Hit>, String> {
     hits(root, files, &Tree(BTreeSet::new()), &|_| None, &|_, _, _| true)
 }
@@ -89,15 +101,26 @@ fn hits(
         gone.into_iter().map(|(at, _, path)| hit(page, at, path)).collect::<Vec<Hit>>()
     });
     let mut found: Vec<Hit> = found.into_iter().flatten().collect();
-    if !found.is_empty() {
-        let paths: Vec<&str> = found.iter().map(|hit| hit.note.split('`').nth(1).unwrap_or_default()).collect();
-        // Git fails when it ignores none of them.
-        let ignored = git(root, &[&["check-ignore", "--"][..], &paths[..]].concat()).unwrap_or_default();
-        let ignored: BTreeSet<&str> = ignored.lines().collect();
-        found.retain(|hit| !hit.note.split('`').nth(1).is_some_and(|path| ignored.contains(path)));
-    }
+    let paths: BTreeSet<&str> = found.iter().map(path_in).collect();
+    let ignored = ignored(root, &paths.into_iter().collect::<Vec<&str>>())?;
+    found.retain(|hit| !ignored.contains(path_in(hit)));
     found.sort();
     Ok(found)
+}
+
+/// The path that `hit` reports.
+fn path_in(hit: &Hit) -> &str {
+    hit.note.split('`').nth(1).unwrap_or_default()
+}
+
+/// Those of `paths` that Git ignores.
+fn ignored(root: &Path, paths: &[&str]) -> Result<HashSet<String>, String> {
+    let mut ignored = HashSet::new();
+    for paths in paths.chunks(CHECKED) {
+        let list = git_search(root, &[&["check-ignore", "--"][..], paths].concat())?;
+        ignored.extend(list.lines().map(str::to_owned));
+    }
+    Ok(ignored)
 }
 
 fn hit(page: &str, line: usize, path: &str) -> Hit {
@@ -157,6 +180,9 @@ fn fence(line: &str) -> &str {
 /// The path of a file or a crate that `span` is, without the lines after its `:`.
 fn path_of(span: &str) -> Option<&str> {
     let (path, lines) = span.split_once(':').unwrap_or((span, ""));
+    // Another path with a `/` at its end is a folder inside a crate, also with a `.` in its name.
+    let is_crate = |path: &&str| path.split_once('/').is_some_and(|(folder, name)| CRATES.contains(&folder) && !name.contains('/'));
+    let path = path.strip_suffix('/').filter(is_crate).unwrap_or(path);
     let is_lines = lines.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '-' | ':'));
     let is_name = |name: &str| !name.is_empty() && !name.starts_with("..") && name != ".";
     let is_plain = path.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'));
@@ -180,7 +206,7 @@ fn is_elsewhere(line: &str, from: usize, to: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{finish, git};
+    use super::super::{finish, git, git_search};
     use super::{all, named, since};
 
     /// A repository with the files `base`, and then with the files `work` alone.
@@ -231,6 +257,8 @@ mod tests {
         assert_eq!(hits(&[CODE, old, (PAGE, &after)], &[CODE, new, (PAGE, &after)]), on(3), "after another crate");
         let krate = page.replace("crates/eps/src/ate.rs", "crates/eps");
         assert_eq!(hits(&[CODE, (PAGE, &krate)], &[new, (PAGE, &krate)]), on(3), "a crate that is gone");
+        let slash = page.replace("crates/eps/src/ate.rs", "crates/eps/");
+        assert_eq!(hits(&[CODE, (PAGE, &slash)], &[new, (PAGE, &slash)]), on(3), "with a slash at the end");
     }
 
     #[test]
@@ -247,6 +275,29 @@ mod tests {
     }
 
     #[test]
+    fn a_line_from_a_page_that_the_change_renames_is_not_new() {
+        let page = "The reader is `crates/eps/src/gone.rs`.\n";
+        let old = ("docs/old.md", page);
+        assert_eq!(hits(&[CODE, old], &[CODE, (PAGE, page)]), []);
+        assert_eq!(hits(&[CODE, old], &[CODE, (PAGE, &page.replace("reader", "writer"))]), on(1), "an edited line");
+        assert_eq!(hits(&[CODE, old], &[CODE, old, (PAGE, page)]), on(1), "a page that stays");
+        let code = format!("```\n{page}```\n");
+        assert_eq!(hits(&[CODE, ("docs/old.md", &code)], &[CODE, (PAGE, page)]), on(1), "from a code block of the old page");
+        assert_eq!(hits(&[CODE, (PAGE, &code)], &[CODE, (PAGE, page)]), on(1), "from a code block of the same page");
+        let ate = ("crates/eps/src/gone.rs", "");
+        assert_eq!(hits(&[CODE, ate, old], &[CODE, (PAGE, page)]), on(1), "the change deletes the file too");
+    }
+
+    #[test]
+    fn a_search_that_finds_nothing_is_no_error_and_one_that_cannot_run_is() {
+        let (repo, _, _) = repo(&[CODE], &[CODE, (".gitignore", "/made.txt\n")]);
+        assert_eq!(git_search(repo.path(), &["check-ignore", "--", "made.txt"]).unwrap(), "made.txt");
+        assert_eq!(git_search(repo.path(), &["check-ignore", "--", "kept.txt"]).unwrap(), "");
+        let failed = git_search(repo.path(), &["check-ignore", "--"]).unwrap_err();
+        assert!(failed.starts_with("git check-ignore --: "), "{failed}");
+    }
+
+    #[test]
     fn a_path_that_is_no_file_of_the_repository_is_not_reported() {
         let ignore = (".gitignore", "/crates/eps/fuzz/made.txt\n");
         for text in [
@@ -256,6 +307,7 @@ mod tests {
             "`crates/eps/src/arc.rs` in craft-libs",
             "`crates/eps/src/*.rs` and `crates/eps/src/{a,b}.rs` and `crates/eps/src/….rs`",
             "`crates/eps/src/made`",
+            "`crates/eps/fixtures/v1.0/`",
             "`crates/eps/fuzz/made.txt`",
             "`src/arc.rs` and `other/arc.rs` and `../crates/eps/src/arc.rs`",
             "crates/eps/src/arc.rs",
