@@ -88,7 +88,7 @@ pub fn is_optional_switch(id: &str, key: &str) -> bool {
     match key {
         "linear" => id == "blur.gaussian",
         "wide" => id == "stylize.feather",
-        "removeRedundantPoints" | "removeUnpainted" => crate::takes_pathfinder_options(id),
+        "removeRedundantPoints" | "removeUnpainted" | crate::PATHFINDER_AFTER_PAINT => crate::takes_pathfinder_options(id),
         _ => (key == crate::STROKE_BOUNDS && crate::takes_stroke_bounds(id)) || (key == ON_ART && crate::takes_on_art(id)),
     }
 }

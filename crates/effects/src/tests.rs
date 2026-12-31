@@ -3336,6 +3336,7 @@ fn drawn_params_hold_the_numbers_and_switches_that_the_effect_draws_with() {
         ("path.outlineStroke", "onArt", json!(0), json!(false)),
         ("distort.transform", "objects", json!(0), json!(false)),
         ("pathfinder.divide", "removeUnpainted", json!(1), json!(true)),
+        ("pathfinder.subtract", "afterPaint", json!(0), json!(false)),
         ("pathfinder.divide", "precision", json!("5 pt"), json!("5 pt")),
         (crate::EXTRUDE, "depth", json!("30 pt"), json!(30.0)),
         (crate::EXTRUDE, "environmentRotation", json!("90"), json!("90")),

@@ -1238,6 +1238,9 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
         {
             use vectorcraft_render::effects::addons::halftone::{INKS, ink_keys};
             let shows_all = halftone_hides_every_cmyk_ink(&e.params);
+            // The check takes a switch as `true` or `false` only, and a file can store it as a number.
+            let mut cur = cur.clone();
+            effects::type_params(&e.id, &mut cur);
             let screens: serde_json::Map<String, Value> = INKS
                 .iter()
                 .map(|(ink, ..)| ink_keys(ink).1)
@@ -1258,6 +1261,8 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
             let mut prospective =
                 if to == e.id { effects::merged_params(&e.id, &e.params) } else { effects::three_d_params_as(&e.id, &e.params, to) };
             if let (Some(cur), Value::Object(new)) = (prospective.as_object_mut(), effects::upgrade_params(to, &params)) {
+                // A stored number or switch is checked as the effect draws it.
+                effects::type_params(to, cur);
                 cur.extend(new);
             }
             if let Some(name) = effects::missing_symbol(d, &prospective, Some(&e.params)) {
@@ -1349,8 +1354,16 @@ fn three_d_edit_changes_nothing(effect: &Effect, params: &Value) -> bool {
     }
     let upgraded = effects::upgrade_params(&effect.id, params);
     let Some(given) = upgraded.as_object() else { return true };
-    let current = effects::merged_params(&effect.id, &effect.params);
-    given.iter().all(|(key, value)| current.get(key).is_some_and(|stored| same_three_d_value(stored, value)))
+    draws_with(effect, given)
+}
+
+/// Whether `effect` draws with each of the values `given` already, whichever way a file stores them: a depth of 30
+/// is that of a stored `"30 pt"`.
+fn draws_with(effect: &Effect, given: &serde_json::Map<String, Value>) -> bool {
+    let current = effects::drawn_params(&effect.id, &effect.params);
+    let mut given = given.clone();
+    effects::type_params(&effect.id, &mut given);
+    given.iter().all(|(key, value)| current.get(key).is_some_and(|drawn| same_three_d_value(drawn, value)))
 }
 
 /// Whether stored Vector Halftone `params` have CMYK screens with every ink hidden, which the
@@ -1374,8 +1387,7 @@ fn halftone_edit_changes_nothing(effect: &Effect, params: &Value) -> bool {
     if !given.is_empty() && halftone_hides_every_cmyk_ink(&effect.params) {
         return false;
     }
-    let current = effects::merged_params(&effect.id, &effect.params);
-    given.iter().all(|(key, value)| current.get(key).is_some_and(|stored| same_three_d_value(stored, value)))
+    draws_with(effect, given)
 }
 
 /// JSON numbers compare by value; arrays and objects keep their structure and every component.
@@ -1396,13 +1408,15 @@ fn same_three_d_value(stored: &Value, given: &Value) -> bool {
 /// defaults is unchanged), each option given equal to the one it stores (a precision that Scale
 /// Strokes & Effects took past its range evaluates at the bound but is still edited), and every
 /// other value given equal to the one it has (a number by its value, so a Soft Mix `mixingRate` of 50
-/// over a stored 50.0 is unchanged)?
+/// over a stored 50.0 is unchanged)? A stored value counts as the number or the switch that the effect
+/// draws with ([`effects::drawn_params`]).
 fn pathfinder_edit_changes_nothing(e: &Effect, params: &Value) -> bool {
     if !effects::takes_pathfinder_options(&e.id) {
         return false;
     }
-    let Some(given) = params.as_object().filter(|m| !m.is_empty()) else { return true };
-    let current = effects::merged_params(&e.id, &e.params);
+    let Some(mut given) = params.as_object().filter(|m| !m.is_empty()).cloned() else { return true };
+    effects::type_params(&e.id, &mut given);
+    let current = effects::drawn_params(&e.id, &e.params);
     let mut after = current.clone();
     if let Value::Object(m) = &mut after {
         m.extend(given.clone());
@@ -1417,7 +1431,7 @@ fn pathfinder_edit_changes_nothing(e: &Effect, params: &Value) -> bool {
     let stored_same = given
         .iter()
         .filter(|(k, _)| effects::PATHFINDER_OPTION_KEYS.contains(&k.as_str()))
-        .all(|(k, v)| e.params.get(k).is_none_or(|stored| same_value(stored, v)));
+        .all(|(k, v)| e.params.get(k).is_none() || current.get(k).is_some_and(|stored| same_value(stored, v)));
     others_same && stored_same && effects::PathfinderEffectOptions::from_params(&current) == effects::PathfinderEffectOptions::from_params(&after)
 }
 

@@ -560,13 +560,15 @@ pub(crate) const MOVE_MAP: &str = "moveMap";
 /// Prepares the stored params `cur` of effect `id` for the values `new`: a Transform effect that
 /// gets another value has values of its own, no longer the ones Random took, so
 /// [`RANDOM_SETTLED`] goes, also from `new`. It stays with the values that the effect has already,
-/// the defaults that `cur` leaves out included.
+/// the defaults that `cur` leaves out included, whichever way `cur` stores them ([`crate::drawn_params`]).
 pub fn edit_settled(id: &str, cur: &mut Map<String, Value>, new: &mut Map<String, Value>) {
     if id != "distort.transform" {
         return;
     }
-    let was = crate::merged_params(id, &Value::Object(cur.clone()));
-    if new.iter().any(|(key, v)| key != RANDOM_SETTLED && !was.get(key).is_some_and(|was| same_value(was, v))) {
+    let was = crate::drawn_params(id, &Value::Object(cur.clone()));
+    let mut given = new.clone();
+    crate::type_params(id, &mut given);
+    if given.iter().any(|(key, v)| key != RANDOM_SETTLED && !was.get(key).is_some_and(|was| same_value(was, v))) {
         cur.remove(RANDOM_SETTLED);
         new.remove(RANDOM_SETTLED);
     }
