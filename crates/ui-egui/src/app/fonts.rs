@@ -308,29 +308,50 @@ mod tests {
 
     #[test]
     fn only_the_last_filter_with_waiting_fonts_needs_a_frame() {
+        use craft::behavior::Preview;
+
         if !crate::testing::in_own_process("app::fonts::tests::only_the_last_filter_with_waiting_fonts_needs_a_frame") {
             return;
         }
 
         let (mut app, jobs) = crate::tests::plugin_runs::filter_waiting_for_fonts();
         let ctx = crate::testing::ui_context();
+        app.ui_ctx = Some(ctx.clone());
+        // Preview in a second document so the filter can end without closing the preview.
+        app.run("file.new", json!({})).unwrap();
+        let text = app.run("text.create", json!({"x": 20, "y": 50, "text": "Preview", "font": "Inter"})).unwrap();
+        app.run("select.set", json!({"ids": [text["id"]]})).unwrap();
+        let picker = egui::Id::unique("waiting-fonts-test");
+        crate::font_menu::apply_preview(&mut app, picker, Preview::Shows("Source Serif 4".into()), None);
+        assert!(crate::font_menu::owns_preview(&app));
         let wake = |app: &VectorcraftApp, was_running| {
-            let frame = ctx.run_ui(Default::default(), |ui| app.wake_deferred_fonts(ui.ctx(), was_running));
+            let mut frame = ctx.run_ui(Default::default(), |ui| app.wake_deferred_fonts(ui.ctx(), was_running));
+            frame.textures_delta.clear();
             frame.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero()
         };
         // Drain egui's startup repaints without ticking the app or polling the held filter.
         assert!((0..8).any(|_| !wake(&app, true)), "the viewport must settle");
         app.note_document_fonts_changed();
         assert!(!wake(&app, true), "the filter still owns the result");
+        assert!(crate::plugin_runs::any_running(&app));
         jobs.run_all();
         crate::plugin_runs::poll(&mut app);
         assert!(!crate::plugin_runs::any_running(&app));
-        app.session_fonts_seen = crate::session_fonts::changes();
-        app.fonts_changed.store(false, Ordering::Release);
+        assert!(crate::font_menu::owns_preview(&app));
+        assert!(!wake(&app, true), "the preview still holds the fonts");
+        crate::font_menu::apply_preview(&mut app, picker, Preview::Ended, None);
+        assert!(ctx.has_requested_repaint(), "ending the preview wakes the window");
+        app.follow_fonts();
+        assert!(!app.fonts_changed.load(Ordering::Acquire));
+
+        assert!((0..8).any(|_| !wake(&app, false)), "the viewport must settle");
         assert!(!wake(&app, true), "completion alone needs no font frame");
-        app.note_document_fonts_changed();
+        let supplied = crate::session_fonts::changes();
+        app.session_fonts_seen = supplied.wrapping_sub(1);
         assert!(!wake(&app, false), "no filter ended this frame");
-        assert!(wake(&app, true), "the deferred rescan needs the next frame");
+        assert!(wake(&app, true), "a session font change alone needs a frame");
+        app.follow_fonts();
+        assert_eq!(app.session_fonts_seen, supplied, "the app takes up the session font change");
     }
 
     #[test]

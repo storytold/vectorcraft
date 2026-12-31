@@ -279,6 +279,10 @@ fn a_preview_left_open_by_a_menu_that_is_gone_is_undone() {
 fn a_font_that_arrives_during_a_preview_waits_for_its_end() {
     use std::sync::atomic::Ordering;
 
+    if !crate::testing::in_own_process("tests::font_menu::a_font_that_arrives_during_a_preview_waits_for_its_end") {
+        return;
+    }
+
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     let id = selected_inter(&mut app);
     let ctx = crate::testing::ui_context();
@@ -294,7 +298,7 @@ fn a_font_that_arrives_during_a_preview_waits_for_its_end() {
         if !ctx.has_requested_repaint() {
             break;
         }
-        let _ = ctx.run_ui(Default::default(), |_| {});
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
     }
     assert!(!ctx.has_requested_repaint(), "the window settles");
     apply_preview(&mut app, owner(), Preview::Ended, None);

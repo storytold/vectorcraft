@@ -114,7 +114,9 @@ pub static LANGUAGE_NAME_FACES: &[EmbeddedFace] = include!(concat!(env!("OUT_DIR
 /// not `demand` is fetched into the document font database by `apps/vectorcraft-web/src/fonts.rs`.
 /// `cargo xtask web-fonts` copies the files into the site.
 pub struct WebFont {
+    /// The family name in the face's craft-fonts manifest row.
     pub family: &'static str,
+    /// The style name in the face's craft-fonts manifest row.
     pub style: &'static str,
     /// Fetched before the app starts (a fallback the first frame needs).
     pub startup: bool,

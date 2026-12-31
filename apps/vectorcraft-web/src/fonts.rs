@@ -4,8 +4,8 @@
 //! `background+interface` ones once it runs, both into the document font database. The interface's own
 //! faces are fetched by the font stack through [`BrowserFetcher`]. Each file is checked against its
 //! SHA-256, and one that stops arriving is asked for again from where it stopped (`font_download`). A
-//! face that fails is logged and skipped: the app runs without it. With `WEB_FONTS` empty (built
-//! without craft-fonts) these do nothing.
+//! face that fails is logged and skipped. With `WEB_FONTS` empty, the app skips the craft-fonts
+//! fetches and still reads the site's own `fonts/manifest.txt`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -84,7 +84,7 @@ pub async fn load_startup_fonts() -> usize {
 }
 
 /// Start the bundled background faces and optional host manifest once per page. When a face
-/// registers, wake the current runner so the font menus and document layouts pick it up.
+/// registers, wake the current runner so that it lays the open documents out again.
 pub fn spawn_background_fonts(ctx: crate::keys::ContextSlot) {
     if BACKGROUND_STARTED.with(|s| s.replace(true)) {
         return;

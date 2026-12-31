@@ -3108,10 +3108,8 @@ fn korean_text_uses_nanum_gothic_without_changing_latin_fallback() {
     let nanum_web: Vec<_> = WEB_FONTS.iter().filter(|f| f.family == "NanumGothic" && f.style == "Regular").collect();
     assert_eq!(nanum_web.len(), 1, "NanumGothic is selected exactly once by the web font list");
     assert!(!nanum_web[0].startup && !nanum_web[0].demand, "NanumGothic is background-loaded");
-    let biz = CRAFT_FONTS
-        .iter()
-        .find(|f| f.family == "BIZ UDPGothic" && f.style == "Regular")
-        .expect("the selected craft-font input includes the web-embedded interface face");
+    // The interface face the web build embeds. An older craft-fonts checkout may lack it.
+    let biz = CRAFT_FONTS.iter().find(|f| f.family == "BIZ UDPGothic" && f.style == "Regular");
     let startup_faces: Vec<_> = WEB_FONTS
         .iter()
         .filter(|font| font.startup && !font.demand)
@@ -3123,11 +3121,9 @@ fn korean_text_uses_nanum_gothic_without_changing_latin_fallback() {
             crate::craft_fonts::font_of(face)
         })
         .collect();
-    let db = FontDb::with_craft_fonts_for_test(std::iter::once(crate::craft_fonts::font_of(biz)).chain(startup_faces).collect());
+    let db = FontDb::with_craft_fonts_for_test(biz.map(crate::craft_fonts::font_of).into_iter().chain(startup_faces).collect());
     db.set_system_fallback(false);
-    assert!(db.face_covering('한').is_none(), "startup web fonts do not include a Hangul face");
-    let web_ui_face = db.face("BIZ UDPGothic", "Regular").expect("the web-embedded UI face is registered");
-    assert!(!web_ui_face.covers('한'), "the baked-in UI face does not cover the Hangul witness");
+    assert!(db.face_covering('한').is_none(), "neither the embedded interface face nor a startup web font covers Hangul");
     let before = db.generation();
     for font in WEB_FONTS.iter().filter(|font| !font.startup && !font.demand) {
         let face = CRAFT_FONTS

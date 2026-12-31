@@ -63,11 +63,11 @@ nginx example:
 
 ```nginx
 location /vectorcraft/ {
-    types { application/wasm wasm; text/javascript js; text/html html; }
+    types { application/wasm wasm; text/javascript js; text/html html; font/ttf ttf; font/otf otf; text/plain txt; }
     gzip on;
-    gzip_types application/wasm text/javascript text/html;
-    location ~* /vectorcraft-web-[^/]*\.(wasm|js)$ { add_header Cache-Control "public, max-age=31536000, immutable"; }
-    location ~* (index\.html|/vectorcraft-plugin-worker[^/]*)$ { add_header Cache-Control "no-cache"; }
+    gzip_types application/wasm text/javascript text/html font/ttf font/otf;
+    location ~* (/vectorcraft-web-[^/]*\.(wasm|js)|/fonts/.*\.(ttf|otf))$ { add_header Cache-Control "public, max-age=31536000, immutable"; }
+    location ~* (index\.html|/fonts/manifest\.txt|/vectorcraft-plugin-worker[^/]*)$ { add_header Cache-Control "no-cache"; }
 }
 ```
 
@@ -99,7 +99,7 @@ starts and NanumGothic for Korean documents (2 MB) in the background afterward. 
 fonts only when the text of the interface needs them; the largest is Noto Sans CJK SC for Chinese
 (16.4 MB).
 
-- Serve `.ttf` as `font/ttf` (the app checks each file's SHA-256, so it skips a rewritten file and
+- Serve `.ttf` as `font/ttf` and `.otf` as `font/otf` (the app checks each file's SHA-256, so it skips a rewritten file and
   logs `web font …` in the console).
 - The folder names are the files' SHA-256 prefixes, so the font files can be cached forever
   (`Cache-Control: public, max-age=31536000, immutable`). If you add a `fonts/manifest.txt` with fonts
