@@ -552,6 +552,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} toggle drawing the font metrics of Create Font on every glyph artboard while artboards show: the baseline, the ascender, the descender, and the cap height and x-height that are set, with their names on the active artboard; from the settings in the open Create Font window, else the saved font settings, else the defaults; none in Trim View or Presentation Mode or when the settings or glyph artboard names have an error; a view setting, not saved in the document and not an undo step → true when on",
     ),
     (
+        "view.objectCenters",
+        "Show Object Centers",
+        "",
+        "{} toggle marking the center of every visible object that shows one (Attributes › Show Center, on by default for live rectangles, ellipses, polygons and stars), selected or not, while edges show. Marks use the layer color and Selection & Anchor Display › Size. Locked objects and art in clipping groups have marks. The content of envelopes and repeats and what an Image Trace object hides behind its source image have none. With more than 20,000 centers in view, one is marked in each square of the page as big as a mark. In isolation and in Pattern Editing Mode, only the art being edited has marks. Trim View hides marks for deselected objects whose centers fall outside the artboards, if there are any. A selected object keeps its own mark. Presentation Mode, 3D editing, and Halftone Preview show no marks from this setting. The setting belongs to the view and makes no undo step → true when on",
+    ),
+    (
         "type.hiddenCharacters",
         "Show Hidden Characters",
         "Cmd+Alt+I",
