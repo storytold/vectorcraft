@@ -509,6 +509,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "taskBarPaintPopover",
         "Open the Fill and Stroke color palette at the Contextual Task Bar. Off, the chips open the Swatches panel in its usual place.",
     ),
+    ("taskBarFollowsText", "The Contextual Task Bar follows selected characters while editing text. Off by default."),
     (
         "hideStatusBarSnapping",
         "The status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides and Snapping menus; the View menu and the shortcuts still change snapping.",

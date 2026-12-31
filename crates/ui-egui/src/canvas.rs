@@ -680,6 +680,9 @@ fn show_body(
                 (out.context_at, out.context_key) = (Some(at), false);
             }
             let task_bar = app.ui.task_bar && !revolve_editing(app) && !strip && !comparing && !scanning && !dragging && !context_widget;
+            if !app.ui.task_bar {
+                app.canvas.task_bar_text_anchor = None;
+            }
             let task_bar = task_bar.then(|| task_bar::task_bar(app, ui, space, !was_visible)).flatten();
             task_bar_visible = task_bar.is_some();
             PaintSlot::reserve(ui.painter()).extend(ui.ctx(), bar_shapes);

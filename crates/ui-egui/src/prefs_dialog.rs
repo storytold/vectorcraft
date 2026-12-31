@@ -1061,7 +1061,8 @@ fn apply_prefs_resets_to(app: &mut VectorcraftApp, mut w: Option<&mut PrefsWindo
         match key {
             "__smartGuides" => app.ui.view.smart_guides = value,
             "__snapToGrid" => app.ui.view.snap_to_grid = value,
-            _ => app.ui.task_bar = value,
+            "__taskBar" => app.ui.task_bar = value,
+            _ => continue,
         }
         // The window shows the reset row, so OK keeps it.
         if let Some(w) = w.as_deref_mut() {

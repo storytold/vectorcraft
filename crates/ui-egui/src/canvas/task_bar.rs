@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use craft::behavior::CanvasView;
 use craft::i18n::WordSet as _;
 use craft::ui::bars::BarEdge;
@@ -8,8 +10,9 @@ use craft::ui::menu::PanelRow;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::{Label, WordRows, WordsOverride, with_env};
 use craft_geom::{Point, Rect};
-use vectorcraft_doc::NodeKind;
 use vectorcraft_doc::text::TextKind;
+use vectorcraft_doc::{NodeKind, TextObject};
+use vectorcraft_text::TextLayout;
 
 use super::{Ui, VectorcraftApp, json};
 use members::Picked;
@@ -39,9 +42,9 @@ pub(crate) struct Offer {
     pub transform: Option<(String, bool)>,
     /// The kind of dimension the Dimension tool draws.
     pub dimension: Option<String>,
-    /// The document points the bar hangs under: the corners of the selection, the picked artboards or the active
-    /// artboard, or the canvas's center on a blank canvas out of view.
-    pub anchor: Vec<Point>,
+    /// The document points the bar hangs under: the selected text geometry, selection or artboard corners, or
+    /// the canvas's center on a blank canvas out of view.
+    pub anchor: Arc<[Point]>,
     /// The live shape the Lock chip's properties popover shows.
     pub shape: Option<std::sync::Arc<vectorcraft_doc::Node>>,
 }
@@ -191,25 +194,197 @@ fn blank_canvas(app: &VectorcraftApp) -> bool {
 }
 
 /// The four corners of `r`, in document points.
-fn corners(r: Rect) -> Vec<Point> {
-    vec![Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)]
+fn corners(r: Rect) -> [Point; 4] {
+    [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)]
+}
+
+/// The one-character byte range at the active caret edge, respecting UTF-8 boundaries.
+fn caret_character(text: &str, start: usize, end: usize, caret: usize) -> Option<std::ops::Range<usize>> {
+    if caret >= end {
+        text.get(start..end)?.char_indices().next_back().map(|(offset, ch)| start + offset..start + offset + ch.len_utf8())
+    } else {
+        text.get(caret..end)?.char_indices().next().map(|(offset, ch)| caret + offset..caret + offset + ch.len_utf8())
+    }
+}
+
+/// Whether the selected characters occupy more than one row. Text flowing around a wrap
+/// obstacle can have several line fragments at the same baseline in one region.
+fn selection_spans_text_lines(layout: &TextLayout, start: usize, end: usize) -> bool {
+    if end <= start {
+        return false;
+    }
+    let (Some(first), Some(last)) = (layout.lines.get(layout.line_of(start)), layout.lines.get(layout.line_of(end - 1))) else {
+        return false;
+    };
+    (first.region, first.baseline) != (last.region, last.baseline)
+}
+
+/// Whether a forward caret sits after a hard or soft return on a different, present layout line.
+fn forward_caret_after_return(layout: &vectorcraft_text::TextLayout, text: &str, start: usize, end: usize, caret: usize) -> bool {
+    caret == end
+        && end > start
+        && text.get(..caret).is_some_and(|prefix| prefix.ends_with('\n') || prefix.ends_with('\u{2028}'))
+        && layout.line_of(end - 1) != layout.line_of(end)
+}
+
+/// Points of complete selection quads or caret segments in page space. Like the Type tool's
+/// highlight and caret, each piece is visible only if every point projects.
+fn text_points_on_page<const N: usize>(
+    pieces: impl IntoIterator<Item = [Point; N]>,
+    xf: craft_geom::Affine,
+    projection: Option<craft_geom::Homography>,
+) -> Option<Vec<Point>> {
+    let page = |point| {
+        let point = xf * point;
+        match projection {
+            Some(projection) => projection.apply(point),
+            None => Some(point),
+        }
+    };
+    let points: Vec<_> = pieces
+        .into_iter()
+        .filter_map(|mut piece| {
+            for point in &mut piece {
+                *point = page(*point)?;
+            }
+            Some(piece)
+        })
+        .flatten()
+        .collect();
+    (!points.is_empty()).then_some(points)
+}
+
+/// Prefer the layout shared with the Type tool. Keep one fallback for later ranges in the same cache scope.
+fn task_bar_text_layout(text: &TextObject, fallback: &mut Option<(TextObject, Arc<TextLayout>)>) -> Arc<TextLayout> {
+    if let Some(layout) = vectorcraft_text::shared_layout(text) {
+        return layout;
+    }
+    if let Some((cached, layout)) = fallback.as_ref()
+        && cached == text
+    {
+        return layout.clone();
+    }
+    let layout = Arc::new(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text));
+    *fallback = Some((text.clone(), layout.clone()));
+    layout
+}
+
+fn text_selection_points(
+    node: &vectorcraft_doc::Node,
+    text: &TextObject,
+    layout: &TextLayout,
+    (start, end, caret): (usize, usize, usize),
+) -> Option<Vec<Point>> {
+    let projection = if matches!(text.kind, TextKind::Point) { node.projection() } else { None };
+    if !matches!(text.kind, TextKind::OnPath { .. }) {
+        let plain = text.plain_text();
+        let caret_points = || {
+            let (top, bottom) = vectorcraft_text::caret_position(layout, caret);
+            text_points_on_page([[top, bottom]], text.xf, projection)
+        };
+        if forward_caret_after_return(layout, &plain, start, end, caret) {
+            return caret_points();
+        }
+        if selection_spans_text_lines(layout, start, end)
+            && let Some(active) = caret_character(&plain, start, end, caret)
+        {
+            let quads = vectorcraft_text::selection_quads(layout, active.start, active.end);
+            // A backward selection can start at a return, which has a caret but no highlight.
+            let points = if quads.is_empty() { caret_points() } else { text_points_on_page(quads, text.xf, projection) };
+            if points.is_some() {
+                return points;
+            }
+        }
+    }
+    text_points_on_page(vectorcraft_text::selection_quads(layout, start, end), text.xf, projection)
+}
+
+/// Whether the memoized text anchor can still be used: the setting is on and the Type tool still
+/// edits characters of a text object. [`offered`] clears the cache when this stops holding, so a
+/// route that never reaches [`selected_text_anchor`] (artboard or blank anchoring, no offer) does
+/// not leave a stale layout behind.
+fn text_anchor_applies(app: &VectorcraftApp) -> bool {
+    app.session.prefs.task_bar_follows_text
+        && crate::panels::character::text_editing_shown(app).is_some_and(|(id, start, end)| {
+            start < end && app.session.active().is_some_and(|st| st.doc.node(id).is_some_and(|node| matches!(node.kind, NodeKind::Text(_))))
+        })
+}
+
+/// The selected characters, or the active end of a multiline selection, while the Type tool edits it.
+fn selected_text_anchor(app: &mut VectorcraftApp) -> Option<Arc<[Point]>> {
+    if !app.session.prefs.task_bar_follows_text {
+        app.canvas.task_bar_text_anchor = None;
+        return None;
+    }
+    let Some((id, start, end)) = crate::panels::character::text_editing_shown(app) else {
+        app.canvas.task_bar_text_anchor = None;
+        return None;
+    };
+    if start >= end {
+        app.canvas.task_bar_text_anchor = None;
+        return None;
+    }
+    let caret = app
+        .session
+        .tool_options()
+        .get("caret")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(end)
+        .clamp(start, end);
+    let Some(st) = app.session.active() else {
+        app.canvas.task_bar_text_anchor = None;
+        return None;
+    };
+    let Some(node) = st.doc.node(id) else {
+        app.canvas.task_bar_text_anchor = None;
+        return None;
+    };
+    let NodeKind::Text(text) = &node.kind else {
+        app.canvas.task_bar_text_anchor = None;
+        return None;
+    };
+    let key = (st.uid, st.revision, id, vectorcraft_text::layout_inputs());
+    let slot = &mut app.canvas.task_bar_text_anchor;
+    if slot.as_ref().is_some_and(|cache| cache.key != key || cache.snapshot.as_ptr() != Arc::as_ptr(&st.doc)) {
+        *slot = None;
+    }
+    let cache = slot.get_or_insert_with(|| crate::caches::TaskBarTextAnchorCache {
+        key,
+        snapshot: Arc::downgrade(&st.doc),
+        points: None,
+        fallback_layout: None,
+    });
+    let range = (start, end, caret);
+    if let Some((cached, points)) = &cache.points
+        && *cached == range
+    {
+        return points.clone();
+    }
+    let layout = task_bar_text_layout(text, &mut cache.fallback_layout);
+    let points = text_selection_points(node, text, &layout, range).map(Arc::from);
+    cache.points = Some((range, points.clone()));
+    points
 }
 
 /// The document points the bar hangs under (the framework hangs it under the lowest of their corners on screen,
 /// centred on them, so a rotated view keeps it below): the selected artboards or the selection; on a blank canvas,
 /// which has no selection, the active artboard when part of it is in view, else the canvas's center. Empty with
 /// nothing to sit under.
-fn anchor(app: &mut VectorcraftApp, view: &CanvasView, on_artboards: bool, blank: bool) -> Vec<Point> {
+fn anchor(app: &mut VectorcraftApp, view: &CanvasView, on_artboards: bool, blank: bool) -> Arc<[Point]> {
     if blank {
         let board = app.session.active().and_then(|st| {
             let last = st.doc.artboards.len().checked_sub(1)?;
             st.doc.artboards.get(app.view().map_or(0, |v| v.artboard).min(last)).map(|a| a.rect)
         });
         let shown = board.filter(|b| egui::Rect::from_points(&view.quad(*b)).intersects(view.rect));
-        return shown.map_or_else(|| vec![view.to_doc(view.rect.center())], corners);
+        return shown.map_or_else(|| Arc::from([view.to_doc(view.rect.center())]), |r| Arc::from(corners(r)));
+    }
+    if !on_artboards && let Some(points) = selected_text_anchor(app) {
+        return points;
     }
     let bounds = if on_artboards { picked_artboards_bounds(app) } else { app.selection_bounds() };
-    bounds.map(corners).unwrap_or_default()
+    bounds.map(corners).map(Arc::from).unwrap_or_default()
 }
 
 /// Whether a Type tool edits type, or has type selected: its bar then shows only the text
@@ -458,11 +633,14 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
     let fidelity = if smoothing { app.session.tool_options()["fidelity"].as_f64() } else { None };
     let transform = options_tool.and_then(|_| crate::free_transform::options(app));
     let dimension = (options_tool == Some("dimension")).then(|| app.session.tool_options()["mode"].as_str().unwrap_or("linear").to_owned());
-    Some(Offer { actions: items, listed, chips, fonts, fidelity, transform, dimension, anchor: vec![], shape })
+    Some(Offer { actions: items, listed, chips, fonts, fidelity, transform, dimension, anchor: Arc::default(), shape })
 }
 
 /// What the bar offers and where it hangs, for this canvas view; `None` where it shows no bar.
 pub(crate) fn offered(app: &mut VectorcraftApp) -> Option<Offer> {
+    if !text_anchor_applies(app) {
+        app.canvas.task_bar_text_anchor = None;
+    }
     let view = app.canvas_view()?;
     let (mut images, mut smooth) = (app.canvas.images_with_other_art, app.canvas.smooth_paths);
     let offer = offer(app, &mut images, &mut smooth);
@@ -923,3 +1101,244 @@ const TASK_BAR_TO_SMOOTH: &str = "taskBar.toSmooth";
 
 /// The Contextual Task Bar's Unite button for two or more selected objects.
 const TASK_BAR_UNITE: &str = "taskBar.unite";
+
+#[cfg(test)]
+mod tests {
+    use super::{caret_character, forward_caret_after_return, selection_spans_text_lines};
+    use craft_geom::{Point, Rect, shapes};
+
+    #[test]
+    fn active_caret_character_uses_utf8_boundaries_in_both_directions() {
+        let text = "AéB";
+        assert_eq!(caret_character(text, 1, 4, 4), Some(3..4));
+        assert_eq!(caret_character(text, 1, 4, 1), Some(1..3));
+    }
+
+    #[test]
+    fn line_identity_distinguishes_lines_even_when_explicit_leading_overlaps_them() {
+        let style = vectorcraft_doc::CharStyle { size: 20.0, leading: Some(2.0), ..Default::default() };
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "one\ntwo", style);
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+        assert_eq!(layout.lines.len(), 2);
+        assert!(layout.lines[1].baseline - layout.lines[0].baseline < layout.lines[0].ascent + layout.lines[0].descent);
+        assert_ne!(layout.line_of(0), layout.line_of(4), "byte ranges use actual laid-out line identities instead of a geometric gap threshold");
+    }
+
+    #[test]
+    fn selected_text_line_identity_respects_exclusive_wrap_boundaries_and_explicit_returns() {
+        let style = vectorcraft_doc::CharStyle { size: 20.0, ..Default::default() };
+        let mut wrapped = vectorcraft_doc::TextObject::point(Point::ZERO, "one two three", style.clone());
+        wrapped.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 100.0)) };
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &wrapped);
+        assert!(layout.lines.len() > 1, "the narrow area wraps the text");
+        let (start, end) = (layout.lines[0].start, layout.lines[1].start);
+        assert_eq!(layout.line_of(start), layout.line_of(end - 1), "the exclusive range ends with its last selected byte on line one");
+        assert_ne!(layout.line_of(start), layout.line_of(end), "the exclusive endpoint itself belongs to line two");
+        assert!(!selection_spans_text_lines(&layout, start, end), "a range wholly on the first line stays whole at its wrapped boundary");
+        assert!(!forward_caret_after_return(&layout, &wrapped.plain_text(), start, end, end), "an automatic wrap is not an explicit return");
+
+        for text in ["one\ntwo", "one\u{2028}two"] {
+            let layout =
+                vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &vectorcraft_doc::TextObject::point(Point::ZERO, text, style.clone()));
+            let end = if text.contains('\u{2028}') { "one\u{2028}".len() } else { "one\n".len() };
+            assert!(!selection_spans_text_lines(&layout, 0, end), "the selected return byte remains on the preceding line");
+            assert!(forward_caret_after_return(&layout, text, 0, end, end), "a forward caret after an explicit return advances to its next line");
+            let ordinary_end = text.len();
+            assert!(selection_spans_text_lines(&layout, 0, ordinary_end), "ordinary forward multiline content takes the active-character route");
+            assert!(
+                !forward_caret_after_return(&layout, text, 0, ordinary_end, ordinary_end),
+                "ordinary multiline content does not take the return-caret route"
+            );
+        }
+    }
+
+    #[test]
+    fn a_backward_rtl_selection_at_a_return_uses_the_caret_segment() {
+        use vectorcraft_doc::{Node, NodeId, NodeKind, TextObject};
+
+        let first = "אבג";
+        let value = format!("{first}\nדהו");
+        let caret = first.len();
+        let end = value.len();
+        let text = TextObject::point(Point::new(60.0, 80.0), &value, Default::default());
+        let node = Node::new(NodeId(1), NodeKind::Text(Box::new(text.clone())));
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+        assert!(layout.lines[layout.line_of(caret)].para_rtl);
+        assert!(selection_spans_text_lines(&layout, caret, end));
+        assert!(vectorcraft_text::selection_quads(&layout, caret, caret + 1).is_empty(), "the return has no painted quad");
+        assert!(!vectorcraft_text::selection_quads(&layout, caret, end).is_empty(), "the rest of the range has a highlight");
+
+        let (top, bottom) = vectorcraft_text::caret_position(&layout, caret);
+        assert_ne!(top, bottom);
+        let expected = vec![text.xf * top, text.xf * bottom];
+        assert_eq!(super::text_selection_points(&node, &text, &layout, (caret, end, caret)), Some(expected));
+    }
+
+    #[test]
+    fn area_text_fragments_around_a_wrap_share_one_anchor_row() {
+        use vectorcraft_doc::{CharStyle, Node, NodeId, NodeKind, TextKind, TextObject, TextWrap, WrapShape};
+
+        let style = CharStyle { size: 20.0, ..Default::default() };
+        let mut text = TextObject::point(Point::ZERO, "one two three four five six seven eight nine ten", style);
+        text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 260.0, 160.0)) };
+        text.wrap.push(WrapShape {
+            path: shapes::rectangle(Rect::new(100.0, -10.0, 160.0, 170.0)),
+            member_ends: vec![],
+            wrap: TextWrap { offset: 0.0, invert: false },
+        });
+        let node = Node::new(NodeId(1), NodeKind::Text(Box::new(text.clone())));
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+        let row = layout
+            .lines
+            .windows(2)
+            .find(|pair| pair[0].region == pair[1].region && pair[0].baseline == pair[1].baseline)
+            .expect("the obstacle splits a row into two real layout fragments");
+        let (start, end) = (row[0].start, row[1].end);
+        assert!(start < row[1].start && row[1].start < end);
+        assert_ne!(layout.line_of(start), layout.line_of(end - 1));
+        assert!(!selection_spans_text_lines(&layout, start, end));
+
+        let expected: Vec<_> = vectorcraft_text::selection_quads(&layout, start, end).into_iter().flatten().map(|p| text.xf * p).collect();
+        assert!(expected.len() >= 8, "both fragments contribute highlight quads");
+        assert_eq!(super::text_selection_points(&node, &text, &layout, (start, end, end)), Some(expected));
+    }
+
+    #[test]
+    fn a_stationary_text_range_refreshes_after_layout_inputs_change() {
+        use super::{VectorcraftApp, json, selected_text_anchor};
+
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+        app.session.prefs.task_bar_follows_text = true;
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let id = app.run("text.create", json!({"x": 60, "y": 80, "text": "one two"})).unwrap()["id"].as_u64().unwrap();
+        app.session.select_tool("type", Default::default()).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 3}));
+        let first = selected_text_anchor(&mut app).expect("the selected word has an anchor");
+        let again = selected_text_anchor(&mut app).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &again), "the same range reuses the point slice");
+
+        // Model a cached miss, as when the requested font supplied no geometry before a layout change.
+        let cache = app.canvas.task_bar_text_anchor.as_mut().unwrap();
+        let previous = cache.key;
+        let (range, points) = cache.points.as_mut().unwrap();
+        let range = *range;
+        *points = None;
+        vectorcraft_text::hyphen::change_language_packs(|| {});
+        assert!(selected_text_anchor(&mut app).is_some(), "the same selection gets fresh geometry");
+        let cache = app.canvas.task_bar_text_anchor.as_ref().unwrap();
+        assert_eq!((cache.key.0, cache.key.1, cache.key.2), (previous.0, previous.1, previous.2));
+        assert_eq!(cache.points.as_ref().unwrap().0, range);
+        assert_ne!(cache.key.3, previous.3, "the real layout inputs invalidated the cache");
+
+        app.session.prefs.task_bar_follows_text = false;
+        assert!(selected_text_anchor(&mut app).is_none(), "the setting off releases the anchor");
+        assert!(app.canvas.task_bar_text_anchor.is_none(), "the setting off clears the memoized layout");
+        app.session.prefs.task_bar_follows_text = true;
+        let rebuilt = selected_text_anchor(&mut app).expect("editing again rebuilds the anchor");
+        assert!(app.canvas.task_bar_text_anchor.is_some(), "active editing repopulates the cache");
+        let rebuilt_again = selected_text_anchor(&mut app).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&rebuilt, &rebuilt_again), "unchanged active editing still reuses the point slice");
+
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 3, "caret": 3}));
+        assert!(selected_text_anchor(&mut app).is_none(), "a caret with no characters selected releases the anchor");
+        assert!(app.canvas.task_bar_text_anchor.is_none(), "no characters selected clears the memoized layout");
+
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 3}));
+        assert!(selected_text_anchor(&mut app).is_some(), "editing again repopulates the anchor");
+        assert!(app.canvas.task_bar_text_anchor.is_some(), "active editing repopulates the cache");
+        app.session.set_tool_option("stopEditing", &json!(true));
+        assert!(selected_text_anchor(&mut app).is_none(), "ending editing releases the anchor");
+        assert!(app.canvas.task_bar_text_anchor.is_none(), "ending editing clears the memoized layout");
+    }
+
+    #[test]
+    fn fallback_layout_is_reused_for_the_same_text() {
+        use std::sync::Arc;
+        use vectorcraft_doc::TextObject;
+
+        let first = TextObject::point(Point::ZERO, "task bar unshared range fixture", Default::default());
+        let next = TextObject::point(Point::ZERO, "changed task bar fixture", Default::default());
+        let mut fallback = None;
+        let first_layout = super::task_bar_text_layout(&first, &mut fallback);
+        assert!(fallback.is_some(), "the unshared fixture uses the fallback");
+        let again = super::task_bar_text_layout(&first, &mut fallback);
+        assert!(Arc::ptr_eq(&first_layout, &again));
+        let next_layout = super::task_bar_text_layout(&next, &mut fallback);
+        assert!(!Arc::ptr_eq(&first_layout, &next_layout));
+    }
+
+    #[test]
+    fn text_points_drop_a_partial_quad_or_caret_at_the_projection_horizon() {
+        use craft_geom::{Affine, Homography};
+
+        let projection = Homography::from_array([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]).unwrap();
+        let horizon = Point::new(-1.0, 22.0);
+        let visible = Point::new(0.0, 20.0);
+        assert!(projection.apply(horizon).is_none());
+        assert!(projection.apply(visible).is_some());
+
+        let partial_quad = [visible, Point::new(1.0, 20.0), Point::new(1.0, 22.0), horizon];
+        let visible_quad = [Point::ZERO, Point::new(1.0, 0.0), Point::new(1.0, 2.0), Point::new(0.0, 2.0)];
+        assert_eq!(super::text_points_on_page([partial_quad], Affine::IDENTITY, Some(projection)), None);
+        assert_eq!(super::text_points_on_page([[visible, horizon]], Affine::IDENTITY, Some(projection)), None);
+        assert_eq!(
+            super::text_points_on_page([partial_quad, visible_quad], Affine::IDENTITY, Some(projection)),
+            Some(vec![Point::ZERO, Point::new(0.5, 0.0), Point::new(0.5, 1.0), Point::new(0.0, 2.0)]),
+            "only the complete visible quad contributes to the anchor"
+        );
+    }
+
+    #[test]
+    fn rotated_view_uses_the_projected_text_quad_and_caret_points() {
+        use craft::behavior::CanvasView;
+        use craft_geom::Affine;
+        use vectorcraft_doc::{Node, NodeId, NodeKind, PerspectiveAttachment, TextObject};
+
+        let mut text = TextObject::point(Point::new(60.0, 80.0), "one\ntwo", Default::default());
+        text.xf *= Affine::rotate(0.6);
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+        let xf = text.xf;
+        let mut node = Node::new(NodeId(1), NodeKind::Text(Box::new(text.clone())));
+        let mut view = PerspectiveAttachment::new("left", 0.0);
+        view.projection = Some([1.0, 0.0, 20.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+        node.extras_mut().perspective = Some(Box::new(view));
+        let projection = node.projection().unwrap();
+        let selected = vectorcraft_text::selection_quads(&layout, 0, 3).into_iter().flatten().collect::<Vec<_>>();
+        let (top, bottom) = vectorcraft_text::caret_position(&layout, 4);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 400.0));
+        for (end, points) in [(3, selected), (4, vec![top, bottom])] {
+            let flat: Vec<_> = points.iter().map(|point| xf * *point).collect();
+            let expected: Vec<_> = flat.iter().map(|point| projection.apply(*point).unwrap()).collect();
+            assert_ne!(flat, expected, "the perspective fixture must move the anchor");
+            let anchor = super::text_selection_points(&node, &text, &layout, (0, end, end)).unwrap();
+            assert_eq!(anchor, expected);
+
+            let first = expected[0];
+            let box_on_page = expected.iter().fold(Rect::from_points(first, first), |bounds, point| bounds.union_pt(*point));
+            let page_corners = super::corners(box_on_page);
+            assert!(
+                [-35.0, 35.0].into_iter().any(|rotation| {
+                    let view = CanvasView::new(rect, Point::ZERO, 1.0).rotation(rotation);
+                    let lowest = |points: &[Point]| points.iter().map(|p| (view.affine() * *p).y).fold(f64::NEG_INFINITY, f64::max);
+                    lowest(&page_corners) > lowest(&anchor) + 0.5
+                }),
+                "a page-aligned box would put the bar too far below this projected text"
+            );
+        }
+    }
+
+    #[test]
+    fn curved_type_keeps_the_actual_highlight_quads() {
+        use vectorcraft_doc::{Node, NodeId, NodeKind, TextKind, TextObject};
+
+        let mut text = TextObject::point(Point::ZERO, "one two", Default::default());
+        text.kind = TextKind::OnPath { path: shapes::ellipse(Rect::new(0.0, 0.0, 250.0, 120.0)), start: 0.0, end: None };
+        let node = Node::new(NodeId(1), NodeKind::Text(Box::new(text.clone())));
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+        assert!(layout.on_path);
+        let expected: Vec<_> = vectorcraft_text::selection_quads(&layout, 0, 3).into_iter().flatten().map(|p| text.xf * p).collect();
+        assert!(expected.len() >= 8, "the selection follows more than one glyph on the curve");
+        assert_eq!(super::text_selection_points(&node, &text, &layout, (0, 3, 3)), Some(expected));
+    }
+}

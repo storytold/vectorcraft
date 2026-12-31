@@ -22072,16 +22072,21 @@ and adds no undo step.
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"unitsGeneral","value":"millimeters"}}}
 ```
 
-Reset All Preferences… also sets the dialog's `__smartGuides`, `__snapToGrid` and `__taskBar` fields to their defaults
-(`__taskBar` takes the value the current workspace was saved with). A page's Reset Section resets the settings that page
-shows, those this platform hides included: Smart Guides resets `__smartGuides`, Guides & Grid `__snapToGrid` and
-`forceSnapToGrid`, User Interface `__taskBar`, `monitorProfileDisplay`, `smoothBitmaps`, `antiAliasedBitmaps` and
-`linuxDisplayServer`, and File Handling also resets the app chosen for Edit Original.
+Reset All Preferences… also resets `__smartGuides`, `__snapToGrid` and `__taskBar`.
+Enable Contextual Task Bar takes the value saved with the workspace. Follow Selected Text
+(`taskBarFollowsText`, Preferences › User Interface › Panels and Tools) defaults to off and anchors the
+Contextual Task Bar to selected characters while editing text.
+Reset Section resets the settings on its page, including those hidden on this platform. Smart Guides resets
+`__smartGuides`, and Guides & Grid resets `__snapToGrid` and `forceSnapToGrid`.
+User Interface resets `__taskBar`, `taskBarFollowsText`, `monitorProfileDisplay`, `smoothBitmaps`,
+`antiAliasedBitmaps` and `linuxDisplayServer`. File Handling also resets the app chosen for Edit Original.
 The Preferences window's Reset Section leaves the hidden `scratchPrimary`, `scratchSecondary`, `copyAicb` and
 `aicbMode` settings as they are, and `prefs.reset {category}` still resets them.
-`prefs.reset` run while Preferences is open updates its unchanged fields and preserves edits in the dialog. In the app, `prefs.reset` also resets Smart Guides,
-Snap to Grid and Enable Contextual Task Bar when it resets every category or their category (Smart Guides, Guides &
-Grid and General), and the app chosen for Edit Original when it resets every category or File Handling. A `category`
+`prefs.reset` run while Preferences is open updates its unchanged fields and preserves edits in the dialog.
+In the app, `prefs.reset` also resets the UI-only rows when it resets all categories or the row's own category.
+Smart Guides and Snap to Grid belong to Smart Guides and Guides & Grid, respectively. Enable Contextual Task Bar
+belongs to General. Follow Selected Text is a User Interface preference. Edit Original resets with every category
+or with File Handling. A `category`
 left out or `null` resets every category, and one that is not a string is an error.
 
 `prefs.export {path?}` writes the preferences as a JSON file, `{"format": "vectorcraft-preferences", "version": 1,

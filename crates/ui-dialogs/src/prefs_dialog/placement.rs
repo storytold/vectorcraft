@@ -304,6 +304,7 @@ pub const PREF_PLACEMENT: &[Page] = &[
                     "toolIconSize",
                     "__taskBar",
                     "taskBarPaintPopover",
+                    "taskBarFollowsText",
                     "hideStatusBarSnapping",
                     "showStatusBarTimings",
                     "hidePropertiesSnapOptions",

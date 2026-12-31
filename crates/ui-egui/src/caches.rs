@@ -209,7 +209,7 @@ pub struct CanvasCache {
     pub selection_bounds: Option<((u64, u64), Option<craft_geom::Rect>)>,
     /// Where the Contextual Task Bar hung on the last pass, with the document's uid: a live font preview holds it
     /// there, as the preview changes the selection's bounds under the open list ([`canvas::task_bar::offered`]).
-    pub task_bar_anchor: Option<(u64, Vec<craft_geom::Point>)>,
+    pub task_bar_anchor: Option<(u64, Arc<[Point]>)>,
     /// Selection descriptions and announcements, kept with each open document.
     pub(crate) selection_descriptions: HashMap<u64, canvas::SelectionDescription>,
     /// The last live canvas's document, so returning to a visited tab announces its selection.
@@ -427,6 +427,8 @@ pub struct CanvasCache {
     /// The selected characters' outlines on the page for the alternates row: (document uid,
     /// revision, text object, range) to the quads and whether they are cut.
     pub character_quads: Option<CharacterQuadsCache>,
+    /// The Task Bar's current text layout and selection anchor.
+    pub task_bar_text_anchor: Option<TaskBarTextAnchorCache>,
     /// The Tabs panel's guide line, for (document uid, text object, paragraph, revision): layout is
     /// too slow to run on every frame of a stop's drag.
     pub tabs_guide_axis: Option<TabsGuideAxisCache>,
@@ -686,6 +688,16 @@ pub type GlyphFormFacesCache = ((u64, u64, u64, Option<(NodeId, usize, usize)>, 
 /// [`CanvasCache::character_quads`]: the quads and whether they are cut, for (document uid,
 /// revision, text object, range).
 pub type CharacterQuadsCache = ((u64, u64, NodeId, usize, usize), (Vec<[Point; 4]>, bool));
+
+/// The Task Bar's layout and geometry for one document snapshot, text object and layout-input stamp.
+pub type TaskBarTextPoints = Option<((usize, usize, usize), Option<Arc<[Point]>>)>;
+pub struct TaskBarTextAnchorCache {
+    pub(crate) key: (u64, u64, NodeId, u64),
+    // A weak reference distinguishes a restored revision without keeping the old document alive.
+    pub(crate) snapshot: std::sync::Weak<vectorcraft_doc::Document>,
+    pub(crate) points: TaskBarTextPoints,
+    pub(crate) fallback_layout: Option<(vectorcraft_doc::TextObject, std::sync::Arc<vectorcraft_text::TextLayout>)>,
+}
 
 /// [`CanvasCache::tabs_guide_axis`]: the guide line, for (document uid, text object, paragraph,
 /// revision).

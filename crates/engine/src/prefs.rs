@@ -541,6 +541,8 @@ pub struct Prefs {
     pub auto_collapse_icon_panels: bool,
     /// User Interface › Panels and Tools: open the Contextual Task Bar's Fill and Stroke palette at the chip.
     pub task_bar_paint_popover: bool,
+    /// User Interface › Panels and Tools: anchor the Contextual Task Bar to selected text.
+    pub task_bar_follows_text: bool,
     /// User Interface › Panels and Tools › Hide Snapping Controls in the Status Bar (off by default): the status bar
     /// leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides and Snapping menus.
     pub hide_status_bar_snapping: bool,
@@ -1445,6 +1447,7 @@ impl Default for Prefs {
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
             task_bar_paint_popover: false,
+            task_bar_follows_text: false,
             hide_status_bar_snapping: false,
             show_status_bar_timings: false,
             hide_properties_snap_options: false,
