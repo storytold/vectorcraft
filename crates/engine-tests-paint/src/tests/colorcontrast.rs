@@ -643,6 +643,31 @@ fn a_targeted_layer_row_is_measured_without_the_layers_template_sublayers() {
     }
 }
 
+/// One freeform gradient on objects of different proportions places different numbers of points, so the selected point can
+/// have another opacity in each: the color then has no one answer. The first point has one opacity in both.
+#[test]
+fn points_of_one_color_at_different_opacities_have_no_one_answer() {
+    let mut s = session();
+    let stops = json!([{"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#000000", "opacity": 0.1}]);
+    let shape = |s: &mut Session, x: u32, width: u32| {
+        let id = s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": width, "height": 40})).unwrap()["id"].clone();
+        s.execute("paint.setFill", &json!({"gradient": {"kind": "freeform", "stops": stops}})).unwrap();
+        (id, s.proxy_freeform(false).unwrap().0.points[1].opacity)
+    };
+    let (square, few) = shape(&mut s, 10, 40);
+    let (wide, many) = shape(&mut s, 60, 120);
+    assert!(few < many, "{few}, {many}");
+    s.execute("select.set", &json!({"ids": [square, wide]})).unwrap();
+    s.execute("paint.freeform.selectPoint", &json!({"index": 1})).unwrap();
+    let e = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap_err().to_string();
+    assert!(e.contains("give `opacity`"), "{e}");
+    for (index, params) in [(1, json!({"against": "#ffffff", "opacity": 100})), (0, json!({"against": "#ffffff"}))] {
+        s.execute("paint.freeform.selectPoint", &json!({"index": index})).unwrap();
+        let r = s.execute("color.contrast", &params).unwrap();
+        assert!((ratio(&r) - 21.0).abs() < 1e-6, "point {index}: {r}");
+    }
+}
+
 #[test]
 fn objects_that_draw_one_color_differently_have_no_one_answer() {
     let mut s = session();
