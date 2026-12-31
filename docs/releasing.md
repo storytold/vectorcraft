@@ -124,8 +124,9 @@ and the exit code and shows the end of the app's output. Signing secrets are not
   starts again as another process.
 - macOS: the check starts the signed `VectorCraft.app`. An Intel build on an Apple silicon Mac needs Rosetta.
 - Linux: the check starts the program of the deb, rpm and tar.gz, and then the AppImage in its
-  extract-and-run mode, on an Xvfb display with Mesa's software OpenGL. The check is skipped with a warning if Xvfb or any of
-  `libX11-xcb.so.1`, `libXcursor.so.1`, `libXi.so.6`, and `libxkbcommon-x11.so.0` is missing.
+  extract-and-run mode, on an Xvfb display with Mesa's software OpenGL. If Xvfb or any of
+  `libX11-xcb.so.1`, `libXcursor.so.1`, `libXi.so.6`, and `libxkbcommon-x11.so.0` is missing, the
+  packaging fails on GitHub Actions. Elsewhere the check is skipped with a warning.
   Xvfb also runs with a filtered environment that excludes signing secrets.
 
 A nightly build has no control channel, so the check does not run for it. The daily dry run of
