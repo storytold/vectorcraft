@@ -13198,7 +13198,8 @@ where many blending groups are nested around it. An object in the art with a ble
 one blends as a whole. Both previews darken any other symbol, image or mesh in that art as one picture, and without such
 a white in it also any other type with its inline graphics, and object with a 3D effect or an effect
 that makes pixels, such as Gaussian Blur or Rasterize. An isolated or knockout group darkens as one picture in a brush
-without such a white; with one anywhere in the brush, an isolated group covers the ink below it. The faces
+without such a white; with one anywhere in the brush, an isolated group covers the ink below it. A white at 0%
+opacity is no such white, nor is a white character fill or stroke at 0%. The faces
 that a 3D effect makes from an overprinting fill or stroke, and overprinting art in a symbol mapped onto them, knock
 out in both previews, as they do in exported and printed art; this rule is VectorCraft's own. A colorized
 image overprints as a whole: when one of its fills or strokes with an opacity above 0 draws a shape (Convert to Shape

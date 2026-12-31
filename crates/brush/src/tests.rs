@@ -4984,6 +4984,26 @@ fn preview_white_spaces_knock_out_only_with_a_drawn_bar() {
     }
 }
 
+/// White characters whose fill or stroke is at 0% opacity don't knock out, in preview or on the plates.
+#[test]
+fn white_characters_at_no_opacity_do_not_knock_out() {
+    let white = Paint::solid(Color::WHITE);
+    let discards = |paint: &Paint| paint == &white;
+    let style = CharStyle { font_family: "Source Sans 3".into(), stroke_width: 1.0, ..Default::default() };
+    for (fill, stroke, fill_opacity, stroke_opacity, knocks_out) in [
+        (white.clone(), Paint::None, 0.0, 1.0, false),
+        (white.clone(), Paint::None, 0.01, 0.0, true),
+        (Paint::None, white.clone(), 1.0, 0.0, false),
+        (Paint::None, white.clone(), 0.0, 0.01, true),
+        (white.clone(), white.clone(), 0.0, 0.0, false),
+    ] {
+        let style = CharStyle { fill, stroke, fill_opacity, stroke_opacity, ..style.clone() };
+        let art = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "i", style))));
+        assert_eq!(art_knocks_out(&art, &discards), knocks_out, "fill {fill_opacity}, stroke {stroke_opacity}");
+        assert_eq!(brush_has_knockout(&art, &discards), knocks_out, "fill {fill_opacity}, stroke {stroke_opacity}");
+    }
+}
+
 /// White characters that draw nothing don't knock out in preview. A soft hyphen can draw a hyphen.
 #[test]
 fn preview_white_format_controls_do_not_knock_out() {

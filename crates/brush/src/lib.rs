@@ -2810,7 +2810,8 @@ fn text_knocks_out(t: &vectorcraft_doc::TextObject, discards_white: &dyn Fn(&Pai
     let mut bars = None;
     t.runs.iter().enumerate().any(|(i, r)| {
         r.inline.is_none()
-            && (discards_white(&r.style.fill) || r.style.stroke_width > 0.0 && discards_white(&r.style.stroke))
+            && (r.style.fill_opacity > 0.0 && discards_white(&r.style.fill)
+                || r.style.stroke_width > 0.0 && r.style.stroke_opacity > 0.0 && discards_white(&r.style.stroke))
             && (on_plate
                 || !r.text.chars().all(blank)
                 || (r.style.underline || r.style.strikethrough)
