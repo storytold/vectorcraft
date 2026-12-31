@@ -9562,6 +9562,27 @@ fn a_character_fill_opacity_pick_is_kept_for_a_labels_kind() {
     assert_eq!((st.fill_opacity, st.fill.color().map(|c| c.to_hex()).as_deref()), (0.3, Some("#000000")));
 }
 
+/// Regenerated labels use the repaired dimensions and opacities of the saved template.
+#[test]
+fn graph_labels_regenerate_with_clamped_template_opacities() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let mut d = (*s.doc().unwrap().doc).clone();
+    let st = CharStyle { size: -2.0, fill_opacity: -0.2, stroke_opacity: 1.2, ..Default::default() };
+    d.node_mut(id).unwrap().extras_mut().graph.as_deref_mut().unwrap().label_styles.values = Some(st.clone());
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&d, false));
+    s.execute("document.open", &json!({"name": "Graph.vectorcraft", "dataBase64": data})).unwrap();
+
+    let mut expected = st;
+    expected.keep_dimensions_in_range();
+    let kept = spec(&s, id).label_styles.values.unwrap();
+    let values = |st: &CharStyle| (st.size, st.fill_opacity, st.stroke_opacity);
+    assert_eq!(values(&kept), values(&expected));
+    label_looks(&mut s, id);
+    assert_eq!(values(&label_run_style(&s, id, "Axes", "0")), values(&expected));
+}
+
 /// Default Fill and Stroke clears character opacity on the label and in its kept style, and Undo restores both.
 #[test]
 fn default_paint_resets_character_opacity_and_undo_restores_it() {

@@ -287,6 +287,51 @@ fn loaded_styles_out_of_range_are_skipped() {
     assert_eq!(listed(&mut s, "charStyle"), [NORMAL_CHAR, "Fine"]);
 }
 
+/// Saves out-of-range opacities in both kinds of named style.
+fn file_with_invalid_style_opacities(d: &Document) -> String {
+    let mut d = d.clone();
+    let attrs = || json!({"fill_opacity": -0.2, "stroke_opacity": 1.2}).as_object().unwrap().clone();
+    d.char_styles.push(TextStyleDef::new("Invalid Character", attrs()));
+    d.para_styles.push(TextStyleDef { char_attrs: attrs(), ..TextStyleDef::new("Invalid Paragraph", Map::new()) });
+    d.char_styles.push(TextStyleDef::new("Valid Character", Map::new()));
+    d.para_styles.push(TextStyleDef::new("Valid Paragraph", Map::new()));
+    vectorcraft_format::base64_encode(&vectorcraft_format::save(&d, false))
+}
+
+/// The style repair also applies to characters styled after the document opens.
+#[test]
+fn opened_named_styles_apply_clamped_character_opacities() {
+    for (kind, name) in [("charStyle", "Invalid Character"), ("paraStyle", "Invalid Paragraph")] {
+        let (mut s, id) = session_with_text("Title");
+        let data = file_with_invalid_style_opacities(&s.doc().unwrap().doc);
+        s.execute("document.open", &json!({"name": "Styles.vectorcraft", "dataBase64": data})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let attrs = if kind == "charStyle" {
+            &d.char_styles.iter().find(|st| st.name == name).unwrap().attrs
+        } else {
+            &d.para_styles.iter().find(|st| st.name == name).unwrap().char_attrs
+        };
+        assert_eq!((attrs["fill_opacity"].as_f64(), attrs["stroke_opacity"].as_f64()), (Some(0.0), Some(1.0)));
+        s.execute(&format!("{kind}.apply"), &json!({"name": name, "id": id, "clearOverrides": true})).unwrap();
+        let st = &runs(&s, id)[0].style;
+        assert_eq!((st.fill_opacity, st.stroke_opacity), (0.0, 1.0));
+    }
+}
+
+/// Styles loaded from another file come in with their character opacities in range.
+#[test]
+fn loaded_named_styles_have_their_character_opacities_in_range() {
+    let (mut s, _) = session_with_text("Title");
+    let data = file_with_invalid_style_opacities(&s.doc().unwrap().doc);
+    s.execute("textStyle.loadAll", &json!({"name": "Styles.vectorcraft", "dataBase64": data})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let ch = &d.char_styles.iter().find(|st| st.name == "Invalid Character").unwrap().attrs;
+    let para = &d.para_styles.iter().find(|st| st.name == "Invalid Paragraph").unwrap().char_attrs;
+    for attrs in [ch, para] {
+        assert_eq!((attrs["fill_opacity"].as_f64(), attrs["stroke_opacity"].as_f64()), (Some(0.0), Some(1.0)));
+    }
+}
+
 /// A loaded style brings the pattern it paints with, renamed when the document has another pattern
 /// of that name, as Paste brings it; a global color whose name the document gives another color
 /// is the document's.

@@ -109,6 +109,38 @@ fn see_through_decorated_type_paints_one_fill_with_invisible_text() {
     }
 }
 
+/// A see-through run stays live when overlapping glyphs share one PDF text object.
+#[test]
+fn see_through_run_outlines_only_overlaps_across_text_objects() {
+    for (text, tracking, leading, fill_opacity, outlined) in
+        [("HHH", -500.0, 60.0, 0.5, false), ("H\nH", 0.0, 60.0, 0.5, false), ("H\nH", 0.0, 1.0, 0.5, true), ("H\nH", 0.0, 1.0, 1.0, false)]
+    {
+        let st = CharStyle { fill_opacity, tracking, leading: Some(leading), ..style(48.0) };
+        let t = TextObject::point(Point::new(20.0, 80.0), text, st);
+        let written = ops(&doc(vec![t]));
+        assert!(written.contains(" BT "), "{text:?} at {leading}: expected text");
+        assert_eq!(written.contains(" 3 Tr "), outlined, "{text:?} at {leading}, opacity {fill_opacity}");
+    }
+}
+
+/// Gradient alpha counts when glyphs meet across text objects or with decoration bars.
+#[test]
+fn gradient_fill_outlines_only_visible_translucent_overlaps() {
+    for (text, underline) in [("Hg", true), ("H\nH", false)] {
+        for (stop_opacity, fill_opacity, outlined) in [(0.0, 1.0, false), (0.0, 0.5, false), (0.5, 1.0, true), (1.0, 1.0, false)] {
+            let mut gradient = Gradient::default();
+            for stop in &mut gradient.stops {
+                stop.opacity = stop_opacity;
+            }
+            let fill = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+            let st = CharStyle { fill, fill_opacity, underline, leading: Some(1.0), ..style(48.0) };
+            let t = TextObject::point(Point::new(20.0, 80.0), text, st);
+            let written = ops(&doc(vec![t]));
+            assert_eq!(written.contains(" 3 Tr "), outlined, "{text:?}, stop opacity {stop_opacity}, fill opacity {fill_opacity}");
+        }
+    }
+}
+
 /// Type that a Transform effect only moves and copies, on the type or on its group, is written as
 /// text, the copies too.
 #[test]

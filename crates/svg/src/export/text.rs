@@ -256,11 +256,21 @@ impl Writer<'_> {
         }
         // Readers paint glyphs and decoration bars separately, so a see-through fill can show twice.
         let see_through = |opacity: f32| opacity > 0.0 && opacity < 1.0;
-        let see_through_fill = |r: &vectorcraft_doc::TextRun| see_through(r.style.fill_opacity) && !r.style.fill.is_none();
-        let decorated_fill = |r: &vectorcraft_doc::TextRun| see_through_fill(r) && (r.style.underline || r.style.strikethrough);
-        let overlapping = !self.opts.outline_text
-            && t.runs.iter().any(see_through_fill)
-            && (t.runs.iter().any(decorated_fill) || vectorcraft_effects::run_fills_overlap(&lay, |i| t.runs.get(i).is_some_and(see_through_fill)));
+        let overlapping = !self.opts.outline_text && {
+            use vectorcraft_doc::coverage::{draws_color, paint_shows_below};
+
+            let see_through_fills: Vec<_> = t
+                .runs
+                .iter()
+                .map(|r| {
+                    let (fill, opacity) = (&r.style.fill, r.style.fill_opacity);
+                    opacity > 0.0 && draws_color(fill) && (see_through(opacity) || paint_shows_below(fill))
+                })
+                .collect();
+            see_through_fills.iter().any(|&f| f)
+                && (t.runs.iter().zip(&see_through_fills).any(|(r, &f)| f && (r.style.underline || r.style.strikethrough))
+                    || vectorcraft_effects::run_fills_overlap(&lay, |i| see_through_fills.get(i).copied().unwrap_or_default()))
+        };
         if overlapping {
             self.warn("type with a see-through fill and overlapping glyphs or text decorations is exported as outlines to keep its look");
         }
@@ -277,8 +287,12 @@ impl Writer<'_> {
             || turned_cluster
             || turned_decoration;
         // The strokes of neighboring letters often meet, so type with a see-through one stays text.
-        let see_through_stroke =
-            |i: usize| t.runs.get(i).filter(|r| see_through(r.style.stroke_opacity) && r.style.has_stroke()).map(|r| r.style.stroke_layer());
+        let see_through_stroke = |i: usize| {
+            t.runs
+                .get(i)
+                .filter(|r| r.style.stroke_align == StrokeAlign::Center && see_through(r.style.stroke_opacity) && r.style.has_stroke())
+                .map(|r| r.style.stroke_layer())
+        };
         if !outlined
             && (0..t.runs.len()).any(|i| see_through_stroke(i).is_some())
             && vectorcraft_effects::run_strokes_overlap(&lay, see_through_stroke)
