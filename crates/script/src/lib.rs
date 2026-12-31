@@ -39,7 +39,8 @@ pub use report::{
     function, kind_id, load_module, located, preprocessor_error, rejections_report, vc_log,
 };
 pub use run::{
-    Counts, Host, KeptMaps, Link, NO_RUN, OVER_GROWTH, Written, bridge_bytes, bump, clock, current, growth_bytes, growth_objects, millis, slowest,
+    Counts, EngineView, Host, KeptMaps, Link, NO_RUN, OVER_GROWTH, Written, bridge_bytes, bump, clock, current, growth_bytes, growth_objects, millis,
+    slowest,
 };
 #[cfg(any(test, feature = "test-access"))]
 pub use run::{

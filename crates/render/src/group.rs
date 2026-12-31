@@ -5,9 +5,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::kurbo::Shape as _;
 use craft_geom::{Affine, BezPath, FillRule, Rect};
 use vectorcraft_color::{BlendMode as Blend, Paint};
-use vectorcraft_doc::{Knockout, Node, NodeKind, Shared, SymbolBoxes};
+use vectorcraft_doc::{AppearanceItem, Knockout, Node, NodeKind, Shared, SymbolBoxes};
 use vello_cpu::peniko::{self, BlendMode, Compose, Mix};
 use vello_cpu::{Pixmap, RenderContext};
 
@@ -617,12 +618,31 @@ impl Renderer {
         (blends, shows)
     }
 
+    /// Return a pixel-aligned cover for a layer that draws only the art inside `path`.
+    /// Return no cover when the path is off the context or an active clip path would fade the art's edge twice.
+    /// An open filter layer uses a padded source viewport, so a cover clamped to the scene would cut its source.
+    pub(crate) fn pixels_over(&self, ctx: &RenderContext, f: &Frame, path: &BezPath) -> Option<BezPath> {
+        #[cfg(test)]
+        if WHOLE_LAYERS.get() {
+            return None;
+        }
+        if self.held.filter_layer || !self.clip_paths.is_empty() {
+            return None;
+        }
+        let r = region(ctx, f, Some(path.bounding_box()))?;
+        let (x, y) = (f64::from(r.x), f64::from(r.y));
+        Some(Rect::new(x, y, x + f64::from(r.w), y + f64::from(r.h)).to_path(0.1))
+    }
+
     /// Draw knockout element `c` in a layer composited with `compose`: as its knockout shape
     /// (`DestOut` erases what the elements below drew there, `SrcOver` draws the shape), or as
     /// itself (`Plus` adds it).
     pub(crate) fn knockout_pass(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>, compose: Compose) {
-        ctx.set_transform(Affine::IDENTITY);
-        ctx.push_layer(None, Some(BlendMode::new(Mix::Normal, compose)), None, None, None);
+        // The layer of a piece that paints nothing outside its outline covers the piece alone: a
+        // warped image has thousands of them.
+        let outline = c.knockout_outline().filter(|o| crate::live::painted_straight(c) && paints_inside(o));
+        let cover = outline.and_then(|o| self.clip_of(f.doc, o)).and_then(|area| self.pixels_over(ctx, f, &area.0));
+        push_piece_layer(ctx, cover.as_ref(), compose);
         self.nested += 1;
         let shape = compose != Compose::Plus && !c.knockout_shape;
         // A piece of a mesh-warped image knocks out its whole triangle, where its neighbors
@@ -864,6 +884,36 @@ fn region(ctx: &RenderContext, f: &Frame, bounds: Option<Rect>) -> Option<Region
     };
     let (x0, y0, x1, y1) = (r.x0.floor().max(0.0), r.y0.floor().max(0.0), r.x1.ceil().min(full.x1), r.y1.ceil().min(full.y1));
     (x1 > x0 && y1 > y0).then_some(Region { x: x0 as u16, y: y0 as u16, w: (x1 - x0) as u16, h: (y1 - y0) as u16 })
+}
+
+/// Does the outline `o` of a mesh-warped image's piece paint nothing outside its area: is it a path
+/// without a stroke and without an effect?
+fn paints_inside(o: &Node) -> bool {
+    let inside = |i: &AppearanceItem| match i {
+        AppearanceItem::Fill(fill) => fill.effects.is_empty(),
+        AppearanceItem::Stroke(stroke) => !stroke.visible || matches!(stroke.paint, Paint::None),
+    };
+    matches!(o.kind, NodeKind::Path { .. }) && o.appearance.effects.is_empty() && o.appearance.items.iter().all(inside)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The pixels each layer that [`push_piece_layer`] opened on this thread covers.
+    pub(crate) static PIECE_LAYERS: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(vec![]) };
+    /// Whether [`Renderer::pixels_over`] gives no cover on this thread, so every piece's layer is whole.
+    pub(crate) static WHOLE_LAYERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Open a layer composited with `compose` over the pixels in `cover` ([`Renderer::pixels_over`]), or over
+/// the whole context without it.
+pub(crate) fn push_piece_layer(ctx: &mut RenderContext, cover: Option<&BezPath>, compose: Compose) {
+    #[cfg(test)]
+    PIECE_LAYERS.with_borrow_mut(|areas| {
+        areas.push(cover.map_or(f64::from(ctx.width()) * f64::from(ctx.height()), |path| path.bounding_box().area()));
+    });
+    ctx.set_transform(Affine::IDENTITY);
+    ctx.set_fill_rule(fill_rule(FillRule::NonZero));
+    ctx.push_layer(cover, Some(BlendMode::new(Mix::Normal, compose)), None, None, None);
 }
 
 /// The pixel region of `ctx` that `bounds` covers ([`region`]), and the frame that draws into a

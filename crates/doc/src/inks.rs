@@ -9,8 +9,8 @@ use craft_geom::{Point, Rect};
 use vectorcraft_color::cms::{Cms, Intent, Model, PROCESS_PLATES, with_ink_table};
 use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::gradient::SpotMix;
-use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{BlendMode, Color, Freeform, Gradient, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::swatch::{InkColor, REGISTRATION};
+use vectorcraft_color::{BlendMode, Color, Freeform, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 
 use crate::{Appearance, AppearanceItem, ColorMode, Document, Effect, Node, NodeKind};
 
@@ -152,24 +152,81 @@ pub type StopPlates = Option<[f32; 4]>;
 pub fn stop_inks(doc: &Document, c: &Cms, color: &Color, link: Link, plates: StopPlates, intent: Intent) -> Inks {
     let mut ink = inks(doc, c, color, link, intent);
     if let (Some(p), Some((name, tint))) = (plates, &ink.spot) {
-        let mut cmyk = p.map(ink_amount);
-        if let Some(i) = process_plate(name) {
-            cmyk[i] = 1.0 - (1.0 - cmyk[i]) * (1.0 - tint);
-        }
-        ink.cmyk = cmyk;
+        ink.cmyk = plates_with(name, *tint, p);
     }
     ink
+}
+
+/// The amounts that `plates` print beside `tint` of the spot ink `name`, which prints on them too when it is named like
+/// one of them.
+fn plates_with(name: &str, tint: f32, plates: [f32; 4]) -> [f32; 4] {
+    let mut cmyk = plates.map(ink_amount);
+    if let Some(i) = process_plate(name) {
+        cmyk[i] = 1.0 - (1.0 - cmyk[i]) * (1.0 - tint);
+    }
+    cmyk
 }
 
 /// Display a newly chosen tint of an existing mixed spot/process stop using the same process
 /// equivalent and ink layering as print. The imported alternate-color transform is not stored;
 /// callers keep the original display color when the tint has not changed.
 pub fn mixed_stop_color(doc: &Document, cms: &Cms, name: &str, tint: f32, plates: [f32; 4], intent: Intent) -> Option<Color> {
-    let ink = stop_inks(doc, cms, &Color::BLACK, Some((name, tint)), Some(plates), intent);
-    let (name, tint) = ink.spot?;
-    let equivalent = spot_color(doc, &name).map_or([0.0; 4], |color| cms.to_cmyk(&color.tinted(tint), intent));
-    let [c, m, y, k] = std::array::from_fn(|i| 1.0 - (1.0 - ink.cmyk[i]) * (1.0 - equivalent[i]));
-    Some(Color::cmyk(c, m, y, k))
+    let swatch = spot_swatch(doc, name).filter(|_| name != REGISTRATION)?;
+    let ink = doc.own_ink(swatch).or_else(|| Some(doc.linked_color(swatch.paint.color()?, true).into()))?;
+    Some(mixed_ink_color(cms, name, ink, tint, plates, intent))
+}
+
+/// [`mixed_stop_color`] for the spot ink `name` that shows `ink`. An ink named like a process plate prints on that
+/// plate, whatever its color.
+fn mixed_ink_color(cms: &Cms, name: &str, ink: InkColor, tint: f32, plates: [f32; 4], intent: Intent) -> Color {
+    let tint = ink_amount(tint);
+    let printed = plates_with(name, tint, plates);
+    let equivalent = if process_plate(name).is_some() { [0.0; 4] } else { cms.to_cmyk(&ink.tinted(tint), intent) };
+    let [c, m, y, k] = std::array::from_fn(|i| 1.0 - (1.0 - printed[i]) * (1.0 - equivalent[i]));
+    Color::cmyk(c, m, y, k)
+}
+
+/// The color that a gradient stop with process plates takes when the swatch it links to changes, or is replaced by
+/// another one. The stop's color is how the ink and the plates look together, which is no tint of the swatch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MixedStops {
+    /// The ink is the one the stop had: it keeps its color.
+    Keep,
+    /// The ink shows this color now: the stop takes the color of its new mix, as [`mixed_stop_color`] gives it.
+    Mix(InkColor),
+    /// The swatch is no spot color, and plates beside it don't print: the stop shows a tint of the swatch. It loses its
+    /// plates when `unplate`, where the swatch it had is a spot color and they did print.
+    Tint { unplate: bool },
+}
+
+impl MixedStops {
+    /// How stops linked to `from` follow when they link to `to`, a swatch that shows `shown`.
+    pub fn of(from: &vectorcraft_color::Swatch, to: &vectorcraft_color::Swatch, shown: InkColor) -> Self {
+        let color = to.paint.color().filter(|_| to.spot);
+        if color.is_none() {
+            Self::Tint { unplate: from.spot }
+        } else if from.spot && from.paint.color() == color && process_plate(&from.name) == process_plate(&to.name) {
+            Self::Keep
+        } else {
+            Self::Mix(shown)
+        }
+    }
+
+    /// The color of `stop`, which has its new link, tint and tint color, for [`Paint::map_links_mixing`].
+    pub fn color(self, stop: &mut GradientStop) -> Option<Color> {
+        match (self, stop.swatch.as_deref(), stop.plates) {
+            (Self::Keep, ..) => None,
+            (Self::Tint { unplate: false }, ..) => Some(stop.color),
+            (Self::Mix(ink), Some(name), Some(plates)) => {
+                let cms = vectorcraft_color::cms::active();
+                Some(mixed_ink_color(&cms, name, ink, stop.tint, plates, cms.settings().intent))
+            }
+            _ => {
+                stop.plates = None;
+                Some(stop.color)
+            }
+        }
+    }
 }
 
 /// The spot inks a gradient's stops are linked to, which [`Self::mixed`] prints over each other. It

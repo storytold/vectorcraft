@@ -765,6 +765,9 @@ struct SnapKey {
     revision: (u64, u64),
     /// A clipping path's live geometry can change which artwork edges are visible.
     trim: u64,
+    /// The fonts, plug-ins and placed files as they were: they shape type, symbol art and the clipping
+    /// paths that decide which art shows ([`hover_inputs`](crate::select::hover_inputs)).
+    inputs: (u64, u64),
     exclude: Vec<NodeId>,
     screen: Option<ScreenFrame>,
     isolation: Option<NodeId>,
@@ -782,6 +785,7 @@ impl SnapKey {
         Self {
             revision: cx.revision,
             trim: vectorcraft_effects::stroke::trim_key(),
+            inputs: crate::select::hover_inputs(),
             exclude: exclude.to_vec(),
             screen: cx.screen,
             isolation: cx.isolation,
@@ -812,6 +816,8 @@ impl SnapKey {
 /// snapped point compares two of these to see whether a click would still snap the same way.
 #[derive(PartialEq)]
 pub(crate) struct SnapSettings {
+    /// The fonts, plug-ins and placed files as they were, as in [`SnapKey`].
+    inputs: (u64, u64),
     screen: Option<ScreenFrame>,
     zoom: f64,
     isolation: Option<NodeId>,
@@ -825,8 +831,9 @@ pub(crate) struct SnapSettings {
 
 impl SnapSettings {
     pub(crate) fn of(cx: &ToolContext) -> Self {
-        let SnapKey { screen, isolation, view, snap_to_glyph, style, tolerances, scope, .. } = SnapKey::of(cx, &[]);
+        let SnapKey { inputs, screen, isolation, view, snap_to_glyph, style, tolerances, scope, .. } = SnapKey::of(cx, &[]);
         Self {
+            inputs,
             screen,
             zoom: cx.zoom,
             isolation,

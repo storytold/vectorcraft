@@ -62,6 +62,8 @@ pub(super) struct Notes {
     from: usize,
     /// The last automatic number given, and its style.
     last: Option<(u32, NumberStyle)>,
+    /// The section of the last one.
+    section: usize,
     /// An automatic number doesn't follow the one before it.
     broken: bool,
     /// Notes were numbered in place of a format VectorCraft doesn't have, and by section where the
@@ -95,9 +97,9 @@ impl Notes {
         let number = u32::from(rule.start) + self.count;
         self.count += 1;
         self.broken |= self.last.is_some_and(|(last, style)| (last + 1, style) != (number, rule.style));
-        // Its page can hold an earlier note, of its section or of the one before.
-        self.paged |= rule.paged && self.last.is_some();
-        self.last = Some((number, rule.style));
+        // Its page can hold an earlier note, of its section or of one before.
+        self.paged |= rule.paged && self.last.is_some() && self.section >= rule.page;
+        (self.last, self.section) = (Some((number, rule.style)), rule.section);
         self.replaced |= rule.replaced;
         rule.style.format(number)
     }
@@ -304,7 +306,7 @@ mod tests {
 
     #[test]
     fn letters_and_roman_numerals_past_3999_are_digits_at_the_reference_and_in_the_note() {
-        let rule = |_| Rule { style: NumberStyle::LowerRoman, replaced: false, start: 3999, paged: false, from: 0 };
+        let rule = |_| Rule { style: NumberStyle::LowerRoman, replaced: false, start: 3999, paged: false, section: 0, page: 0, from: 0 };
         let mut notes = [Notes::default(), notes(2, rule)];
         let marks = [refer(&mut notes, 0), refer(&mut notes, 1)];
         assert_eq!(marks, [Some("mmmcmxcix".to_string()), Some("4000".to_string())]);
@@ -315,7 +317,7 @@ mod tests {
     fn long_numbers_repeated_at_many_notes_count_toward_the_limit_on_text() {
         // Each note is the first of a section whose numbers restart at 3,978: the letter z 153 times.
         let most = text::MAX_TEXT / 153;
-        let rule = |from| Rule { style: NumberStyle::LowerLetters, replaced: false, start: 3978, paged: false, from };
+        let rule = |from| Rule { style: NumberStyle::LowerLetters, replaced: false, start: 3978, paged: false, section: from, page: 0, from };
         let sheet = Sheet::default();
         let mut r = Reader::new(&sheet, &[], &[]);
         r.notes = [notes(most + 2, rule), Notes::default()];

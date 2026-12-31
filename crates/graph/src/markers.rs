@@ -31,7 +31,7 @@ pub(super) fn fit_design(d: &mut Document, art: &Node, cell: Rect) -> Option<Arc
     let a = fit_affine(GraphDesign::frame(art)?, cell);
     // Strokes, effects, pattern tiles and unlinked opacity masks scale with the art.
     let art = super::placed(art.clone(), a);
-    Some(Arc::new(d.reid(&art)))
+    Some(Arc::new(d.reid_drawn(art)))
 }
 
 /// The map that puts a design's frame `frame` on `cell` ([`fit_design`]).

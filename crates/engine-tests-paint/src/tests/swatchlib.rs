@@ -248,6 +248,7 @@ fn library_commands_refuse_params_of_the_wrong_form() {
         ("swatch.library.save", json!({"user": "true"}), "`user` must be true or false"),
         ("swatch.library.save", json!({"path": 5}), "`path` must be a string"),
         ("swatch.library.save", json!({"format": 5}), "`format` must be a string"),
+        ("swatch.library.save", json!({"format": ""}), "unknown format ``"),
         ("swatch.library.save", json!({"name": 5}), "`name` must be a string"),
         ("swatch.library.save", json!({"names": "Grays"}), "`names` must be a list of names"),
         ("swatch.library.load", json!({"path": 5, "data": data}), "`path` must be a string"),
@@ -323,6 +324,22 @@ fn libraries_saved_in_the_user_folder_are_user_defined() {
     assert_eq!(r["library"], "user/Library.vcswatches");
     assert_eq!(cmd::swatchlib::library(&s, "user/Library.vcswatches").map(|(info, _)| info.name), Some("...".into()));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn save_infers_the_format_from_the_file_name() {
+    let dir = temp_dir("save-extension");
+    let mut s = session();
+    let folder = dir.join("palette.v2");
+    std::fs::create_dir(&folder).unwrap();
+    let native = folder.join("out");
+    assert_eq!(run(&mut s, "swatch.library.save", json!({"path": native}))["format"], "vcswatches");
+    let data: Value = serde_json::from_slice(&std::fs::read(&native).unwrap()).unwrap();
+    assert_eq!(data["format"], "vcswatches");
+
+    let css = dir.join(".css");
+    assert_eq!(run(&mut s, "swatch.library.save", json!({"path": css}))["format"], "css");
+    assert!(std::fs::read_to_string(&css).unwrap().contains("  --white: #ffffff;"));
 }
 
 /// Refreshing User Defined keeps the parsed library while its bytes match and picks up replacements and removals.
@@ -2574,6 +2591,7 @@ fn swatch_exchange_files_save_with_models_kinds_and_groups() {
     let path = dir.join("out.ase").to_string_lossy().to_string();
     assert_eq!(run(&mut s, "swatch.library.save", json!({ "path": path }))["format"], "ase");
     assert!(std::fs::read(&path).unwrap().starts_with(b"ASEF"));
+    assert_eq!(run(&mut s, "swatch.library.save", json!({ "path": dir.join("out") }))["format"], "vcswatches");
     let e = s.execute("swatch.library.save", &json!({"format": "aco"})).unwrap_err().to_string();
     assert!(e.contains("vcswatches, gpl, ase or css"), "{e}");
     let _ = std::fs::remove_dir_all(dir);
@@ -2645,6 +2663,7 @@ fn css_libraries_print_two_spot_inks_of_a_gradient_over_each_other() {
         })
         .unwrap();
         let r = run(&mut s, "swatch.library.save", json!({"format": "css", "names": ["Blend", "Brand"]}));
+        assert_eq!(r["warnings"], json!([]), "{mode}: every stop fits");
         let css = r["data"].as_str().unwrap();
         assert!(!css.contains("-ink:"), "{mode}: the inks are not saved: {css}");
         let value = css_value(css, "--blend");
@@ -2693,6 +2712,9 @@ fn css_libraries_hold_a_long_spot_gradient_to_the_stop_limit() {
         })
         .unwrap();
         let r = run(s, "swatch.library.save", json!({"format": "css", "names": ["Long"]}));
+        let warnings = r["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].as_str().unwrap().ends_with(": Long"), "the swatch is named once: {warnings:?}");
         css_value(r["data"].as_str().unwrap(), "--long").to_string()
     };
     let value = css(&mut s, gradient.clone());
@@ -2718,12 +2740,39 @@ fn css_libraries_hold_a_long_spot_gradient_to_the_stop_limit() {
         }
     }
 
+    // Leave a span that needs opacity stops after the spot mixes have filled the budget.
+    let mut translucent = gradient.clone();
+    for stop in &mut translucent.stops {
+        stop.offset *= 0.5;
+    }
+    translucent.stops.push(GradientStop { opacity: 0.1, ..GradientStop::new(1.0, Color::BLACK) });
+    assert_eq!(css(&mut s, translucent).matches('%').count(), MAX_SPREAD_STOPS);
+
+    let mut fades = gradient.without_links();
     // A gradient with more stops of its own than the limit gets no more than those.
     let own = MAX_SPREAD_STOPS + 1;
     let mut longer = gradient;
     let last = (own - 1) as f32;
     longer.stops = (0..own).map(|i| GradientStop { offset: i as f32 / last, ..longer.stops[i % 2].clone() }).collect();
     assert_eq!(css(&mut s, longer).matches('%').count(), own);
+
+    for stop in fades.stops.iter_mut().skip(1).step_by(2) {
+        stop.opacity = 0.0;
+    }
+    s.edit("Swatches", |d, _| {
+        let paint = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(fades)));
+        let fade = vectorcraft_color::Swatch { name: "Fade".into(), paint, global: false, spot: false };
+        let at = d.swatches.iter().position(|w| w.name == "Long").unwrap();
+        d.swatches.insert(at, fade.clone());
+        let grouped = vectorcraft_color::Swatch { name: "Long".into(), ..fade };
+        d.swatch_groups.push(vectorcraft_color::SwatchGroup { name: "Kit".into(), swatches: vec![grouped] });
+        Ok(())
+    })
+    .unwrap();
+    let r = run(&mut s, "swatch.library.save", json!({"format": "css", "names": ["Fade", "Long"]}));
+    let warnings = r["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].as_str().unwrap().ends_with(": Fade, Long, Long"), "{warnings:?}");
 }
 
 #[test]

@@ -183,7 +183,7 @@ pub(super) fn new_swatch(app: &mut VectorcraftApp, sel: &[String], m: Mods) {
         crate::panels::run_or_report(app, "ui.newSwatch", json!({"spot": spot, "global": global, "group": group}));
         return;
     }
-    let mut params = crate::panels::swatch_paint_params(&paint);
+    let mut params = crate::panels::stored_paint_params(&paint);
     if paint.color().is_some() {
         params["spot"] = json!(spot);
         params["global"] = json!(global);

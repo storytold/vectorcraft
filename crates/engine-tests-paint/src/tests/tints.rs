@@ -71,6 +71,57 @@ fn a_swatch_applies_at_a_tint_and_the_tint_follows_swatch_edits() {
     assert!(s.execute("paint.setFill", &json!({"color": "#ff0000", "tint": 50})).is_err(), "a tint needs a swatch");
 }
 
+/// Each command that takes a paint for a fill, a stroke or a part refuses a tint without a swatch, and
+/// changes nothing. It takes the tint of a swatch. A saved step paints without the stray tint.
+#[test]
+fn commands_that_take_a_paint_refuse_a_tint_without_a_swatch() {
+    let mut s = inks();
+    let square = rect(&mut s);
+    let parts = [rect(&mut s).0, rect(&mut s).0];
+    let instance = run(&mut s, "symbol.new", json!({"name": "Pair", "ids": parts, "type": "dynamic"}))["id"].clone();
+    let commands = [
+        ("appearance.setItem", json!({"ids": [square.0], "index": 0}), None),
+        ("symbol.instance.setAppearance", json!({"id": instance, "path": [0]}), Some("fill")),
+        ("symbol.instance.setAppearance", json!({"id": instance, "path": [0]}), Some("stroke")),
+        ("shapeBuilder.copyRegion", json!({"ids": [square.0], "point": [20, 20]}), Some("fill")),
+        ("shapeBuilder.copyRegion", json!({"ids": [square.0], "point": [20, 20]}), Some("stroke")),
+        ("shapeBuilder.merge", json!({"ids": [square.0], "points": [[20, 20]]}), Some("fill")),
+    ];
+    let given = |target: &Value, part: Option<&str>, paint: Value| {
+        let mut p = target.clone();
+        match part {
+            Some(part) => p[part] = paint,
+            None => p.as_object_mut().unwrap().extend(paint.as_object().unwrap().clone()),
+        }
+        p
+    };
+    let undo_len = |s: &Session| s.doc().unwrap().history.undo.len();
+    let before = (doc(&s).clone(), undo_len(&s));
+    for (cmd, target, part) in &commands {
+        for paint in [json!({"color": "#ff0000", "tint": 50}), json!({"tint": 50})] {
+            let p = given(target, *part, paint);
+            let e = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(e.contains("`tint` goes with"), "{cmd} {p}: {e}");
+            assert!((doc(&s).clone(), undo_len(&s)) == before, "{cmd} {p} changed something");
+        }
+    }
+    let half_ink = |s: &Session| {
+        let mut painted = 0;
+        doc(s).visit_paints(&mut |p| painted += usize::from(*p == linked(MAGENTA.tinted(0.5), "Ink", 0.5)));
+        painted
+    };
+    for (cmd, target, part) in &commands {
+        assert_eq!(half_ink(&s), 0, "before {cmd}");
+        run(&mut s, cmd, given(target, *part, json!({"swatch": "Ink", "tint": 50})));
+        assert!(half_ink(&s) > 0, "{cmd} {part:?} paints with half the ink");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    for (color, tint) in [("#ff0000", json!(50)), ("#00ff00", json!("50"))] {
+        s.replay("appearance.setItem", &json!({"ids": [square.0], "index": 0, "color": color, "tint": tint})).unwrap();
+        assert_eq!(fill(&s, square), Paint::solid(Color::from_hex(color).unwrap()));
+    }
+}
+
 #[test]
 fn new_swatch_saves_a_tint_swatch_linked_to_its_base() {
     let mut s = inks();

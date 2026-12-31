@@ -1,4 +1,5 @@
 use super::{Affine, Arc, BezPath, BlendMode, Color, FillRule, GradientStop, HashMap, HashSet, Node, PathData, Point, XNode, roxmltree};
+use craft_geom::Rect;
 use craft_geom::path::{Anchor, AnchorKind, SubPath};
 use craft_geom::shapes::KAPPA;
 use craft_svg::tree::usvg;
@@ -401,6 +402,9 @@ pub(super) fn drawn_ellipse(p: &usvg::tiny_skia_path::Path) -> Option<PathData> 
     Some(PathData::single(SubPath::new(anchors, true)))
 }
 
+/// The warning for a clip path that another one in it does not cut.
+pub(super) const CLIP_NOT_CUT: &str = "clip paths that cannot be combined: some art shows that they clip away";
+
 const MAX_CLIP_DEPTH: usize = 16;
 
 /// Most clip paths read for one clip. They are shared, so children that each name the next one
@@ -412,32 +416,46 @@ const MAX_CLIP_READS: usize = 1024;
 /// path.
 pub(super) type ClipText<'a> = &'a dyn Fn(&usvg::Path, Affine) -> Option<Vec<(BezPath, FillRule)>>;
 
-/// The shapes of clip path `cp` on an element whose user space `ts` maps to the document, with the
-/// glyph outlines `text` gives for the text in it. Only child clips accepted by `clips` cut the shapes.
-pub(super) fn clip_shapes(cp: &usvg::ClipPath, ts: Affine, text: ClipText, clips: &dyn Fn(&usvg::ClipPath) -> bool) -> Vec<(BezPath, FillRule)> {
-    let mut reads = MAX_CLIP_READS;
-    clip_shapes_depth(cp, ts, 0, &mut reads, text, clips)
+/// The work of [`clip_shapes`]: the clip paths it can still read, and whether each shape was cut to
+/// the clip paths in it.
+struct ClipReads {
+    left: usize,
+    cut: bool,
 }
 
-/// Recursively collect shapes for `cp` in document space up to `MAX_CLIP_DEPTH`, and while `reads`
-/// are left.
+/// The shapes of clip path `cp` on an element whose user space `ts` maps to the document, with the
+/// glyph outlines `text` gives for the text in it, and whether they are cut to all the clip paths in it
+/// ([`intersect_shapes`]). Only child clips accepted by `clips` cut the shapes.
+pub(super) fn clip_shapes(
+    cp: &usvg::ClipPath,
+    ts: Affine,
+    text: ClipText,
+    clips: &dyn Fn(&usvg::ClipPath) -> bool,
+) -> (Vec<(BezPath, FillRule)>, bool) {
+    let mut reads = ClipReads { left: MAX_CLIP_READS, cut: true };
+    let shapes = clip_shapes_depth(cp, ts, 0, &mut reads, text, clips).unwrap_or_default();
+    (shapes, reads.cut)
+}
+
+/// Recursively collect shapes for `cp` in document space. `None` past `MAX_CLIP_DEPTH` and when no
+/// `reads` are left: the shapes it would cut stay whole.
 fn clip_shapes_depth(
     cp: &usvg::ClipPath,
     ts: Affine,
     depth: usize,
-    reads: &mut usize,
+    reads: &mut ClipReads,
     text: ClipText,
     clips: &dyn Fn(&usvg::ClipPath) -> bool,
-) -> Vec<(BezPath, FillRule)> {
-    if depth > MAX_CLIP_DEPTH || *reads == 0 {
-        return Vec::new();
+) -> Option<Vec<(BezPath, FillRule)>> {
+    if depth > MAX_CLIP_DEPTH || reads.left == 0 {
+        return None;
     }
-    *reads -= 1;
+    reads.left -= 1;
     fn collect(
         g: &usvg::Group,
         m: Affine,
         depth: usize,
-        reads: &mut usize,
+        reads: &mut ClipReads,
         text: ClipText,
         clips: &dyn Fn(&usvg::ClipPath) -> bool,
         out: &mut Vec<(BezPath, FillRule)>,
@@ -450,8 +468,13 @@ fn clip_shapes_depth(
                         let mut child_shapes = Vec::new();
                         collect(g, m_child, depth + 1, reads, text, clips, &mut child_shapes);
                         if !child_shapes.is_empty() {
-                            let clip_paths = clip_shapes_depth(child_cp, m_child, depth + 1, reads, text, clips);
-                            intersect_shapes(&child_shapes, &clip_paths, out);
+                            match clip_shapes_depth(child_cp, m_child, depth + 1, reads, text, clips) {
+                                Some(clip_paths) => reads.cut &= intersect_shapes(&child_shapes, &clip_paths, out),
+                                None => {
+                                    out.append(&mut child_shapes);
+                                    reads.cut = false;
+                                }
+                            }
                         }
                     } else {
                         collect(g, m_child, depth, reads, text, clips, out);
@@ -469,39 +492,76 @@ fn clip_shapes_depth(
     collect(cp.root(), ts * aff(cp.transform()), depth, reads, text, clips, &mut shapes);
     if !shapes.is_empty()
         && depth > 0
-        && depth < MAX_CLIP_DEPTH
-        && *reads > 0
         && let Some(parent_cp) = cp.clip_path()
     {
-        let parent_shapes = clip_shapes_depth(parent_cp, ts, depth + 1, reads, text, clips);
-        let mut intersected = Vec::new();
-        intersect_shapes(&shapes, &parent_shapes, &mut intersected);
-        shapes = intersected;
+        match clip_shapes_depth(parent_cp, ts, depth + 1, reads, text, clips) {
+            Some(parent_shapes) => {
+                let mut intersected = Vec::new();
+                reads.cut &= intersect_shapes(&shapes, &parent_shapes, &mut intersected);
+                shapes = intersected;
+            }
+            None => reads.cut = false,
+        }
     }
-    shapes
+    Some(shapes)
 }
 
-/// Intersect `shapes` with `clips`: SVG 1.1 §14.3.5 specifies that a clip path clips to the union
-/// of its children, each child first clipped by its own clip-path if present.
-fn intersect_shapes(shapes: &[(BezPath, FillRule)], clips: &[(BezPath, FillRule)], out: &mut Vec<(BezPath, FillRule)>) {
-    if shapes.is_empty() || clips.is_empty() {
-        return;
+/// The bounds of a path that can enclose area.
+fn clip_bounds(path: &BezPath) -> Option<Rect> {
+    if path.is_empty() {
+        return None;
     }
-    let clip_data = match clips {
-        [(bp, rule)] => (PathData::from_bezpath(bp), *rule),
+    let bounds = kurbo::Shape::bounding_box(path);
+    (bounds.width() > 0.0 && bounds.height() > 0.0).then_some(bounds)
+}
+
+fn boxes_touch(a: Rect, b: Rect) -> bool {
+    a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+}
+
+/// Intersect `shapes` with the union of `clips`, as SVG 1.1 §14.3.5 specifies for the children of a
+/// clip path. Shapes and clips outside the other side's combined bounds are discarded. When a
+/// Boolean operation refuses the remaining geometry, the affected shapes stay whole and the
+/// result is false.
+fn intersect_shapes(shapes: &[(BezPath, FillRule)], clips: &[(BezPath, FillRule)], out: &mut Vec<(BezPath, FillRule)>) -> bool {
+    if shapes.is_empty() || clips.is_empty() {
+        return true;
+    }
+    let shapes: Vec<_> = shapes.iter().filter_map(|shape| Some((shape, clip_bounds(&shape.0)?))).collect();
+    let Some(shape_box) = shapes.iter().map(|(_, bounds)| *bounds).reduce(|a, b| a.union(b)) else { return true };
+    let clips: Vec<_> =
+        clips.iter().filter_map(|clip| Some((clip, clip_bounds(&clip.0)?))).filter(|(_, bounds)| boxes_touch(*bounds, shape_box)).collect();
+    let Some(clip_box) = clips.iter().map(|(_, bounds)| *bounds).reduce(|a, b| a.union(b)) else { return true };
+    let mut shapes = shapes.into_iter().filter(|(_, bounds)| boxes_touch(*bounds, clip_box)).map(|(shape, _)| shape).peekable();
+    if shapes.peek().is_none() {
+        return true;
+    }
+    let clip_data = match clips.as_slice() {
+        [((bp, rule), _)] => (PathData::from_bezpath(bp), *rule),
         _ => {
-            let paths: Vec<(PathData, FillRule)> = clips.iter().map(|(bp, r)| (PathData::from_bezpath(bp), *r)).collect();
+            let paths: Vec<(PathData, FillRule)> = clips.iter().map(|((bp, r), _)| (PathData::from_bezpath(bp), *r)).collect();
             let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
-            (craft_pathops::unite_all(&refs), FillRule::NonZero)
+            let Ok(united) = craft_pathops::try_unite_all(&refs) else {
+                out.extend(shapes.cloned());
+                return false;
+            };
+            (united, FillRule::NonZero)
         }
     };
+    let mut cut = true;
     for (bp, r) in shapes {
         let child_data = PathData::from_bezpath(bp);
-        let inter = craft_pathops::boolean(&child_data, *r, &clip_data.0, clip_data.1, craft_pathops::BoolOp::Intersect);
-        if !inter.subpaths.is_empty() {
-            out.push((inter.to_bezpath(), FillRule::NonZero));
+        let op = craft_pathops::BoolOp::Intersect;
+        match craft_pathops::try_boolean(&child_data, *r, &clip_data.0, clip_data.1, op, craft_pathops::DEFAULT_PRECISION) {
+            Ok(inter) if inter.subpaths.is_empty() => {}
+            Ok(inter) => out.push((inter.to_bezpath(), FillRule::NonZero)),
+            Err(_) => {
+                out.push((bp.clone(), *r));
+                cut = false;
+            }
         }
     }
+    cut
 }
 
 /// Does clip path `cp` (on an element whose user space `ts` maps to the document) leave `art`,
@@ -514,9 +574,9 @@ pub(super) fn uncut(cp: &usvg::ClipPath, ts: Affine, art: &Node, xf: Affine, tex
     // Art touching the clip's edge isn't cut by it.
     let e = 1e-6 * (b.width() + b.height()).max(1e-9);
     let b = b.inflate(-e, -e);
-    let shapes = clip_shapes(cp, ts, text, clips);
+    let (shapes, cut) = clip_shapes(cp, ts, text, clips);
     let corners = [Point::new(b.x0, b.y0), Point::new(b.x1, b.y0), Point::new(b.x1, b.y1), Point::new(b.x0, b.y1)];
-    corners.iter().all(|c| shapes.iter().any(|(s, _)| kurbo::Shape::contains(s, xf * *c)))
+    cut && corners.iter().all(|c| shapes.iter().any(|(s, _)| kurbo::Shape::contains(s, xf * *c)))
 }
 
 /// Convert a usvg fill rule to the document model fill rule.
@@ -530,6 +590,77 @@ pub(super) fn rule(r: usvg::FillRule) -> FillRule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A clip that crosses a shape too often to combine with it leaves the shape as it is, and so do
+    /// clips that cannot be united.
+    #[test]
+    fn a_shape_that_cannot_be_cut_to_its_clips_stays_whole() {
+        use craft_geom::shapes;
+
+        let outline = |r: Rect| shapes::rectangle(r).to_bezpath();
+        // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+        let bars: BezPath = (0..1100)
+            .map(|i| f64::from(i) * 0.5)
+            .flat_map(|at| [Rect::new(0.0, at, 550.0, at + 0.25), Rect::new(at, 0.0, at + 0.25, 550.0)])
+            .flat_map(|r| outline(r).elements().to_vec())
+            .collect();
+        let square = (outline(Rect::new(0.0, 0.0, 100.0, 100.0)), FillRule::EvenOdd);
+        let clipped = |shape: &(BezPath, FillRule), clips: &[(BezPath, FillRule)]| {
+            let mut out = vec![];
+            let cut = intersect_shapes(std::slice::from_ref(shape), clips, &mut out);
+            (out, cut)
+        };
+        let dense = (bars.clone(), FillRule::NonZero);
+        let distant = [(outline(Rect::new(600.0, 0.0, 610.0, 10.0)), FillRule::NonZero)];
+        assert_eq!(clipped(&dense, &distant), (vec![], true), "a complex shape outside its clip");
+        assert!(clipped(&dense, std::slice::from_ref(&square)) == (vec![dense], false), "the shape");
+        let clips = [(bars, FillRule::EvenOdd), (outline(Rect::new(20.0, 20.0, 30.0, 30.0)), FillRule::NonZero)];
+        assert_eq!(clipped(&square, &clips), (vec![square.clone()], false), "the clips");
+        let apart = [(outline(Rect::new(200.0, 0.0, 210.0, 10.0)), FillRule::NonZero)];
+        assert_eq!(clipped(&square, &apart), (vec![], true), "a shape outside its clip");
+    }
+
+    /// The import says that a clip path in a clip path was not used.
+    #[test]
+    fn a_clip_path_too_complex_to_combine_gives_a_warning() {
+        use std::fmt::Write as _;
+
+        let import = |bars: u32| {
+            let mut d = String::new();
+            for at in (0..bars).map(|i| f64::from(i) * 0.5) {
+                write!(d, "M0 {at}h550v.25h-550zM{at} 0h.25v550h-.25z").unwrap();
+            }
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="600" height="600"><defs><clipPath id="in"><rect width="100" height="100"/></clipPath><clipPath id="c"><path d="{d}" clip-path="url(#in)"/></clipPath></defs><rect width="600" height="600" clip-path="url(#c)"/></svg>"##
+            );
+            crate::import_with_report(&svg).unwrap().1
+        };
+        assert_eq!(import(2), [""; 0]);
+        let warnings = import(1100);
+        assert_eq!(warnings, [CLIP_NOT_CUT]);
+        assert!(crate::is_loss(&warnings[0]));
+    }
+
+    /// A clip path nested too deeply to be read cuts nothing, and the shapes around it stay.
+    #[test]
+    fn shapes_in_clip_paths_nested_past_the_limit_stay_whole() {
+        for (levels, expected) in [(3, (10.0, true)), (2 * MAX_CLIP_DEPTH, (100.0, false))] {
+            let mut defs = String::from(r#"<clipPath id="c0"><rect width="10" height="10"/></clipPath>"#);
+            for n in 1..levels {
+                defs += &format!(r#"<clipPath id="c{n}"><rect width="100" height="10" clip-path="url(#c{})"/></clipPath>"#, n - 1);
+            }
+            let last = levels - 1;
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="20"><defs>{defs}</defs><rect width="200" height="20" clip-path="url(#c{last})"/></svg>"#
+            );
+            let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+            let clipped = |c: &usvg::Node| matches!(c, usvg::Node::Group(g) if g.clip_path().is_some());
+            let Some(usvg::Node::Group(g)) = tree.root().children().iter().find(|c| clipped(c)) else { panic!("{levels}: no clipped group") };
+            let (shapes, cut) = clip_shapes(g.clip_path().unwrap(), Affine::IDENTITY, &|_, _| None, &|_| true);
+            let width = shapes.iter().filter_map(|(path, _)| clip_bounds(path)).map(|b| b.width()).fold(0.0, f64::max);
+            assert_eq!((width.round(), cut), expected, "{levels} levels");
+        }
+    }
 
     #[test]
     fn without_ids_normalizes_stored_blend_matches() {
@@ -579,7 +710,7 @@ mod tests {
             })
             .unwrap();
         let visits = std::cell::Cell::new(0usize);
-        let shapes = clip_shapes(
+        let (shapes, _) = clip_shapes(
             cp,
             Affine::IDENTITY,
             &|_, _| {

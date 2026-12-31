@@ -13,6 +13,7 @@ use egui::{Color32, Painter, Pos2, Rect, Stroke};
 use vectorcraft_effects::{WARP_STYLES, WarpNet, WarpStyle};
 
 use super::effect_params::{EffectCx, own_choices};
+use super::set_rules::{set_choice, set_flag};
 
 /// The field a Style pick records that the user chose a style (the Warp effect sends `warpStyle` only then).
 const STYLE_CHOSEN: &str = "styleChosen";
@@ -108,6 +109,18 @@ pub fn style_param(key: &str, current: &str) -> Param {
         out.response
     })
     .companions([STYLE_CHOSEN])
+    .on_set(|fields, key, value| {
+        if key == STYLE_CHOSEN {
+            return set_flag(fields, key, &value);
+        }
+        let held = fields.text(key).map(str::to_owned);
+        set_choice(fields, key, &value, WARP_STYLES.iter().map(|(style, _)| *style))?;
+        // As a pick does: the effect sends only a style that was chosen.
+        if fields.text(key) != held.as_deref() {
+            fields.set(STYLE_CHOSEN, true);
+        }
+        Ok(())
+    })
     .opens_with(static_style(current))
 }
 

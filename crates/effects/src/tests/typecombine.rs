@@ -269,6 +269,22 @@ fn a_vector_bevel_shades_the_combined_letters() {
     }
 }
 
+/// A Warp with `strokeBounds` before a Vector Bevel measures type with the strokes of its letters, also
+/// when the type has the id 0, as in a step of a blend.
+#[test]
+fn a_warp_before_a_vector_bevel_measures_the_strokes_of_the_letters() {
+    let doc = Document::new(400.0, 400.0);
+    let bent = |id: u64, measured: bool| {
+        let warp = fx("warp.arc", json!({"bend": 50, "version": 1, "strokeBounds": measured}));
+        let mut n = with_effects(wedges(Affine::IDENTITY, 6.0), &[warp, fx("stylize.vectorBevel", json!({"size": 2.0}))]);
+        n.id = NodeId(id);
+        crate::vector_bevel_art(&doc, &n).expect("a bevel").geometric_bounds().expect("bounds")
+    };
+    let with_strokes = bent(20, true);
+    assert_eq!(bent(0, true), with_strokes);
+    assert_ne!(bent(20, false), with_strokes);
+}
+
 /// Past the limit on overlapping shapes the letters stay as they are. Ten letters on one another are
 /// combined, and 200, which overlap in 19,900 pairs, are not.
 #[test]
@@ -296,6 +312,9 @@ fn letters_past_the_limits_of_an_operation_stay_apart() {
     let (kept, letters) = (paths(&reshape(None, &many, None).unwrap()), paths(&outline_text(&plain).unwrap()));
     assert_eq!(letters.len(), 1);
     assert_eq!(kept, letters);
+    // An export asks which type draws its letters apart.
+    let apart = [many, plain, with_effects(stacked(10), &add)].map(|n| crate::leaves_members_apart(None, &n, None));
+    assert_eq!(apart, [true, false, false]);
 }
 
 /// Type whose letters the effect leaves nothing of draws nothing, and takes part in the effect of the

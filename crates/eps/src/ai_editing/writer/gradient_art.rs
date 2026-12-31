@@ -302,7 +302,7 @@ impl Writer<'_> {
     /// without the style ([`Writer::member_lost`]): written once, it takes fewer objects, which may
     /// leave room for the gradient's art.
     fn flat_at_limit(&mut self) {
-        self.warn(super::OBJECT_LIMIT);
+        self.warn_of_limit();
         self.gradients_flat += 1;
         self.gradients_limited += 1;
         self.member_lost |= self.in_look && self.group_level.is_some();
@@ -488,6 +488,27 @@ mod tests {
         let mut st = StrokeLayer::new(Paint::Gradient(Box::new(late_midpoint())), width);
         st.gradient_mode = StrokeGradientMode::Along;
         st
+    }
+
+    /// Art that a clipping path cannot cut is left out, and a warning says so.
+    #[test]
+    fn art_too_complex_to_cut_is_left_out_with_a_warning() {
+        // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+        let bar = |i: u32| {
+            let at = f64::from(i) * 0.5;
+            let across = shapes::rectangle(Rect::new(0.0, at, 550.0, at + 0.25));
+            across.subpaths.into_iter().chain(shapes::rectangle(Rect::new(at, 0.0, at + 0.25, 550.0)).subpaths)
+        };
+        let bars = PathData::new((0..1100).flat_map(bar).collect());
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let doc = Document::new(600.0, 600.0);
+        for clip in [None, Some(square.clone())] {
+            let mut w = Writer { clip, ..Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0)) };
+            assert!(!w.cut(&square, FillRule::NonZero).is_empty());
+            assert_eq!(w.warnings, [""; 0]);
+            assert!(w.cut(&bars, FillRule::NonZero).is_empty());
+            assert_eq!(w.warnings, [super::super::NOT_CUT]);
+        }
     }
 
     /// Beside a bend a piece has its own part of the gradient, with the midpoint as a stop of its

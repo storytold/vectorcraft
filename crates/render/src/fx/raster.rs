@@ -290,6 +290,7 @@ pub(super) enum BitmapPasses {
 /// Each such group is told apart by the number of effects on that path, which falls from each group
 /// to the one nested in it.
 pub(super) fn image_owner(n: &Node) -> u64 {
+    // test-lint: allow member-id the objects with the id 0 share this id with or without a member
     match n.children().and_then(|c| c.first()).filter(|c| c.id == n.id) {
         Some(inside) => {
             let mut h = DefaultHasher::new();
@@ -1064,6 +1065,12 @@ pub(super) fn content_changing(fx: &&RasterFx) -> bool {
     matches!(fx, RasterFx::Feather { .. } | RasterFx::GaussianBlur { .. } | RasterFx::Pixel(_) | RasterFx::Rasterize(_))
 }
 
+/// Does one of `fx` read the bounds of what the content paints ([`super::entries::Content::bounds`]):
+/// Rasterize, whose image is made over them, or De-Interlace, whose picture ends at them?
+pub(super) fn reads_bounds(fx: &[RasterFx]) -> bool {
+    fx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_) | RasterFx::Pixel(PixelFx::DeInterlace { .. })))
+}
+
 /// Is the content drawn with hard edges for `chain` into a raster of pixels `px` wide (document
 /// units): does it go first through a Rasterize with anti-aliasing off whose pixels are no
 /// smaller? (Smaller ones show as the share of each raster pixel they cover, as smooth edges do.)
@@ -1090,7 +1097,7 @@ pub(super) fn reads_whole_color(fx: &RasterFx) -> bool {
 }
 
 /// Whether `fx` draws the art again from its tones instead of adjusting its colors: the Sketch
-/// filters except Plaster and Water Paper, which keep the art's colors, Neon Glow, Colored Pencil,
+/// filters except Water Paper, which keeps the art's colors, Neon Glow, Colored Pencil,
 /// which draws on gray paper, Glowing Edges and Smart Blur's Edge Only mode, which draw bright
 /// lines on black, and Cutout, which cuts one set of shapes by tone. On each ink plane alone they
 /// would take the ink the plane lacks for white and paint the finished picture once per plane, and
@@ -1109,6 +1116,7 @@ pub(super) fn redraws_tones(fx: &PixelFx) -> bool {
             | PixelFx::HalftonePattern { .. }
             | PixelFx::NotePaper { .. }
             | PixelFx::Photocopy { .. }
+            | PixelFx::Plaster { .. }
             | PixelFx::Reticulation { .. }
             | PixelFx::Stamp { .. }
             | PixelFx::TornEdges { .. }

@@ -166,8 +166,8 @@ pub(super) fn symbol_instance_select_part(s: &mut Session, p: &Value) -> Result<
     let path = path_param(p, &art, C)?;
     // Direct Selection passes over hidden, locked and template objects, and over everything in a
     // group or layer that is: the instance in the document, and the object in the symbol's art.
-    let editable = |n: &Node| n.visible && !n.locked && !n.is_template();
-    if !s.doc()?.doc.is_editable(id) || !(0..=path.len()).all(|k| symbol_overrides::part(&art, &path[..k]).is_some_and(editable)) {
+    // A hidden root of the art is drawn, so its objects can be picked.
+    if !s.doc()?.doc.is_editable(id) || !symbol_overrides::reachable_part(&art, &path) {
         return Err(bad(C, "the object is hidden or locked"));
     }
     if !symbol_overrides::part(&art, &path).is_some_and(symbol_overrides::selectable_part) {
@@ -300,6 +300,7 @@ fn paint_change(s: &Session, p: &Value, part: Option<&Node>, key: &str, cmd: &st
         return Ok(Some(None));
     }
     let v = if v.is_string() { json!({ "color": v }) } else { v.clone() };
+    crate::cmd::paint::check_tint(&v, cmd)?;
     let paint = crate::cmd::paint::paint_from(s, &v)?.ok_or_else(|| bad(cmd, "give color, none, swatch, pattern or gradient"))?;
     Ok(Some(Some(placed_on_part(part, paint, &v, key == "fill")?)))
 }

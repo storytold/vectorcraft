@@ -317,6 +317,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("wholeInkPercents", "General", "Options", "Show CMYK and Gray Percents as Whole Numbers", bool),
     p!("showSelectionCountInControlBar", "General", "Options", "Show Selection Count in Control Bar", bool),
     p!("trackpadRotateView", "General", "Options", "Trackpad Gesture to Rotate View", bool),
+    p!("rotatedViewCrossGuide", "General", "Options", "Show Cross Guide While Rotating View", bool),
     p!("panWithSpaceWithoutClick", "General", "Options", "Pan Without Clicking While Holding Space", bool),
     p!("holdToolKeys", "General", "Options", "Hold a Tool Shortcut to Use the Tool Temporarily", bool),
     p!("holdShortcuts", "General", "Options", "Hold Shortcuts", bool),

@@ -748,7 +748,7 @@ fn pdf_pages_and_native_artboards_place_as_clipped_groups() {
     let pdf = serialize(&mut src, "pdf");
     let native = serialize(&mut src, "vectorcraft");
     let mut s = session();
-    for (name, bytes) in [("two.pdf", &pdf), ("two.vectorcraft", &native)] {
+    for (name, bytes, count) in [("two.pdf", &pdf, "has 2"), ("two.vectorcraft", &native, "has 2 artboards")] {
         let r = place(&mut s, name, bytes, json!({"page": 2}));
         assert!(close(r["width"].as_f64().unwrap(), 40.0) && close(r["height"].as_f64().unwrap(), 50.0), "{name}: {r}");
         let g = node(&s, &r["ids"][0]);
@@ -756,8 +756,14 @@ fn pdf_pages_and_native_artboards_place_as_clipped_groups() {
         let r = place(&mut s, name, bytes, json!({"page": 2, "crop": "bounding"}));
         assert!((r["width"].as_f64().unwrap() - 20.0).abs() < 1.5, "{name}: the art's bounds: {r}");
         let err = s.execute("file.place", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes), "page": 3})).unwrap_err();
-        assert!(err.to_string().contains("has 2"), "{name}: {err}");
+        assert!(err.to_string().contains(count), "{name}: {err}");
     }
+
+    let native = serialize(&mut session(), "vectorcraft");
+    let mut params = file("one.vectorcraft", &native);
+    params["page"] = json!(2);
+    let err = s.execute("file.place", &params).unwrap_err();
+    assert!(err.to_string().ends_with("has 1 artboard"), "{err}");
 }
 
 /// Place and Set Bounds use the layout of native point type, including its alignment.
@@ -1434,14 +1440,17 @@ fn hpgl_cursor_click_reports_canvas_edge_warning() {
 
     entry["at"] = json!([10.0 + w / 2.0, 10.0 + h / 2.0]);
     let result = session().execute("file.place", &entry).unwrap();
-    let warnings = result["warnings"].as_array().unwrap();
-    assert!(!warnings.is_empty(), "{result}");
-    let expected = warnings.iter().map(|warning| warning.as_str().unwrap()).collect::<Vec<_>>().join("; ");
+    let warnings: Vec<String> = result["warnings"].as_array().unwrap().iter().map(|warning| warning.as_str().unwrap().to_string()).collect();
+    let expected = match &warnings[..] {
+        [] => panic!("no warnings: {result}"),
+        [one] => UiRequest::Status(one.clone()),
+        _ => UiRequest::Warnings(warnings),
+    };
 
     let view = ViewInfo::default();
     s.pointer(&PointerEvent::new(PointerKind::Down, 10.0, 10.0), view).unwrap();
     let requests = s.pointer(&PointerEvent::new(PointerKind::Up, 10.0, 10.0), view).unwrap();
-    assert!(requests.contains(&UiRequest::Status(expected)), "{requests:?}");
+    assert!(requests.contains(&expected), "{requests:?}");
 }
 
 /// A plot detected by content keeps native path sizes when clicked without a file extension.

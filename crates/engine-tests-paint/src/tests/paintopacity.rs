@@ -193,8 +193,13 @@ fn errors_leave_the_document_and_defaults_alone() {
         let e = s.execute("paint.setFill", &json!({"opacity": bad})).unwrap_err();
         assert!(e.to_string().contains("`opacity` must be a number from 0 to 100"), "{bad}: {e}");
     }
-    let e = s.execute("paint.setFill", &json!({})).unwrap_err();
-    assert!(e.to_string().contains("give color, none, swatch, gradient or opacity"), "{e}");
+    // Without a paint or an opacity, the message names each param that gives one.
+    for cmd in ["paint.setFill", "paint.setStroke"] {
+        let e = s.execute(cmd, &json!({})).unwrap_err().to_string();
+        let missing: Vec<&str> =
+            ["color", "none", "swatch", "gradient", "pattern", "opacity"].into_iter().filter(|param| !e.contains(param)).collect();
+        assert_eq!(missing, [""; 0], "{cmd}: {e}");
+    }
     // An opacity alone places no gradient across the selection.
     let doc = s.doc().unwrap().doc.clone();
     for (span, says) in [(json!("selection"), "give `gradient`"), (json!("all"), "span must be \"object\" or \"selection\"")] {

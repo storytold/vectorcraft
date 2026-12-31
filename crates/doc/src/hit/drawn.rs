@@ -23,7 +23,7 @@ pub(super) fn lineage(doc: &Document, id: NodeId) -> Option<Vec<&Node>> {
 }
 
 /// [`lineage`] of the object at the index path `path` of `doc`.
-fn lineage_at<'a>(doc: &'a Document, path: &[usize]) -> Option<Vec<&'a Node>> {
+pub(super) fn lineage_at<'a>(doc: &'a Document, path: &[usize]) -> Option<Vec<&'a Node>> {
     let (first, rest) = path.split_first()?;
     let mut nodes: Vec<&Node> = vec![doc.layers.get(*first)?];
     for &i in rest {

@@ -836,7 +836,7 @@ mod tests {
     fn a_surface_with_too_many_values_is_left_out_of_a_file() {
         #[derive(Deserialize)]
         struct File {
-            #[serde(deserialize_with = "from_file")]
+            #[serde(default, deserialize_with = "from_file")]
             mockup: Option<Box<MockupSpec>>,
             next: u32,
         }

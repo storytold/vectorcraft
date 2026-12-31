@@ -11,7 +11,7 @@ use vectorcraft_engine::cmd::rasterfx::{checking_type_edges, png_export_render_o
 use vectorcraft_engine::file_access::{self, AutomationRoots};
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
 use vectorcraft_render::Renderer;
-use vectorcraft_tools::{Mods, PointerEvent, PointerKind, TOOL_GROUPS, ToolKey};
+use vectorcraft_tools::{Mods, PointerEvent, TOOL_GROUPS, ToolKey};
 
 use crate::backend::Backend;
 
@@ -54,7 +54,7 @@ const HOST_COMMANDS: &[(&str, &str, &str)] = &[
     (
         "file.exportForScreens",
         "Export for Screens…",
-        "{folder?, zip?, artboards? | range? | fullDocument? | assets?, includeBleed?, includeArtboardFill?, subfolders?, preset?, formats?, settings?, prefix?} = document.exportForScreens (no folder → the files, or one zip, as dataBase64)",
+        "{folder?, zip?, artboards? | range? | fullDocument? | assets? | layers?, includeBleed?, includeArtboardFill?, artboardSize?, subfolders?, preset?, formats?, settings?, prefix?} = document.exportForScreens (no folder → the files, or one zip, as dataBase64)",
     ),
     (
         "tool.select",
@@ -92,23 +92,6 @@ fn opt_bool(p: &Value, k: &str) -> Result<Option<bool>, String> {
 
 fn opt_text(p: &Value, k: &str) -> Result<Option<String>, String> {
     opt(p, k, |v| v.as_str().map(str::to_owned), "a string")
-}
-
-/// A pointer packet's `mods`: none when omitted or null, else an object of booleans.
-fn packet_mods(p: &Value) -> Result<Option<Mods>, String> {
-    opt(p, "mods", |m| m.as_object().and_then(|_| serde_json::from_value(m.clone()).ok()), "an object of true or false values")
-}
-
-pub(crate) fn pointer_kind(k: &str) -> Option<PointerKind> {
-    Some(match k {
-        "down" => PointerKind::Down,
-        "drag" => PointerKind::Drag,
-        "up" => PointerKind::Up,
-        "move" => PointerKind::Move,
-        "doubleclick" | "dblclick" => PointerKind::DoubleClick,
-        "tripleclick" => PointerKind::TripleClick,
-        _ => return None,
-    })
 }
 
 fn tool_key(name: &str) -> Option<ToolKey> {
@@ -260,6 +243,7 @@ impl Headless {
                 UiRequest::Dialog(k, p) => out.push(json!({"dialog": k, "params": p})),
                 UiRequest::Panel(panel) => out.push(json!({"panel": panel})),
                 UiRequest::Status(msg) => out.push(json!({"status": msg})),
+                UiRequest::Warnings(warnings) => out.push(json!({"status": warnings.join("; "), "warningDetails": warnings})),
                 // Headless has no status bar to clear.
                 UiRequest::ClearStatus(_) => {}
                 // The place cursor's file, placed at once.
@@ -275,7 +259,7 @@ impl Headless {
 
     fn pointer(&mut self, p: &Value) -> Result<Value, String> {
         let events = p.get("events").and_then(Value::as_array).ok_or("missing `events`")?;
-        let base = packet_mods(p)?.unwrap_or_default();
+        let base = PointerEvent::json_mods(p)?.unwrap_or_default();
         let default = PointerEvent::json_backquote(p, false)?;
         let held = events.iter().map(|e| PointerEvent::json_backquote(e, default)).collect::<Result<Vec<_>, _>>()?;
         // Every event is read before any is sent, so a malformed packet sends none of them.
@@ -283,19 +267,23 @@ impl Headless {
             .iter()
             .zip(held)
             .map(|(e, backquote)| {
-                let mods = packet_mods(e)?.unwrap_or(base);
-                let kind = s(e, "kind").unwrap_or("");
-                let kind = pointer_kind(kind).ok_or_else(|| format!("unknown pointer kind `{kind}` (down|drag|up|move|doubleclick|tripleclick)"))?;
-                PointerEvent::json_check(e)?;
+                let mods = PointerEvent::json_mods(e)?.unwrap_or(base);
+                let step = PointerEvent::json_step(e)?;
                 if s(e, "space") == Some("screen") {
                     return Err("screen-space pointer events need the desktop app; use document coordinates".to_string());
                 }
-                Ok((e, kind, PointerEvent::json_position(e)?, mods, backquote))
+                Ok((e, step, mods, backquote))
             })
             .collect::<Result<Vec<_>, String>>()?;
-        self.ensure_document();
+        if read.iter().any(|(_, step, _, _)| step.is_some()) {
+            self.ensure_document();
+        }
         let mut requests = vec![];
-        for (e, kind, pos, mods, backquote) in read {
+        for (e, step, mods, backquote) in read {
+            let Some((kind, pos)) = step else {
+                self.session.pointer_left(self.view);
+                continue;
+            };
             let ev = PointerEvent { kind, pos, mods, backquote, pressure: PointerEvent::json_pressure(e), pen: PointerEvent::json_pen(e) };
             let reqs = self.session.pointer(&ev, self.view).map_err(|e| e.to_string())?;
             self.apply_ui_requests(reqs, &mut requests)?;
@@ -317,9 +305,12 @@ impl Headless {
     }
 
     fn key(&mut self, p: &Value) -> Result<Value, String> {
-        let key = s(p, "key").ok_or("missing `key`")?;
-        let b = |n: &str| opt_bool(p, n).map(|on| on.unwrap_or(false));
-        let mods = Mods { shift: b("shift")?, alt: b("alt")?, cmd: b("cmd")?, ctrl: b("ctrl")?, ..Mods::default() };
+        let p = craft::automation::protocol::Params(p).only(None, &["key", "shift", "alt", "cmd", "command", "ctrl"])?;
+        let key = s(&p, "key").ok_or("missing `key`")?;
+        let b = |n: &str| opt_bool(&p, n).map(|on| on.unwrap_or(false));
+        let cmd = b("cmd")?;
+        let cmd = opt_bool(&p, "command")?.unwrap_or(cmd);
+        let mods = Mods { shift: b("shift")?, alt: b("alt")?, cmd, ctrl: b("ctrl")?, ..Mods::default() };
         // A character an open on-canvas value box takes (a digit, a decimal sign, a unit's letter)
         // is typed in it, ahead of what the key does otherwise. Shift uppercases letters; a digit
         // or punctuation key produces a different character when shifted and stays out.
@@ -556,4 +547,14 @@ impl Headless {
             other => Err(format!("unknown method `{other}`")),
         }
     }
+}
+
+/// A gesture's several warnings are one status entry that also lists each warning by itself.
+#[cfg(test)]
+#[test]
+fn several_warnings_are_one_status_entry_that_lists_them() {
+    let mut out = Vec::new();
+    let requests = vec![UiRequest::Status("One".into()), UiRequest::Warnings(vec!["First".into(), "Second".into()])];
+    Headless::new().apply_ui_requests(requests, &mut out).unwrap();
+    assert_eq!(out, [json!({"status": "One"}), json!({"status": "First; Second", "warningDetails": ["First", "Second"]})]);
 }

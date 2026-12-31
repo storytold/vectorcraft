@@ -87,8 +87,8 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     found.into_iter().map(hit).collect()
 }
 
-/// The edit arguments, including the whole body of a closure with a generic return type.
-fn edit_arguments(m: &[u8], at: usize) -> Vec<Span> {
+/// The call arguments, keeping closures with generic return types whole.
+pub(super) fn edit_arguments(m: &[u8], at: usize) -> Vec<Span> {
     let parts = arguments(m, at);
     let Some(&(_, limit)) = parts.last() else { return parts };
     let mut parts = parts.into_iter().peekable();

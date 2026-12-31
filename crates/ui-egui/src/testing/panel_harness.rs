@@ -35,6 +35,28 @@ pub fn previews_of(panel: &mut Panel, color: Color) -> usize {
     shapes.iter().filter(shows).count()
 }
 
+/// One frame of `panel`: how many times it draws a texture with a name starting with `name`, and how many times one of
+/// any name that is already freed.
+pub fn drawn_pictures(panel: &mut Panel, name: &str) -> (usize, usize) {
+    vectorcraft_ui_dialogs::graphics::begin_frame();
+    let shapes = panel.clipped_shapes();
+    let textures = panel.ctx().tex_manager();
+    let textures = textures.read();
+    let (mut named, mut freed) = (0, 0);
+    for (_, shape) in &shapes {
+        // The default texture is the font atlas.
+        let egui::Shape::Mesh(mesh) = shape else { continue };
+        if mesh.texture_id == egui::TextureId::default() {
+            continue;
+        }
+        match textures.meta(mesh.texture_id) {
+            Some(meta) => named += usize::from(meta.name.starts_with(name)),
+            None => freed += 1,
+        }
+    }
+    (named, freed)
+}
+
 /// The "?" marks among `shapes`, each with the room inside the innermost outline around it: a well's inside, or the
 /// open middle of a ring. In the order fill, stroke for a pair or a row of chips: from the top left to the bottom right.
 pub fn mixed_marks(shapes: &[egui::Shape]) -> Vec<(Rect, Rect)> {

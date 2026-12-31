@@ -9,7 +9,8 @@
 //! leads out of the script's folder (`..`), a name or folder longer than [`MAX_PATH`] bytes, or
 //! `JSINCLUDE`. Each file is read once. A queue holds the files still to follow, in the order they
 //! were read, and nothing recurses: each file is reached first at its smallest depth. At most
-//! [`crate::Limits::lookups`] paths are looked up. Once every file is read, an
+//! [`crate::Limits::lookups`] paths are looked up, in the first 64 folders an `#includepath` line
+//! names. Once every file is read, an
 //! `#include` line is a cycle when the file it names includes the file the line is in, directly or
 //! through other files.
 
@@ -17,15 +18,15 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use crate::analyze::{self, IncludeRef, Known};
-use crate::directives::MAX_PATH;
+use crate::directives::{IncludePaths, MAX_PATH};
 use crate::report::{Acc, IncludeStatus};
 
 /// An included file that was read and is checked: its path inside the script's folder, its bytes,
-/// and the `#includepath` folders in force at its start.
+/// and the `#includepath` folders in force at its start, with whether some were left out.
 pub(crate) struct ReadFile {
     pub path: String,
     pub bytes: Vec<u8>,
-    pub paths: Rc<[String]>,
+    pub paths: Rc<IncludePaths>,
 }
 
 /// What a [`Loader`] found at a path.
@@ -95,10 +96,10 @@ pub(crate) fn follow(
         let folder = if w.file == 0 { String::new() } else { files.get(w.file).map_or("", |f| parent(f)).to_string() };
         for inc in w.includes {
             acc.steps = acc.steps.saturating_add(1);
-            let mut status = IncludeStatus::NotFollowed;
+            let mut status = if inc.value.is_empty() { IncludeStatus::Missing } else { IncludeStatus::NotFollowed };
             let (mut found, mut to): (Option<String>, Option<usize>) = (None, None);
             let mut refused = false;
-            for path in candidates(&folder, &inc.value, &inc.paths) {
+            for path in candidates(&folder, &inc.value, &inc.paths.folders) {
                 acc.steps = acc.steps.saturating_add(1);
                 if let Some(&(before, file)) = read.get(&path) {
                     (status, found, to) = (before, Some(path), file);
@@ -151,8 +152,8 @@ pub(crate) fn follow(
                 (found, to) = (Some(path), Some(file));
                 break;
             }
-            if status == IncludeStatus::Missing && refused {
-                status = IncludeStatus::NotFollowed;
+            if status == IncludeStatus::Missing {
+                status = not_found(&inc, refused);
             }
             if let Some(to) = to {
                 edges.insert((w.file, to));
@@ -173,6 +174,18 @@ pub(crate) fn follow(
         acc.include(&r.value, r.line, file, status, r.path.as_deref());
     }
     checked
+}
+
+/// The status of an `#include` line whose file is at none of the paths looked up, one of them
+/// `refused`: a folder that the `#includepath` line names past the ones kept may have it.
+fn not_found(inc: &IncludeRef, refused: bool) -> IncludeStatus {
+    if refused {
+        IncludeStatus::NotFollowed
+    } else if inc.paths.cut && !inc.value.is_empty() {
+        IncludeStatus::Limit
+    } else {
+        IncludeStatus::Missing
+    }
 }
 
 /// For each of `n` files, the number of its strongly connected component (files that include each
@@ -281,9 +294,9 @@ fn join(folder: &str, rel: &str) -> Option<String> {
 /// The paths an `#include` of `name` may mean, from `folder`, in the order they are tried and each
 /// once: the name itself, then the name in each `#includepath` folder. Each is worked out when it
 /// is tried. Names and folders the checker doesn't follow, and names or folders that lead out of
-/// the script's folder, give none.
+/// the script's folder, give none. An empty name also gives none.
 fn candidates<'a>(folder: &'a str, name: &'a str, paths: &'a [String]) -> impl Iterator<Item = String> + 'a {
-    let name = Some(name).filter(|n| !unfollowed(n));
+    let name = Some(name).filter(|n| !n.is_empty() && !unfollowed(n));
     let first = name.and_then(|n| join(folder, n));
     let inside = name
         .into_iter()

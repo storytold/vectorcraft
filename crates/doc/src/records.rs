@@ -184,8 +184,78 @@ pub struct SvgFilter {
 impl SvgFilter {
     /// Most SVG filters a document holds.
     pub const MAX: usize = 64;
-    /// Longest filter element, in bytes.
+    /// Longest filter element, in bytes, without the data URLs of its pictures.
     pub const MAX_XML: usize = 64 * 1024;
+    /// Most bytes the data URLs of one filter's pictures (`<feImage>`) take together.
+    pub const MAX_PICTURES: usize = 1024 * 1024;
+    /// Longest filter element with its pictures.
+    pub const MAX_WITH_PICTURES: usize = Self::MAX_XML + Self::MAX_PICTURES;
+
+    /// The bytes of `xml` that are `href` values of `<feImage>`s starting with `data:`. A URL whose `data:`
+    /// is written another way, as with a character reference in it, doesn't count.
+    pub fn pictures(xml: &str) -> usize {
+        const UNREAD: [(&str, &str); 4] = [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>"), ("/", ">")];
+        let space = |c| matches!(c, ' ' | '\t' | '\n' | '\r');
+        let (mut rest, mut bytes) = (xml, 0);
+        while let Some((_, tag)) = rest.split_once('<') {
+            if let Some(&(start, end)) = UNREAD.iter().find(|&&(start, _)| tag.starts_with(start)) {
+                let Some((_, after)) = tag.strip_prefix(start).and_then(|body| body.split_once(end)) else { break };
+                rest = after;
+                continue;
+            }
+            let Some(end) = tag.find(|c| space(c) || matches!(c, '/' | '>' | '<')) else { break };
+            let Some((name, attrs)) = tag.split_at_checked(end) else { break };
+            if name.is_empty() || name.starts_with('!') {
+                break;
+            }
+            let is_image = Self::names(name, "feImage");
+            let mut attrs = attrs;
+            loop {
+                let next = attrs.trim_start_matches(space);
+                if let Some(after) = next.strip_prefix("/>").or_else(|| next.strip_prefix('>')) {
+                    rest = after;
+                    break;
+                }
+                let Some(end) = next.find(|c| space(c) || matches!(c, '=' | '/' | '>' | '<' | '"' | '\'')) else { return bytes };
+                let Some((name, eq)) = next.split_at_checked(end) else { return bytes };
+                if name.is_empty() || next.len() == attrs.len() {
+                    return bytes;
+                }
+                let Some(value) = eq.trim_start_matches(space).strip_prefix('=').map(|v| v.trim_start_matches(space)) else { return bytes };
+                let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) else { return bytes };
+                let Some((value, after)) = value.strip_prefix(quote).and_then(|v| v.split_once(quote)) else { return bytes };
+                if is_image && Self::names(name, "href") && Self::is_data_url(value) {
+                    bytes += value.len();
+                }
+                attrs = after;
+            }
+        }
+        bytes
+    }
+
+    fn names(qualified: &str, local: &str) -> bool {
+        qualified == local || qualified.split_once(':').is_some_and(|(prefix, name)| !prefix.is_empty() && name == local)
+    }
+
+    /// Does the `href` value `value` start with `data:`, as it is written?
+    pub fn is_data_url(value: &str) -> bool {
+        value.trim_start().get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+    }
+
+    /// Is a filter with `length` bytes beside its pictures and `pictures` bytes of them within the limits?
+    pub const fn fits(length: usize, pictures: usize) -> bool {
+        length <= Self::MAX_XML && pictures <= Self::MAX_PICTURES
+    }
+
+    /// Is filter `xml` within the limits ([`Self::fits`])? Told by its length alone when it is longer than
+    /// [`Self::MAX_WITH_PICTURES`].
+    pub fn is_short_enough(xml: &str) -> bool {
+        xml.len() <= Self::MAX_XML
+            || xml.len() <= Self::MAX_WITH_PICTURES && {
+                let pictures = Self::pictures(xml);
+                Self::fits(xml.len() - pictures, pictures)
+            }
+    }
 }
 
 /// A symbol definition.

@@ -1,6 +1,6 @@
-//! Area type's vertical alignment in its frame (#3759): the Align Top, Align Center, Align Bottom
-//! and Justify Vertically buttons of the Properties panel's Paragraph section and of the Control
-//! panel. Per the public documentation they align area type with one row and one column that isn't
+//! Area type's vertical alignment in its frame (#3759): the Align Text to Top, Center Text Vertically,
+//! Align Text to Bottom and Justify Text Vertically buttons of the Properties panel's Paragraph section
+//! and of the Control panel. Their icons show lines of text in a frame, unlike those of the Align panel. Per the public documentation they align area type with one row and one column that isn't
 //! threaded ([Align text](https://helpx.adobe.com/illustrator/desktop/design-with-text/edit-format-text/align-text.html)),
 //! so they are turned off when a selected frame has rows or columns or is threaded.
 
@@ -86,10 +86,10 @@ pub fn buttons(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
 /// [`buttons`] for `s`, which [`shown`] read from `app` as it is.
 pub fn buttons_showing(app: &mut VectorcraftApp, ui: &mut Ui, s: Shown) {
     for (a, icon, tip, id) in [
-        (VerticalAlign::Top, "dc-al-top", tl!("Align Top"), "top"),
-        (VerticalAlign::Center, "dc-al-vcenter", tl!("Align Center"), "center"),
-        (VerticalAlign::Bottom, "dc-al-bottom", tl!("Align Bottom"), "bottom"),
-        (VerticalAlign::Justify, "dc-dist-vcenter", tl!("Justify Vertically"), "justify"),
+        (VerticalAlign::Top, "dc-text-valign-top", tl!("Align Text to Top"), "top"),
+        (VerticalAlign::Center, "dc-text-valign-center", tl!("Center Text Vertically"), "center"),
+        (VerticalAlign::Bottom, "dc-text-valign-bottom", tl!("Align Text to Bottom"), "bottom"),
+        (VerticalAlign::Justify, "dc-text-valign-justify", tl!("Justify Text Vertically"), "justify"),
     ] {
         let on = s.shared.map_or(Mixed::Mixed, |shared| Mixed::Same(shared == a));
         let out = ToggleButton::new(tip, Bind::given(on)).icon(IconId::new(icon)).icon_only().enabled(s.enabled).show(ui);

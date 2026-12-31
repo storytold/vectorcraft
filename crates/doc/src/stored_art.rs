@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use super::limits::MAX_NEXT_ID;
 use super::placed_document::RESOURCE_PREFIX;
+use super::random_transform::{settle_own, takes_own_shares};
 use super::{Document, Node, NodeId, NodeKind, OpacityMask, VariantLookup};
 
 /// The art a stored object belongs to.
@@ -119,6 +120,40 @@ fn find(n: &Node, id: NodeId, steps: &mut Vec<Step>, mask_of: &mut Option<NodeId
         steps.pop();
     }
     false
+}
+
+/// Add the envelopes around the nodes `ids` in `n` to `out` with their depths, each once. `around` has the
+/// envelopes around `n` that `out` lacks. The art of an opacity mask adds nothing to the box of an envelope
+/// around the object it masks, so only the envelopes in that art count for the nodes in it. A node that is
+/// found leaves `ids`, and the envelopes in it are not looked at, but for those in its own mask.
+fn add_envelopes_around<'a>(
+    n: &'a Arc<Node>,
+    depth: usize,
+    ids: &mut HashSet<NodeId>,
+    around: &mut Vec<(usize, &'a Arc<Node>)>,
+    out: &mut Vec<(usize, &'a Arc<Node>)>,
+) {
+    if ids.is_empty() {
+        return;
+    }
+    let found = ids.remove(&n.id);
+    if found {
+        out.append(around);
+    }
+    if let Some(m) = &n.extras().mask {
+        add_envelopes_around(&m.art, depth + 1, ids, &mut vec![], out);
+    }
+    if found {
+        return;
+    }
+    let outer = around.len();
+    if matches!(n.kind, NodeKind::Envelope { .. }) {
+        around.push((depth, n));
+    }
+    for c in n.children().into_iter().flatten() {
+        add_envelopes_around(c, depth + 1, ids, around, out);
+    }
+    around.truncate(outer);
 }
 
 /// The node `steps` below `n`.
@@ -355,11 +390,16 @@ fn unlink_outside(n: &mut Node, ids: &HashSet<NodeId>, art_root: bool) {
 pub fn comparable_art(art: &Node) -> Node {
     let mut art = art.clone();
     settle(&mut art);
-    let mut root = Arc::new(art);
+    Arc::unwrap_or_clone(numbered_by_place(Arc::new(art)))
+}
+
+/// `art` with its objects, those of opacity-mask art included, numbered by their place, and with what names
+/// them by id following ([`renumber`]).
+pub fn numbered_by_place(mut art: Arc<Node>) -> Arc<Node> {
     // Above every id a document gives out, so that a link out of `art` never reads as one into it.
     let mut next = MAX_NEXT_ID;
-    renumber(&mut root, &|_| true, &mut || take_id(&mut next));
-    Arc::unwrap_or_clone(root)
+    renumber(&mut art, &|_| true, &mut || take_id(&mut next));
+    art
 }
 
 /// Gives the blends of `n` and everything below it the matches they draw with, and drops what
@@ -601,6 +641,147 @@ struct Ranked {
     id: NodeId,
 }
 
+/// The objects of a tree that [`Document::renumber_borrowed`] gives new ids.
+#[derive(Default)]
+struct Picked {
+    /// Their places in [`visit`] order.
+    places: HashSet<usize>,
+    /// Their ids, in that order.
+    ids: Vec<NodeId>,
+    /// The places of those that take random shares by their ids ([`takes_own_shares`]).
+    random: HashSet<usize>,
+    /// How many objects were looked at.
+    seen: usize,
+}
+
+/// The id that an object takes its random shares by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seed {
+    /// Its own.
+    Own,
+    /// 0, as in every copy that a repeat makes, whatever the id of the object it copies.
+    Zero,
+    /// Its own as a key of a blend, and 0 in the steps made from it.
+    Both,
+}
+
+impl Picked {
+    /// Pick borrowed objects in `n` whose ids can change without changing how they draw.
+    /// Objects with [`Seed::Both`] keep their ids.
+    fn add(&mut self, n: &Node, borrowed: &impl Fn(NodeId) -> bool, seed: Seed) {
+        if seed != Seed::Both && borrowed(n.id) {
+            self.places.insert(self.seen);
+            self.ids.push(n.id);
+            if seed == Seed::Own && takes_own_shares(n) {
+                self.random.insert(self.seen);
+            }
+        }
+        self.seen += 1;
+        if let Some(m) = &n.extras().mask {
+            self.add(&m.art, borrowed, seed);
+        }
+        let seed = match n.kind {
+            NodeKind::Repeat(_) if seed == Seed::Own => Seed::Zero,
+            _ if seed == Seed::Own && blends_random(n) => Seed::Both,
+            _ => seed,
+        };
+        for c in n.children().into_iter().flatten() {
+            self.add(c, borrowed, seed);
+        }
+    }
+}
+
+/// Whether `n`, an object in it or one in their opacity masks takes random shares by its own id
+/// ([`takes_own_shares`]). What a repeat copies takes them by the id 0.
+fn holds_random(n: &Node) -> bool {
+    takes_own_shares(n)
+        || n.extras().mask.as_ref().is_some_and(|m| holds_random(&m.art))
+        || !matches!(n.kind, NodeKind::Repeat(_)) && n.children().into_iter().flatten().any(|c| holds_random(c))
+}
+
+/// Whether `n` is a blend whose keys hold an object that takes random shares.
+fn blends_random(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Blend { .. }) && n.children().into_iter().flatten().any(|key| holds_random(key))
+}
+
+fn has_borrowed_random_keys(n: &Node, borrowed: &impl Fn(NodeId) -> bool) -> bool {
+    blends_random(n)
+        && n.children().into_iter().flatten().any(|key| {
+            let mut found = false;
+            crate::swatches::walk_with_masks(key, &mut |n| found = found || borrowed(n.id));
+            found
+        })
+}
+
+impl Node {
+    /// Whether this tree, including opacity masks, has a blend with borrowed random keys.
+    /// Blends inside the sources of a repeat stay live.
+    pub fn holds_random_blend(&self, borrowed: &impl Fn(NodeId) -> bool) -> bool {
+        has_borrowed_random_keys(self, borrowed)
+            || self.extras().mask.as_ref().is_some_and(|m| m.art.holds_random_blend(borrowed))
+            || !matches!(self.kind, NodeKind::Repeat(_)) && self.children().into_iter().flatten().any(|c| c.holds_random_blend(borrowed))
+    }
+
+    /// Replace blends with borrowed random keys by groups of their keys and steps. All conversions
+    /// share one [`crate::live::MAX_GENERATED`] allowance. Returns false if a blend is refused.
+    pub fn group_random_blends(&mut self, borrowed: &impl Fn(NodeId) -> bool) -> bool {
+        let left = std::cell::Cell::new(crate::live::MAX_GENERATED);
+        let charge = |count: usize| left.get().checked_sub(count).map(|rest| left.set(rest)).is_some();
+        group_random_blends(self, borrowed, &charge)
+    }
+}
+
+/// Convert matching blends until one is refused. The caller can discard any partial conversion.
+fn group_random_blends(n: &mut Node, borrowed: &impl Fn(NodeId) -> bool, charge: &dyn Fn(usize) -> bool) -> bool {
+    if has_borrowed_random_keys(n, borrowed) {
+        let Some(group) = crate::live::blend_as_group(n, charge) else { return false };
+        *n = group;
+    }
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+        && m.art.holds_random_blend(borrowed)
+        && !group_random_blends(Arc::make_mut(&mut m.art), borrowed, charge)
+    {
+        return false;
+    }
+    matches!(n.kind, NodeKind::Repeat(_))
+        || n.children_mut().into_iter().flatten().all(|c| !c.holds_random_blend(borrowed) || group_random_blends(Arc::make_mut(c), borrowed, charge))
+}
+
+/// [`settle_own`] for the nodes from `n` down at `places` in [`visit`] order, counted from `*at`. Only
+/// the nodes on the way to one of them are copied, as in [`renumber_from`].
+fn settle_places(n: &mut Arc<Node>, places: &HashSet<usize>, at: &mut usize) {
+    let own = places.contains(at);
+    *at += 1;
+    let mask = n.extras().mask.as_ref().and_then(|m| {
+        let mut art = Arc::clone(&m.art);
+        settle_places(&mut art, places, at);
+        (!Arc::ptr_eq(&art, &m.art)).then_some(art)
+    });
+    let mut slots = vec![];
+    for (i, c) in n.children().into_iter().flatten().enumerate() {
+        let mut new = Arc::clone(c);
+        settle_places(&mut new, places, at);
+        if !Arc::ptr_eq(&new, c) {
+            slots.push((i, new));
+        }
+    }
+    if !own && mask.is_none() && slots.is_empty() {
+        return;
+    }
+    let node = Arc::make_mut(n);
+    if own {
+        settle_own(node);
+    }
+    if let (Some(art), Some(m)) = (mask, node.extras_if_any().and_then(|e| e.mask.as_mut())) {
+        m.art = art;
+    }
+    for (i, new) in slots {
+        if let Some(slot) = node.children_mut().and_then(|c| c.get_mut(i)) {
+            *slot = new;
+        }
+    }
+}
+
 impl Document {
     /// Whether edits that began with `start` have come back to it in this document. A path or compound path that a
     /// transform and its inverse put back can have gained a port frame along its bounding box
@@ -720,6 +901,22 @@ impl Document {
         self.stored_path(id).map(|(_, steps)| steps.len() + 1)
     }
 
+    /// The envelopes around the stored objects `ids` that are not in the layer tree, in the mask or definition
+    /// art that holds each object, with their depths there. Those in the objects `ids` are left out.
+    pub(crate) fn stored_envelopes_around(&self, mut ids: HashSet<NodeId>) -> Vec<(usize, &Arc<Node>)> {
+        let mut out = vec![];
+        let variants = VariantLookup::default();
+        for (root, r) in self.stored_roots() {
+            if ids.is_empty() {
+                break;
+            }
+            if !variants.is_variant_art(self, r) {
+                add_envelopes_around(root, 0, &mut ids, &mut vec![], &mut out);
+            }
+        }
+        out
+    }
+
     /// Stored object `id` (see [`Self::visit_stored`]) with its place: one in the layer tree as
     /// [`Self::node`] finds it, else the first in visiting order. The objects of a symbol variant's art
     /// are not found ([`Self::is_variant_art`]).
@@ -758,12 +955,14 @@ impl Document {
     /// Instances of one symbol can be inside and outside such a group, so a symbol's art may be, and
     /// so may a graph design's and mounted art. A pattern's tile is a picture of its own.
     pub(crate) fn roots_in_knockout_groups(&self) -> Vec<bool> {
-        self.stored_roots().map(|(_, root)| self.root_in_knockout_group(root)).collect()
+        let on_page = self.layers_in_knockout_page();
+        self.stored_roots().map(|(_, root)| self.root_in_knockout_group(root, &on_page)).collect()
     }
 
-    fn root_in_knockout_group(&self, root: StoredRoot) -> bool {
+    /// `on_page` tells whether a layer is in a knockout page ([`Self::layers_in_knockout_page`]).
+    fn root_in_knockout_group(&self, root: StoredRoot, on_page: &impl Fn(NodeId) -> bool) -> bool {
         match root {
-            StoredRoot::Layer(_) => self.page_knockout,
+            StoredRoot::Layer(i) => self.layers.get(i).is_some_and(|l| on_page(l.id)),
             StoredRoot::Symbol(_) | StoredRoot::GraphDesign(_) | StoredRoot::Mounted(_) => true,
             StoredRoot::Pattern { .. } => false,
         }
@@ -776,7 +975,7 @@ impl Document {
     pub fn stored_in_knockout_group(&self, id: NodeId) -> bool {
         let Some((place, steps)) = self.stored_path(id) else { return false };
         let Some((mut n, root)) = self.stored_roots().find(|(_, r)| *r == place.root) else { return false };
-        let mut enclosing = self.root_in_knockout_group(root);
+        let mut enclosing = self.root_in_knockout_group(root, &self.layers_in_knockout_page());
         for step in &steps {
             enclosing = match step {
                 Step::Mask => false,
@@ -786,6 +985,23 @@ impl Document {
             n = next;
         }
         enclosing
+    }
+
+    /// The objects around stored object `id` ([`Self::stored_node`]) in its art, outermost first. For one
+    /// in opacity-mask art, those in the mask art alone.
+    pub fn stored_ancestors(&self, id: NodeId) -> Vec<&Node> {
+        let mut around: Vec<&Node> = vec![];
+        let Some((place, steps)) = self.stored_path(id) else { return around };
+        let Some((mut n, _)) = self.stored_roots().find(|(_, r)| *r == place.root) else { return around };
+        for step in &steps {
+            match step {
+                Step::Mask => around.clear(),
+                Step::Child(_) => around.push(n),
+            }
+            let Some(next) = at(n, std::slice::from_ref(step)) else { break };
+            n = next;
+        }
+        around
     }
 
     /// Gives the stored objects whose id is 0 or already taken by an object before them a new id, so
@@ -809,6 +1025,43 @@ impl Document {
             StoredRoot::Layer(_) | StoredRoot::GraphDesign(_) | StoredRoot::Mounted(_) => false,
         };
         self.renumber_duplicates_in(placed, |_, _| true)
+    }
+
+    /// Give borrowed objects in `art`, including opacity masks, new IDs without changing the tree's shape.
+    /// ID references follow the renamed objects, and connectors and dimensions resolve repeated IDs by
+    /// scope ([`Self::with_links_kept`]). Random Transform effects keep the values they draw with under
+    /// their old IDs. Repeat sources keep their random effects because copies use ID 0. The key trees
+    /// of blends with random effects keep their IDs because keys and steps use different seeds.
+    /// If there are too few IDs available, all objects keep their IDs. Returns the old and new IDs
+    /// of renamed objects in [`crate::swatches::walk_with_masks`] order.
+    pub fn renumber_borrowed(&mut self, art: &mut Node, borrowed: impl Fn(NodeId) -> bool) -> Vec<(NodeId, NodeId)> {
+        let mut picked = Picked::default();
+        picked.add(art, &borrowed, Seed::Own);
+        let Picked { places, ids, random, .. } = picked;
+        let mut next = self.peek_next_id();
+        if places.is_empty() || next.saturating_add(places.len() as u64) > MAX_NEXT_ID {
+            return vec![];
+        }
+        self.with_links_kept(art, |_, art| {
+            let mut root = Arc::new(art.clone());
+            if !random.is_empty() {
+                settle_places(&mut root, &random, &mut 0);
+            }
+            renumber(&mut root, &|at| places.contains(&at), &mut || take_id(&mut next));
+            *art = Arc::unwrap_or_clone(root);
+        });
+        self.raise_next_id(next);
+        let (mut old, mut at) = (ids.into_iter(), 0);
+        let mut renamed = vec![];
+        crate::swatches::walk_with_masks(art, &mut |n| {
+            if places.contains(&at)
+                && let Some(old) = old.next()
+            {
+                renamed.push((old, n.id));
+            }
+            at += 1;
+        });
+        renamed
     }
 
     /// Raises the id counter above the ids of the stored objects, then gives the art of placed
@@ -1046,6 +1299,29 @@ mod tests {
         assert_eq!(d.roots_in_knockout_groups(), [false, true, true, true, false, false], "the layer, two symbols, the design and two patterns");
         d.page_knockout = true;
         assert_eq!(may_be(&d), [true, false, true, true, false, true, false, false, true, false], "Page Knockout Group");
+        d.mask_edit = Some(crate::MaskEdit { object: NodeId(10), layer: d.layers[0].id });
+        assert_eq!(may_be(&d), [false, false, true, true, false, true, false, false, true, false], "the layer is opacity-mask art that is edited");
+        assert_eq!(d.roots_in_knockout_groups(), [false, true, true, true, false, false], "an edited layer");
+    }
+
+    /// The layers of a knockout page are elements of its group, but not the layer of an opacity mask or of
+    /// a pattern that is being edited. The layer of a pattern that the document no longer has is one again.
+    #[test]
+    fn the_layers_of_a_knockout_page_leave_out_the_edited_ones() {
+        let mut d = Document::new(100.0, 100.0);
+        let art = d.layers[0].id;
+        let [mask, tile] = ["Mask", "Tile"].map(|name| d.add_layer(Some(name)));
+        d.mask_edit = Some(crate::MaskEdit { object: NodeId(99), layer: mask });
+        d.pattern_edit = Some(crate::PatternEdit { pattern: "Dots".into(), layer: tile, original: None });
+        d.patterns.push(PatternDef::new("Dots", vec![]));
+        let on_page = |d: &Document| [art, mask, tile].map(d.layers_in_knockout_page());
+        assert_eq!(on_page(&d), [false; 3], "a page that is no knockout group");
+        d.page_knockout = true;
+        assert_eq!(on_page(&d), [true, false, false]);
+        d.patterns.clear();
+        assert_eq!(on_page(&d), [true, false, true], "a pattern without its definition");
+        d.mask_edit = None;
+        assert_eq!(on_page(&d), [true; 3], "no mask is edited");
     }
 
     /// The objects of a symbol variant's art are visited, but not found by their ids, which name
@@ -1612,6 +1888,172 @@ mod tests {
         assert!(in_mask[0] != NodeId(10) && in_mask[0] != own[0], "{in_mask:?}");
         assert_eq!(linked(&mask.children().unwrap()[1]), [in_mask[0], NodeId(99)]);
         assert!(Arc::ptr_eq(&d.layers[0], &layer), "the layer tree is not copied");
+    }
+
+    /// A rectangle `id` that a Transform effect with Random on moves.
+    fn random_rect(id: u64) -> Node {
+        let mut n = rect(id);
+        let params = serde_json::json!({"random": true, "moveH": 100});
+        n.appearance.effects.push(crate::Effect { id: "distort.transform".into(), params, visible: true });
+        n
+    }
+
+    /// Borrowed objects get new ids, in opacity masks too, and the others keep theirs. A connector
+    /// follows, and a random move becomes the one drawn under the old id.
+    #[test]
+    fn borrowed_objects_get_ids_of_their_own() {
+        let mut d = Document::new(100.0, 100.0);
+        d.raise_next_id(40);
+        let moved = random_rect(11).with_mask(Some(Box::new(OpacityMask::new(random_rect(12), true))));
+        let mut art = Node::group(NodeId(30), vec![Arc::new(moved), Arc::new(rect(31)), wire(13, 11, 31)]);
+        let renamed = d.renumber_borrowed(&mut art, |id| id.0 < 20);
+
+        assert_eq!(renamed.iter().map(|(old, _)| old.0).collect::<Vec<_>>(), [11, 12, 13]);
+        let new: HashSet<u64> = renamed.iter().map(|(_, new)| new.0).collect();
+        assert_eq!(new, HashSet::from([40, 41, 42]));
+        assert_eq!(d.peek_next_id(), 43);
+        let [moved, plain, line] = art.children().unwrap().as_slice() else { panic!("three objects") };
+        let mask = &moved.extras().mask.as_ref().unwrap().art;
+        assert_eq!([moved.id, mask.id, line.id], [renamed[0].1, renamed[1].1, renamed[2].1]);
+        assert_eq!([art.id, plain.id], [NodeId(30), NodeId(31)]);
+        assert_eq!(linked(line), [moved.id, plain.id]);
+        for (n, old) in [(moved, 11), (mask, 12)] {
+            let params = &n.appearance.effects[0].params;
+            assert_eq!(params["random"], false);
+            assert_eq!(params["moveH"], serde_json::json!(100.0 * crate::random_transform::share(old, 2)));
+        }
+        assert_eq!(d.renumber_borrowed(&mut art, |id| id.0 < 20), []);
+    }
+
+    /// Two groups hold the same object 11 and a dimension that measures it. Each dimension measures the
+    /// object of its own group, and one outside both measures the first.
+    #[test]
+    fn borrowed_dimensions_measure_the_object_of_their_own_group() {
+        let mut d = Document::new(100.0, 100.0);
+        d.raise_next_id(40);
+        let part = || Arc::new(Node::group(NodeId(12), vec![Arc::new(rect(11)), measure(13, 11)]));
+        let mut art = Node::group(NodeId(30), vec![part(), part(), measure(14, 11), measure(15, 99)]);
+        assert_eq!(d.renumber_borrowed(&mut art, |id| id.0 < 20).len(), 8);
+
+        let [first, second, beside, outside] = art.children().unwrap().as_slice() else { panic!("four objects") };
+        let [(a, by_a), (b, by_b)] = [first, second].map(|part| {
+            let [object, dimension] = part.children().unwrap().as_slice() else { panic!("an object and its dimension") };
+            (object.id, measured(dimension))
+        });
+        assert_ne!(a, b);
+        assert_eq!([by_a, by_b], [[a], [b]]);
+        assert_eq!(measured(beside), [a]);
+        assert_eq!(measured(outside), [NodeId(99)], "an object that is not in the art");
+    }
+
+    /// Art beside the borrowed objects is not copied.
+    #[test]
+    fn art_beside_borrowed_objects_stays_shared() {
+        let mut d = Document::new(100.0, 100.0);
+        d.raise_next_id(40);
+        let beside = Arc::new(Node::group(NodeId(31), vec![Arc::new(random_rect(32))]));
+        let mut art = Node::group(NodeId(30), vec![Arc::clone(&beside), Arc::new(random_rect(11))]);
+        let renamed = d.renumber_borrowed(&mut art, |id| id.0 < 20);
+        assert_eq!(renamed, [(NodeId(11), NodeId(40))]);
+        assert_eq!(kids(&art), [NodeId(31), NodeId(40)]);
+        assert!(Arc::ptr_eq(&art.children().unwrap()[0], &beside));
+    }
+
+    /// A blend with a random effect in a key becomes the group of its keys and steps, which take the
+    /// shares they drew with: the key those of its old id and the step those of the id 0. Any other blend
+    /// stays one.
+    #[test]
+    fn borrowed_blends_with_random_keys_become_groups() {
+        for random in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            d.raise_next_id(40);
+            let keys = [(11, 0.0), (12, 40.0)].map(|(id, x)| {
+                let mut key = if random { random_rect(id) } else { rect(id) };
+                key.transform(craft_geom::Affine::translate((x, 0.0)), false);
+                Arc::new(key)
+            });
+            let spec = crate::BlendSpec { spacing: crate::BlendSpacing::Steps(1), ..Default::default() };
+            let blend = Node::new(NodeId(13), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) });
+            let mut art = Node::group(NodeId(30), vec![Arc::new(blend)]);
+            let borrowed = |id: NodeId| id.0 < 20;
+            let renamed = d.renumber_borrowed(&mut art, borrowed);
+            let blend = &art.children().unwrap()[0];
+            assert!(matches!(blend.kind, NodeKind::Blend { .. }));
+            if random {
+                assert_eq!(renamed, [(NodeId(13), NodeId(40))]);
+                assert_eq!(d.peek_next_id(), 41);
+                assert_eq!(kids(blend), [NodeId(11), NodeId(12)]);
+            } else {
+                assert_eq!(renamed, [(NodeId(13), NodeId(42)), (NodeId(11), NodeId(40)), (NodeId(12), NodeId(41))]);
+                assert_eq!(kids(blend), [NodeId(40), NodeId(41)]);
+            }
+
+            assert_eq!(art.holds_random_blend(&borrowed), random);
+            assert!(art.group_random_blends(&borrowed));
+            assert!(!art.holds_random_blend(&borrowed));
+            let renamed = d.renumber_borrowed(&mut art, borrowed);
+            let blend = &art.children().unwrap()[0];
+            if random {
+                assert!(matches!(blend.kind, NodeKind::Group { .. }));
+                assert_eq!(blend.id, NodeId(40));
+                assert_eq!(renamed, [(NodeId(11), NodeId(41)), (NodeId(0), NodeId(42)), (NodeId(12), NodeId(43))]);
+                assert_eq!(kids(blend), [NodeId(41), NodeId(42), NodeId(43)]);
+                assert_eq!(d.peek_next_id(), 44);
+                for (n, old) in blend.children().unwrap().iter().zip([11, 0, 12]) {
+                    let effect = n.appearance.effects.first().expect("the effect stays");
+                    assert_eq!(effect.params["random"], false);
+                    assert_eq!(effect.params["moveH"], serde_json::json!(100.0 * crate::random_transform::share(old, 2)));
+                }
+            } else {
+                assert!(matches!(blend.kind, NodeKind::Blend { .. }));
+                assert_eq!(renamed, []);
+                assert_eq!(d.peek_next_id(), 43);
+            }
+        }
+    }
+
+    /// What a repeat copies gets new ids and keeps its random effect, which each copy draws under the id 0.
+    #[test]
+    fn borrowed_repeat_sources_keep_their_random_effects() {
+        let mut d = Document::new(100.0, 100.0);
+        d.raise_next_id(40);
+        let source = random_rect(11).with_mask(Some(Box::new(OpacityMask::new(random_rect(12), true))));
+        let look = [source.appearance.clone(), source.extras().mask.as_ref().unwrap().art.appearance.clone()];
+        let repeat = crate::pattern::RepeatSpec::grid(vec![Arc::new(source)], 0.0, 0.0);
+        let mut art = Node::new(NodeId(13), NodeKind::Repeat(repeat));
+        let renamed = d.renumber_borrowed(&mut art, |id| id.0 < 20);
+        assert_eq!(renamed.iter().map(|(old, _)| old.0).collect::<Vec<_>>(), [13, 11, 12]);
+        let source = &art.children().unwrap()[0];
+        let mask = &source.extras().mask.as_ref().unwrap().art;
+        assert_eq!([art.id, source.id, mask.id], [renamed[0].1, renamed[1].1, renamed[2].1]);
+        assert_eq!([source.appearance.clone(), mask.appearance.clone()], look);
+    }
+
+    /// A blend whose only random effect is on what a repeat in a key copies stays a blend with new ids.
+    #[test]
+    fn borrowed_blends_of_repeats_with_random_sources_stay_blends() {
+        let mut d = Document::new(100.0, 100.0);
+        d.raise_next_id(40);
+        let repeat = crate::pattern::RepeatSpec::grid(vec![Arc::new(random_rect(11))], 0.0, 0.0);
+        let keys = vec![Arc::new(Node::new(NodeId(12), NodeKind::Repeat(repeat))), Arc::new(rect(13))];
+        let mut art = Node::new(NodeId(14), NodeKind::Blend { children: keys, spec: Box::default() });
+        let borrowed = |id: NodeId| id.0 < 20;
+        assert!(!art.holds_random_blend(&borrowed));
+        let renamed = d.renumber_borrowed(&mut art, borrowed);
+        assert_eq!(renamed.iter().map(|(old, _)| old.0).collect::<Vec<_>>(), [14, 12, 11, 13]);
+        assert_eq!(kids(&art), [renamed[1].1, renamed[3].1]);
+    }
+
+    /// Too few ids left below the largest one: no object gets one that another can have.
+    #[test]
+    fn borrowed_objects_keep_their_ids_when_too_few_are_left() {
+        let mut d = Document::new(100.0, 100.0);
+        d.raise_next_id(MAX_NEXT_ID - 1);
+        let mut art = Node::group(NodeId(30), vec![Arc::new(rect(11)), Arc::new(rect(12))]);
+        let before = art.clone();
+        assert_eq!(d.renumber_borrowed(&mut art, |id| id.0 < 20), []);
+        assert_eq!(art, before);
+        assert_eq!(d.peek_next_id(), MAX_NEXT_ID - 1);
     }
 
     #[test]

@@ -662,6 +662,45 @@ fn discover_results_show_the_current_shortcut_and_language_after_a_change() {
     assert_eq!(back["results"][index]["path"][0], crate::i18n::tr(de, "File"));
 }
 
+fn app_with_minimized_help() -> VectorcraftApp {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let panel = crate::panels::discover::ID;
+    app.run("window.panel", json!({"panel": panel})).unwrap();
+    assert!(crate::panel_docking::panel_body_shown(&app, panel));
+    app.run("window.panel.minimize", json!({"panel": panel, "minimized": true})).unwrap();
+    assert!(!crate::panel_docking::panel_body_shown(&app, panel));
+    app
+}
+
+#[test]
+fn opening_help_expands_the_minimized_panel() {
+    let mut app = app_with_minimized_help();
+    app.run("help.discover", json!({})).unwrap();
+    assert!(crate::panel_docking::panel_body_shown(&app, crate::panels::discover::ID));
+}
+
+#[test]
+fn searching_help_expands_the_minimized_panel() {
+    let mut app = app_with_minimized_help();
+    let found = app.run("help.discover.search", json!({"query": "rectangle"})).unwrap();
+    assert!(crate::panel_docking::panel_body_shown(&app, crate::panels::discover::ID));
+    assert_eq!(found["query"], "rectangle");
+    assert!(found["results"].as_array().unwrap().iter().any(|hit| hit["id"] == "rectangle"));
+}
+
+#[test]
+fn choosing_a_help_result_and_going_back_expand_the_minimized_panel() {
+    let mut app = app_with_minimized_help();
+    let panel = crate::panels::discover::ID;
+    app.run("help.discover.search", json!({"query": "rectangle"})).unwrap();
+    for (command, params, selected) in [("help.discover.choose", json!({"index": 0}), Some(0)), ("help.discover.back", json!({}), None)] {
+        app.run("window.panel.minimize", json!({"panel": panel, "minimized": true})).unwrap();
+        app.run(command, params).unwrap();
+        assert!(crate::panel_docking::panel_body_shown(&app, panel), "{command}");
+        assert_eq!(app.ui.discover.selected, selected, "{command}");
+    }
+}
+
 /// The Document Bar is on in Touch and off elsewhere until its command sets it, and each workspace keeps its setting.
 /// Touch layouts saved without the field show the bar.
 #[test]
@@ -1325,7 +1364,9 @@ fn rotation_steps_set_their_preferences_and_check_the_step_in_use() {
         [(TICK_STEP, "Angle Tick Step", "rotationTickStep", "5°"), (SHIFT_STEP, "Shift Step While Rotating", "rotationShiftStep", "45°")]
     {
         let rows = command_rows(submenu_nodes(items, label).unwrap_or_else(|| panic!("no {label}")));
-        assert_eq!(rows.len(), 7, "{label}: six ready steps and the row that asks for another");
+        assert_eq!(rows.len(), super::smart_guides::STEP_CHOICES.len() + 1, "{label}: the ready steps and the row that asks for another");
+        let ready: Vec<f64> = rows.iter().filter_map(|(_, _, p)| p["angle"].as_f64()).collect();
+        assert_eq!(ready, [1.0, 2.0, 3.0, 5.0, 10.0, 15.0, 20.0, 30.0, 45.0, 90.0], "{label}");
         assert!(rows.iter().all(|(_, id, _)| *id == command), "{label}");
         let shown = |app: &VectorcraftApp| -> Vec<String> {
             rows.iter().filter(|(_, id, p)| checked(app, id, p) == Some(true)).map(|(label, ..)| label.to_string()).collect()

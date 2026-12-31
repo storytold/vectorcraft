@@ -78,6 +78,9 @@ struct Side {
     /// it.
     #[serde(default)]
     shared_mask_objects: usize,
+    /// Like `shared_mask_objects`, for the symbols, patterns and graph designs.
+    #[serde(default)]
+    shared_definition_masks: usize,
     /// A new document's in a copy from a version that did not write them.
     #[serde(default)]
     source_settings: SourceSettings,
@@ -164,7 +167,7 @@ impl Clipboard {
 
     /// Encodes the private clipboard flavour up to the system clipboard's byte limit. `None` past it, and
     /// for a copy that holds more than [`Self::from_private`] takes, or that would hold the opacity masks
-    /// the objects share too many times ([`Self::check_mask_copies`]).
+    /// the objects share too many times ([`Self::check_document_masks`]).
     pub fn to_private_bounded(&self, max_bytes: usize) -> Option<Vec<u8>> {
         self.private_or_note(max_bytes).ok()
     }
@@ -226,6 +229,7 @@ impl Clipboard {
             normal_type: self.normal_type.clone(),
             source_canvas: self.source_canvas,
             shared_mask_objects: self.shared_mask_objects,
+            shared_definition_masks: self.shared_definition_masks,
             source_settings: self.source_settings.clone(),
             rewrapped_designs: self.rewrapped_designs.clone(),
         };
@@ -314,6 +318,7 @@ impl Clipboard {
             rewrapped_designs,
             source_canvas: side.source_canvas,
             shared_mask_objects: side.shared_mask_objects,
+            shared_definition_masks: side.shared_definition_masks,
             source_settings,
             read_warnings,
             ..Clipboard::default()
@@ -409,9 +414,11 @@ mod tests {
             units: Unit::Millimeters,
             source_canvas: CanvasKind::Infinite,
             shared_mask_objects: 5,
+            shared_definition_masks: 7,
             source_settings: SourceSettings {
                 color_mode: vectorcraft_doc::ColorMode::Cmyk,
                 color_profiles: vectorcraft_doc::ColorProfiles { rgb: None, cmyk: Some("FOGRA39".into()) },
+                spot_use_lab: false,
                 raster_effects: vectorcraft_doc::RasterEffectsSettings { add_around: 12.0, ..Default::default() },
                 raster_effects_ppi: 150.0,
                 ..Default::default()
@@ -472,6 +479,14 @@ mod tests {
         // A Windows read may return zero bytes past the data.
         bytes.extend([0; 16]);
         assert_eq!(Clipboard::from_private(&bytes).unwrap(), clip);
+    }
+
+    #[test]
+    fn older_source_settings_default_to_lab_spot_colors() {
+        let settings: SourceSettings = serde_json::from_str(r#"{"color_mode":"Cmyk","raster_effects_ppi":150.0}"#).unwrap();
+        assert!(settings.spot_use_lab);
+        assert_eq!(settings.color_mode, vectorcraft_doc::ColorMode::Cmyk);
+        assert_eq!(settings.raster_effects_ppi, 150.0);
     }
 
     /// A copy's raster effects settings are held to the limits a document's file is.

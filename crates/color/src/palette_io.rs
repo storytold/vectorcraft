@@ -10,7 +10,8 @@ pub use craft_cms::palette::css_property;
 use craft_cms::palette::{self as cms_palette, Palette, PaletteColor, PaletteError, PaletteGroup, PaletteSwatch};
 use serde::{Deserialize, Serialize};
 
-use crate::{Color, GradientKind, Paint, Swatch, SwatchGroup, SwatchLibrary};
+use crate::gradient::{ExpandedStop, MAX_SPREAD_STOPS, premultiplied_stops};
+use crate::{Color, Gradient, GradientKind, Paint, Swatch, SwatchGroup, SwatchLibrary};
 
 /// A swatch library file format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +179,29 @@ fn palette_error(err: PaletteError) -> String {
 /// colors in their own model. Writing `.ase` fails for a library with more colors and groups than
 /// [`read_bytes`] reads from one file.
 pub fn write(lib: &SwatchLibrary, format: PaletteFormat) -> Result<Vec<u8>, String> {
+    write_noting(lib, format).map(|written| written.bytes)
+}
+
+/// A library file that [`write_noting`] wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrittenLibrary {
+    /// The file's bytes.
+    pub bytes: Vec<u8>,
+    /// The positions in [`SwatchLibrary::iter`] of gradient swatches whose stops were cut to
+    /// fit [`MAX_SPREAD_STOPS`]. Only `.css` files have any.
+    pub limited: Vec<usize>,
+}
+
+/// Like [`write()`], also reporting the positions of any gradient swatches whose stops were cut to
+/// fit the CSS stop limit.
+pub fn write_noting(lib: &SwatchLibrary, format: PaletteFormat) -> Result<WrittenLibrary, String> {
+    let mut limited = Vec::new();
+    let bytes = write_bytes(lib, format, &mut limited)?;
+    Ok(WrittenLibrary { bytes, limited })
+}
+
+/// The bytes of [`write_noting`]. The positions of the swatches the stop limit cut go into `limited`.
+fn write_bytes(lib: &SwatchLibrary, format: PaletteFormat, limited: &mut Vec<usize>) -> Result<Vec<u8>, String> {
     let keep = |w: &&Swatch| format.holds(&w.paint);
     let text = match format {
         PaletteFormat::Native => {
@@ -196,7 +220,7 @@ pub fn write(lib: &SwatchLibrary, format: PaletteFormat) -> Result<Vec<u8>, Stri
         PaletteFormat::Ase => {
             return cms_palette::write_palette_typed(&to_cms_palette(lib, false), cms_palette::PaletteFormat::Ase).map_err(palette_error);
         }
-        PaletteFormat::Css => write_css(lib, keep),
+        PaletteFormat::Css => write_css(lib, keep, limited),
     };
     Ok(text.into_bytes())
 }
@@ -217,36 +241,54 @@ fn css_comment(s: &str) -> String {
     one_line(s).replace("*/", "* /")
 }
 
-fn write_css(lib: &SwatchLibrary, keep: impl Fn(&&Swatch) -> bool) -> String {
+/// The stops CSS shows gradient `g` with, and whether the stop limit left some out.
+///
+/// Stops that repeat or reflect run that many times across the box. CSS mixes hex colors evenly in
+/// sRGB between two stops (<https://www.w3.org/TR/css-color-4/#interpolation-space>), so an
+/// off-center midpoint and the curve of a Perceptual or hue gradient are written as stops of their
+/// own, each with its color and opacity. A gradient that would need more than [`MAX_SPREAD_STOPS`]
+/// stops that way is written with its own stops. CSS mixes colors premultiplied by their opacity,
+/// so stops are added between two that differ in both, as many as the limit leaves room for.
+fn css_stops(g: &Gradient) -> (Vec<ExpandedStop>, bool) {
+    let shown = g.without_links();
+    let (unrolled, thinned) = shown.unrolled_thinned();
+    let mut curve = unrolled.expanded();
+    let (expanded, own_only) = if curve.by_ref().nth(MAX_SPREAD_STOPS).is_none() {
+        (unrolled.expanded_stops(), false)
+    } else {
+        let own: Vec<ExpandedStop> = unrolled.stops.iter().map(|s| (s.offset, s.color, s.opacity)).collect();
+        // More than the limit of its own can be all that it needs: the curve goes on from the stop after the limit.
+        let more = own.len().checked_sub(MAX_SPREAD_STOPS + 1).is_none_or(|rest| curve.nth(rest).is_some());
+        (own, more)
+    };
+    let mixed = premultiplied_stops(&expanded, MAX_SPREAD_STOPS);
+    let limited = thinned || own_only || mixed.limited;
+    (mixed.stops.into_owned(), limited)
+}
+
+/// `lib` as CSS custom properties. The positions of the gradients the stop limit cut go into `limited`.
+fn write_css(lib: &SwatchLibrary, keep: impl Fn(&&Swatch) -> bool, limited: &mut Vec<usize>) -> String {
     let mut out = format!("/* {} */\n:root {{\n", css_comment(&lib.name));
     let mut taken: HashSet<String> = HashSet::new();
     // The next number to try for each base, so repeated names don't search the ones used before.
     let mut next: HashMap<String, usize> = HashMap::new();
+    let mut start = 0;
     let mut props = |out: &mut String, list: &[Swatch]| {
-        for w in list.iter().filter(&keep) {
+        for (i, w) in list.iter().enumerate().filter(|(_, w)| keep(w)) {
             let value = match &w.paint {
                 Paint::Solid { color, .. } => css_color(color, 1.0),
                 Paint::Gradient(g) if g.gradient.kind != GradientKind::Freeform => {
                     // A mirrored conic turns counterclockwise, and CSS only turns clockwise: its stops
                     // are written mirrored about the seam instead.
                     let mirrored = g.gradient.kind == GradientKind::Conic && g.geom.is_some_and(|geom| geom.is_mirrored());
-                    let stop = |&(t, c, o): &(f32, Color, f32)| {
+                    let stop = |&(t, c, o): &ExpandedStop| {
                         let at = if mirrored { 1.0 - t } else { t };
                         format!("{} {}%", css_color(&c, o), at * 100.0)
                     };
-                    // Stops that repeat or reflect run that many times across the box. CSS mixes
-                    // hex colors evenly in sRGB between two stops
-                    // (https://www.w3.org/TR/css-color-4/#interpolation-space), so an off-center
-                    // midpoint and the curve of a Perceptual or hue gradient are written as stops
-                    // of their own, each with its color and opacity. A gradient that would need
-                    // more than `MAX_SPREAD_STOPS` stops that way is written with its own stops.
-                    let shown = g.gradient.without_links();
-                    let unrolled = shown.unrolled();
-                    let expanded: Vec<(f32, Color, f32)> = if unrolled.expanded().nth(crate::gradient::MAX_SPREAD_STOPS).is_none() {
-                        unrolled.expanded_stops()
-                    } else {
-                        unrolled.stops.iter().map(|s| (s.offset, s.color, s.opacity)).collect()
-                    };
+                    let (expanded, cut) = css_stops(&g.gradient);
+                    if cut {
+                        limited.push(start + i);
+                    }
                     let stops: Vec<String> = if mirrored { expanded.iter().rev().map(stop).collect() } else { expanded.iter().map(stop).collect() };
                     match g.gradient.kind {
                         GradientKind::Radial => format!("radial-gradient(circle, {})", stops.join(", ")),
@@ -294,6 +336,7 @@ fn write_css(lib: &SwatchLibrary, keep: impl Fn(&&Swatch) -> bool) -> String {
             let note = if w.spot { " /* spot */" } else { "" };
             out.push_str(&format!("  {name}: {value};{note}\n"));
         }
+        start += list.len();
     };
     props(&mut out, &lib.swatches);
     for g in &lib.groups {

@@ -122,6 +122,16 @@ impl ParaSheets {
         (dict(own), at)
     }
 
+    /// Does the run of a paragraph styled `p` with the tab stops `tabs` hold them at `scale`
+    /// ([`Self::run`])? One in a style that is written, with that style's stops, has them from its sheet.
+    pub(super) fn writes_tabs(&self, p: &ParaStyle, tabs: &[TabStop], scale: f64) -> bool {
+        let given = |at: usize| {
+            let (key, stops) = tab_entry(tabs, scale);
+            self.0.gives(at, key, &stops)
+        };
+        !tabs.is_empty() && !self.0.place(p.style_name.as_deref()).is_some_and(given)
+    }
+
     /// The sheets as the resources of the text document.
     pub(super) fn resources(&self) -> Vec<V> {
         self.0.resources(ATTRIBUTES, Some(BASED_ON))

@@ -77,7 +77,7 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Click", true),
             (" a point or edge to select it in every shape that shares it  |  ", false),
             ("Drag", true),
-            (" to move or bend them together, or a fill to move the shape with its neighbors' points  |  ", false),
+            (" to move or bend them together, with the points on their edges, or from a fill to move what is selected  |  ", false),
             ("Shift+Click", true),
             (" to add or remove  |  ", false),
             ("Alt+Click", true),

@@ -51,6 +51,11 @@ macro_rules! errln {
 /// closed-app choice and the agent folders the app saved.
 #[path = "../../vectorcraft/src/agent_settings.rs"]
 mod agent_settings;
+/// The desktop app's limit on glibc's memory arenas, shared: a long MCP session keeps less
+/// memory that it has freed.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "../../vectorcraft/src/linux_malloc.rs"]
+mod linux_malloc;
 /// The desktop app's CoreText font lister, shared: exports and MCP find the same fonts.
 #[cfg(target_os = "macos")]
 #[path = "../../vectorcraft/src/mac_fonts.rs"]
@@ -253,6 +258,9 @@ fn main() -> ExitCode {
     // DWG drawings open through that copy, so a damaged file can't end this process.
     vectorcraft_engine::dwg::use_own_worker();
     vectorcraft_render::follow_installed_memory();
+    // Before any thread starts: glibc's limit on memory arenas.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    linux_malloc::install();
     // Before the first render: the cores the process may run on.
     #[cfg(windows)]
     windows_cores::install();
@@ -336,7 +344,18 @@ fn with_stores(mut h: Headless) -> Headless {
     prefs_dir::attach_arrowheads(&mut h.session);
     prefs_dir::attach_bevels(&mut h.session);
     prefs_dir::attach_own_fonts(&mut h.session);
+    in_system_region(h)
+}
+
+/// `h` with the system's region, whose paper a document never set up prints on.
+fn in_system_region(mut h: Headless) -> Headless {
+    h.session.use_print_region(&craft::i18n::Region::system());
     h
+}
+
+/// A headless session with a new document, confined to the agent folders `roots`: none of the user's stores.
+fn confined(roots: std::sync::Arc<AutomationRoots>) -> Headless {
+    in_system_region(Headless::with_document()).with_automation_roots(Some(roots))
 }
 
 /// The environment variables that a CLI built for the release `channel` asks the launcher to pass on to the app: the one
@@ -357,7 +376,7 @@ fn live_config(dir: std::path::PathBuf, when_closed: Option<WhenAppClosed>) -> L
     cfg.launch =
         std::env::current_exe().ok().and_then(|cli| craft::automation::agents::launcher_with_env(&cli, vectorcraft_mcp::agents::APP_EXE, passed));
     cfg.headless = Box::new(|roots| match roots {
-        Some(roots) => Headless::with_document().with_automation_roots(Some(roots)),
+        Some(roots) => confined(roots),
         None => with_stores(Headless::with_document()),
     });
     cfg
@@ -440,7 +459,7 @@ fn mcp(args: &[String], safe_mode: bool) -> Result<(), String> {
         // Every thread of this process, not only the server's: nothing reaches past the roots.
         file_access::confine_process(roots.clone());
         errln!("vectorcraft-cli: files confined: {}", roots.describe());
-        Box::new(accepting_grants(Headless::with_document().with_automation_roots(Some(roots)), allow_grants))
+        Box::new(accepting_grants(confined(roots), allow_grants))
     } else if headless || safe_mode || allow_grants {
         Box::new(accepting_grants(with_stores(Headless::with_document()), allow_grants))
     } else if let Some(addr) = connect {

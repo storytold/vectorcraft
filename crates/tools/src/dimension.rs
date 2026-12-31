@@ -4,7 +4,7 @@
 //! a click on a circle or arc gives its radius. With Alt (Option on macOS) held, a Linear click or
 //! drag on a path measures the whole path's width or height instead. Escape cancels without
 //! leaving any artwork.
-use crate::select::past_mark;
+use crate::select::{hover_inputs, past_mark};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 use craft_geom::{BezPath, CubicBez, PathSeg, Point, Rect, Vec2, path::measured_arclen};
 use serde_json::{Value, json};
@@ -311,11 +311,15 @@ fn anchor_under_where(cx: &ToolContext, p: Point, keep: impl Fn(NodeId) -> bool)
     best.map(|(_, at, r)| (at, r))
 }
 
+/// What [`PreviewBoxes`] were measured for: the document's revision, stroke trimming, and the fonts,
+/// plug-ins and placed files as they were ([`hover_inputs`]).
+type PreviewKey = ((u64, u64), u64, (u64, u64));
+
 /// The geometric bounds of the objects [`preview_snap`] looked at, and the preview bounds of
-/// those it measured, kept while the document and stroke trimming are unchanged.
+/// those it measured, kept while their [`PreviewKey`] is unchanged.
 #[derive(Default)]
 struct PreviewBoxes {
-    key: Option<((u64, u64), u64)>,
+    key: Option<PreviewKey>,
     geometric: HashMap<NodeId, Option<Rect>>,
     preview: HashMap<NodeId, Option<Rect>>,
     /// The editable path or type object holding each corner of a measured object's preview
@@ -571,7 +575,7 @@ fn preview_snap(cx: &ToolContext, p: Point, cache: &mut PreviewBoxes) -> Preview
     if !cx.preview_bounds {
         return PreviewSnap::default();
     }
-    let key = Some((cx.revision, vectorcraft_effects::stroke::trim_key()));
+    let key = Some((cx.revision, vectorcraft_effects::stroke::trim_key(), hover_inputs()));
     if cache.key != key {
         *cache = PreviewBoxes { key, ..Default::default() };
     }
@@ -2308,6 +2312,7 @@ mod tests {
     /// members.
     #[test]
     fn a_compound_paths_corner_holders_are_found_once_per_revision() {
+        let _held = hold_outside_inputs();
         let (d, [whole, hole, part]) = stroked_compound(0);
         let (s, p) = (Selection::default(), paint());
         let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
@@ -2320,6 +2325,10 @@ mod tests {
         cache.holders.insert(whole, [Some(hole); 4]);
         let corner = preview_snap(&c, Point::new(200.5, 200.5), &mut cache).corner.expect("the corner of the stroke");
         assert_eq!(corner.holder, hole, "the cached holder is used");
+        // A change of the fonts, plug-ins or placed files has the objects measured again.
+        HELD_OUTSIDE_INPUTS.set(HELD_OUTSIDE_INPUTS.get().map(|(live, files)| (live.wrapping_add(1), files)));
+        let corner = preview_snap(&c, Point::new(200.5, 200.5), &mut cache).corner.expect("the corner of the stroke");
+        assert_eq!(corner.holder, part, "measured again");
     }
 
     #[test]

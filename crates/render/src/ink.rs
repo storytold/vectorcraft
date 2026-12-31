@@ -668,29 +668,43 @@ pub(crate) fn amounts(cmy: &[u8], k: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// Converts opaque inks through `lut`, reusing the last color for runs of equal inks.
+fn opaque_ink_pixel(lut: &InkLut) -> impl FnMut([u8; 4]) -> PremulRgba8 + '_ {
+    let mut last: Option<([u8; 4], PremulRgba8)> = None;
+    move |inks| {
+        if let Some((_, pixel)) = last.filter(|(previous, _)| *previous == inks) {
+            return pixel;
+        }
+        let [r, g, b] = lut.apply(inks.map(|v| v as f32 / 255.0)).map(q);
+        let pixel = PremulRgba8 { r, g, b, a: 255 };
+        last = Some((inks, pixel));
+        pixel
+    }
+}
+
 /// Straight ink amounts shown through `lut`, premultiplied by optional source alpha.
 fn ink_pixels<'a>(inks: &'a [[u8; 4]], alpha: Option<&'a [u8]>, lut: &'a InkLut) -> impl Iterator<Item = PremulRgba8> + 'a {
-    // Runs of one colour convert once.
-    let mut last: Option<([u8; 4], PremulRgba8)> = None;
-    inks.iter()
-        .map(move |p| match last {
-            Some((k, v)) if k == *p => v,
-            _ => {
-                let [r, g, b] = lut.apply(p.map(|v| v as f32 / 255.0)).map(q);
-                let v = PremulRgba8 { r, g, b, a: 255 };
-                last = Some((*p, v));
-                v
-            }
-        })
-        .enumerate()
-        .map(move |(i, p)| {
-            let a = alpha.map_or(255, |v| v[i]);
-            if a == 255 {
-                return p;
-            }
-            let premul = |v: u8| ((u16::from(v) * u16::from(a) + 127) / 255) as u8;
-            PremulRgba8 { r: premul(p.r), g: premul(p.g), b: premul(p.b), a }
-        })
+    inks.iter().copied().map(opaque_ink_pixel(lut)).enumerate().map(move |(i, p)| {
+        let a = alpha.map_or(255, |v| v[i]);
+        if a == 255 {
+            return p;
+        }
+        let premul = |v: u8| ((u16::from(v) * u16::from(a) + 127) / 255) as u8;
+        PremulRgba8 { r: premul(p.r), g: premul(p.g), b: premul(p.b), a }
+    })
+}
+
+/// Replaces inks with the opaque RGBA pixels they show through `lut`.
+pub(crate) fn show_inks(inks: &mut [[u8; 4]], lut: &InkLut) {
+    let threads = if cfg!(target_arch = "wasm32") { 1 } else { usize::from(crate::default_threads()).max(1) };
+    let band = inks.len().div_ceil((inks.len() / BAND_PIXELS).clamp(1, threads)).max(1);
+    write_bands(inks, band, |_, part| {
+        let mut show = opaque_ink_pixel(lut);
+        for inks in part {
+            let p = show(*inks);
+            *inks = [p.r, p.g, p.b, p.a];
+        }
+    });
 }
 
 /// Large native images use the renderer's worker setting. Workers all use the same immutable
@@ -874,6 +888,92 @@ fn shown_lut(key: &ImageKey) -> Arc<InkLut> {
     key.source.as_ref().map_or_else(|| display_lut().0, |s| s.table())
 }
 
+/// The table that the CMYK image of pixels `key` is shown through; `None` for any other image.
+pub(crate) fn key_lut(key: &ImageKey) -> Option<Arc<InkLut>> {
+    (key.luts.0 != 0).then(|| shown_lut(key))
+}
+
+/// The key of the inks behind image pixels `key`, C, M, Y and K in place of red, green, blue and alpha.
+/// They are kept for an image whose inks are read in parts ([`vectorcraft_doc::cmyk::InkRows`]): every
+/// way it is shown uses the same ones.
+pub(crate) fn raw_key(key: &ImageKey) -> ImageKey {
+    ImageKey { raw_inks: true, tint: None, ink: Ink::Display, luts: (0, 0), source: None, plates: 0, ..key.clone() }
+}
+
+/// The inks behind image pixels ([`sized_key_inks`]).
+#[derive(Debug)]
+pub(crate) enum KeyInks {
+    /// Read from the image for these pixels.
+    Read(Inks),
+    /// Kept with the images ([`raw_key`]).
+    Kept(Arc<Pixmap>),
+}
+
+impl KeyInks {
+    /// Their width and height.
+    pub(crate) fn size(&self) -> (u32, u32) {
+        match self {
+            Self::Read(inks) => (inks.width, inks.height),
+            Self::Kept(pm) => (pm.width().into(), pm.height().into()),
+        }
+    }
+
+    /// The inks of pixel `i`, counted along the rows.
+    fn get(&self, i: usize) -> Option<[u8; 4]> {
+        match self {
+            Self::Read(inks) => inks.data.as_chunks::<4>().0.get(i).copied(),
+            Self::Kept(pm) => pm.data().get(i).map(|p| [p.r, p.g, p.b, p.a]),
+        }
+    }
+
+    /// The inks of each pixel, row by row.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = [u8; 4]> + '_ {
+        (0..).map_while(|i| self.get(i))
+    }
+}
+
+/// [`key_inks`] of CMYK image `blob` when its inks are read in parts: those kept for a tile of its file,
+/// or the inks at [`crate::paint::reduced_size`], read now if they aren't kept, halved to `key`'s mip.
+/// `None` for an image whose inks are read whole. An error when a tile's inks aren't kept, or when those
+/// of the image can't be read now; it is recorded for the output key `want`.
+fn part_inks(key: &ImageKey, blob: &ImageBlob, want: &ImageKey) -> Option<Result<Arc<Pixmap>, TooLarge>> {
+    let raw = raw_key(key);
+    if let Some(inks) = crate::blobs::lookup(&raw, true) {
+        return Some(Ok(inks));
+    }
+    // Only files read in parts have tiles of their own.
+    if key.tile.is_some() {
+        return key.own_grid.then(|| {
+            crate::paint::refuse_inks_for_room(want);
+            Err(TooLarge)
+        });
+    }
+    let full = ImageKey { mip: 0, ..raw.clone() };
+    let mut inks = match crate::blobs::lookup(&full, true) {
+        Some(inks) => inks,
+        None => match crate::paint::decode_inks(&blob.bytes, None)? {
+            Ok(inks) => images::store().insert(full, Arc::new(inks)),
+            Err(why) => {
+                crate::paint::note_undecoded_inks(want, why);
+                return Some(Err(TooLarge));
+            }
+        },
+    };
+    if key.mip == 0 {
+        return Some(Ok(inks));
+    }
+    // The first half, and the half made of it while both are held.
+    let half = u64::from(inks.width().div_ceil(2)) * u64::from(inks.height().div_ceil(2));
+    if !crate::paint::fits_beside_pinned(half * 5) {
+        crate::paint::refuse_inks_for_room(want);
+        return Some(Err(TooLarge));
+    }
+    for _ in 0..key.mip {
+        inks = Arc::new(images::half(&inks));
+    }
+    Some(Ok(images::store().insert(raw, inks)))
+}
+
 /// An image's straight inks, with their alpha when its file has one.
 type StraightInks = (Inks, Option<Vec<u8>>);
 
@@ -1043,8 +1143,11 @@ pub(crate) fn ink_key(key: &ImageKey, ink: Ink) -> ImageKey {
 /// reduced), read from the file's header without reading them. An error when there isn't enough
 /// memory for the inks: the image then counts as one there was no room for, since separating its
 /// display pixels instead would change its inks. The refusal is recorded for the output key `want`.
-pub(crate) fn sized_key_inks(key: &ImageKey, blob: Option<&ImageBlob>, size: (u16, u16), want: &ImageKey) -> Result<Option<Inks>, TooLarge> {
+pub(crate) fn sized_key_inks(key: &ImageKey, blob: Option<&ImageBlob>, size: (u16, u16), want: &ImageKey) -> Result<Option<KeyInks>, TooLarge> {
     let size = (u32::from(size.0), u32::from(size.1));
+    if let Some(inks) = blob.filter(|_| shows_own_inks(key)).and_then(|blob| part_inks(key, blob, want)) {
+        return Ok(Some(KeyInks::Kept(inks?)).filter(|inks| inks.size() == size));
+    }
     let halved = |side: u32| (0..key.mip).fold(side, |side, _| side.div_ceil(2));
     if blob.and_then(ImageBlob::header_size).is_some_and(|(w, h)| (halved(w), halved(h)) != size) {
         return Ok(None);
@@ -1054,7 +1157,7 @@ pub(crate) fn sized_key_inks(key: &ImageKey, blob: Option<&ImageBlob>, size: (u1
         return Err(TooLarge);
     }
     let inks = key_inks(key, blob).inspect_err(|_| crate::paint::refuse_inks(&key.content))?;
-    Ok(inks.filter(|i| (i.width, i.height) == size))
+    Ok(inks.map(KeyInks::Read).filter(|inks| inks.size() == size))
 }
 
 /// Color-adjusted image pixels, cached separately for each source adjustment and output plane.
@@ -1083,7 +1186,7 @@ fn darkened_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, amount: f32, blob:
         let rgb = if ink.black_endpoint() {
             // Like the other pixels, a proofed black stays in display space; the plates proof it.
             if display { Ink::Display } else { base }.rgb(&Color::gray(1.0))
-        } else if let Some(raw) = raw_cmyk.as_ref().and_then(|v| v.data.as_chunks::<4>().0.get(i)) {
+        } else if let Some(raw) = raw_cmyk.as_ref().and_then(|inks| inks.get(i)) {
             let mut inks = raw.map(|v| f32::from(v) / 255.0);
             inks[3] = (inks[3] + amount).min(1.0);
             if base == Ink::RichBlack && is_pure_black(inks) {
@@ -1145,7 +1248,7 @@ pub(crate) fn ink_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, blob: Option
     let planes = [Ink::Cmy, Ink::K].map(|plane| {
         let mut out = Pixmap::new(pm.width(), pm.height());
         if let Some(inks) = &inks {
-            for ((o, p), source) in out.data_mut().iter_mut().zip(inks.data.as_chunks::<4>().0).zip(pm.data()) {
+            for ((o, p), source) in out.data_mut().iter_mut().zip(inks.iter()).zip(pm.data()) {
                 let a = source.a;
                 let [r, g, b] = plane.plane(p.map(|v| v as f32 / 255.0)).map(|v| (v.clamp(0.0, 1.0) * f32::from(a)).round() as u8);
                 *o = PremulRgba8 { r, g, b, a };
@@ -1550,6 +1653,7 @@ mod tests {
             tile: None,
             stack: 0,
             own_grid: false,
+            raw_inks: false,
         };
         let source = Arc::new(Pixmap::from_parts(
             vec![PremulRgba8 { r: 200, g: 80, b: 40, a: 255 }, PremulRgba8 { r: 100, g: 40, b: 20, a: 128 }, PremulRgba8 { r: 0, g: 0, b: 0, a: 0 }],
@@ -1587,6 +1691,7 @@ mod tests {
             tile: None,
             stack: 0,
             own_grid: false,
+            raw_inks: false,
         };
         let pm =
             Arc::new(Pixmap::from_parts(vec![PremulRgba8 { r: 204, g: 102, b: 51, a: 255 }, PremulRgba8 { r: 102, g: 51, b: 26, a: 128 }], 2, 1));
@@ -1623,6 +1728,7 @@ mod tests {
             tile: None,
             stack: 0,
             own_grid: false,
+            raw_inks: false,
         };
         let pm = Arc::new(Pixmap::from_parts(vec![PremulRgba8 { r: 204, g: 102, b: 51, a: 255 }], 1, 1));
         let (k, p) = ink_image(&key, &pm, dark, None, false).unwrap();

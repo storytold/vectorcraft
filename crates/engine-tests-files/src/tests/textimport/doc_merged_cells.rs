@@ -6,7 +6,7 @@ use vectorcraft_doc::Justify;
 use super::super::docx_pictures;
 use super::super::links::png;
 use super::doc_pictures::{PIB, floating, place, png_blip, shape};
-use super::{HEADERS_PLACED, Word97, prls, prm0, prm1, session, with_headers};
+use super::{HEADERS_PLACED, Word97, in_data, prls, prm0, prm1, session, with_headers};
 
 const TABLES: &str = "the Word document's tables were placed as paragraphs with their cells separated by tabs";
 const FIELDS: &str = "the Word document's fields were placed as the text of their results";
@@ -124,6 +124,16 @@ fn assert_places(rows: &[Row], text: &str) {
     assert_document(&document(rows), text);
 }
 
+/// The properties of the marks can be in the `Data` stream.
+#[test]
+fn cells_whose_properties_are_in_the_data_stream_merge() {
+    let mut document = document(&[row(&[(ACROSS, "wide"), (AFTER, "x"), (0, "c")]), row(&[(0, "d"), (0, "e"), (0, "f")])]);
+    for (_, _, properties) in &mut document.papx {
+        *properties = in_data(&mut document.data, properties);
+    }
+    assert_document(&document, "wide\tc\nd\te\tf");
+}
+
 /// A cell below the first of a merged set is blank, and one after it is no cell. The same cells without
 /// the merge give their text and their tabs.
 #[test]
@@ -200,6 +210,17 @@ fn the_first_cell_of_a_set_merged_across_says_which_value_the_others_have() {
     ] {
         assert_eq!(placed(merges), format!("{text}\nAfter"), "{merges:?}");
     }
+}
+
+/// Cells are merged down when each edge is at most 3 twips from that of the cell above.
+#[test]
+fn cells_with_edges_a_few_twips_apart_are_merged_down() {
+    let first = row_at(&[0, 1000, 3000], &[(0, "a"), (DOWN, "b")]);
+    let below = |left: i16, right: i16| row_at(&[0, left, right], &[(0, "c"), (BELOW, "x")]);
+    assert_places(&[first.clone(), below(1003, 2997)], "a\tb\nc\t");
+    assert_places(&[first.clone(), below(997, 3003), below(1000, 3000)], "a\tb\nc\t\nc\t");
+    assert_places(&[first.clone(), below(1004, 3000)], "a\tb\nc\tx");
+    assert_places(&[first, below(1000, 3004)], "a\tb\nc\tx");
 }
 
 /// The cell above is the one with the same edges, however many cells are before each.

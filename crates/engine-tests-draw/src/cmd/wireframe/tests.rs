@@ -231,6 +231,92 @@ fn a_compound_path_member_in_ids_expands_the_compound_path() {
     assert!(!children.is_empty() && children.iter().all(|ch| ch.path_data().is_some()));
 }
 
+/// Wireframes use the 3D compound shape for normal selection and the member for Layers targeting.
+#[test]
+fn a_selected_compound_shape_member_expands_the_compound_shape() {
+    let (mut s, a) = setup(None);
+    let b = NodeId(s.execute("path.create", &json!({"d":"M150 100L250 100L250 200L150 200Z"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids":[a.0, b.0]})).unwrap();
+    let shape = NodeId(s.execute("object.compoundShape.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("effect.apply", &json!({"ids":[shape.0],"effect":"threeD.extrude","item":null,"params":{}})).unwrap();
+    s.execute("layer.target", &json!({"id":a.0})).unwrap();
+    let history = undo_len(&s);
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let error = run(&mut s, json!({})).unwrap_err().to_string();
+    assert!(error.contains("no selected or given object has a visible 3D effect"), "{error}");
+    assert_eq!(undo_len(&s), history);
+    assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &before));
+    assert_eq!(s.doc().unwrap().selection, selection);
+
+    s.execute("select.set", &json!({"ids":[a.0]})).unwrap();
+    let error = run(&mut s, json!({"ids":[a.0]})).unwrap_err().to_string();
+    assert!(error.contains("no selected or given object has a visible 3D effect"), "{error}");
+    let out = run(&mut s, json!({})).unwrap();
+    assert_eq!(out["ids"], json!([shape.0]));
+    assert_eq!(undo_len(&s), history + 1);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("effect.apply", &json!({"ids":[b.0],"effect":"threeD.extrude","item":null,"params":{}})).unwrap();
+    for ids in [&[b.0][..], &[b.0, a.0][..]] {
+        s.execute("select.set", &json!({"ids":ids})).unwrap();
+        assert_eq!(run(&mut s, json!({})).unwrap()["ids"], json!([shape.0]));
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+
+    s.execute("layer.target", &json!({"id":b.0})).unwrap();
+    assert_eq!(run(&mut s, json!({})).unwrap()["ids"], json!([b.0]));
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("effect.remove", &json!({"ids":[shape.0],"index":0,"item":null})).unwrap();
+    s.execute("select.set", &json!({"ids":[b.0]})).unwrap();
+    assert_eq!(run(&mut s, json!({})).unwrap()["ids"], json!([b.0]));
+}
+
+/// A 3D effect on the fill of a compound shape draws no solid, so a selected member with its own effect is expanded.
+#[test]
+fn a_member_expands_when_the_compound_shape_has_its_effect_on_a_fill() {
+    let (mut s, a) = setup(None);
+    let b = NodeId(s.execute("path.create", &json!({"d":"M150 100L250 100L250 200L150 200Z"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids":[a.0, b.0]})).unwrap();
+    let shape = NodeId(s.execute("object.compoundShape.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("effect.apply", &json!({"ids":[a.0],"effect":"threeD.extrude","item":null,"params":{}})).unwrap();
+    s.execute("appearance.addFill", &json!({"ids":[shape.0]})).unwrap();
+    s.execute("effect.apply", &json!({"ids":[shape.0],"effect":"threeD.extrude","item":null,"params":{}})).unwrap();
+    s.edit("fill", |d, _| {
+        let n = d.node_mut(shape).unwrap();
+        let fx = n.appearance.effects.remove(0);
+        n.appearance.fill_mut().unwrap().effects.push(fx);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids":[a.0]})).unwrap();
+    assert_eq!(run(&mut s, json!({})).unwrap()["ids"], json!([a.0]));
+}
+
+/// A path of a compound path inside a compound shape, targeted in the Layers panel, expands the compound path and leaves
+/// the compound shape around it.
+#[test]
+fn a_targeted_path_expands_its_compound_path_inside_a_compound_shape() {
+    let (mut s, a) = setup(None);
+    let mut square = |x: i32| {
+        let d = format!("M{x} 100L{} 100L{} 200L{x} 200Z", x + 40, x + 40);
+        NodeId(s.execute("path.create", &json!({ "d": d })).unwrap()["id"].as_u64().unwrap())
+    };
+    let (b, c) = (square(220), square(280));
+    s.execute("select.set", &json!({"ids":[b.0, c.0]})).unwrap();
+    let inner = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids":[a.0, inner.0]})).unwrap();
+    let shape = NodeId(s.execute("object.compoundShape.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    for id in [inner, shape] {
+        s.execute("effect.apply", &json!({"ids":[id.0],"effect":"threeD.extrude","item":null,"params":{}})).unwrap();
+    }
+    let path = s.doc().unwrap().doc.node(inner).unwrap().children().unwrap()[0].id;
+    s.execute("layer.target", &json!({"id":path.0})).unwrap();
+    assert_eq!(run(&mut s, json!({})).unwrap()["ids"], json!([inner.0]));
+    assert!(s.doc().unwrap().doc.node(shape).unwrap().is_compound_shape());
+}
+
 #[test]
 fn bad_ids_are_errors() {
     let (mut s, _) = setup(Some("threeD.extrude"));

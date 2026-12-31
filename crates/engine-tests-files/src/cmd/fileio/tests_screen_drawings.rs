@@ -217,17 +217,23 @@ fn an_object_its_clip_hides_has_a_file_only_in_the_formats_without_clips() {
     }
 }
 
-/// A file per object leaves out the formats that draw nothing of it: a placed image, clipped or not, has no
-/// plot, no CMX file, no DXF drawing without images and none of R12, which has no images. As one file, the
-/// selection keeps its plot, with the warning.
+/// A file per object leaves out the formats that draw nothing of it: a placed image, clipped or not, and an
+/// Intertwine group of one have no plot, no CMX file, no DXF drawing without images and none of R12, which
+/// has no images. As one file, the selection keeps its plot, with the warning.
 #[test]
 fn an_image_has_no_file_in_the_formats_that_leave_images_out() {
-    for clipped in [false, true] {
+    for held in ["alone", "clipped", "intertwined"] {
         let mut s = super::tests_svg::image_session();
-        if clipped {
+        if held == "clipped" {
             run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 2, "height": 2}));
             run(&mut s, "select.all", json!({}));
             run(&mut s, "object.clippingMask.make", json!({}));
+        } else if held == "intertwined" {
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let id = d.alloc_id();
+            let members = std::sync::Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+            let children = std::mem::take(members);
+            members.push(std::sync::Arc::new(vectorcraft_doc::Node::new(id, vectorcraft_doc::NodeKind::Intertwine { children })));
         }
         run(&mut s, "select.all", json!({}));
         let png = json!({"format": "png"});
@@ -240,11 +246,11 @@ fn an_image_has_no_file_in_the_formats_that_leave_images_out() {
         ] {
             let p = json!({"selection": "each", "formats": [png, row]});
             let written = names(&run(&mut s, "document.exportForScreens", p.clone()));
-            assert_eq!(written.len(), count, "clipped {clipped}, {p}: {written:?}");
-            assert_eq!(super::screen_file_names(&s, &p).unwrap(), written, "clipped {clipped}, {p}");
+            assert_eq!(written.len(), count, "{held}, {p}: {written:?}");
+            assert_eq!(super::screen_file_names(&s, &p).unwrap(), written, "{held}, {p}");
             let alone = json!({"selection": "each", "formats": [row]});
-            assert_eq!(s.execute("document.exportForScreens", &alone).is_ok(), count == 2, "clipped {clipped}, {alone}");
-            assert_eq!(super::screen_first_file(&s, &alone).is_ok(), count == 2, "clipped {clipped}, {alone}");
+            assert_eq!(s.execute("document.exportForScreens", &alone).is_ok(), count == 2, "{held}, {alone}");
+            assert_eq!(super::screen_first_file(&s, &alone).is_ok(), count == 2, "{held}, {alone}");
         }
         let one = run(&mut s, "document.exportForScreens", json!({"selection": "one", "formats": rows(&["hpgl"])}));
         assert_eq!(names(&one).len(), 1, "{one}");

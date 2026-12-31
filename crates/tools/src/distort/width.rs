@@ -1685,6 +1685,8 @@ impl Tool for WidthTool {
                         Self::stop_slide(cx, d, sp, (next_t, nq, nn));
                     }
                 }
+                // An indexed edit keeps its target even when its destination moves to an endpoint.
+                d.t = d.t.clamp(0.0, 1.0);
                 vec![Self::preview(d, cx.select_width_edited_paths)]
             }
             PointerKind::Up => {
@@ -2447,6 +2449,36 @@ mod tests {
         assert_eq!(t.cursor(&c, Point::new(200.0, 401.0), Mods::default()), Cursor::Width);
         t.pointer(&c, &PointerEvent::new(PointerKind::Move, 220.0, 201.0));
         assert_eq!(t.cursor(&c, Point::new(220.0, 201.0), Mods::default()), Cursor::WidthAdd, "the plain stroke still offers one");
+    }
+
+    #[test]
+    fn dragging_an_out_of_range_width_point_side_sends_the_endpoint_and_index() {
+        let (mut d, id) = doc_line();
+        let points = vec![(0.0, 1.0, 1.0), (1.1, 2.0, 2.0)];
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points });
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let mut t = WidthTool::default();
+        let alt = Mods { alt: true, ..Default::default() };
+        t.pointer(&c, &ev(PointerKind::Down, 300.0, 190.0, alt));
+        let acts = t.pointer(&c, &ev(PointerKind::Drag, 300.0, 170.0, alt));
+        let (cmd, v) = preview(&acts);
+        assert_eq!(cmd, "stroke.widthPoint.set");
+        assert_eq!(v["id"], json!(id.0));
+        assert_eq!(v["index"], json!(1));
+        assert_eq!(v["t"].as_f64(), Some(1.0));
+        assert!(v["left"].as_f64().unwrap() > 10.0);
+        assert_eq!(v["right"].as_f64(), Some(10.0));
+
+        for (mods, want) in [(Mods::default(), "stroke.widthPoint.set"), (alt, "stroke.widthPoint.copy")] {
+            let mut t = WidthTool::default();
+            t.pointer(&c, &ev(PointerKind::Down, 100.0, 200.0, mods));
+            let acts = t.pointer(&c, &ev(PointerKind::Drag, 300.0, 200.0, mods));
+            let (cmd, v) = preview(&acts);
+            assert_eq!(cmd, want);
+            assert_eq!(v["index"], json!(0));
+            assert_eq!(v["t"].as_f64(), Some(1.0));
+        }
     }
 
     #[test]

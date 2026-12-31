@@ -1197,6 +1197,24 @@ fn release_merge_and_reverse_are_off_for_a_group_that_clips() {
     assert_eq!(panel_menu_on(&app, "layer.releaseToLayers"), [false, false]);
 }
 
+/// For a sublayer that is a clipping path with a Pathfinder effect, only Release to Layers (Build) is off: its copies
+/// would take part in the effect.
+#[test]
+fn build_alone_is_off_where_copies_change_a_clipping_path() {
+    let (mut app, [layer, sub, ..]) = nested();
+    app.session
+        .edit("t", |d, _| {
+            d.node_mut(layer).unwrap().set_clips(true);
+            let n = d.node_mut(sub).unwrap();
+            n.set_clipping_path(true);
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.exclude".into(), params: json!({}), visible: true });
+            Ok(())
+        })
+        .unwrap();
+    app.session.execute("layer.highlight", &json!({"ids": [sub.0]})).unwrap();
+    assert_eq!(panel_menu_on(&app, "layer.releaseToLayers"), [true, false]);
+}
+
 /// Collect in New Layer is on for layers, sublayers, groups and objects, locked and hidden ones included. In isolation
 /// mode it is off, in the row menu and the panel menu, when the new layer would go outside the isolated art, where the
 /// panel does not list it. A ruler guide's row does not have it, and a guide highlighted with a row is left out.

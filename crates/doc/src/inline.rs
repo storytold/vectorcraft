@@ -10,7 +10,7 @@ use craft_geom::{Affine, Rect};
 
 use crate::dependencies::dependency_order as components;
 use crate::symbols::{SharedArt, SymbolNames};
-use crate::{Document, Node, NodeId, NodeKind, Scaling, Symbol, SymbolBoxes, TextObject, TextRun};
+use crate::{ChangedMasks, Document, Node, NodeId, NodeKind, Scaling, Symbol, SymbolBoxes, TextObject, TextRun};
 
 /// The document key under which the app records each symbol's natural size (`{name: [w, h]}`).
 pub const SYMBOL_SIZES: &str = "symbolSizes";
@@ -37,6 +37,19 @@ pub(crate) fn holds_instances(art: &Node) -> bool {
         || art.children().into_iter().flatten().any(|c| holds_instances(c))
 }
 
+/// Returns a fresh name for a copy of `symbol` and adds it to `taken`. `taken` includes the names of
+/// existing symbols and the names that instances and inline graphics use, even for missing symbols.
+pub fn name_symbol_copy(symbol: &str, taken: &mut HashSet<String>) -> String {
+    let mut at = taken.len();
+    loop {
+        let name = format!("{symbol} {at}");
+        if taken.insert(name.clone()) {
+            return name;
+        }
+        at += 1;
+    }
+}
+
 /// How an inline graphic places its symbol's art ([`Document::inline_placement`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InlinePlacement {
@@ -57,6 +70,26 @@ impl InlinePlacement {
     /// Places `art`, a copy of the symbol's art in symbol space.
     pub fn place(self, art: &mut Node) {
         art.transform(self.xf, self.scaling());
+    }
+
+    /// Checks whether the placement can return art to symbol space.
+    pub fn can_take_back(self) -> bool {
+        self.reversed().is_some()
+    }
+
+    /// Takes `art`, which is where [`Self::place`] puts it, back to symbol space, so that placing it again
+    /// gives `art`. Returns `false` and leaves `art` alone when the placement cannot be reversed.
+    pub fn take_back(self, art: &mut Node) -> bool {
+        let Some(back) = self.reversed() else { return false };
+        back.place(art);
+        true
+    }
+
+    /// Returns the placement that takes the geometry and strokes back to symbol space, if it exists.
+    fn reversed(self) -> Option<Self> {
+        let xf = self.xf.inverse();
+        let stroke_scale = self.stroke_scale.recip();
+        (xf.is_finite() && stroke_scale.is_finite() && stroke_scale > 0.0).then_some(Self { xf, stroke_scale })
     }
 }
 
@@ -155,6 +188,28 @@ impl Document {
         }
     }
 
+    /// Add to this copy of a document for output a symbol named `name` with art `art` for inline graphics
+    /// that show symbol `from`. They keep the size and layout that graphics of `from` have here. The new
+    /// symbol has no 9-slice guides, which type does not use.
+    pub fn add_inline_symbol(&mut self, from: &str, name: &str, art: Node) {
+        if self.kept_inline_sizes.get(from).is_none() {
+            let source = self.clone();
+            self.keep_inline_sizes_of(&source);
+        }
+        if let Some(kept) = self.kept_inline_sizes.get(from).cloned() {
+            Arc::make_mut(&mut self.kept_inline_sizes.0).insert(name.to_owned(), kept);
+        }
+        self.copy_own_symbol_size(from, name);
+        self.symbols.push(Symbol { name: name.to_owned(), art: Arc::new(art), dynamic: false });
+    }
+
+    /// Removes the symbols that [`Self::add_inline_symbol`] added under the names `dropped`, with their sizes.
+    pub fn drop_inline_symbols(&mut self, dropped: impl Fn(&str) -> bool) {
+        self.symbols.retain(|s| !dropped(&s.name));
+        self.drop_kept_inline_sizes(&dropped);
+        self.drop_transient_symbol_sizes(&dropped);
+    }
+
     /// Give the inline graphics of symbol `to`, whose art is a changed copy of symbol `from` of the
     /// document of `sizes`, the bounds that document gives those of `from`.
     pub(crate) fn keep_inline_size(&mut self, sizes: &InlineSizes, from: &str, to: &str) {
@@ -226,7 +281,7 @@ impl Document {
     pub fn inline_resolved_art(&self, art: &Arc<Node>) -> Option<Arc<Node>> {
         let bounds = self.inline_bounds();
         let mut art = art.clone();
-        resolve_tree(&mut art, &|name| bounds.bounds(name), &mut |_| {}, &mut vec![]).then_some(art)
+        resolve_tree(&mut art, &|name| bounds.bounds(name), &mut |_| {}, &mut vec![], &mut ChangedMasks::default()).then_some(art)
     }
 
     /// Fill in the art bounds of `t`'s inline graphics ([`Self::inline_art_bounds`]); returns
@@ -257,7 +312,8 @@ impl Document {
     /// inline graphics and symbol instances show, so a symbol's art is measured with its type, and
     /// the type in the art of the symbols its instances show, already laid out; a
     /// symbol that shows itself inline ([`Self::inline_art_bounds`]) is shown as an empty slot.
-    /// Returns the ids of the texts in the layers that changed.
+    /// Objects in the layers that share an opacity mask share the resolved one, and so do those in the
+    /// other art. Returns the ids of the texts in the layers that changed, those in a shared mask once.
     pub fn resolve_inline_art_with(&mut self, layout: &mut dyn FnMut(&mut TextObject)) -> Vec<NodeId> {
         self.resolve_inline_art_since(None, layout).changed
     }
@@ -278,7 +334,8 @@ impl Document {
         {
             let measured = Measured(RefCell::new(kept.0.clone()));
             let mut changed = vec![];
-            let layers = resolve_kids(Some(&last.layers), &self.layers, &|n| measured.get(n, || self.inline_art_bounds(n)), layout, &mut changed);
+            let bounds = |n: &str| measured.get(n, || self.inline_art_bounds(n));
+            let layers = resolve_kids(Some(&last.layers), &self.layers, &bounds, layout, &mut changed, &mut ChangedMasks::default());
             for (i, layer) in layers {
                 self.layers[i] = layer;
             }
@@ -288,23 +345,26 @@ impl Document {
         let mut unused = vec![];
         let graph = InlineGraph::of(self);
         let measured = Measured::default();
-        self.resolve_symbols_in(&graph, &measured, layout);
+        // Apart from those of the layers, whose texts are all listed in `out`.
+        let mut masks = ChangedMasks::default();
+        self.resolve_symbols_in(&graph, &measured, layout, &mut masks);
+        let mut layer_masks = ChangedMasks::default();
         for i in 0..self.layers.len() {
             let mut layer = self.layers[i].clone();
-            if resolve_tree(&mut layer, &|n| measured.get(n, || graph.bounds(self, n)), layout, &mut out) {
+            if resolve_tree(&mut layer, &|n| measured.get(n, || graph.bounds(self, n)), layout, &mut out, &mut layer_masks) {
                 self.layers[i] = layer;
             }
         }
         for i in 0..self.graph_designs.len() {
             let mut art = self.graph_designs[i].art.clone();
-            if resolve_tree(&mut art, &|n| measured.get(n, || graph.bounds(self, n)), layout, &mut unused) {
+            if resolve_tree(&mut art, &|n| measured.get(n, || graph.bounds(self, n)), layout, &mut unused, &mut masks) {
                 self.graph_designs[i].art = art;
             }
         }
         for i in 0..self.patterns.len() {
             for j in 0..self.patterns[i].art.len() {
                 let mut art = self.patterns[i].art[j].clone();
-                if resolve_tree(&mut art, &|n| measured.get(n, || graph.bounds(self, n)), layout, &mut unused) {
+                if resolve_tree(&mut art, &|n| measured.get(n, || graph.bounds(self, n)), layout, &mut unused, &mut masks) {
                     self.patterns[i].art[j] = art;
                 }
             }
@@ -317,7 +377,7 @@ impl Document {
     /// after the ones its art depends on. The type in the layers, graph designs and pattern tiles
     /// stays as it is.
     pub fn resolve_symbols_inline_art_with(&mut self, layout: &mut dyn FnMut(&mut TextObject)) {
-        self.resolve_symbols_in(&InlineGraph::of(self), &Measured::default(), layout);
+        self.resolve_symbols_in(&InlineGraph::of(self), &Measured::default(), layout, &mut ChangedMasks::default());
     }
 
     /// Resolve the inline graphics of the type in `art`, trees that can be outside the document (their
@@ -326,17 +386,18 @@ impl Document {
     /// [`Self::resolve_inline_art_with`].
     pub fn resolve_trees_inline_art_with(&self, art: &mut [Arc<Node>], layout: &mut dyn FnMut(&mut TextObject)) {
         let bounds = self.inline_bounds();
+        let mut masks = ChangedMasks::default();
         for n in art {
-            bounds.resolve_tree_with(n, layout);
+            bounds.resolve_tree_with(n, layout, &mut masks);
         }
     }
 
     /// Resolve the type in the art of the symbols in the order of `graph`, this document's, adding
-    /// the bounds measured to `measured`.
-    fn resolve_symbols_in(&mut self, graph: &InlineGraph, measured: &Measured, layout: &mut dyn FnMut(&mut TextObject)) {
+    /// the bounds measured to `measured` and the opacity masks changed to `masks`.
+    fn resolve_symbols_in(&mut self, graph: &InlineGraph, measured: &Measured, layout: &mut dyn FnMut(&mut TextObject), masks: &mut ChangedMasks) {
         for &i in &graph.order {
             let mut art = self.symbols[i].art.clone();
-            if resolve_tree(&mut art, &|n| measured.get(n, || graph.bounds(self, n)), layout, &mut vec![]) {
+            if resolve_tree(&mut art, &|n| measured.get(n, || graph.bounds(self, n)), layout, &mut vec![], masks) {
                 self.symbols[i].art = art;
             }
         }
@@ -373,9 +434,10 @@ pub struct InlineBounds<'a> {
 }
 
 impl InlineBounds<'_> {
-    /// Resolve inline graphics in one tree, sharing this pass's symbol measurements.
-    pub fn resolve_tree_with(&self, art: &mut Arc<Node>, layout: &mut dyn FnMut(&mut TextObject)) {
-        resolve_tree(art, &|name| self.bounds(name), layout, &mut vec![]);
+    /// Resolve inline graphics in one tree, sharing this pass's symbol measurements. `masks` is for all
+    /// the trees resolved with these bounds and the same `layout`.
+    pub fn resolve_tree_with(&self, art: &mut Arc<Node>, layout: &mut dyn FnMut(&mut TextObject), masks: &mut ChangedMasks) {
+        resolve_tree(art, &|name| self.bounds(name), layout, &mut vec![], masks);
     }
 
     /// Measure the named symbol for inline placement using its own placement budget.
@@ -485,14 +547,16 @@ fn fill_bounds(runs: &mut [TextRun], bounds: &dyn Fn(&str) -> Option<Rect>) -> b
 /// Resolves the inline graphics of the type in tree `n` (opacity mask art included) with
 /// `bounds`, passing each text that changed to `layout` and adding its id to `changed`; returns
 /// whether the tree changed. Each node is visited once, and only the nodes on the way to changed
-/// type are copied.
+/// type are copied. An opacity mask that objects share is resolved once in all the trees that take the
+/// same `masks`, and the objects share the result.
 fn resolve_tree(
     n: &mut Arc<Node>,
     bounds: &dyn Fn(&str) -> Option<Rect>,
     layout: &mut dyn FnMut(&mut TextObject),
     changed: &mut Vec<NodeId>,
+    masks: &mut ChangedMasks,
 ) -> bool {
-    resolve_since(None, n, bounds, layout, changed)
+    resolve_since(None, n, bounds, layout, changed, masks)
 }
 
 /// [`resolve_tree`], given `old`: the node `n` was before an edit, in a document whose type was
@@ -505,6 +569,7 @@ fn resolve_since(
     bounds: &dyn Fn(&str) -> Option<Rect>,
     layout: &mut dyn FnMut(&mut TextObject),
     changed: &mut Vec<NodeId>,
+    masks: &mut ChangedMasks,
 ) -> bool {
     #[cfg(test)]
     tests::VISITS.with(|v| v.set(v.get() + 1));
@@ -524,12 +589,14 @@ fn resolve_since(
         if old_mask.is_some_and(|o| Arc::ptr_eq(o, &m.art)) {
             return None;
         }
-        let mut art = m.art.clone();
-        let old_art = old_mask.filter(|o| o.id == art.id).map(|o| &**o);
-        resolve_since(old_art, &mut art, bounds, layout, changed).then_some(art)
+        let old_art = old_mask.filter(|o| o.id == m.art.id).map(|o| &**o);
+        masks.changed(&m.art, |art, masks| {
+            let mut art = art.clone();
+            resolve_since(old_art, &mut art, bounds, layout, changed, masks).then_some(art)
+        })
     });
     let old_kids = old.map(|o| o.children().map_or(&[][..], Vec::as_slice));
-    let kids = resolve_kids(old_kids, n.children().map_or(&[][..], Vec::as_slice), bounds, layout, changed);
+    let kids = resolve_kids(old_kids, n.children().map_or(&[][..], Vec::as_slice), bounds, layout, changed, masks);
     if mask.is_none() && kids.is_empty() {
         return copied;
     }
@@ -557,11 +624,12 @@ fn resolve_kids(
     bounds: &dyn Fn(&str) -> Option<Rect>,
     layout: &mut dyn FnMut(&mut TextObject),
     changed: &mut Vec<NodeId>,
+    masks: &mut ChangedMasks,
 ) -> Vec<(usize, Arc<Node>)> {
     let mut out = vec![];
     for (i, c, o) in crate::changed_nodes(old.unwrap_or_default(), kids) {
         let mut c = c.clone();
-        if resolve_since(o.map(|o| &**o), &mut c, bounds, layout, changed) {
+        if resolve_since(o.map(|o| &**o), &mut c, bounds, layout, changed, masks) {
             out.push((i, c));
         }
     }
@@ -670,6 +738,11 @@ pub(crate) struct KeptInlineSizes(Arc<HashMap<String, Arc<KeptInlineSize>>>);
 impl KeptInlineSizes {
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Whether both hold the same allocation.
+    pub(crate) fn is_shared_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     fn get(&self, name: &str) -> Option<&Arc<KeptInlineSize>> {
@@ -845,6 +918,53 @@ mod tests {
         CYCLE_CHECKS.set(0);
         assert_eq!(doc.inline_art_bounds_for(["Inline", "Missing", "Inline"]), [expected, None, expected]);
         assert_eq!(CYCLE_CHECKS.get(), 1);
+    }
+
+    /// Art that an inline graphic places goes back to symbol space with the box and stroke weight it had,
+    /// and a graphic that the type flattens leaves the art where it is.
+    #[test]
+    fn placed_inline_art_goes_back_to_symbol_space() {
+        let doc = Document::new(100.0, 100.0);
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 20.0));
+        let art = crate::Node::path(NodeId(900), square, crate::Appearance::default_art());
+        let weight = |n: &Node| n.appearance.stroke().unwrap().width;
+        let xf = Affine::translate((5.0, 7.0)) * craft_geom::rotate_deg(90.0) * Affine::scale(3.0);
+        for (xf, back) in [(xf, true), (Affine::scale_non_uniform(1.0, 0.0), false)] {
+            let placement = doc.inline_placement("S", xf);
+            assert_eq!(placement.can_take_back(), back);
+            let mut placed = art.clone();
+            placement.place(&mut placed);
+            let there = placed.clone();
+            assert_eq!(placement.take_back(&mut placed), back);
+            let want = if back { &art } else { &there };
+            let (got, expected) = (placed.geometric_bounds().unwrap(), want.geometric_bounds().unwrap());
+            assert!((got.x0 - expected.x0).abs() < 1e-9 && (got.y1 - expected.y1).abs() < 1e-9, "{got:?} for {expected:?}");
+            assert!((weight(&placed) - weight(want)).abs() < 1e-9);
+        }
+        let bad_weight = InlinePlacement { xf, stroke_scale: 0.0 };
+        assert!(!bad_weight.can_take_back());
+        assert!(!bad_weight.take_back(&mut art.clone()));
+    }
+
+    /// A symbol added for inline graphics gives them the room of the symbol they showed, whatever the size of
+    /// its own art, and its name is new.
+    #[test]
+    fn a_symbol_added_for_inline_graphics_keeps_their_size() {
+        let mut doc = Document::new(100.0, 100.0);
+        let square = |id, side| {
+            crate::Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side)), crate::Appearance::default_art())
+        };
+        for (name, side) in [("S", 10.0), ("S 2", 30.0)] {
+            doc.symbols.push(Symbol { name: name.into(), dynamic: false, art: Arc::new(square(900, side)) });
+        }
+        let mut taken = doc.symbols.iter().map(|s| s.name.clone()).collect();
+        let name = name_symbol_copy("S", &mut taken);
+        assert_eq!((doc.symbols.iter().filter(|s| s.name == name).count(), taken.len()), (0, 3));
+
+        let before = doc.inline_art_bounds("S");
+        doc.add_inline_symbol("S", &name, square(901, 50.0));
+        assert_eq!(doc.inline_art_bounds(&name), before);
+        assert_ne!(doc.symbol_art_bounds(&name), before);
     }
 
     /// The check for symbols that show themselves reads every symbol, so type without inline graphics
@@ -1136,7 +1256,7 @@ mod tests {
             Some(r)
         };
         let (mut laid_out, mut changed) = (0, vec![]);
-        assert!(resolve_tree(&mut tree, &bounds, &mut |_| laid_out += 1, &mut changed));
+        assert!(resolve_tree(&mut tree, &bounds, &mut |_| laid_out += 1, &mut changed, &mut ChangedMasks::default()));
         assert!(asked.get() <= 2, "bounds asked {} times for one inline graphic", asked.get());
         assert_eq!(laid_out, 1);
         assert_eq!(changed, [NodeId(0)]);
@@ -1151,9 +1271,54 @@ mod tests {
         // Nothing left to change: the tree is kept and the type is checked once.
         asked.set(0);
         let kept = tree.clone();
-        assert!(!resolve_tree(&mut tree, &bounds, &mut |_| laid_out += 1, &mut changed));
+        assert!(!resolve_tree(&mut tree, &bounds, &mut |_| laid_out += 1, &mut changed, &mut ChangedMasks::default()));
         assert!(Arc::ptr_eq(&tree, &kept));
         assert_eq!(asked.get(), 1);
+    }
+
+    /// Type in an opacity mask that objects share is laid out once for the layers and once for the other
+    /// art, the objects share the result, and its id is listed once.
+    #[test]
+    fn a_shared_opacity_mask_is_resolved_once_for_the_objects_that_share_it() {
+        let mut d = Document::new(100.0, 100.0);
+        let art = stroked(&mut d, Rect::new(0.0, 0.0, 10.0, 20.0));
+        symbol(&mut d, "S", vec![art]);
+        let text = showing(&mut d, "S");
+        let nested = crate::OpacityMask::new(Node::clone(&text), true);
+        let holders = (0..2).map(|_| Arc::new(Node::group(d.alloc_id(), vec![]).with_mask(Some(Box::new(nested.clone()))))).collect();
+        let mask = crate::OpacityMask::new(Node::group(d.alloc_id(), holders), true);
+        let mut masked = |n: usize| -> Vec<Arc<Node>> {
+            (0..n).map(|_| Arc::new(Node::group(d.alloc_id(), vec![]).with_mask(Some(Box::new(mask.clone()))))).collect()
+        };
+        let (in_layer, in_tile) = (masked(3), masked(2));
+        *layer_kids(&mut d, 0) = in_layer;
+        d.patterns.push(crate::PatternDef::new("Marks", in_tile));
+        let last = d.clone();
+
+        let mut laid_out = 0;
+        let pass = d.resolve_inline_art_since(None, &mut |_| laid_out += 1);
+        assert_eq!((laid_out, pass.changed), (2, vec![text.id]));
+        let art_of = |n: &Arc<Node>| n.extras().mask.as_deref().unwrap().art.clone();
+        let size = d.symbol_art_bounds("S");
+        assert!(size.is_some());
+        for (objects, count) in [(d.layers[0].children().unwrap(), 3), (&d.patterns[0].art, 2)] {
+            assert_eq!(objects.len(), count);
+            let first = art_of(&objects[0]);
+            assert!(!Arc::ptr_eq(&first, &mask.art));
+            assert_eq!(objects.iter().filter(|n| Arc::ptr_eq(&art_of(n), &first)).count(), count);
+            let inner: Vec<_> = first.children().unwrap().iter().map(art_of).collect();
+            assert!(Arc::ptr_eq(&inner[0], &inner[1]), "the mask inside it stays shared");
+            let NodeKind::Text(t) = &inner[0].kind else { panic!("the type is the art of the mask inside") };
+            assert_eq!(t.runs[1].inline.as_ref().unwrap().bounds, size);
+        }
+
+        // A pass that checks only the trees an edit changed.
+        let mut edited = d.clone();
+        edited.layers.clone_from(&last.layers);
+        let partial = edited.resolve_inline_art_since(Some((&d, &pass.measured)), &mut |_| {});
+        assert_eq!((partial.partial, partial.changed), (true, vec![text.id]));
+        let objects = edited.layers[0].children().unwrap();
+        assert_eq!(objects.iter().filter(|n| Arc::ptr_eq(&art_of(n), &art_of(&objects[0]))).count(), 3);
     }
 
     #[test]

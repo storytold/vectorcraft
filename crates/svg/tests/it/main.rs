@@ -39,6 +39,7 @@ mod mask_options;
 mod mesh_export;
 mod non_scaling_stroke;
 mod options;
+mod outlined_effects;
 mod own_type_paint;
 mod profiled_images;
 mod prop_svg;
