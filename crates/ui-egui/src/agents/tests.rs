@@ -153,9 +153,21 @@ fn ai_integrations_without_settings_opens_its_preferences_page() {
     crate::menus::invoke(&mut app, "prefs.agents", json!({"allowAgentControl": false}));
     assert_eq!(saved.lock().unwrap().len(), 1, "{}", app.ui.status);
     assert_eq!(crate::prefs_dialog::page(&app), None);
+    for params in [json!([]), json!(false), json!(7), json!("settings")] {
+        let error = super::command(&mut app, &params).unwrap_err();
+        crate::menus::invoke(&mut app, "prefs.agents", params);
+        assert_eq!(app.ui.status, error);
+        assert_eq!(crate::prefs_dialog::page(&app), None);
+    }
     crate::menus::invoke(&mut app, "prefs.agents", json!({}));
     assert_eq!(crate::prefs_dialog::page(&app), Some(super::PAGE_TITLE));
     assert_eq!(saved.lock().unwrap().len(), 1, "opening the page saves nothing");
+    crate::prefs_dialog::set_field(&mut app, "__category", json!("General")).unwrap();
+    crate::prefs_dialog::set_field(&mut app, "alignPushTogether", json!(true)).unwrap();
+    crate::menus::invoke(&mut app, "prefs.agents", Value::Null);
+    assert_eq!(crate::prefs_dialog::page(&app), Some(super::PAGE_TITLE));
+    let fields = crate::prefs_dialog::fields(&app).expect("Preferences is open");
+    assert_eq!(fields.get("alignPushTogether"), Some(&json!(true)), "an open window keeps its edits");
     let _ = std::fs::remove_dir_all(&base);
 }
 
