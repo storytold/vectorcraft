@@ -581,8 +581,9 @@ impl Renderer {
             self.geom.retain(|_, e| !crate::holds_placed_document(&e.node) && !holds_named_art(&e.node));
             self.forget_wide_layers(|n| crate::holds_placed_document(n) || holds_named_art(n));
             self.live.expanded.retain(|e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
-            // The Transform effects of a symbol instance turn about the box of its art.
-            self.fx_stages.retain(|_, e| !holds_instance(&e.0));
+            // The Transform effects of a symbol instance turn about the box of its art, and those of a group
+            // about the box of the placed documents and the instances in it.
+            self.fx_stages.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
             self.painted_clips.clear();
         }
         let fonts = vectorcraft_text::layout_inputs();
@@ -598,8 +599,8 @@ impl Renderer {
             self.snapped_clips.clear();
             self.painted_clips.clear();
             // The places of the Rasterize image of type follow the outlines of its glyphs, and symbol
-            // art can hold type.
-            self.fx_stages.retain(|_, e| !crate::holds_type(&e.0) && !holds_instance(&e.0));
+            // art and placed documents can hold type.
+            self.fx_stages.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
         }
     }
 
@@ -762,8 +763,8 @@ impl Renderer {
             self.let_go_of_pass_brush_art();
             self.pass_result_art.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
             self.fx_geom.retain(|e| !effects::has_plugin_effect(&e.node));
-            // Symbol art can hold a plug-in effect.
-            self.fx_stages.retain(|_, e| !effects::has_plugin_effect(&e.0) && !holds_instance(&e.0));
+            // The members of a group, symbol art and placed documents can hold a plug-in effect.
+            self.fx_stages.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
             self.fx_reach.retain(|_, e| !holds_plugin_effect(&e.group));
             self.shown_bounds
                 .retain(|_, e| e.0.upgrade().is_some_and(|n| !holds_plugin_effect(&n) && !holds_instance(&n) && !crate::holds_placed_document(&n)));

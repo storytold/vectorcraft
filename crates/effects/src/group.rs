@@ -6536,6 +6536,45 @@ impl Drop for SymbolNames<'_> {
     }
 }
 
+/// The members of the group or layer `n` after their own effects, those on its fills and strokes left out,
+/// and then its Pathfinder, geometry and Transform effects: the art whose box its next effect takes its
+/// reference point from. Its ruler guides and the marks around copies do not count. With the
+/// [`crate::Carry`] of that pass.
+pub(crate) fn members_to_measure(doc: Option<&Document>, mut n: Node) -> (Node, crate::Carry) {
+    // Layer copies become groups, which include hidden members in their bounds.
+    omit_hidden_layer_members(&mut n);
+    n.appearance.items.clear();
+    n.appearance.contents_index = None;
+    // A Transform effect that leaves everything where it is draws the members as those before other
+    // effects are drawn.
+    let still = crate::reshape::geometry_effects(&n).is_empty() && !has_pathfinder(&n);
+    if still {
+        n.appearance.effects.push(Effect { id: "distort.transform".into(), params: Value::Object(serde_json::Map::new()), visible: true });
+    }
+    let evaluated = evaluate_container_carrying(doc, &n, None, draws, false, false);
+    let (mut art, carry) = evaluated.unwrap_or_else(|| (n, crate::Carry::default()));
+    take_sublayer_guides(&mut art, &mut vec![], &Node::is_ruler_guide);
+    let plain = match crate::without_carried_marks(&art) {
+        std::borrow::Cow::Owned(plain) => Some(plain),
+        std::borrow::Cow::Borrowed(_) => None,
+    };
+    (plain.unwrap_or(art), if still { crate::Carry::default() } else { carry })
+}
+
+/// Take the hidden members, other than a clipping path, out of `n` and the containers in it that are layers.
+fn omit_hidden_layer_members(n: &mut Node) {
+    let layer = n.is_layer();
+    let clip = if layer { n.clipping_path().cloned() } else { None };
+    if let Some(children) = n.children_mut() {
+        if layer {
+            children.retain(|c| c.visible || clip.as_ref().is_some_and(|clip| Arc::ptr_eq(c, clip)));
+        }
+        for c in children.iter_mut().filter(|c| is_container(c)) {
+            omit_hidden_layer_members(Arc::make_mut(c));
+        }
+    }
+}
+
 /// What `probe` finds from art that it makes and drops. That art names no places, and the enclosing
 /// evaluation keeps its work allowances and its loss reports.
 pub(crate) fn probing_art<T>(probe: impl FnOnce() -> T) -> T {
