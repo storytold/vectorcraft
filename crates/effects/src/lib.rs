@@ -161,8 +161,8 @@ pub use passes::{beside_pixels, draws_art_again, inner_glow_over_soft_paint, las
 pub use piece_boxes::PieceBoxes;
 pub use pixel::{ArtBounds, PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
 pub use placed::{
-    TileSlices, draw_mask_art, draw_rendered_mask_art, drop_stale_around, effect_reach, inline_art_moves, place_as_objects, place_from_file,
-    plain_transforms,
+    SymbolLook, TileSlices, draw_mask_art, draw_rendered_mask_art, drop_stale_around, effect_reach, inline_art_moves, place_as_objects,
+    place_from_file, place_symbol_effects, placed_symbol_effects, plain_transforms, symbol_looks,
 };
 pub use placed_image::PlacedImage;
 pub use placement::pinned_gradient_item;

@@ -810,6 +810,14 @@ impl Colorization {
 }
 
 impl Brush {
+    /// Whether drawing this kind of brush uses a seed derived from its name.
+    pub fn varies_by_name(&self) -> bool {
+        match &self.kind {
+            BrushKind::Calligraphic(_) | BrushKind::Scatter(_) | BrushKind::Bristle(_) => true,
+            BrushKind::Art(_) | BrushKind::Pattern(_) => false,
+        }
+    }
+
     /// The art the brush is made of: a scatter or art brush's art, a pattern brush's tiles.
     pub fn art(&self) -> Vec<&Node> {
         match &self.kind {
@@ -870,6 +878,17 @@ impl Brush {
                 .chain([&mut p.outer_corner, &mut p.inner_corner, &mut p.start, &mut p.end].into_iter().flatten())
                 .collect(),
             BrushKind::Calligraphic(_) | BrushKind::Bristle(_) => vec![],
+        }
+    }
+
+    /// Gives the symbol sets in the brush's art ids of their own in `doc`, which is about to store the brush,
+    /// with the Symbol Set Densities that `densities` holds under the ids they have
+    /// ([`Document::with_own_symbol_sets`]).
+    pub fn own_symbol_sets(&mut self, doc: &mut Document, densities: &std::collections::BTreeMap<NodeId, serde_json::Value>) {
+        for art in self.art_mut() {
+            if let Some(own) = doc.with_own_symbol_sets(art, densities) {
+                *art = own;
+            }
         }
     }
 
@@ -1954,6 +1973,21 @@ pub fn append(doc: &mut Document, added: &[Brush]) {
     }
 }
 
+/// [`Document::reid_drawn`] for `art` that the brushes of `doc` can have drawn. A symbol set in it takes the
+/// Symbol Set Density recorded for the set in the art of its brush while its instances are as far apart as
+/// there ([`Document::reid`]).
+pub fn reid_drawn(doc: &mut Document, art: Node) -> Node {
+    // The library is read only for art that holds an id with a density.
+    if !doc.mounted_art.is_empty() || !doc.unknown.contains_key(DOC_KEY) || doc.set_densities_of(std::slice::from_ref(&art)).is_empty() {
+        return doc.reid_drawn(art);
+    }
+    let brushes = library(doc);
+    doc.mounted_art = brushes.iter().flat_map(Brush::art).map(|n| (Arc::new(n.clone()), serde_json::Value::Null)).collect();
+    let copy = doc.reid_drawn(art);
+    doc.mounted_art.clear();
+    copy
+}
+
 /// The name that the random variation of `doc`'s brush `name` starts from: the one [`SEED_NAMES`] has
 /// for it, else its own.
 pub fn seed_name<'a>(doc: &'a Document, name: &'a str) -> &'a str {
@@ -1961,7 +1995,7 @@ pub fn seed_name<'a>(doc: &'a Document, name: &'a str) -> &'a str {
 }
 
 /// Make the random variation of `doc`'s brush `name` start from `seed` ([`seed_name`]).
-fn set_seed_name(doc: &mut Document, name: &str, seed: &str) {
+pub fn set_seed_name(doc: &mut Document, name: &str, seed: &str) {
     if seed_name(doc, name) == seed {
         return;
     }
