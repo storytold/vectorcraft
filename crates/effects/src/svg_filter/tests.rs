@@ -1733,7 +1733,6 @@ fn a_drop_shadow_is_written_as_svg_1_1_primitives() {
     // What SVG 1.1 can't hold leaves the filter to be written as other pixel effects are.
     for xml in [
         r#"<filter id="s"><feDropShadow flood-color="currentColor"/></filter>"#,
-        r#"<filter id="s" primitiveUnits="objectBoundingBox"><feDropShadow/></filter>"#,
         // The shadow of a result with a subregion of its own, also through others.
         r#"<filter id="s"><feFlood x="1" y="1" width="5" height="5"/><feDropShadow/></filter>"#,
         r#"<filter id="s"><feFlood width="5" result="a"/><feOffset dx="1"/><feMerge><feMergeNode/><feMergeNode in="a"/></feMerge><feDropShadow/></filter>"#,
@@ -1752,6 +1751,34 @@ fn a_drop_shadow_is_written_as_svg_1_1_primitives() {
     // Expanded shadows past the primitive cap.
     let many = format!(r#"<filter id="s">{}</filter>"#, "<feDropShadow/>".repeat(13));
     assert!(!filter(json!({ "xml": many })).writes_as_svg11());
+}
+
+/// A filter with a shadow in units of the object's box is written in user units for the box it is drawn on,
+/// which holds the strokes that the box of an SVG viewer leaves out. Import reads what is written.
+#[test]
+fn a_shadow_in_box_units_is_written_in_user_units() {
+    let xml = r#"<filter id="s" width="150%" primitiveUnits="objectBoundingBox"><feMorphology operator="dilate"/><feMorphology radius="0.5 0"/><feDisplacementMap in2="SourceAlpha" scale="0.5"/><feOffset x="0.5" y="25%" width="0.5" height="50%"/><feDropShadow in="SourceGraphic" dx="0.25" dy="0.5" stdDeviation="0.125"/></filter>"#;
+    let f = filter(json!({ "xml": xml }));
+    assert!(f.measured() && f.writes_as_svg11());
+    let out = f.written_xml(Rect::new(100.0, 50.0, 140.0, 58.0)).unwrap();
+    let doc = roxmltree::Document::parse(&out).unwrap();
+    let root = doc.root_element();
+    let sides = |n: roxmltree::Node| ["x", "y", "width", "height"].map(|k| n.attribute(k).unwrap().parse::<f64>().unwrap());
+    assert_eq!([root.attribute("filterUnits"), root.attribute("primitiveUnits")], [Some("userSpaceOnUse"); 2]);
+    let region = sides(root);
+    let off = region.iter().zip([96.0, 49.2, 60.0, 9.6]).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    assert!(off < 1e-9, "{region:?}");
+    let all = |name: &str, k: &str| -> Vec<String> {
+        root.children().filter(|n| n.tag_name().name() == name).filter_map(|n| n.attribute(k).map(str::to_string)).collect()
+    };
+    assert_eq!(all("feMorphology", "radius"), ["40 8", "20 8"]);
+    assert_eq!(all("feDisplacementMap", "scale"), ["12"]);
+    assert_eq!(sides(root.children().find(|n| n.has_attribute("width")).unwrap()), [120.0, 52.0, 20.0, 4.0]);
+    assert_eq!([all("feOffset", "dx"), all("feOffset", "dy"), all("feGaussianBlur", "stdDeviation")], [["10"], ["4"], ["5 1"]]);
+    assert_eq!(check(&out), Ok("s".into()));
+    // Lengths past what import reads stay in units of the box.
+    let far = f.written_xml(Rect::new(0.0, 0.0, 40.0, 8000.0)).unwrap();
+    assert!(far.contains(r#"primitiveUnits="objectBoundingBox""#), "{far}");
 }
 
 /// Each input is written as the primitive it reads when drawn: a result name only usvg gives (to

@@ -3074,6 +3074,37 @@ fn filtered_rect(xml: &str) -> Document {
     d
 }
 
+/// The shadow of a filter whose lengths are fractions of the object's box is written as a filter, and
+/// its flood covers the shadow outside that box as on the canvas.
+#[test]
+fn an_exported_shadow_in_box_units_draws_as_on_the_canvas() {
+    let shadow = r##"<filter id="s" x="-0.5" y="-0.5" width="2" height="2" primitiveUnits="objectBoundingBox" color-interpolation-filters="sRGB"><feDropShadow dx="0.25" dy="0.4" stdDeviation="0.01" flood-color="#0000ff"/></filter>"##;
+    let d = filtered_rect(shadow);
+    let out = export(&d, &ExportOptions::default());
+    assert!(out.contains("<feFlood") && !out.contains("<image"), "{out}");
+    let (canvas, exported) = (render_artboard(&d), resvg_render(&out, 200, 120));
+    // Below the rectangle and beside its right side, both in the shadow alone.
+    for (x, y) in [(80, 80), (108, 60)] {
+        let (got, want) = (exported.over_white(x, y), canvas.over_white(x, y));
+        assert!(want[2] > want[0].saturating_add(200), "the canvas has the shadow at {x}, {y}: {want:?}");
+        assert!(largest_difference(got, want) <= 16, "at {x}, {y}: {got:?}, want {want:?}");
+    }
+    // The box of a level line has no height without its stroke, which the canvas counts.
+    let mut line = filtered_rect(&shadow.replace(r#"dy="0.4""#, r#"dy="1""#));
+    let id = art(&line)[0].id;
+    let n = line.node_mut(id).unwrap();
+    n.kind = Node::path(id, craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M40 40H120").unwrap()), Appearance::default()).kind;
+    let effects = std::mem::take(&mut n.appearance.effects);
+    n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0);
+    n.appearance.effects = effects;
+    let out = export(&line, &ExportOptions::default());
+    assert!(out.contains("<feFlood") && !out.contains("<image"), "{out}");
+    let (canvas, exported) = (render_artboard(&line), resvg_render(&out, 200, 120));
+    let (got, want) = (exported.over_white(100, 55), canvas.over_white(100, 55));
+    assert!(want[2] > want[0].saturating_add(200), "the canvas has the shadow of the line: {want:?}");
+    assert!(largest_difference(got, want) <= 16, "{got:?}, want {want:?}");
+}
+
 /// An SVG filter in a scaled, turned or skewed user space is written live: the filter's user space
 /// is a group's transform, and the art is written in document coordinates in a group inside the
 /// filter that maps it back, so its stroke keeps its width. Opened again, it is the same effect

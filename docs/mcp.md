@@ -17408,7 +17408,9 @@ and members. Scale Strokes & Effects scales
 (and its only raster effect if the region is measured against the object's box) and SVG import can store its user
 space again (`scale` and `axes` together within the import limits below), and when the object has no Rasterize effect
 and no other effect that is drawn as pixels, such as Radial Blur or a second SVG filter, with the object in a
-group that places the filter's user space and such a region written in user units. When `scale` isn't 1 or the effect
+group that places the filter's user space and such a region written in user units. A filter with an `feDropShadow` and
+`primitiveUnits="objectBoundingBox"` is kept in the same cases as one with such a region, with its lengths in user
+units too. When `scale` isn't 1 or the effect
 has `axes`, that group's transform is the filter's user space and the object is written in document coordinates in a
 group inside the filter whose transform is the inverse, so its strokes keep their widths; SVG import reads that back
 as the same `scale`, `origin` and `axes`. The filter is written in SVG 1.1
@@ -17419,7 +17421,7 @@ the inputs `BackgroundImage`, `BackgroundAlpha`, `FillPaint` and `StrokePaint` a
 names no earlier result as the previous primitive's result;
 and an `feComposite` operator SVG 1.1 lacks, or `edgeMode` on a primitive other than `feConvolveMatrix`, left out, as
 the canvas draws them. A filter with an `feBlend` mode SVG 1.1 lacks (`overlay` and the others), an `feDropShadow`
-whose `flood-color` is `currentColor`, with `primitiveUnits="objectBoundingBox"` or of a result whose subregion comes
+whose `flood-color` is `currentColor` or of a result whose subregion comes
 from an `x`, `y`, `width` or `height`, or more than 64 primitives once its shadows are expanded, has no SVG 1.1 form. Neither does a filter whose written form, with its region and id, is
 one SVG import would not read, such as one longer than 64 KB without its images. In that case, otherwise, and with the SVG Tiny 1.2 profile, the object
 becomes an image. SVG import keeps a filter that the live effects (Drop Shadow, the

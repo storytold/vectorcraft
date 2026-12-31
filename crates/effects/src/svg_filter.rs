@@ -349,13 +349,11 @@ fn written_len(s: &str) -> usize {
 ///
 /// `None` when SVG 1.1 can't hold the filter: an `feBlend` mode SVG 1.1 lacks (`overlay` and the
 /// others in [`LATER_BLEND_MODES`]); an `feDropShadow` whose `flood-color` isn't a color, such as
-/// `currentColor` (resvg draws it black), in a filter with `primitiveUnits="objectBoundingBox"`
-/// (where resvg fills an `feFlood` without a subregion over the object's box alone), or that reads a
-/// result whose subregion may not be the filter's region ([`uncut_results`]: the primitives written for
-/// it would not all be cut there); more than [`MAX_PRIMITIVES`] primitives once the shadows are
-/// expanded; or a form too long for import ([`is_short_enough_written`]). SVG output then leaves the
-/// filter out like other pixel effects, and exports that turn such effects into images draw the
-/// object as an image.
+/// `currentColor` (resvg draws it black), or that reads a result whose subregion may not be the
+/// filter's region ([`uncut_results`]: the primitives written for it would not all be cut there);
+/// more than [`MAX_PRIMITIVES`] primitives once the shadows are expanded; or a form too long for
+/// import ([`is_short_enough_written`]). SVG output then leaves the filter out like other pixel
+/// effects, and exports that turn such effects into images draw the object as an image.
 fn svg11(xml: &str) -> Option<String> {
     use std::collections::HashSet;
     let (wrapped, _) = wrap(xml);
@@ -365,7 +363,6 @@ fn svg11(xml: &str) -> Option<String> {
     let is_shadow = |n: &roxmltree::Node| n.tag_name().name() == "feDropShadow";
     let shadows = primitives.iter().filter(|n| is_shadow(n)).count();
     if primitives.len() + 4 * shadows > MAX_PRIMITIVES
-        || (shadows > 0 && f.attribute("primitiveUnits").is_some_and(|u| u.trim() == "objectBoundingBox"))
         || primitives.iter().any(|n| is_shadow(n) && n.attribute("flood-color").is_some_and(|c| color(c).is_none()))
     {
         return None;
@@ -1371,6 +1368,79 @@ pub fn with_user_region(xml: &str, region: Rect) -> Option<String> {
     edited(xml, edits)
 }
 
+/// The attributes of a region or a subregion.
+const SIDES: [&str; 4] = ["x", "y", "width", "height"];
+
+/// The sides of the subregion of primitive `n` whose length has a unit, such as a percentage of the viewport,
+/// and that usvg reads. A width or height of zero or less is not among them: it disables the primitive in any
+/// unit.
+pub fn measured_sides(n: roxmltree::Node) -> impl Iterator<Item = &'static str> {
+    let measured = move |k: &&'static str| {
+        let length = n.attribute(*k).and_then(|v| <svgtypes::Length as std::str::FromStr>::from_str(v).ok());
+        length.is_some_and(|l| l.unit != svgtypes::LengthUnit::None && (l.number > 0.0 || matches!(*k, "x" | "y")))
+    };
+    SIDES.into_iter().filter(measured)
+}
+
+/// Filter `xml` (a rebuilt one, [`rebuilt`]) whose primitives are in units of the object's box, with `region`
+/// and the lengths that usvg measures against that box written in user units for an object whose box is `b`.
+/// `None` when `b` has no size or a side of a subregion is in another unit.
+fn in_user_units(xml: &str, region: Rect, b: Rect) -> Option<String> {
+    if !(b.width() > 0.0 && b.height() > 0.0) {
+        return None;
+    }
+    let (wrapped, head) = wrap(xml);
+    let doc = roxmltree::Document::parse(&wrapped).ok()?;
+    let f = filter_element(&doc).ok()?;
+    let mut set = region_attributes(region)?;
+    set.push(("primitiveUnits", "userSpaceOnUse".to_string()));
+    let mut edits = vec![];
+    set_attributes(f, head, set, &mut edits)?;
+    for n in primitives_of(f) {
+        set_attributes(n, head, user_lengths(n, b)?, &mut edits)?;
+    }
+    edited(xml, edits)
+}
+
+/// The lengths of primitive `n` in units of the box `b` as attributes in user units ([`in_user_units`]).
+fn user_lengths(n: roxmltree::Node, b: Rect) -> Option<Attributes> {
+    let (w, h) = (b.width(), b.height());
+    let mut set: Attributes = vec![];
+    for (k, from, size) in [("x", b.x0, w), ("y", b.y0, h), ("width", 0.0, w), ("height", 0.0, h)] {
+        if let Some(v) = n.attribute(k) {
+            let l = <svgtypes::Length as std::str::FromStr>::from_str(v).ok()?;
+            let share = match l.unit {
+                svgtypes::LengthUnit::None => l.number,
+                svgtypes::LengthUnit::Percent => l.number / 100.0,
+                _ => return None,
+            };
+            set.push((k, (from + share * size).to_string()));
+        }
+    }
+    let pair = |k: &str| match numbers(n.attribute(k)?)?.as_slice() {
+        [v] => Some((*v, *v)),
+        [x, y] => Some((*x, *y)),
+        _ => None,
+    };
+    for k in ["stdDeviation", "kernelUnitLength"] {
+        if let Some((x, y)) = pair(k) {
+            set.push((k, format!("{} {}", x * w, y * h)));
+        }
+    }
+    if n.tag_name().name() == "feMorphology" {
+        // usvg reads a radius of zero, a negative one and none at all as 1.
+        let (x, y) = pair("radius").filter(|(x, y)| *x >= 0.0 && *y >= 0.0).unwrap_or((1.0, 1.0));
+        let radius = |v: f64| if v == 0.0 { 1.0 } else { v };
+        set.push(("radius", format!("{} {}", radius(x) * w, radius(y) * h)));
+    }
+    for (k, size) in [("dx", w), ("dy", h), ("scale", (w + h) / 2.0)] {
+        if let Some(v) = n.attribute(k).and_then(|v| <svgtypes::Number as std::str::FromStr>::from_str(v).ok()) {
+            set.push((k, (v.0 * size).to_string()));
+        }
+    }
+    Some(set)
+}
+
 /// The canvas a filter runs on, for writing its lengths so that resvg, which draws in whole
 /// pixels, rounds them to the nearest ones.
 struct Canvas {
@@ -1758,6 +1828,9 @@ pub struct SvgFilterFx {
     blur: f64,
     /// `primitiveUnits="objectBoundingBox"`: those lengths are fractions of the object's box.
     box_units: bool,
+    /// Does it have an `feDropShadow` in those units? SVG output writes such a filter in user units: a
+    /// viewer's box leaves out the strokes, and has no size for a level line.
+    boxed_shadow: bool,
     /// Does resvg need the object's box and the region as they are ([`fitted`])?
     fitted: bool,
     needs_input: bool,
@@ -1999,13 +2072,30 @@ impl SvgFilterFx {
         };
         let (window, blur) = (largest(&["radius", "kernelUnitLength"]), largest(&["stdDeviation"]));
         let box_units = f.attribute("primitiveUnits").is_some_and(|u| u.trim() == "objectBoundingBox");
+        let boxed_shadow = box_units && f.children().any(|n| n.tag_name().name() == "feDropShadow");
         let fitted = fitted(f, user);
         let scale = scale_param(p);
         let under = under_source(f, head).map(Box::new);
         let cut = cut_of(f);
         let needs_input = needs_input(f);
         let blurs = blurs_result(f);
-        Some(Self { xml, scale, origin: origin_param(p), axes, region, measured, window, blur, box_units, fitted, needs_input, blurs, under, cut })
+        Some(Self {
+            xml,
+            scale,
+            origin: origin_param(p),
+            axes,
+            region,
+            measured,
+            window,
+            blur,
+            box_units,
+            boxed_shadow,
+            fitted,
+            needs_input,
+            blurs,
+            under,
+            cut,
+        })
     }
 
     /// The filter's user space → the document: moved to `origin`, scaled by `scale`, along `axes`.
@@ -2053,9 +2143,18 @@ impl SvgFilterFx {
 
     /// The filter as SVG output writes it, in its user space ([`Self::to_doc`]), for an object
     /// whose box in that user space is `user_box`: in its SVG 1.1 form ([`svg11`]), `None` when SVG
-    /// 1.1 can't hold it ([`Self::writes_as_svg11`]).
+    /// 1.1 can't hold it ([`Self::writes_as_svg11`]). The lengths of a filter with a shadow in units of
+    /// that box are written in user units ([`in_user_units`]) when SVG import reads the result.
     pub fn written_xml(&self, user_box: Rect) -> Option<String> {
-        let out = self.with_region(&self.svg11_form()?, user_box)?;
+        let form = self.svg11_form()?;
+        if self.boxed_shadow
+            && let Some(out) = in_user_units(&form, self.region_in(user_box), user_box)
+            && is_short_enough_written(&out, 0)
+            && check(&out).is_ok()
+        {
+            return Some(out);
+        }
+        let out = self.with_region(&form, user_box)?;
         is_short_enough_written(&out, 0).then_some(out)
     }
 
@@ -2117,10 +2216,11 @@ impl SvgFilterFx {
         self.blurs
     }
 
-    /// Is its region in user space measured against the object's box ([`region_length`])? SVG
-    /// output keeps such a filter as a filter only when no other raster effect comes before it.
+    /// Does SVG output measure it against the object's box: is its region in user space such a one
+    /// ([`region_length`]), or does it have a shadow in units of that box? SVG output keeps such a filter
+    /// as a filter only when no other raster effect comes before it.
     pub fn measured(&self) -> bool {
-        self.measured
+        self.measured || self.boxed_shadow
     }
 
     /// Is the filter's user space the document's, only moved: one unit a point, its axes the
