@@ -28083,11 +28083,11 @@ below the Characters row on one path under the glyph paths, the others on one pa
 their opacity, blend mode, effects and stroke settings. Their gradients that are not placed are fixed to the type's
 layout box, as the canvas paints them, so one gradient spans every glyph. The group itself has no fills or strokes.
 When the type object has a visible 3D effect that builds solids and fills or strokes of its own that paint, the group
-has one path with those fills and strokes instead, of all the glyphs, the bars and the painted type path, since the
-effect draws them as one solid in that paint. Inline graphics and color glyphs stay objects of their own, over that path
-when all of its paint is below the Characters row, and under it otherwise. The paths described above stay when the
-outlines hold an image (a bitmap color glyph, or an image in the symbol of an inline graphic), and when all the
-characters are color glyphs.
+has one path with those fills and strokes instead, of all the glyphs, the bars, the character strokes that uneven
+scaling makes filled paths and the painted type path, since the effect draws them as one solid in that paint. Inline
+graphics and color glyphs stay objects of their own, over that path when all of its paint is below the Characters row,
+and under it otherwise. The paths described above stay when the outlines hold an image (a bitmap color glyph, or an
+image in the symbol of an inline graphic), and when all the characters are color glyphs, with or without bars.
 It takes the type object's name, opacity, blend mode, Isolate Blending, Opacity & Mask Define Knockout Shape, opacity
 mask and effects. Type that is hidden or locked in a selected group stays so as outlines. The effects (the object's own, which apply to the type as a whole) keep their order, settings and
 hidden state and stay live on the group; none of them is copied onto the glyph paths. Geometry effects on the group

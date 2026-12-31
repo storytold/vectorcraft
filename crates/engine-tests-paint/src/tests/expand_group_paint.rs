@@ -791,6 +791,36 @@ fn create_outlines_of_3d_type_keeps_its_one_solid_in_its_own_paint() {
     assert_eq!((flat, plain), (5, 4));
 }
 
+/// A stroke on the characters of type that is scaled unevenly becomes a filled path. The one path that Create
+/// Outlines makes of such type with a 3D effect covers that stroke too, once at its place in the document, in the
+/// type's own paint.
+#[test]
+fn create_outlines_of_3d_type_covers_the_strokes_of_unevenly_scaled_characters() {
+    let green = Paint::solid(Color::rgb8(0, 255, 0));
+    let bounds = |stroke: Paint| {
+        let mut n = type_of_two_runs(100, Color::rgb8(0, 0, 255));
+        n.appearance = Appearance { items: vec![AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(green.clone()))], ..Default::default() }.into();
+        n.appearance.effects.push(effect("threeD.rotate", json!({})));
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.xf *= Affine::scale_non_uniform(2.0, 1.0);
+        for run in &mut t.runs {
+            (run.style.stroke, run.style.stroke_width) = (stroke.clone(), 4.0);
+        }
+        let mut s = holding(vec![n], &[100]);
+        let reply = run(&mut s, "type.createOutlines", json!({}));
+        let out = node(&s, NodeId(reply["ids"][0].as_u64().unwrap()));
+        let [only] = out.children().unwrap().as_slice() else { panic!("one path") };
+        assert_eq!(only.appearance.items.iter().map(AppearanceItem::paint).collect::<Vec<_>>(), [&green]);
+        only.geometric_bounds().unwrap()
+    };
+    let (letters, stroked) = (bounds(Paint::None), bounds(Paint::solid(Color::rgb8(255, 0, 0))));
+    // Half of the 4 pt stroke is outside the letters: 2 pt up and down, and 4 pt left and right.
+    let grown = [letters.x0 - stroked.x0, stroked.x1 - letters.x1, letters.y0 - stroked.y0, stroked.y1 - letters.y1];
+    for (grown, want) in grown.into_iter().zip([4.0, 4.0, 2.0, 2.0]) {
+        assert!((grown - want).abs() < 0.1, "{letters:?} {stroked:?}");
+    }
+}
+
 /// The outlines that Create Outlines makes of "HiHi" with Rotate and the fills and strokes of `look`, and an
 /// inline graphic of `art` after the letters: for each from the bottom up, whether it is the graphic.
 fn graphics_among_3d_outlines(look: Appearance, art: Node) -> Vec<bool> {
