@@ -86,6 +86,11 @@ fn is_type_reflow_warning(note: &str) -> bool {
     matches!(note, FONT_RESELECTION | vectorcraft_engine::KEPT_SHAPES | vectorcraft_engine::NOT_WRAPPED_AGAIN)
 }
 
+/// Whether `note` is a Type reflow warning or one that the engine joined with others.
+fn holds_type_reflow_warning(note: &str) -> bool {
+    [FONT_RESELECTION, vectorcraft_engine::KEPT_SHAPES, vectorcraft_engine::NOT_WRAPPED_AGAIN].iter().any(|warning| note.contains(warning))
+}
+
 fn append_unique_warnings<'a>(warnings: &mut Vec<&'a str>, notes: impl IntoIterator<Item = &'a str>) {
     for note in notes {
         if !warnings.contains(&note) {
@@ -121,9 +126,8 @@ fn command_status_warning<'a>(id: &'a str, params: &'a Value, v: &'a Value) -> O
                 match &mut first {
                     // An undone paste or placement leaves no art. Report a lost text selection anyway.
                     None if discard && (source_id == "file.place" || source_id.starts_with("edit.paste")) => {
-                        let mut warnings = reply_warnings(source_id, result).unwrap_or_default();
-                        warnings.retain(|note| *note == FONT_RESELECTION);
-                        first = (!warnings.is_empty()).then_some((warnings, id));
+                        let lost = reply_warnings(source_id, result).into_iter().flatten().any(|note| note.contains(FONT_RESELECTION));
+                        first = lost.then(|| (vec![FONT_RESELECTION], id));
                     }
                     None => first = reply_warnings(source_id, result).map(|warnings| (warnings, source_id)),
                     Some((warnings, _)) if vectorcraft_engine::refreshes_fonts(source_id) => {
@@ -202,6 +206,33 @@ fn a_discarded_batch_does_not_report_placed_art_warnings() {
     });
     let reply = serde_json::json!({"results": [{"warnings": ["Placement warning"]}, {"warnings": ["Library note"]}]});
     assert_eq!(command_status_warning("command.batch", &params, &reply), Some((vec!["Library note"], "library.use")));
+}
+
+/// A Type reflow warning that a paste joins with another one keeps the paste's notes in the status bar, and a
+/// batch that undoes the paste still reports the lost text selection.
+#[cfg(test)]
+#[test]
+fn a_joined_type_reflow_warning_of_a_paste_stays_in_sight() {
+    use serde_json::json;
+
+    let mut app = VectorcraftApp::new(Default::default(), Default::default());
+    for kept in [FONT_RESELECTION, vectorcraft_engine::KEPT_SHAPES, vectorcraft_engine::NOT_WRAPPED_AGAIN] {
+        let joined = format!("Preview warning; {kept}");
+        let reply = json!({"warning": joined, "warnings": [kept, "Font warning"]});
+        let before = app.ui.status_sets;
+        app.report_command_reply_status("edit.paste", &Value::Null, &reply, before, false);
+        assert_eq!(app.ui.status, format!("{joined}; Font warning"));
+
+        let params = json!({"discard": true, "commands": [{"command": "edit.paste"}]});
+        let batch = json!({"results": [reply]});
+        let expected = (kept == FONT_RESELECTION).then(|| (vec![FONT_RESELECTION], "command.batch"));
+        assert_eq!(command_status_warning("command.batch", &params, &batch), expected);
+    }
+    // Other notes of a paste still show as the first of them with a count.
+    let reply = json!({"warning": "Preview warning", "warnings": ["Font warning"]});
+    let before = app.ui.status_sets;
+    app.report_command_reply_status("edit.paste", &Value::Null, &reply, before, false);
+    assert_eq!(app.ui.status, crate::sysclip::pasted_with_notes(2, "Preview warning"));
 }
 
 #[cfg(test)]
@@ -1015,7 +1046,7 @@ impl VectorcraftApp {
         // Paste shows the first note and a count, with the rest on hover. Type reflow warnings stay in sight.
         let paste = source_id.starts_with("edit.paste");
         if paste
-            && !warnings.iter().copied().any(is_type_reflow_warning)
+            && !warnings.iter().copied().any(holds_type_reflow_warning)
             && let [first, _, ..] = warnings
         {
             let notes = warnings.iter().map(|note| (*note).to_owned()).collect();
