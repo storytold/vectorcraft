@@ -2274,31 +2274,35 @@ pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let wrap_dropped = s.edit_keeping_template_sources("Expand Image Trace", &targets, |d, sel| {
         let mut wrap_dropped = false;
-        for g in &targets {
-            let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
-            n.name = None;
-            let wrap_left = n.trace_wrap_left();
-            n.extras_mut().trace = None;
-            let has_wrap = n.extras().wrap.is_some();
-            if let Some(ch) = n.children_mut() {
-                let source_has_wrap = ch.first().is_some_and(|c| c.extras().wrap.is_some());
-                let source = ch.first().map(|c| c.id);
-                ch.retain(|c| Some(c.id) != source);
-                // Warn about the options that the limit left on the source, also when the paths were
-                // simplified since, but not about ones the source was given later. A tracing that does
-                // not record which they are is measured.
-                wrap_dropped |= !has_wrap && source_has_wrap && wrap_left.unwrap_or_else(|| wrap_outline_units(n) > MAX_TAKEN_WRAP);
-            }
-            if by_color {
-                let items = d.node(*g).and_then(Node::children).cloned().unwrap_or_default();
-                // The paths may have been moved or reshaped since the trace was made, so any trace's
-                // paths are taken to overlap.
-                let groups = color_groups(C, d, items)?;
-                if let Some(ch) = d.node_mut(*g).and_then(Node::children_mut) {
-                    *ch = groups;
+        // A view that shows the source image counts it in the box of the trace.
+        d.keep_envelope_sources(&targets, |d| -> Result<()> {
+            for g in &targets {
+                let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
+                n.name = None;
+                let wrap_left = n.trace_wrap_left();
+                n.extras_mut().trace = None;
+                let has_wrap = n.extras().wrap.is_some();
+                if let Some(ch) = n.children_mut() {
+                    let source_has_wrap = ch.first().is_some_and(|c| c.extras().wrap.is_some());
+                    let source = ch.first().map(|c| c.id);
+                    ch.retain(|c| Some(c.id) != source);
+                    // Warn about the options that the limit left on the source, also when the paths were
+                    // simplified since, but not about ones the source was given later. A tracing that does
+                    // not record which they are is measured.
+                    wrap_dropped |= !has_wrap && source_has_wrap && wrap_left.unwrap_or_else(|| wrap_outline_units(n) > MAX_TAKEN_WRAP);
+                }
+                if by_color {
+                    let items = d.node(*g).and_then(Node::children).cloned().unwrap_or_default();
+                    // The paths may have been moved or reshaped since the trace was made, so any trace's
+                    // paths are taken to overlap.
+                    let groups = color_groups(C, d, items)?;
+                    if let Some(ch) = d.node_mut(*g).and_then(Node::children_mut) {
+                        *ch = groups;
+                    }
                 }
             }
-        }
+            Ok(())
+        })?;
         sel.set(targets.iter().copied());
         Ok(wrap_dropped)
     })?;

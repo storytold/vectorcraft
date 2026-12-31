@@ -2478,7 +2478,7 @@ impl OffsetTransparency {
     fn apply(self, d: &mut Document, n: &mut Node) {
         (n.isolate, n.knockout, n.knockout_shape) = (self.isolate, self.knockout, self.knockout_shape);
         if let Some(mut mask) = self.mask {
-            mask.art = Arc::new(d.reid_with_connectors(&mask.art));
+            mask.art = Arc::new(d.reid_stored(&mask.art));
             n.extras_mut().mask = Some(mask);
         }
     }

@@ -727,6 +727,9 @@ pub(crate) fn placed_copy_work(art: &[Arc<Node>], symbols: &SymbolBoxes<'_>) -> 
 pub struct StandIn {
     pub paint: Paint,
     pub overprint: bool,
+    /// Whether the object it comes from, or a group around that in the tile, isolates blending. The paint
+    /// then overprints only inside that object, in a file that has a group for it.
+    pub isolated: bool,
     /// The mode it blends with what is below the tiles in.
     pub blend: BlendMode,
     /// The blend mode of the fill or stroke itself, without those of the objects it is in.
@@ -738,7 +741,7 @@ pub struct StandIn {
 impl StandIn {
     /// `paint` in Normal mode at full opacity, knocking out.
     pub fn plain(paint: Paint) -> Self {
-        Self { paint, overprint: false, blend: BlendMode::Normal, row_blend: BlendMode::Normal, opacity: 1.0 }
+        Self { paint, overprint: false, isolated: false, blend: BlendMode::Normal, row_blend: BlendMode::Normal, opacity: 1.0 }
     }
 }
 
@@ -776,11 +779,11 @@ impl StandInSearch<'_> {
             return None;
         }
         // Blending inside an object reaches what is below it unless the object has a mode of its own or
-        // isolates it. An opaque object that isn't a group draws straight on what is below.
-        let grouped = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-        if n.blend != BlendMode::Normal || (n.isolate && (grouped || n.opacity < 1.0)) {
+        // isolates it.
+        if n.blend != BlendMode::Normal || n.isolate {
             found.blend = n.blend;
         }
+        found.isolated |= n.isolate;
         found.opacity *= n.opacity;
         Some(found)
     }
@@ -900,7 +903,7 @@ impl StandInSearch<'_> {
         for i in items.iter().filter(shows) {
             let shown = |paint: Paint, opacity: f32| {
                 let blend = i.blend();
-                Some(StandIn { paint, overprint: i.overprint(), blend, row_blend: blend, opacity: i.opacity() * opacity })
+                Some(StandIn { paint, overprint: i.overprint(), isolated: false, blend, row_blend: blend, opacity: i.opacity() * opacity })
             };
             match i.paint() {
                 // On a plate that it puts no ink on.
@@ -1727,6 +1730,20 @@ fn as_area(boundary: &Node, path: craft_geom::PathData, rule: FillRule) -> Node 
         *area.extras_mut() = crate::node::NodeExtras { mask, attrs, ..Default::default() };
     }
     area
+}
+
+/// What the clipping path of a clipped Repeater with `boundary` costs. A compound boundary clips as one
+/// path with its own opacity mask, without the masks of its members.
+fn clip_cost(count: &NestedCount, boundary: &Arc<Node>) -> Cost {
+    if !matches!(boundary.kind, NodeKind::Compound { .. }) {
+        return count.nodes(std::slice::from_ref(boundary));
+    }
+    let mut path = Cost { instances: 0, copies: 1 };
+    boundary.walk(&mut |member| path.copies = path.copies.saturating_add(member.path_data().map_or(0, |p| p.anchor_count())));
+    match boundary.extras().mask.as_ref().filter(|mask| !mask.disabled) {
+        Some(mask) => path.plus(count.nodes(std::slice::from_ref(&mask.art))),
+        None => path,
+    }
 }
 
 /// Most instances a Repeat makes in all, those of the Repeats nested in its source included: as
@@ -3905,7 +3922,7 @@ impl RepeatSpec {
         // A clipped Repeater copies its boundary and the Repeat and clip groups once, before any
         // copy. The boundary is counted with `count`, sharing its cached costs as [`Self::in_all`] does.
         let fixed = match (&self.kind, self.boundary()) {
-            (RepeatKind::Repeater(g), Some(b)) if g.clipped => count.nodes(std::slice::from_ref(b)).copies.saturating_add(2),
+            (RepeatKind::Repeater(g), Some(b)) if g.clipped => clip_cost(count, b).copies.saturating_add(2),
             _ => 0,
         };
         let copies = MAX_REPEAT_COPIES.saturating_sub(fixed);
@@ -3939,7 +3956,7 @@ impl RepeatSpec {
             && matches!(&self.kind, RepeatKind::Repeater(g) if g.clipped)
             && let Some(boundary) = self.boundary()
         {
-            cost = cost.plus(count.nodes(std::slice::from_ref(boundary))).plus(Cost { instances: 0, copies: 1 });
+            cost = cost.plus(clip_cost(count, boundary)).plus(Cost { instances: 0, copies: 1 });
         }
         count.repeat_costs.borrow_mut().insert(key, cost);
         cost
@@ -8428,9 +8445,33 @@ mod tests {
         assert_eq!(found(art(BlendMode::Multiply, 1.0)), Some((BlendMode::Multiply, 0.5)));
         assert_eq!(found(art(BlendMode::Normal, 0.5)), Some((BlendMode::Darken, 0.25)));
         assert_eq!(found(Node { isolate: true, ..art(BlendMode::Normal, 0.5) }), Some((BlendMode::Normal, 0.25)));
-        assert_eq!(found(Node { isolate: true, ..art(BlendMode::Normal, 1.0) }), Some((BlendMode::Darken, 0.5)));
+        assert_eq!(found(Node { isolate: true, ..art(BlendMode::Normal, 1.0) }), Some((BlendMode::Normal, 0.5)));
+        assert_eq!(found(Node { isolate: true, ..art(BlendMode::Multiply, 1.0) }), Some((BlendMode::Multiply, 0.5)));
         assert_eq!(found(grouped(art(BlendMode::Multiply, 0.5), false)), Some((BlendMode::Multiply, 0.25)));
         assert_eq!(found(grouped(art(BlendMode::Multiply, 0.5), true)), Some((BlendMode::Normal, 0.25)));
+    }
+
+    /// The stand-in paint keeps the overprint of the fill it comes from, and tells whether the object
+    /// that has the fill or a group around it isolates blending, which keeps the overprint inside.
+    #[test]
+    fn the_stand_in_paint_tells_when_its_art_isolates_its_overprint() {
+        let art = |isolate: bool| {
+            let mut n = Node::clone(&sq(0.0, 0.0, 10.0));
+            n.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+            n.appearance.fill_mut().unwrap().overprint = true;
+            Node { isolate, ..n }
+        };
+        let grouped = |n: Node, isolate: bool| Node { isolate, ..Node::group(NodeId(2), vec![Arc::new(n)]) };
+        for (case, n, isolated) in [
+            ("a plain object", art(false), false),
+            ("an isolated object", art(true), true),
+            ("an object in a plain group", grouped(art(false), false), false),
+            ("an object in an isolated group", grouped(art(false), true), true),
+            ("an isolated object in a plain group", grouped(art(true), false), true),
+        ] {
+            let found = PatternDef::new("p", vec![Arc::new(n)]).stand_in_paint(false, &|_| false).unwrap();
+            assert_eq!((found.overprint, found.isolated), (true, isolated), "{case}");
+        }
     }
 
     /// A gradient's stand-in paint is its first visible stop, with the stop's swatch unless the stop
@@ -10200,7 +10241,8 @@ mod tests {
             NodeKind::Compound { children: (0..2000).map(|_| sq(0.0, 0.0, 100.0)).collect(), rule: craft_geom::FillRule::NonZero },
         )));
         let count = NestedCount::new(None);
-        let boundary_cost = count.nodes(std::slice::from_ref(inner.boundary().unwrap())).copies;
+        // The clip group draws the 2,000 squares as one path of four anchors each.
+        let boundary_cost = 2000 * 4 + 1;
         let copy_cost = count.nodes(inner.repeated()).copies;
         let expanded_cost = inner.instances(None) * (copy_cost + 1) + boundary_cost + 2;
         assert_eq!(inner.in_all(&count).copies, expanded_cost, "the boundary and clip group are copied once per Repeater");
@@ -10211,6 +10253,29 @@ mod tests {
         let kept = outer.instances(None);
         assert!(kept > 0);
         assert!(kept * expanded_cost <= MAX_REPEAT_COPIES, "the outer copies include the complex boundary");
+    }
+
+    #[test]
+    fn a_compound_clip_costs_its_own_opacity_mask_and_not_its_members() {
+        let mask = || Box::new(crate::OpacityMask::new(sq(0.0, 0.0, 100.0).as_ref().clone(), true));
+        let cost = |on_member: bool, on_shape: bool| {
+            let mut member = sq(0.0, 0.0, 100.0);
+            if on_member {
+                Arc::make_mut(&mut member).extras_mut().mask = Some(mask());
+            }
+            let kind = NodeKind::Compound { children: vec![member, sq(20.0, 20.0, 10.0)], rule: craft_geom::FillRule::EvenOdd };
+            let mut boundary = Node::new(NodeId(2), kind);
+            if on_shape {
+                boundary.extras_mut().mask = Some(mask());
+            }
+            let mut r = repeater(true);
+            r.source.pop();
+            r.source.push(Arc::new(boundary));
+            r.in_all(&NestedCount::new(None)).copies
+        };
+        let plain = cost(false, false);
+        assert_eq!(cost(true, false), plain, "the clip leaves a member's mask out");
+        assert_eq!(cost(false, true), plain + 5, "the clip keeps the mask of the compound path, a square");
     }
 
     #[test]

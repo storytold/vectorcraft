@@ -763,6 +763,17 @@ fn type_only_copies_offer_their_text() {
     assert!(run(&mut s, "clipboard.exportText", json!({}))["text"].is_null());
 }
 
+/// A forced line break (U+2028) is a line feed in the plain text other apps get; the copy's own
+/// text keeps it.
+#[test]
+fn copied_plain_text_writes_forced_line_breaks_as_line_feeds() {
+    let mut s = session();
+    copy_text(&mut s, &["One\u{2028}Two"]);
+    let flavours = s.clipboard_flavours();
+    assert_eq!(flavours.iter().find(|f| f.mime == TEXT).map(|f| f.data.as_slice()), Some("One\nTwo".as_bytes()));
+    assert_eq!(run(&mut s, "clipboard.exportText", json!({}))["text"], "One\u{2028}Two");
+}
+
 /// Art too large to fit the clipboard's PNG side at the encoder's smallest scale gets no PNG,
 /// instead of a picture hundreds of megabytes large.
 #[test]

@@ -1359,6 +1359,8 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["View"], "Hide Curvature Comb"),
     (&["View"], "Show Font Metric Guides"),
     (&["View"], "Hide Font Metric Guides"),
+    (&["View"], "Show Object Centers"),
+    (&["View"], "Hide Object Centers"),
     (&["View"], "Guides"),
     (&["View"], "Smart Guides"),
     (&["View"], "Perspective Grid"),

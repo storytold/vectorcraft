@@ -263,6 +263,14 @@ pub(crate) fn declarations<'s>(src: &'s str, acc: &mut Acc) -> Declared<'s> {
     out
 }
 
+/// Adds loop `id` to `ids` unless it is the last one there. The loops of a body come in order, so this
+/// leaves few repeats without a search of the list; [`declarations`] sorts it and drops them.
+fn add_loop(ids: &mut Vec<usize>, id: usize) {
+    if ids.last() != Some(&id) {
+        ids.push(id);
+    }
+}
+
 impl<'s> Declarations<'s, '_, '_> {
     fn depth(&self) -> usize {
         self.brackets.depth()
@@ -659,10 +667,7 @@ impl<'s> Declarations<'s, '_, '_> {
         let id = self.out.loop_spans.len().saturating_sub(1);
         match self.bodies.last_mut() {
             Some(body) if body.looped.contains_key(name) || self.acc.room(body.looped.len()) => {
-                let ids = body.looped.entry(name).or_default();
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
+                add_loop(body.looped.entry(name).or_default(), id);
             }
             Some(_) => self.out.looped_full = true,
             None => self.keep_looped(None, name, vec![id]),
@@ -680,9 +685,7 @@ impl<'s> Declarations<'s, '_, '_> {
                 if outer.looped.contains_key(name) || self.acc.room(outer.looped.len()) {
                     let kept = outer.looped.entry(name).or_default();
                     for id in ids {
-                        if !kept.contains(&id) {
-                            kept.push(id);
-                        }
+                        add_loop(kept, id);
                     }
                 } else {
                     self.out.looped_full = true;
@@ -699,9 +702,7 @@ impl<'s> Declarations<'s, '_, '_> {
         match self.out.looped.get_mut(&(body, name)) {
             Some(kept) => {
                 for id in ids {
-                    if !kept.contains(&id) {
-                        kept.push(id);
-                    }
+                    add_loop(kept, id);
                 }
             }
             None if self.acc.room(len) => {

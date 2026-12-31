@@ -816,6 +816,16 @@ fn a_full_kind_offers_nothing_to_add() {
     assert!(!more.iter().any(|m| m["addable"] == true), "{listed}");
     assert!(app.run(ADD, json!({"command": SEND_TO_BACK})).unwrap_err().contains("at most 64"));
     assert_eq!(app.ui.quick_actions["path"], kept);
+
+    // A command that is gone gives its place back.
+    *kept.last_mut().unwrap() = "no.such.command".to_string();
+    app.ui.quick_actions.insert("path".to_string(), kept.clone());
+    let listed = app.run(LIST, json!({})).unwrap();
+    let more = listed["more"].as_array().unwrap();
+    assert!(more.iter().any(|m| m["command"] == SEND_TO_BACK && m["addable"] == true), "{listed}");
+    app.run(ADD, json!({"command": SEND_TO_BACK})).unwrap();
+    *kept.last_mut().unwrap() = SEND_TO_BACK.to_string();
+    assert_eq!(app.ui.quick_actions["path"], kept);
 }
 
 /// A default Quick Action the selection does not offer can't be added: Expand Shape, removed for a live rectangle, is

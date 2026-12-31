@@ -12,12 +12,6 @@ use vectorcraft_render::effects::{builds_faces, in_faces};
 use crate::own_paint::{PaintScope, before_samples, linked_in_envelopes, repeats_sampled};
 use crate::symbols::InstanceClip;
 
-/// Fresh-id deep copies of `nodes`. A connector among them is attached to the copies of its objects
-/// ([`Document::reid_connector_parts`]).
-pub fn copies(d: &mut Document, nodes: &[Arc<Node>]) -> Vec<Node> {
-    d.reid_connector_parts(nodes)
-}
-
 fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>, tracked: &mut HashMap<NodeId, Vec<NodeId>>) {
     let original = n.id;
     d.set_fresh_id(n);

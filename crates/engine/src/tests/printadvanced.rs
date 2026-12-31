@@ -332,6 +332,34 @@ fn simulated_character_outlines_keep_the_knockout_of_a_blend_without_solids() {
     }
 }
 
+/// Discard White Overprint leaves no ink in the steps between two white keys, so the blend stays live
+/// and takes nothing of the artwork limit. A yellow key gives the steps ink.
+#[test]
+fn simulated_character_outlines_leave_a_blend_of_discarded_white_live() {
+    let white = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    for stroked in [false, true] {
+        for (last, discard, live) in [(&white, true, true), (&white, false, false), (&yellow, true, false)] {
+            let mut doc = Document::new(200.0, 100.0);
+            doc.setup.discard_white_overprint = discard;
+            let keys = [&white, last].map(|paint| {
+                let mut key = text(&mut doc, false, &[]);
+                let NodeKind::Text(t) = &mut key.kind else { panic!("expected text") };
+                let style = &mut t.runs[0].style;
+                (style.fill, style.stroke) = if stroked { (Paint::None, paint.clone()) } else { (paint.clone(), Paint::None) };
+                (style.stroke_width, style.overprint_fill, style.overprint_stroke) = (2.0, !stroked, stroked);
+                Arc::new(key)
+            });
+            let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(2), ..Default::default() };
+            let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) });
+            insert(&mut doc, blend);
+            let original = doc.clone();
+            let kept = outline_simulated_characters("file.print", &mut doc, 1000).map(|()| doc == original).unwrap();
+            assert_eq!(kept, live, "stroked={stroked} discard={discard} last={last:?}");
+        }
+    }
+}
+
 #[test]
 fn simulated_character_outlines_skip_overset_symbol_ink() {
     use vectorcraft_doc::TextKind;
