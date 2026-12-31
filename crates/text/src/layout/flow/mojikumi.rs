@@ -250,7 +250,7 @@ pub(super) fn space_pairs(
             *pair = Some(PairSpacing {
                 change,
                 stretch: (maximum - actual).max(0.0),
-                shrink: (actual - minimum).max(0.0).min((available + change).max(0.0)),
+                shrink: (actual - minimum).max(0.0).min((available + change).max(0.0) + own - from_right),
                 priority: spacing.priority(),
                 preset,
                 own_lead,
@@ -258,7 +258,32 @@ pub(super) fn space_pairs(
             });
         }
     }
+    keep_advances(&mut pairs, sg, vertical);
     pairs
+}
+
+/// Limits each gap's shrink to the advance before it and the leading space of the mark after it.
+/// The mark can give up only the advance available both when the next gap stays on the line
+/// and when a line break removes that gap's change and trims the mark's trailing space.
+/// The next gap can use any advance that this gap cannot take from the mark.
+fn keep_advances(pairs: &mut [Option<PairSpacing>], sg: &[SGlyph], vertical: bool) {
+    let mut reserved = 0.0;
+    for index in 0..pairs.len() {
+        let before = std::mem::take(&mut reserved);
+        let next_change = pairs.get(index + 1).and_then(Option::as_ref).map_or(0.0, |pair| pair.change);
+        let (Some(Some(pair)), Some(left)) = (pairs.get_mut(index), sg.get(index)) else { continue };
+        let room = (left.adv - before).max(0.0);
+        if let (Some(after), Some(mark)) = (pair.before_mark, sg.get(index + 1)) {
+            let after = after.min(room);
+            pair.before_mark = Some(after);
+            let own = leading_space(mark, vertical).min(mark.adv.max(0.0));
+            let mark_room = mark.adv.min(mark.adv - next_change - trailing_space(mark, false, vertical)).max(0.0);
+            pair.shrink = pair.shrink.min(room + own.min(mark_room));
+            reserved = own.min((pair.shrink - after).max(0.0));
+        } else {
+            pair.shrink = pair.shrink.min(room);
+        }
+    }
 }
 
 /// The logical gap between neighboring drawing clusters, stored on the last glyph of the

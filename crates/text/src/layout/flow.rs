@@ -513,6 +513,36 @@ struct ParagraphData<'a, 'text> {
 }
 
 impl ParagraphData<'_, '_> {
+    /// Sets glyph `index` as the first of a line ([`line_start_credit`]), with the end trim it has
+    /// when it is the line's last glyph too. `vertical`: the line is a column of vertical type.
+    fn start_line(&mut self, index: usize, vertical: bool) {
+        // Mojikumi: an opening bracket starting a line is set flush with the line's start (the
+        // space before it goes), and the line has that much more room. At a paragraph's start
+        // that is the first-line indent: JIS X 4051's principle (JLREQ 3.1.5, Figure 71 ①).
+        let Some(glyph) = self.sg.get_mut(index) else { return };
+        let para = self.para;
+        let pairs = self.custom_pairs.as_deref();
+        let credit = line_start_credit(para, glyph, mojikumi::pair_before(pairs, index), self.rtl, vertical);
+        if credit == 0.0 {
+            return;
+        }
+        glyph.adv -= credit;
+        glyph.lead += credit;
+        if let Some(pairs) = pairs {
+            // A line ending at its first glyph measures the end trim in the updated advance.
+            let lost = self.compressed.get(index).copied().unwrap_or(false);
+            let wakan = self.wakan.get(index).copied().unwrap_or(0.0);
+            let pair = pairs.get(index).copied().flatten();
+            let rules = MojikumiRules { wakan: !self.wakan.is_empty(), ..MojikumiRules::of(para.mojikumi) }.at_line_end(self.rtl);
+            if let Some(end) = self.line_end.get_mut(index) {
+                *end = paired_line_end(para, glyph, (lost, wakan), pair, rules, vertical);
+            }
+            if let (Some(full), Some(rules)) = (self.full_line_end.get_mut(index), rules.with_full_end()) {
+                *full = paired_line_end(para, glyph, (lost, wakan), pair, rules, vertical);
+            }
+        }
+    }
+
     /// Kurikaeshi Moji Shori: the character a repeat mark at byte `at` of `text` could stand for,
     /// the last one before it in the paragraph that [`repeat_base`] takes, or else the paragraph's
     /// `lead`. Lines are laid out in order, so each call scans on from where the call before it
@@ -644,9 +674,7 @@ fn prepare_paragraph<'a, 'text>(
                 .map(|(k, (glyph, pair))| {
                     let lost = compressed.get(k).copied().unwrap_or(false);
                     let wakan = wakan.get(k).copied().unwrap_or(0.0);
-                    let change = pair.map_or(0.0, |pair| pair.change);
-                    let trim = preset_end_trim(glyph, lost, wakan, end_rules, glyph.adv - change, cx.vertical);
-                    mojikumi::end_credit(para.mojikumi_set.as_deref(), glyph, lost, wakan, trim, change, cx.vertical)
+                    paired_line_end(para, glyph, (lost, wakan), *pair, end_rules, cx.vertical)
                 })
                 .collect()
         } else {
@@ -709,7 +737,7 @@ struct PlacementContext<'a> {
     pr: &'a Range<usize>,
     /// [`ParagraphData::bidi`].
     bidi: Option<&'a BidiInfo<'a>>,
-    sg: &'a mut [SGlyph],
+    sg: &'a [SGlyph],
     /// [`ParagraphData::line_end`].
     line_end: &'a [f64],
     custom_gaps: &'a [Option<CustomGap>],
@@ -743,7 +771,7 @@ struct LinePosition {
     ind_r: f64,
 }
 
-fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &mut PlacementContext<'_>) -> Option<LinePosition> {
+fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &PlacementContext<'_>) -> Option<LinePosition> {
     let PlacementContext {
         para,
         pr,
@@ -769,14 +797,6 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &mut PlacementC
     let est = if *i < n { Metrics::of(&sg[*i]) } else { *pm };
     let first_line = *para_line == 0 && !*continued;
     let (ind_l, ind_r) = line_indents(para, first_line, *mirror);
-    // Mojikumi: an opening bracket starting a line is set flush with the line's start (the
-    // space before it goes), and the line has that much more room. At a paragraph's start
-    // that is the first-line indent: JIS X 4051's principle (JLREQ 3.1.5, Figure 71 ①).
-    if let Some(glyph) = sg.get_mut(*i) {
-        let credit = line_start_credit(para, glyph, mojikumi::pair_before(*custom_pairs, *i), *rtl, cx.vertical);
-        glyph.adv -= credit;
-        glyph.lead += credit;
-    }
     // The line's first word, as narrow as the line sets it at both ends.
     let kinsoku = KinsokuRules::of(para);
     let word = word_width(sg, *i, line_end, kinsoku, para.burasagari);
@@ -1024,11 +1044,12 @@ fn run_paragraph_lines(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, t: &TextObject, mut 
         } else {
             paragraph.pm
         };
-        let mut placement = PlacementContext {
+        paragraph.start_line(index, cx.vertical);
+        let placement = PlacementContext {
             para: paragraph.para,
             pr: &paragraph.pr,
             bidi: paragraph.bidi.as_ref(),
-            sg: &mut paragraph.sg,
+            sg: &paragraph.sg,
             line_end: &paragraph.line_end,
             custom_gaps: &custom_gaps,
             custom_pairs: paragraph.custom_pairs.as_deref(),
@@ -1045,7 +1066,7 @@ fn run_paragraph_lines(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, t: &TextObject, mut 
             hanging: t.optical_margin || paragraph.para.roman_hanging,
             cap_lines: measures_caps(t),
         };
-        let Some(position) = place_flow_line(cx, pen, &mut placement) else { return false };
+        let Some(position) = place_flow_line(cx, pen, &placement) else { return false };
         hyphen_run =
             if position.hyph && position.end > index && hyphen_source(&paragraph.sg[position.end - 1]).is_some() { hyphen_run + 1 } else { 0 };
         pen.pending = 0.0;
@@ -1085,6 +1106,22 @@ fn preset_end_trim(g: &SGlyph, lost: bool, wakan: f64, rules: MojikumiRules, adv
     let half = half.or_else(|| (!lost && rules.dot_end).then(|| dot_quarter(g, vertical)).flatten());
     let trim = half.unwrap_or(0.0) + wakan;
     if trim.is_finite() && advance.is_finite() { trim.min(advance).max(0.0) } else { 0.0 }
+}
+
+/// How much narrower a line ending with `glyph` is set in a paragraph whose Mojikumi controls gaps:
+/// by the preset's `rules`, or by the custom set's rule for a line's end, and without the change that
+/// `pair` makes to the gap the break splits. `lost` and `wakan` are the glyph's [`line_end_trim`] values.
+fn paired_line_end(
+    para: &ParaStyle,
+    glyph: &SGlyph,
+    (lost, wakan): (bool, f64),
+    pair: Option<mojikumi::PairSpacing>,
+    rules: MojikumiRules,
+    vertical: bool,
+) -> f64 {
+    let change = pair.map_or(0.0, |pair| pair.change);
+    let trim = preset_end_trim(glyph, lost, wakan, rules, glyph.adv - change, vertical);
+    mojikumi::end_credit(para.mojikumi_set.as_deref(), glyph, lost, wakan, trim, change, vertical)
 }
 
 /// How much narrower a line whose last character is glyph `k` is set: `line_end` of that glyph
@@ -1782,16 +1819,34 @@ fn tab_glyph<'p>(
     ((line.ax1 + line.opt_r - rest - x).max(0.0), leader)
 }
 
+/// How much of the gap after each glyph of `line`, up to its body's end, comes off the mark after
+/// that gap ([`mark_share`]). Empty when the line closes no gap.
+fn mark_shares(paragraph: &ParagraphData<'_, '_>, line: &LineGeometry, justification: &LineJustification, vertical: bool) -> Vec<f64> {
+    if !justification.custom_gaps.iter().flatten().any(|&spacing| spacing < 0.0) {
+        return vec![];
+    }
+    let mut shares = vec![0.0; justification.custom_gaps.len()];
+    let mut following = 0.0;
+    for (offset, (share, spacing)) in shares.iter_mut().zip(&justification.custom_gaps).enumerate().rev() {
+        let j = line.index + offset;
+        let spacing = spacing.filter(|_| !is_tab_fixed(&justification.fixed, line.index, j));
+        *share = spacing.map_or(0.0, |spacing| mark_share(paragraph, line, justification, j, (spacing, following), vertical));
+        following = *share;
+    }
+    shares
+}
+
 /// How much of the gap after glyph `j`, which `line` changes by `spacing`, comes off the opening
 /// bracket or middle dot after it: what the space after `j` does not cover, up to the space left
 /// before the mark's ink at the glyph scaling the line gives it, and to the advance the line leaves
 /// the mark, which negative tracking can narrow. So `j` keeps its ink in its own advance.
+/// `following` is how much of the gap after the mark comes off the glyph after that gap.
 fn mark_share(
     paragraph: &ParagraphData<'_, '_>,
     line: &LineGeometry,
     justification: &LineJustification,
     j: usize,
-    spacing: f64,
+    (spacing, following): (f64, f64),
     vertical: bool,
 ) -> f64 {
     let next = j + 1;
@@ -1805,7 +1860,7 @@ fn mark_share(
         let flex = flow_line_flex(next, &paragraph.flex, &line.held, &line.hung, custom.is_some());
         scale = justification.fit.glyph_scale(&flex);
         let gap = custom.unwrap_or_else(|| justified_flow_gap(paragraph, line, justification, mark, next, vertical));
-        changed += justification.fit.glyph(&flex) + justification.fit.letter(&flex).min(0.0) + gap.min(0.0);
+        changed += justification.fit.glyph(&flex) + justification.fit.letter(&flex).min(0.0) + (gap + following).min(0.0);
     }
     let space = (mojikumi::leading_space(mark, vertical) * scale).min(mark.adv + changed);
     (-spacing - after).min(space).max(0.0)
@@ -2025,6 +2080,7 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
         (custom, flex)
     };
     let mut turned_scale: Option<TurnedScale> = None;
+    let shares = mark_shares(paragraph, line, justification, cx.vertical);
     // How much of the gap before the next glyph drawn comes off that glyph ([`mark_share`]).
     let mut off_next = 0.0;
     for (order_index, &offset) in order.iter().enumerate() {
@@ -2043,7 +2099,7 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
         } else if can_scale(glyph_index) {
             let (custom, flex) = flex_at(glyph_index);
             if let Some(spacing) = custom {
-                off_next = mark_share(paragraph, line, justification, glyph_index, spacing, cx.vertical);
+                off_next = shares.get(offset).copied().unwrap_or(0.0);
                 advance += spacing + off_next + justification.fit.glyph(&flex);
                 scale = justification.fit.glyph_scale(&flex);
             } else if is_word_space(glyph) {
