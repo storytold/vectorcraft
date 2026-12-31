@@ -1041,8 +1041,8 @@ fn the_rest_under_the_object_is_not_cut_to_its_inputs() {
     }
 }
 
-/// A region length with a unit in the object's box is one usvg reads in its own way (`11px` as 11
-/// boxes): the rest under the object is drawn over that region.
+/// An absolute length in a region in units of the object's box is that many boxes (`11px` is 11 boxes): the
+/// rest under the object is drawn over that region.
 #[test]
 fn the_rest_under_the_object_fills_the_region_as_it_is_read() {
     let w = 16;
@@ -1207,9 +1207,12 @@ fn outset_is_how_far_the_region_reaches() {
     assert!((filter(json!({ "xml": font })).outset(b) - 10.0).abs() < 1e-9, "relative to the font");
     let default = r#"<filter id="d" filterUnits="userSpaceOnUse"><feOffset/></filter>"#;
     assert!((filter(json!({ "xml": default })).outset(b) - 10.0).abs() < 1e-9);
-    // In the bounding box, a length with a unit is invalid: the default.
+    // In the bounding box, an absolute length is as many boxes as it has user units, and one relative to the
+    // font takes the default.
     let unit = r#"<filter id="u" x="-5mm"><feOffset/></filter>"#;
-    assert!((filter(json!({ "xml": unit })).outset(b) - 10.0).abs() < 1e-9);
+    assert!((filter(json!({ "xml": unit })).outset(b) - 100.0 * 5.0 * 96.0 / 25.4).abs() < 1e-6);
+    let font = r#"<filter id="e" x="-5em"><feOffset/></filter>"#;
+    assert!((filter(json!({ "xml": font })).outset(b) - 10.0).abs() < 1e-9);
 }
 
 #[test]
@@ -1917,6 +1920,12 @@ fn subregions_with_units_are_written_in_user_units() {
     assert_eq!(
         with_user_regions(xml, None, &[None; 3]).unwrap(),
         r#"<svg:filter xmlns:svg="http://www.w3.org/2000/svg" id="f"><svg:feFlood x="10%" y="5" width="0" height="1in"/><svg:feOffset dx="1"/><svg:feFlood width="0" height="50%"/></svg:filter>"#
+    );
+    // A width that is not written yet comes after the element's name and its prefix.
+    let lacking = r#"<svg:filter xmlns:svg="http://www.w3.org/2000/svg" id="f"><svg:feFlood x="10%" height="0"/></svg:filter>"#;
+    assert_eq!(
+        with_user_regions(lacking, None, &[None]).unwrap(),
+        r#"<svg:filter xmlns:svg="http://www.w3.org/2000/svg" id="f"><svg:feFlood width="0" x="10%" height="0"/></svg:filter>"#
     );
 }
 

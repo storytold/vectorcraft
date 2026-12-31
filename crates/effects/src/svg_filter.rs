@@ -1192,7 +1192,7 @@ pub fn filters_of(doc: &roxmltree::Document, text: &str, room: usize, taken: imp
 /// it uses that an ancestor declares (other than `xlink`, which [`check`] declares) declared on it.
 pub fn element_xml(n: roxmltree::Node, text: &str) -> Option<String> {
     let xml = text.get(n.range())?;
-    let name_end = 1 + xml.get(1..)?.find(|c: char| c.is_whitespace() || c == '>' || c == '/')?;
+    let name_end = name_end(xml)?;
     let own = attribute_names(xml.get(name_end..)?);
     let mut declared = String::new();
     for ns in n.namespaces() {
@@ -1205,6 +1205,12 @@ pub fn element_xml(n: roxmltree::Node, text: &str) -> Option<String> {
         declared.push_str(&format!(" {attr}=\"{uri}\""));
     }
     Some(format!("{}{declared}{}", xml.get(..name_end)?, xml.get(name_end..)?))
+}
+
+/// Where the element name of `xml`, the text of an element, ends: after its namespace prefix, if any, and
+/// its local name.
+fn name_end(xml: &str) -> Option<usize> {
+    Some(1 + xml.get(1..)?.find(|c: char| c.is_whitespace() || c == '>' || c == '/')?)
 }
 
 /// The attribute names of a start tag, `rest` the text after its element name: names, then `=`
@@ -1368,12 +1374,131 @@ fn is_rect_of(r: Rect, w: Rect, object: Option<Rect>) -> bool {
 
 /// Filter `xml` as usvg reads it on a square object of [`FORM_SIDE`] at the origin.
 pub fn filter_form(xml: &str) -> Option<FilterForm> {
+    read_on_form(xml).map(|f| FilterForm::of(&f))
+}
+
+/// When usvg reads a primitive as a clear flood.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ClearWhen {
+    /// Only when its subregion has no area.
+    WithoutArea,
+    /// Also with an area, such as a flood without opacity or lighting without a light source.
+    Always,
+    /// An `feTile`: also when the subregion of the primitive with this index, which it repeats, has no area in
+    /// the filter's region.
+    Tiling(usize),
+}
+
+/// When each primitive of a filter reads as a clear flood. usvg gives one whose subregion has no area a clear
+/// flood and the filter's region, which another primitive can have too. The sides that a primitive sets tell
+/// most of these apart.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClearPrimitives(Vec<(ClearWhen, WrittenSides)>);
+
+impl ClearPrimitives {
+    /// Those of filter `xml`, whose primitives are in user units. It reads the filter with a subregion that
+    /// has an area on every primitive.
+    pub fn of(xml: &str) -> Option<Self> {
+        let (wrapped, head) = wrap(xml);
+        let doc = roxmltree::Document::parse(&wrapped).ok()?;
+        let f = filter_element(&doc).ok()?;
+        let primitives = primitives_of(f);
+        let mut edits = vec![];
+        set_attributes(f, head, region_attributes(Rect::new(0.0, 0.0, 1.0, 1.0))?, &mut edits)?;
+        for n in &primitives {
+            let sides = SIDES.into_iter().zip(["0", "0", "1", "1"]).map(|(k, v)| (k, v.to_string())).collect();
+            set_attributes(*n, head, sides, &mut edits)?;
+        }
+        let read = read_on_form(&edited(xml, edits)?)?;
+        if read.primitives().len() != primitives.len() {
+            return None;
+        }
+        let results = results_of(&primitives);
+        let when = |(i, (n, p)): (usize, (&roxmltree::Node, &usvg::filter::Primitive))| {
+            let when = if is_clear(p.kind()) {
+                ClearWhen::Always
+            } else if n.tag_name().name() == "feTile" {
+                read_by(&results, i, n.attribute("in")).map_or(ClearWhen::WithoutArea, ClearWhen::Tiling)
+            } else {
+                ClearWhen::WithoutArea
+            };
+            (when, written_sides(*n))
+        };
+        Some(Self(primitives.iter().zip(read.primitives()).enumerate().map(when).collect()))
+    }
+
+    /// The subregion of each primitive of `filter`, which is this filter on an object: `None` for one without
+    /// an area. `None` when `filter` has another number of primitives.
+    pub fn subregions(&self, filter: &usvg::filter::Filter) -> Option<Vec<Option<usvg::NonZeroRect>>> {
+        if filter.primitives().len() != self.0.len() {
+            return None;
+        }
+        let region = filter.rect();
+        let mut found: Vec<Option<usvg::NonZeroRect>> = Vec::with_capacity(self.0.len());
+        for (p, (when, sides)) in filter.primitives().iter().zip(&self.0) {
+            let only_without_area = match when {
+                ClearWhen::WithoutArea => true,
+                ClearWhen::Always => false,
+                ClearWhen::Tiling(j) => found.get(*j).copied().flatten().is_some_and(|tile| overlap(tile, region)),
+            };
+            let without_area = is_clear(p.kind()) && p.rect() == region && (only_without_area || !can_be(sides, region));
+            found.push((!without_area).then(|| p.rect()));
+        }
+        Some(found)
+    }
+}
+
+/// Is `kind` a flood that paints nothing?
+fn is_clear(kind: &usvg::filter::Kind) -> bool {
+    matches!(kind, usvg::filter::Kind::Flood(flood) if flood.opacity().get() <= 0.0)
+}
+
+/// The sides of a subregion in the order of [`SIDES`], a percentage as [`Length::Box`]. `None` for a side that
+/// is left out or relative to the font.
+type WrittenSides = [Option<Length>; 4];
+
+/// The sides that primitive `n` sets, in user units or as shares of the viewport.
+fn written_sides(n: roxmltree::Node) -> WrittenSides {
+    let read = |v: &str| Some(region_length(Some(v), f64::NAN, true)).filter(|l| !matches!(l, Length::Box(share) if share.is_nan()));
+    SIDES.map(|k| n.attribute(k).and_then(read))
+}
+
+/// Can a subregion with `sides` be `r` in some viewport? Not when its width or height is zero or less, when a
+/// side in user units is another one, or when a position and a size in percentages have another ratio.
+fn can_be(sides: &WrittenSides, r: usvg::NonZeroRect) -> bool {
+    let along = |from: Option<Length>, size: Option<Length>, start: f32, end: f32| {
+        let (start, end) = (f64::from(start), f64::from(end));
+        let slack = 1e-5 * start.abs().max(end.abs());
+        let near = |a: f64, b: f64| (a - b).abs() <= slack;
+        let sized = match size {
+            Some(Length::User(v)) => v > 0.0 && near(v, end - start),
+            Some(Length::Box(share)) => share > 0.0,
+            None => true,
+        };
+        let placed = match (from, size) {
+            (Some(Length::User(v)), _) => near(v, start),
+            (Some(Length::Box(at)), Some(Length::Box(share))) => near(at / share * (end - start), start),
+            _ => true,
+        };
+        sized && placed
+    };
+    let [x, y, width, height] = *sides;
+    along(x, width, r.left(), r.right()) && along(y, height, r.top(), r.bottom())
+}
+
+/// Do `a` and `b` share an area?
+fn overlap(a: usvg::NonZeroRect, b: usvg::NonZeroRect) -> bool {
+    a.left().max(b.left()) < a.right().min(b.right()) && a.top().max(b.top()) < a.bottom().min(b.bottom())
+}
+
+/// [`filter_form`], as usvg's filter.
+fn read_on_form(xml: &str) -> Option<Arc<usvg::filter::Filter>> {
     let drawn = with_id(xml, DRAWN_ID)?;
     let svg = format!(
         "<svg xmlns=\"{SVG_NS}\" xmlns:xlink=\"{XLINK_NS}\" width=\"{FORM_SIDE}\" height=\"{FORM_SIDE}\"><defs>{drawn}</defs><rect width=\"{FORM_SIDE}\" height=\"{FORM_SIDE}\" filter=\"url(#{DRAWN_ID})\"/></svg>"
     );
     let tree = usvg::Tree::from_str(&svg, &options()).ok()?;
-    first_filter(tree.root()).map(|f| FilterForm::of(&f))
+    first_filter(tree.root())
 }
 
 /// Is filter `xml` within the limits of [`SvgFilter::fits`]? Checked before the text is copied.
@@ -1455,7 +1580,8 @@ type Edits = Vec<(usize, usize, String)>;
 /// Add the changes that set attributes `set` on element `n` of a wrapped filter ([`wrap`], `head`
 /// the length of what comes before the filter) to `edits`.
 fn set_attributes(n: roxmltree::Node, head: usize, set: Attributes, edits: &mut Edits) -> Option<()> {
-    let name_end = n.range().start.checked_sub(head)? + 1 + n.tag_name().name().len();
+    let written = n.document().input_text().get(n.range())?;
+    let name_end = n.range().start.checked_sub(head)? + name_end(written)?;
     for (k, v) in set {
         match n.attributes().find(|a| a.name() == k && a.namespace().is_none()) {
             Some(a) => {
@@ -1497,10 +1623,9 @@ fn region_attributes(region: Rect) -> Option<Attributes> {
 /// Filter `xml` with `region` as its region, and each side of its primitives' subregions that has a unit
 /// ([`measured_sides`]) as a number, both in user units. `subregions` holds the subregion of each primitive,
 /// `None` for one without an area, or nothing to leave them all as written. A primitive without an area gets a
-/// width of zero when a side of it has a unit. To set a region, the filter element must be written without a
-/// namespace prefix (a rebuilt one, [`rebuilt`], is). Returns `None` when `region` isn't finite, `xml` isn't
-/// one filter element, or `subregions` are not as many as its primitives. It doesn't check that the filter can
-/// be drawn ([`check`]).
+/// width of zero when a side of it has a unit. Returns `None` when `region` isn't finite, `xml` isn't one filter
+/// element, or `subregions` are not as many as its primitives. It doesn't check that the filter can be drawn
+/// ([`check`]).
 pub fn with_user_regions(xml: &str, region: Option<Rect>, subregions: &[Option<usvg::NonZeroRect>]) -> Option<String> {
     let (wrapped, head) = wrap(xml);
     let doc = roxmltree::Document::parse(&wrapped).ok()?;

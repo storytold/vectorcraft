@@ -2166,12 +2166,36 @@ fn a_kept_filter_uses_the_viewport_for_percentages_in_a_subregion() {
         assert_eq!(canvas.over_white(110, 60), [255; 3], "{shape} is cut");
     }
     // The width of this flood is lost in rounding beside its x, so it paints nothing.
-    let thin = r##"<feFlood x="100" y="0" width="0.0000000001px" height="50" flood-color="#00ff00" result="thin"/>"##;
-    let filter = format!(r#"<filter id="f">{thin}<feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="thin"/></feMerge></filter>"#);
-    let (d, warnings) = open(&format!("<defs>{filter}</defs>{}", rect(r#"x="60" y="30" width="100" height="60""#)));
-    assert!(warnings.is_empty(), "{warnings:?}");
-    let kept: Vec<_> = art(&d).into_iter().flat_map(|n| &n.appearance.effects).map(|e| e.params["xml"].as_str().unwrap()).collect();
-    assert!(matches!(kept.as_slice(), [xml] if xml.contains(r#"width="0" height="50""#)), "{kept:?}");
+    for (width, opacity) in [("0.0000000001px", "1"), ("0.0000000001px", "0"), ("0.0000000001%", "0")] {
+        let thin = format!(r#"<feFlood x="100" y="0" width="{width}" height="50" flood-opacity="{opacity}" result="thin"/>"#);
+        let filter = format!(r#"<filter id="f">{thin}<feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="thin"/></feMerge></filter>"#);
+        let (d, warnings) = open(&format!("<defs>{filter}</defs>{}", rect(r#"x="60" y="30" width="100" height="60""#)));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let kept: Vec<_> = art(&d).into_iter().flat_map(|n| &n.appearance.effects).map(|e| e.params["xml"].as_str().unwrap()).collect();
+        assert!(matches!(kept.as_slice(), [xml] if xml.contains(r#"width="0" height="50""#)), "{opacity}: {kept:?}");
+    }
+}
+
+/// A primitive that covers the filter's region and paints nothing keeps its subregion, which the primitive
+/// after it takes.
+#[test]
+fn a_clear_primitive_with_percentages_keeps_its_subregion() {
+    let sides = r#"x="0%" y="0%" width="100%" height="100%""#;
+    for clear in [
+        format!(r#"<feFlood flood-opacity="0" {sides}/>"#),
+        format!("<feDiffuseLighting {sides}/>"),
+        format!(r#"<feFlood width="0" result="empty"/><feTile in="empty" {sides}/>"#),
+    ] {
+        let opaque = r#"<feComponentTransfer><feFuncA type="linear" slope="0" intercept="1"/></feComponentTransfer>"#;
+        let filter = format!(r#"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="120">{clear}{opaque}</filter>"#);
+        let (d, warnings) = open(&format!(r#"<defs>{filter}</defs><rect x="60" y="30" width="100" height="60" fill="red" filter="url(#f)"/>"#));
+        assert!(warnings.is_empty(), "{clear}: {warnings:?}");
+        let kept: Vec<_> = art(&d).into_iter().flat_map(|n| &n.appearance.effects).map(|e| e.params["xml"].as_str().unwrap()).collect();
+        let written = clear.replace(sides, r#"x="0" y="0" width="200" height="120""#);
+        assert!(matches!(kept.as_slice(), [xml] if xml.contains(&written)), "{clear}: {kept:?}");
+        let canvas = render_artboard(&d);
+        assert_eq!([canvas.over_white(30, 60), canvas.over_white(110, 60)], [[0; 3]; 2], "{clear} is made opaque in the whole region");
+    }
 }
 
 #[test]

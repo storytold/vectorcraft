@@ -20,7 +20,7 @@ use serde_json::json;
 use vectorcraft_color::Color;
 use vectorcraft_color::cms::lab::linear_to_srgb;
 use vectorcraft_doc::{Document, Effect, SvgFilter};
-use vectorcraft_effects::svg_filter::FilterForm;
+use vectorcraft_effects::svg_filter::{ClearPrimitives, FilterForm};
 
 use super::filter_budget::{Held, Past};
 
@@ -198,6 +198,7 @@ pub(crate) struct Source {
     files: Vec<Arc<str>>,
     name: std::sync::OnceLock<Option<String>>,
     form: std::sync::OnceLock<Option<FilterForm>>,
+    clear: std::sync::OnceLock<Option<ClearPrimitives>>,
 }
 
 impl Source {
@@ -209,6 +210,11 @@ impl Source {
     /// The filter as usvg reads it ([`vectorcraft_effects::svg_filter::filter_form`]).
     fn form(&self) -> Option<&FilterForm> {
         self.form.get_or_init(|| vectorcraft_effects::svg_filter::filter_form(&self.xml)).as_ref()
+    }
+
+    /// When its primitives read as clear floods ([`ClearPrimitives`]).
+    fn clear_primitives(&self) -> Option<&ClearPrimitives> {
+        self.clear.get_or_init(|| ClearPrimitives::of(&self.xml)).as_ref()
     }
 
     /// Are its primitives those of `drawn`, a filter on an object with the box `object`?
@@ -475,13 +481,8 @@ impl KeptStep<'_> {
             return false;
         }
         if source.viewport_subregions > 0 {
-            if filter.primitives().len() != source.primitives.len() {
-                return false;
-            }
-            // usvg gives a primitive whose subregion has no area a clear flood and the filter's region.
-            let clear = |k: &Kind| matches!(k, Kind::Flood(flood) if flood.opacity().get() <= 0.0);
-            let enabled = |p: &usvg::filter::Primitive| (!clear(p.kind()) || p.rect() != filter.rect()).then(|| p.rect());
-            *subregions = filter.primitives().iter().map(enabled).collect();
+            let Some(read) = source.clear_primitives().and_then(|clear| clear.subregions(filter)) else { return false };
+            *subregions = read;
         }
         if needs_region {
             let unprefixed = source.xml.strip_prefix("<filter").is_some_and(|s| s.starts_with(char::is_whitespace));
