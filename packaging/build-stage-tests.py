@@ -53,7 +53,8 @@ fn main() {
     '[dependencies]\nfixture-core = { path = "../core" }\n',
     "handler/src/lib.rs": '#[no_mangle]\npub extern "C" fn length() -> usize { fixture_core::word().len() }\n',
 }
-NOTICES = ("README.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md", "ASSETS.md")
+NOTICES = ("README.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md", "ASSETS.md",
+           "licenses/example/LICENSE", "assets/icons/LICENSE-lucide.txt", "docs/brand/LICENSE-brand.txt")
 PACKAGES = ("-p", "vectorcraft", "-p", "vectorcraft-cli", "-p", "vectorcraft-thumbnail-handler")
 # A packaging script reduced to its build: driver.sh <stage> <cargo arguments...>
 DRIVER = """
@@ -82,6 +83,7 @@ class Fixture(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
         for name in NOTICES:
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / name).write_text("notice\n")
         self.dist = self.base / "dist"
         self.target = self.base / "target"
