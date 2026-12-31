@@ -2736,10 +2736,15 @@ impl Renderer {
             ctx.set_transform(Affine::IDENTITY);
             ctx.push_layer(None, Some(blend_mode(*mode)), Some(*opacity), None, None);
             ctx.set_transform(f.view);
-            // The pixels that the fill paints.
-            let (clip, clip_rule) = self.shown_under(f.view, f, Cow::Borrowed(g), Outline::Fill(rule));
+            // The pixels that the fill paints, with the edges it has there. A mask cuts a glow by alpha.
+            let fine = (!pixels && self.shows_thin(f)).then(|| crate::thin::smooth_clip(f.view, g, Outline::Fill(rule))).flatten();
+            let smooth = fine.is_some();
+            let (clip, clip_rule) = match fine {
+                Some(fine) => (Cow::Owned(fine), rule),
+                None => self.widened(f.view, f, Cow::Borrowed(g), Outline::Fill(rule)),
+            };
             ctx.set_fill_rule(fill_rule(clip_rule));
-            ctx.push_clip_layer(&clip);
+            crate::thin::with_smooth_edges(ctx, smooth, |ctx| ctx.push_clip_layer(&clip));
             let before = content.loose.then(|| self.draw_work());
             // The area that the source of the glow is culled to, which can differ from the frame's.
             let mut visible = f.visible;
@@ -2751,9 +2756,10 @@ impl Renderer {
                 c.set_transform(fr.view);
                 c.push_layer(None, None, None, None, Some(filter));
                 c.set_paint(peniko::Color::BLACK);
-                if !pixels && fr.px > f.px && r.widens(fr) {
-                    // The outline is as thick as the clip, which can be less than a pixel of the coarser
-                    // source: smooth edges keep how much of such a pixel it covers.
+                let smooth_source = smooth || !pixels && fr.px > f.px && r.shows_thin(fr);
+                if smooth_source {
+                    // The outline can be thinner than a pixel, also of a coarser source: smooth edges keep how
+                    // much of such a pixel it covers.
                     c.set_aliasing_threshold(None);
                 }
                 if pixels {
@@ -2792,6 +2798,9 @@ impl Renderer {
                         c.set_fill_rule(peniko::Fill::EvenOdd);
                         c.fill_path(&inv);
                     }
+                }
+                if smooth_source {
+                    c.set_aliasing_threshold(crate::AntiAlias::None.threshold());
                 }
                 c.pop_layer();
             });

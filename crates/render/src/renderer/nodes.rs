@@ -1809,9 +1809,9 @@ impl Renderer {
                 // A knockout group reads its own ([`Self::draw_knockout_elements`]).
                 let read = self.read_warp_tiles(f, if knockout { &[] } else { children }, !f.opts.outline);
                 if !knockout && let Some(boxes) = self.flat_layer_boxes(f, n) {
-                    for (&(bounds, hairlines), child) in boxes.iter().zip(children) {
+                    for (i, (&(bounds, hairlines), child)) in boxes.iter().zip(children).enumerate() {
                         if near_view(f, bounds, hairlines) {
-                            self.draw_arc(ctx, f, child);
+                            self.draw_member(ctx, f, child, self.strips_beside(f, children, i));
                         } else {
                             self.stats.culled += 1;
                         }
@@ -1819,10 +1819,10 @@ impl Renderer {
                 } else if !knockout && let Some(boxes) = self.wide_layer_drawn(f, n).or_else(|| self.wide_layer_remeasured(f, n)) {
                     // A member whose kept box is out of view is culled without being looked at;
                     // the others are drawn as any member is.
-                    for (kept, child) in boxes.iter().zip(children).take_while(|_| !f.patch_rejected()) {
+                    for (i, (kept, child)) in boxes.iter().zip(children).enumerate().take_while(|_| !f.patch_rejected()) {
                         match kept {
                             Some(MemberBox { bounds: Some(b), hairlines }) if !near_view(f, *b, *hairlines) => self.stats.culled += 1,
-                            _ => self.draw_arc(ctx, f, child),
+                            _ => self.draw_member(ctx, f, child, self.strips_beside(f, children, i)),
                         }
                     }
                 } else {
@@ -2398,10 +2398,26 @@ impl Renderer {
             }
             self.draw_dimmed_run(ctx, f, rest);
         } else {
-            for c in children.iter().take_while(|_| !f.patch_rejected()) {
-                self.draw_arc(ctx, f, c);
+            for (i, c) in children.iter().enumerate().take_while(|_| !f.patch_rejected()) {
+                self.draw_member(ctx, f, c, self.strips_beside(f, children, i));
             }
         }
+    }
+
+    /// Check whether member `i` of `children` meets a neighboring thin strip, including neighbors outside the view.
+    fn strips_beside(&self, f: &Frame, children: &[Arc<Node>], i: usize) -> bool {
+        self.shows_thin(f)
+            && children.len() > 1
+            && crate::thin::side_by_side(f.view, children, i, |n| {
+                self.object_composite(f, n).0 > 0.0 && !crate::node_checks::left_out(f.opts, f.doc, n)
+            })
+    }
+
+    /// Draw member `c` of a container. With `strip`, it is a thin strip beside another ([`Self::strips_beside`]).
+    fn draw_member(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>, strip: bool) {
+        let outer = std::mem::replace(&mut self.beside_strip, strip.then_some(c.id));
+        self.draw_arc(ctx, f, c);
+        self.beside_strip = outer;
     }
 
     /// Draw `run`, members of a container around the isolated object that follow each other, dimmed as
