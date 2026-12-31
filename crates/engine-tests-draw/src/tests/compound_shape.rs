@@ -196,9 +196,10 @@ fn shape_with_a_raised_copy(s: &mut Session) -> (NodeId, NodeId, NodeId) {
 /// own when that group is moved or duplicated.
 #[test]
 fn a_raised_copy_edited_by_itself_adds_its_shape_again() {
-    // The base has 40,000, 15,000 of it under the two members; the copy is the 50 by 100 where they overlap.
-    // Moved 100 down, 50 of its 100 stay on the base.
-    let wanted = 22_500.0;
+    // The base has 40,000, 15,000 of it under the two members. A compound shape takes the art of a clip group
+    // whole, over the clipping path: here the 100 by 100 of the raised member. Moved 100 down, 50 of its height
+    // stay on the base, and the clipping path takes nothing more of it.
+    let wanted = 20_000.0;
     for (command, grouped) in [("object.move", false), ("edit.duplicate", false), ("object.move", true), ("edit.duplicate", true)] {
         let case = format!("{command}, grouped: {grouped}");
         let mut s = Session::new();
@@ -235,7 +236,7 @@ fn a_raised_copy_edited_by_itself_adds_its_shape_again() {
     assert!((after - wanted).abs() < 0.5, "two groups: {after}, not {wanted}");
     assert_eq!((clips, marked), (4, 2), "both duplicates are shapes");
 
-    // Without the member, only the other one (50 to 150) and the copy inside it are left.
+    // Without the member, the other one (50 to 150) takes 10,000 of the base, and the copy the same 5,000 as above.
     let mut s = Session::new();
     let (shape, member, copy) = shape_with_a_raised_copy(&mut s);
     run(&mut s, "select.set", json!({"ids": [member.0]}));
@@ -244,7 +245,7 @@ fn a_raised_copy_edited_by_itself_adds_its_shape_again() {
     run(&mut s, "select.set", json!({"ids": [copy.0]}));
     run(&mut s, "object.move", json!({"dx": 0, "dy": 100}));
     let (after, ..) = area_and_copies(&node(&s, shape));
-    assert!((after - 27_500.0).abs() < 0.5, "{after}");
+    assert!((after - 25_000.0).abs() < 0.5, "{after}");
 }
 
 /// The mark goes with a geometry effect on the art in the copy, with a move of only its clipping path, and
@@ -349,7 +350,9 @@ fn a_raised_copy_keeps_its_mark_only_with_the_member_it_draws_like() {
         };
         match case {
             "repainted" => {
-                run(&mut s, "paint.setFill", json!({"ids": [art.0], "color": "#00ff00"}));
+                // Without `target`, the paint goes to the compound shape and the art keeps its own.
+                run(&mut s, "paint.setFill", json!({"ids": [art.0], "color": "#00ff00", "target": "contents"}));
+                assert_eq!(node(&s, art).appearance.fill_paint().color(), Some(Color::rgb(0.0, 1.0, 0.0)));
             }
             "member away" => {
                 run(&mut s, "node.move", json!({"id": member.0, "parent": around.0, "index": 0}));
