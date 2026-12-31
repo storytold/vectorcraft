@@ -404,6 +404,7 @@ fn expand_and_delete(s: &mut Session, names: &[String], mut lib: Vec<Brush>, ren
     let before = global_edit.is_some().then(|| s.doc().map(|st| st.doc.clone())).transpose()?;
     // Pixels are drawn when an object with raster effects expands.
     let (expanded, mut warnings) = crate::cmd::rasterfx::with_render_warnings(|| {
+        // test-lint: allow kept-box the strokes of objects in an envelope do not expand
         s.edit("Delete Brush", |d, _| {
             let wrap_dropped = crate::cmd::effectcmd::expand_brush_strokes(d, names)?;
             let plain = referenced_brush_names(d, &lib).filter(|n| names.contains(n)).count();

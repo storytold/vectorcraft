@@ -1323,6 +1323,7 @@ pub(super) fn place_outline_point(
     if edited.kind == before {
         return Ok(());
     }
+    // test-lint: allow kept-box the edit moves a point and puts no art in the place of an object
     s.edit("Move Envelope Point", |d, _| {
         place(d.node_mut(id).ok_or(EngineError::NoNode(id))?)?;
         check_edited_mesh_bounds(d, &[id], cmd)

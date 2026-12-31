@@ -17,7 +17,8 @@ use super::{File, Hit, Rule, calls_at};
 const EDITS: [&str; 3] = ["edit", "edit_keeping_template_sources", "edit_with_placed_backdrops"];
 /// The words in the name of a function that puts art in the place of an object.
 const REPLACES: [&str; 5] = ["expand", "outline", "outlines", "rasterize", "flatten"];
-/// The methods of a document that keep the box of the envelopes around replaced objects.
+/// The methods of a document that keep the box of the envelopes around replaced objects, and the function
+/// that keeps the box of one envelope.
 const KEEPS: [&str; 3] = ["keep_envelope_sources", "keep_envelope_sources_each", "keep_envelope_source"];
 
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
@@ -26,7 +27,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
     let functions: Vec<Callable> = callables(&m).into_iter().filter(|c| c.scope.is_none()).collect();
-    let keeps = |(from, to): (usize, usize)| calls_at(&m, from, to).iter().any(|(_, name, method)| *method && KEEPS.contains(&name.as_str()));
+    let keeps = |(from, to): (usize, usize)| calls_at(&m, from, to).iter().any(|(_, name, _)| KEEPS.contains(&name.as_str()));
     let mut out = vec![];
     for (at, name, method) in calls_at(&m, 0, m.len()) {
         if !method || !EDITS.contains(&name.as_str()) {
@@ -88,6 +89,7 @@ mod tests {
         for (old, new) in [
             ("put_art(d, ids))", "d.keep_envelope_sources(ids, |d| put_art(d, ids)))"),
             ("ids.iter().try_for_each(|id| d.remove(*id))", "d.keep_envelope_sources_each(ids, |d, id| d.remove(id))"),
+            ("ids.iter().try_for_each(|id| d.remove(*id))", "live::keep_envelope_source(put(d, ids)?, source)"),
             ("fn expand_star", "fn move_star"),
             ("fn expand_star", "fn expanded_star"),
             ("s.edit(", "s.select("),
