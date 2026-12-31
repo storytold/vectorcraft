@@ -30,6 +30,40 @@ fn find_picks_the_one_match_and_notes_none_or_several() {
     assert_eq!((f.note, f.command.as_str()), (FindNote::NoMatch, "object.ungroup"), "a failed Find keeps the pick");
 }
 
+#[test]
+fn insert_menu_item_adds_the_immediate_inscribed_circle_step() {
+    use crate::addons::pathtools::{CIRCLE, INSCRIBED_CIRCLE};
+
+    let rows = build(Lang::EN, true, &menus::Listed::default());
+    assert!(!rows.iter().any(|row| row.command == CIRCLE));
+    let mut values = fields(INSCRIBED_CIRCLE, "");
+    find(&rows, &mut values);
+    assert_eq!((values.command.as_str(), &values.params, values.note), (INSCRIBED_CIRCLE, &json!({}), FindNote::Clear));
+
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.ui.actions = Default::default();
+    app.ui.actions.push(Action { set: Some("Test".into()), ..Action::new("Circles", Vec::new()) }).unwrap();
+    let mut panel = Panel::new(app, |app, ui| app.dialogs().unwrap().with(|host| host.run(ui)));
+    let dialog = InsertMenuItemDialog {
+        id: dialog_id(KEY),
+        target: Target::new(Some((0, 0)), None),
+        form: Form::new(values, check),
+        rows,
+        listed: None,
+        key: None,
+    };
+    open_or_say(&mut *panel.app(), dialog);
+    panel.frame();
+    panel.frame();
+    panel.click(tl!("OK"));
+    let mut app = panel.app();
+    pump(&mut *app, panel.ctx());
+    let steps = &app.ui.actions.action(0).unwrap().steps;
+    assert_eq!(steps.len(), 1);
+    assert_eq!((steps[0].command.as_str(), &steps[0].params), (INSCRIBED_CIRCLE, &json!({})));
+}
+
 /// A refused batch keeps a folder in the params that the request may not read, which the listed fields leave out.
 #[test]
 fn a_refused_batch_keeps_params_the_request_may_not_read() {

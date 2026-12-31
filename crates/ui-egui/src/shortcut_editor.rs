@@ -1297,8 +1297,9 @@ fn is_bare(p: &Value) -> bool {
 /// What a shortcut without params for command `id` runs when no menu bar item runs `id` without
 /// params and every item that runs it gives the same params: what a click on that item runs
 /// ([`menus::click_target`]), so Print Ink Fixes runs with its menu item's params and Clean Up…
-/// opens its dialog.
+/// opens its dialog. A saved Add Bounding Circle shortcut opens the combined circle dialog.
 pub(crate) fn menu_target(id: &str) -> Option<(String, Value)> {
+    let id = if id == crate::addons::pathtools::BOUNDING_CIRCLE { crate::addons::pathtools::CIRCLE } else { id };
     let items = menu_bar_items().get(id)?;
     let (label, p) = items.first().filter(|(_, p)| !is_bare(p))?;
     items.iter().all(|(_, q)| q == p).then(|| menus::click_target(label, id, p))

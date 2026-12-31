@@ -33975,7 +33975,7 @@ Commands:
 - `addon.pathtools.boundingRectangle {each?, offset?}` draws a live rectangle on the geometric bounding box of the
   selected objects, strokes and effects left out (Object › Plug-ins › Path Precision Tools › Add Bounding Rectangle…,
   #6966). `addon.pathtools.boundingCircle {each?, offset?}` draws the smallest live circle that holds the outlines of
-  the selected objects (Add Bounding Circle…). The circle reads paths and compound paths by their curves, clip groups
+  the selected objects (the Bounding/Circumscribed mode of Bounding/Inscribed Circle…). The circle reads paths and compound paths by their curves, clip groups
   and sublayers that clip their contents by the objects in their clipping paths that clip (or by the corners of the
   bounding box of the overlap, when a clipping path clips to where its members overlap), other sublayers by their
   shown objects, images by their corners, and type and other objects by the corners of their bounding box. It splits each curve into pieces
@@ -33989,9 +33989,10 @@ Commands:
   whole. A path of a compound path selected on its own
   counts as an object, as `object.transform` moves it. `offset` (0 or more, default 0) adds space: a rectangle grows
   by `offset` on each side and a circle's radius grows by `offset`. `each: true` draws one shape around each selected
-  object instead of one around the whole selection. The menu items Add Bounding Rectangle… and Add Bounding Circle…
-  open a dialog with Offset (0 to 1,000,000,000 pt, default 0), One per Object (`each`, default off) and Preview; OK draws
-  the shapes as one undo step, and Cancel removes the preview without a step of history.
+  object instead of one around the whole selection. Add Bounding Rectangle… and the Bounding/Circumscribed mode of
+  Bounding/Inscribed Circle… offer Offset (0 to 1,000,000,000 pt, default 0), One per Object (`each`, default off) and
+  Preview. OK draws the shapes as one undo step, and Cancel removes the preview without a history step. A saved Add
+  Bounding Circle shortcut opens the combined dialog in Bounding mode.
 
   Each shape gets the current paint and goes on top of the current layer, or of the isolated group, as other new art
   does; inside an isolated compound path it goes beside the compound path and does not join it. The new shapes are
@@ -34009,7 +34010,8 @@ Commands:
   {"name":"run_command","arguments":{"command":"addon.pathtools.boundingCircle","params":{"offset":2}}}
   ```
 - `addon.pathtools.inscribedCircle {}` draws the largest live circle inside each selected closed path or compound
-  path (Object › Plug-ins › Path Precision Tools › Add Inscribed Circle, #6966). Its center is the shape's
+  path at zero offset. Insert Menu Item lists Add Inscribed Circle under Object › Plug-ins › Path Precision Tools
+  as an immediate action step. Saved actions and scripts still use this command (#6966). Its center is the shape's
   [pole of inaccessibility](https://en.wikipedia.org/wiki/Pole_of_inaccessibility). A path of a compound path
   selected on its own counts as a path. The circle lies in the area the shape fills under its fill rule: holes and the
   overlaps of crossing subpaths count as the fill shows them, and strokes and effects are left out. The command
@@ -34032,6 +34034,13 @@ Commands:
   a point to an edge, or one search keeps more than 1,048,576 cells waiting, or the shape is so thin for its length
   that it flattens to no area even at the finest tolerance ("object N is too complex to measure").
   → `{id: the first circle, ids}`
+- `addon.pathtools.circle {bounding?, offset?, each?}` is the command behind Object › Plug-ins › Path Precision
+  Tools › Bounding/Inscribed Circle…. `bounding: true` (the default) uses the Bounding Circle geometry. With
+  `bounding: false`, it uses the Inscribed Circle geometry and subtracts `offset` from the safe radius of each
+  circle to leave inward clearance. `offset` is nonnegative and defaults to 0. If it leaves any circle without a
+  positive radius, the document stays unchanged. One per Object (`each`) applies in Bounding mode only. The dialog
+  previews both modes and commits them as one undo step.
+  → `{id: the first circle, ids, skipped?}`
 
 A parametric shape is an ordinary path. It keeps its numbers, with a fingerprint of the outline they drew, in one
 entry of its object data (`vc-pathtools-shape`, as `document.node` lists `attrs.data`), which SVG export leaves out;

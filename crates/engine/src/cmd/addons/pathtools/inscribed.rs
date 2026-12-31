@@ -52,10 +52,19 @@ fn outline(d: &Document, id: NodeId) -> Option<(PathData, FillRule)> {
 }
 
 fn inscribed_circle(s: &mut Session, _p: &Value) -> Result<Value> {
+    add(s, 0.0, COMMAND)
+}
+
+/// Adds inward clearance without changing the original command's zero-offset contract.
+pub(super) fn inscribed_circle_with_offset(s: &mut Session, offset: f64) -> Result<Value> {
+    add(s, offset, super::circle::COMMAND)
+}
+
+fn add(s: &mut Session, offset: f64, command: &str) -> Result<Value> {
     // The roots leave out selected layers, which are not paths either.
     let st = s.doc()?;
     if let Some(layer) = st.selection.objects.iter().find(|id| st.doc.node(**id).is_some_and(Node::is_layer)) {
-        return Err(bad(COMMAND, format!("object {} is not a closed path or compound path", layer.0)));
+        return Err(bad(command, format!("object {} is not a closed path or compound path", layer.0)));
     }
     let roots = selected_roots_to_transform(s)?;
     let d = &s.doc()?.doc;
@@ -66,22 +75,26 @@ fn inscribed_circle(s: &mut Session, _p: &Value) -> Result<Value> {
     for id in roots {
         let value = id.0;
         let Some((path, rule)) = outline(d, id) else {
-            return Err(bad(COMMAND, format!("object {value} is not a closed path or compound path")));
+            return Err(bad(command, format!("object {value} is not a closed path or compound path")));
         };
         let c = pt::inscribed_circle_within(&path, rule, &mut work).map_err(|e| match e {
-            InscribedError::NoArea => bad(COMMAND, format!("object {value} fills no area")),
-            InscribedError::TooComplex => bad(COMMAND, format!("object {value} is too complex to measure")),
+            InscribedError::NoArea => bad(command, format!("object {value} fills no area")),
+            InscribedError::TooComplex => bad(command, format!("object {value} is too complex to measure")),
         })?;
-        circles.push(c);
+        // Leave the live curves' margin and any requested clearance inside the outline.
+        let radius = c.radius / (1.0 + CIRCLE_BULGE) - offset;
+        let at = c.center;
+        if !(radius.is_finite() && radius > 0.0) || at.x - radius == at.x + radius || at.y - radius == at.y + radius {
+            return Err(bad(command, "the offset leaves no room for an inscribed circle"));
+        }
+        circles.push((at, radius));
     }
     // Path art: inside an isolated compound path, the circles join it, as Tangent Circle's do.
     let parent = s.doc()?.target_parent_for_path()?;
     let look = s.new_art_look(s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width);
     let ids = s.edit(LABEL, |d, sel| {
         let mut ids = vec![];
-        for c in &circles {
-            // Smaller by the curves' bulge, so the drawn circle stays inside where it touches.
-            let (r, at) = (c.radius / (1.0 + CIRCLE_BULGE), c.center);
+        for &(at, r) in &circles {
             let live = LiveShape::Ellipse { w: 2.0 * r, h: 2.0 * r, pie: (0.0, 360.0), xf: Affine::translate((at.x - r, at.y - r)), anchors: 4 };
             let kind = NodeKind::Path { path: live.to_path(), rule: FillRule::NonZero, live: Some(Box::new(live)), clipping: false, guide: false };
             let mut n = Node::new(d.alloc_id(), kind);

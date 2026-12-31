@@ -281,6 +281,45 @@ fn a_saved_key_on_a_command_that_needs_values_stays_and_opens_its_dialog() {
     assert_eq!(dialog_kind(&app).as_deref(), Some(crate::dialogs::save_swatch_library::KIND), "{}", app.ui.status);
 }
 
+#[test]
+fn a_saved_bounding_circle_shortcut_opens_the_combined_dialog_in_bounding_mode() {
+    let mut app = app_with_a_selected_rectangle();
+    app.run(
+        "shortcuts.import",
+        json!({"data": {
+            "format": "vectorcraft-shortcuts", "version": 1, "set": "Circles",
+            "overrides": {"addon.pathtools.boundingCircle": "Cmd+Alt+Shift+F9"},
+        }}),
+    )
+    .unwrap();
+    let ctx = ready(&mut app);
+    let saved = crate::keymap::command_of(crate::addons::pathtools::BOUNDING_CIRCLE);
+    let chord = craft::ui::runtime::commands::chord(&ctx, &saved).expect("the imported shortcut is active");
+    let row = crate::menus::menu_entries(&app)
+        .into_iter()
+        .find(|entry| entry.command.as_deref() == Some(crate::addons::pathtools::CIRCLE))
+        .expect("the menu list contains the combined circle command");
+    assert_eq!(row.shortcut, chord.to_string());
+
+    let st = app.session.active().unwrap();
+    let source = st.doc.bounds_of(&st.selection.objects, false).unwrap();
+    let before = st.doc.clone();
+    let undo = st.history.undo.len();
+    key_frame(&mut app, &ctx, tap(Key::F9, cmd() | Modifiers::ALT | Modifiers::SHIFT));
+
+    let dialog = app.command_dialog_id().expect("the saved key opens a parameter dialog");
+    assert_eq!(app.command_dialog.label(), Some("Bounding/Inscribed Circle"));
+    assert_eq!(app.session.active().unwrap().doc, before, "opening the dialog draws nothing");
+    assert_eq!(undo_len(&app), undo);
+    app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, dialog));
+    idle(&mut app, &ctx, 2);
+
+    let st = app.session.active().unwrap();
+    let circle = st.doc.bounds_of(&st.selection.objects, false).unwrap();
+    assert_eq!(st.history.undo.len(), undo + 1);
+    assert!(circle.width() > source.width() && circle.height() > source.height(), "Bounding mode encloses the rectangle");
+}
+
 /// While the Type tool edits, a type chord runs the type command and not the object command.
 #[test]
 fn typing_chords_run_type_commands_not_object_commands() {
