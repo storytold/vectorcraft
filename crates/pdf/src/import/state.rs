@@ -1,5 +1,5 @@
 use super::actual_text::Waiting;
-use super::cid::{CidText, FontInfo};
+use super::cid::{CidText, FontInfo, Undecided};
 use super::entry::max_kept_length;
 use super::layer_clips::SharedClip;
 use super::reshaped::CarriedType;
@@ -1191,6 +1191,8 @@ pub(super) struct Builder<'p> {
     /// Font (cache key) → the installed face that draws its glyphs, decided from its first glyph
     /// that can be compared ([`matching_face`]); `None`: its glyphs differ, so it stays outlines.
     pub(super) matched: HashMap<u128, Option<Arc<vectorcraft_text::FontFace>>>,
+    /// Font (cache key) whose glyphs so far took the face of its name → what those compared so tell.
+    pub(super) undecided: HashMap<u128, Undecided>,
     /// (Font, glyph) → the character its outline matches in the installed face, for glyphs no
     /// mapping names ([`Builder::identified_char`]).
     pub(super) identified: HashMap<(u128, u32), Option<char>>,

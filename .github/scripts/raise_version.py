@@ -14,8 +14,11 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 
 BRANCH = "version/next"
+# GitHub works out whether a pull request conflicts after it is asked: how often to ask, and the seconds in between.
+ASKS, WAIT = 6, 5
 FILES = ["Cargo.toml", "Cargo.lock"]
 AUTHOR = ["-c", "user.name=github-actions[bot]", "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com"]
 # git asks the GitHub CLI for the token, so the token is in no command line and no file.
@@ -65,6 +68,17 @@ def open_pull(repository):
         raise CommandError(f"the list of pull requests cannot be read: {error!r}") from error
 
 
+def pull_with_state(repository):
+    """The open pull request, asked for again while GitHub does not know yet whether it conflicts with main."""
+    for asked in range(ASKS):
+        if asked:
+            time.sleep(WAIT)
+        pull = open_pull(repository)
+        if not pull or pull["mergeable"] != "UNKNOWN":
+            break
+    return pull
+
+
 def push(title):
     """Commits FILES on top of main and makes that commit the branch BRANCH."""
     ref = f"refs/heads/{BRANCH}"
@@ -87,8 +101,9 @@ def publish(repository, version):
     title = f"Version: main is {version}"
     by_hand = f"cargo xtask version set {version}"
     try:
-        pull = open_pull(repository)
-        current = pull and pull["mergeable"] != "CONFLICTING" and branch_is_current(version)
+        pull = pull_with_state(repository)
+        # A state that stays unknown can hide a conflict, so the branch is then made again.
+        current = pull and pull["mergeable"] == "MERGEABLE" and branch_is_current(version)
         if current and pull["title"] == title:
             return f"Pull request #{pull['number']} already raises main to {version}.", None
         if not current:

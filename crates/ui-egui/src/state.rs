@@ -675,9 +675,9 @@ pub struct UiState {
     /// The Appearance panel's rows and selection, kept while the app runs.
     #[serde(skip)]
     pub(crate) appearance_panel: crate::panels::appearance::AppearancePanel,
-    /// The Stroke panel's state, kept while the app runs.
+    /// The Stroke panel's state, kept while the app runs. Boxed: it is large.
     #[serde(skip)]
-    pub(crate) stroke_panel: crate::panels::stroke::StrokePanel,
+    pub(crate) stroke_panel: Box<crate::panels::stroke::StrokePanel>,
     /// The Transparency panel's state, kept while the app runs.
     #[serde(skip)]
     pub(crate) transparency_panel: crate::panels::transparency::TransparencyPanel,
