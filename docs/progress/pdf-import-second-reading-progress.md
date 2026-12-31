@@ -1,0 +1,1 @@
+While a PDF of several pages is read a second time to open type in the fonts it carries, the progress window shows "Second reading: page n of N", its bar goes on from the last page of the first reading, and Cancel stops between pages. The pages are searched for hidden layers once for both readings.

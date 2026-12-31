@@ -48,6 +48,15 @@ pub struct ObjectAttributes {
     pub tags: Vec<ObjectTag>,
 }
 
+impl ObjectAttributes {
+    /// Only the data that VectorCraft's tools keep on a path (names that start with `vc-`: a fold
+    /// angle, the settings a shape was drawn with), which exports leave out. `None` without any.
+    pub fn tool_data(&self) -> Option<Box<Self>> {
+        let data: Vec<_> = self.data.iter().filter(|(k, _)| k.starts_with("vc-")).cloned().collect();
+        (!data.is_empty()).then(|| Box::new(Self { data, ..Self::default() }))
+    }
+}
+
 impl Clone for ObjectAttributes {
     fn clone(&self) -> Self {
         ATTRIBUTE_COPIES.set(ATTRIBUTE_COPIES.get().saturating_add(1));
@@ -126,45 +135,14 @@ impl crate::Document {
     /// It recurses through the art: call it on a document no deeper than
     /// [`crate::depth::MAX_DEPTH`].
     pub fn tidy_tags(&mut self) {
-        fn keeps(t: &ObjectTag, earlier: &[ObjectTag]) -> bool {
-            (1..crate::limits::MAX_NEXT_ID).contains(&t.id) && !earlier.iter().any(|o| o.id == t.id)
-        }
-        // The limits, the largest kept id and the number of new ids first, so that a new id never
-        // meets a kept one.
-        let mut next = self.peek_next_id();
-        let mut fresh = 0u64;
-        self.each_tagged(&mut |a| {
-            a.tidy_tags();
-            for (i, t) in a.tags.iter().enumerate() {
-                if keeps(t, &a.tags[..i]) {
-                    next = next.max(t.id.saturating_add(1));
-                } else {
-                    fresh = fresh.saturating_add(1);
-                }
-            }
-        });
-        if fresh == 0 {
-            self.raise_next_id(next);
-            return;
-        }
-        let in_range = next.saturating_add(fresh) <= crate::limits::MAX_NEXT_ID;
-        self.each_tagged(&mut |a| {
-            let kept: Vec<bool> = (0..a.tags.len()).map(|i| keeps(&a.tags[i], &a.tags[..i])).collect();
-            let mut used: Vec<u64> = a.tags.iter().zip(&kept).filter(|(_, k)| **k).map(|(t, _)| t.id).collect();
-            for (i, k) in kept.iter().enumerate() {
-                if *k {
-                    continue;
-                }
-                let id = if in_range {
-                    next = next.saturating_add(1);
-                    next - 1
-                } else {
-                    (1..).find(|c| !used.contains(c)).unwrap_or(1)
-                };
-                a.tags[i].id = id;
-                used.push(id);
-            }
-        });
+        let next = tidy_tags_in(self.peek_next_id(), &mut |f| self.each_tagged(f));
+        self.raise_next_id(next);
+    }
+
+    /// [`Self::tidy_tags`] for `node`, an object from outside about to join the document, and all
+    /// it holds (opacity-mask art included).
+    pub fn tidy_tags_of(&mut self, node: &mut Node) {
+        let next = tidy_tags_in(self.peek_next_id(), &mut |f| crate::placed_document::each_mut(node, &mut |n| edit_tags(n, &mut *f)));
         self.raise_next_id(next);
     }
 
@@ -188,12 +166,8 @@ impl crate::Document {
     }
 
     /// Calls `f` with the attributes of every object with tags in the art [`Self::tidy_tags`] reads.
-    fn each_tagged(&mut self, f: &mut impl FnMut(&mut ObjectAttributes)) {
-        let mut fix = |n: &mut Node| {
-            if n.extras().attrs.as_deref().is_some_and(|a| !a.tags.is_empty()) {
-                n.edit_attrs(&mut *f);
-            }
-        };
+    fn each_tagged(&mut self, f: &mut dyn FnMut(&mut ObjectAttributes)) {
+        let mut fix = |n: &mut Node| edit_tags(n, &mut *f);
         let roots = self
             .layers
             .iter_mut()
@@ -204,6 +178,60 @@ impl crate::Document {
         for root in roots {
             crate::placed_document::each_mut(std::sync::Arc::make_mut(root), &mut fix);
         }
+    }
+}
+
+/// Visits the attributes of every object with tags in some art, calling the function it's given.
+type EachTagged<'a> = dyn FnMut(&mut dyn FnMut(&mut ObjectAttributes)) + 'a;
+
+/// Keeps the tags `each` visits within the limits ([`ObjectAttributes::tidy_tags`]), with distinct
+/// ids, as [`crate::Document::tidy_tags`] describes, the next node id being `next`. → the next node
+/// id, past every tag id below the limit.
+fn tidy_tags_in(mut next: u64, each: &mut EachTagged<'_>) -> u64 {
+    fn keeps(t: &ObjectTag, earlier: &[ObjectTag]) -> bool {
+        (1..crate::limits::MAX_NEXT_ID).contains(&t.id) && !earlier.iter().any(|o| o.id == t.id)
+    }
+    // The limits, the largest kept id and the number of new ids first, so that a new id never
+    // meets a kept one.
+    let mut fresh = 0u64;
+    each(&mut |a| {
+        a.tidy_tags();
+        for (i, t) in a.tags.iter().enumerate() {
+            if keeps(t, &a.tags[..i]) {
+                next = next.max(t.id.saturating_add(1));
+            } else {
+                fresh = fresh.saturating_add(1);
+            }
+        }
+    });
+    if fresh == 0 {
+        return next;
+    }
+    let in_range = next.saturating_add(fresh) <= crate::limits::MAX_NEXT_ID;
+    each(&mut |a| {
+        let kept: Vec<bool> = (0..a.tags.len()).map(|i| keeps(&a.tags[i], &a.tags[..i])).collect();
+        let mut used: Vec<u64> = a.tags.iter().zip(&kept).filter(|(_, k)| **k).map(|(t, _)| t.id).collect();
+        for (i, k) in kept.iter().enumerate() {
+            if *k {
+                continue;
+            }
+            let id = if in_range {
+                next = next.saturating_add(1);
+                next - 1
+            } else {
+                (1..).find(|c| !used.contains(c)).unwrap_or(1)
+            };
+            a.tags[i].id = id;
+            used.push(id);
+        }
+    });
+    next
+}
+
+/// Calls `f` with the attributes of `n` when it has tags.
+fn edit_tags(n: &mut Node, f: &mut dyn FnMut(&mut ObjectAttributes)) {
+    if n.extras().attrs.as_deref().is_some_and(|a| !a.tags.is_empty()) {
+        n.edit_attrs(f);
     }
 }
 
@@ -292,6 +320,25 @@ impl Node {
     /// Shapes drawn with the shape tools (live rectangles, ellipses and polygons) show their centre.
     pub fn shows_center_by_default(&self) -> bool {
         matches!(&self.kind, NodeKind::Path { live: Some(l), .. } if !matches!(**l, LiveShape::Line { .. } | LiveShape::Path { .. }))
+    }
+
+    /// Give this object, the art that takes the place of the live object or symbol instance `from`,
+    /// what belongs to `from` as an object: its mode in a compound shape, its attributes (its URL,
+    /// SVG id, classes, data and events among them) and its slice options for art that takes its place
+    /// ([`Self::slice_for_art`]). Attributes and slice options that the art already has stay, and a
+    /// group without members takes none.
+    pub fn stand_in_for(&mut self, from: &Node) {
+        let mode = from.extras().shape_mode;
+        if self.extras().shape_mode != mode {
+            self.extras_mut().shape_mode = mode;
+        }
+        let empty = self.children().is_some_and(|c| c.is_empty());
+        if from.extras().attrs.is_some() && self.extras().attrs.is_none() && !empty {
+            self.extras_mut().attrs = from.extras().attrs.clone();
+        }
+        if from.extras().slice.is_some() && self.extras().slice.is_none() && !empty {
+            self.extras_mut().slice = from.slice_for_art();
+        }
     }
 
     /// Change this object's attributes with `f`; all-default attributes are dropped.

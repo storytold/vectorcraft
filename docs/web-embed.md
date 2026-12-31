@@ -1,5 +1,26 @@
 # Hosting VectorCraft's web build in a page
 
+## Document fonts beside the web build
+
+Serve an optional `fonts/manifest.txt` beside the web app. Each line lists a font in
+craft-fonts manifest format, or its short form `family | style | fonts/file.ttf`.
+For example:
+
+```text
+My Family | Regular | fonts/MyFamily-Regular.ttf
+My Family | Bold | fonts/MyFamily-Bold.otf
+```
+
+The full manifest can include the SHA-256 field to verify the file. Paths are relative
+to the app and stay inside its `fonts/` directory. TTF, OTF, TTC and OTC files are
+supported. Font collections need only one download even when several faces are listed.
+
+The fonts load in the background after the app starts and become available in its
+document font menus and existing text as they arrive. The optional manifest is limited
+to 256 KiB and 256 distinct files, with a 64 MiB per-file limit and a 256 MiB total
+download budget per app session. A failed file is skipped. Automatic web fonts and manifest fonts
+have their own loading path, separate from the session upload budget for the file picker and page API.
+
 A page can run VectorCraft's web build and act as its file system: it opens files in the app, and
 it stores what the app saves and exports, which would otherwise be browser downloads. The
 messages are the contract every Craft app's web build speaks, from
@@ -77,6 +98,10 @@ Hosting is opt-in. Without either switch, nothing changes: saves and exports dow
   even if the host later fails to store it. With `?host=parent` the bytes come as a transferred
   `ArrayBuffer`. A page script that turns on `window.vectorcraft.captureDownloads(true)` takes
   the files first; those aren't posted.
+
+  Pending as of 2026-12-22 UTC, PR #12630 proposes distinguishing a primary document's accepted Save As
+  or first adopted filename from ordinary saves, copies, exports and companion files. Hosts should
+  continue to use the current `saveAs: false` contract until that change lands.
 - **Unsaved changes.** `dirty` is sent when it changes (the first frame sends `false`, and in page
   mode the first frame after a graphics restart sends it again), also while the tab is hidden.
 - **Once.** `ready` is sent once: if the app loses its graphics and starts again, its documents
@@ -84,10 +109,53 @@ Hosting is opt-in. Without either switch, nothing changes: saves and exports dow
   it sends `failed`, whose `error` says whether the unsaved changes are kept in the browser for a
   reload to get back.
 - **The rest of the contract.** `host`, `fonts`, `saved` and `handoff-done` change nothing
-  (VectorCraft doesn't take host fonts), and an
+  (session fonts use the page API below), and an
   `attach-pdf` is answered with `failed` (open a PDF with `vectorcraft:open`); one missing a
   field the contract requires (`bytes`, a whole `page` from 1, three `insertion` numbers, a
   positive `width` and `height`), or carrying a `file` (even beside `bytes`), isn't heard.
+
+## Add document fonts
+
+The Type menu's Add Font Files command opens the browser's file picker for
+TTF, OTF, TTC and OTC files. The chosen fonts become available to document text
+and font menus.
+
+The app keeps the chosen files in the browser, in the IndexedDB database
+`vectorcraft-fonts` of the site that serves the app, and loads them at the next
+visit after the first frame. It does not send them anywhere. The tabs of the
+site share them. Type > Added Fonts lists them, with Remove and Remove All; a
+removed font stays in use until the page reloads. If the browser refuses the
+storage (it is full or turned off, or an `<iframe>` on another site may not use
+it), the font works until the page reloads and the status line says that it was
+not kept. A browser can delete a site's storage when the disk is nearly full,
+and a private window deletes it when the window closes. At startup, the app
+skips a kept font that is larger than what is left of the 256 MiB session budget
+(see below). The font stays in the browser, and the status line says "Kept fonts
+not loaded" with the number of fonts and the name and reason of the first one.
+
+A script running in the app's page can also register bytes it already has. These
+fonts last until the page reloads and are not kept in the browser, so the page
+adds them again after each load:
+
+```js
+const result = vectorcraft.addFont("MyFamily-Regular.ttf", fontBytes);
+console.log(result.added);
+```
+
+`fontBytes` is a Uint8Array. The method returns an object with an `added`
+field containing the number of new faces. It throws an Error for an invalid
+file, a duplicate, or a file over the byte limit.
+Each font file is limited to 64 MiB. Fonts added through the picker, fonts added
+with `vectorcraft.addFont`, and kept fonts loaded at startup share a 256 MiB
+session budget. The catalog holds up to 1,000 added face records. A collection
+with new faces uses one record for each readable face in the file.
+If any selected file exceeds 64 MiB, the web app's picker rejects the selection
+before reading. It can read files up to that size even when the session is full,
+so you can pick a font already in use to keep it in the browser. After reading,
+the app skips new fonts that would exceed the 256 MiB session budget. The status
+line shows how many files were skipped and names the first one with the reason.
+The app does not install these fonts into the
+operating system.
 
 ## An example host
 

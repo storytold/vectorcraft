@@ -1,0 +1,1 @@
+A gradient mesh above an object with a pattern, a diamond or conic gradient or a dithered gradient is drawn whole. Before, most of it was missing on the canvas and in image exports, and in the images that EPS, PDF/X-1a and PostScript output make of see-through art. Headline numbers unchanged.

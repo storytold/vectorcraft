@@ -24,6 +24,7 @@
 //! stopping and following the search) as a [`Request`]; [`pump`] does it each frame, since the
 //! dialog has no app to run commands on.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use craft::host::{PickKind, PickRequest};
@@ -36,8 +37,9 @@ use craft::ui::display::{Badge, Elide, Shade, Spinner, Text};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::FormDialog;
 use serde_json::{Map, Value, json};
+use vectorcraft_engine::file_access::ScopeHandle;
 
-use super::missing_links::{Asked, LinkAsk, flag_field, ids, label, show_notes_again, text_field};
+use super::missing_links::{Asked, LinkAsk, flag_field, ids, label, notes_on_cancel, show_notes_again, text_field};
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
 
@@ -92,6 +94,8 @@ pub(crate) struct FindLinksDialog {
     request: Option<Request>,
     search_folder: String,
     asked: Asked<()>,
+    /// The file-access scope the search started in, which its files are read in.
+    scope: ScopeHandle,
     can_pick: bool,
     /// The folder of the document, when it was saved: where Copy copies to.
     copy_folder: Option<String>,
@@ -106,6 +110,7 @@ impl FindLinksDialog {
             request: None,
             search_folder: String::new(),
             asked: Asked::default(),
+            scope: ScopeHandle::capture(),
             can_pick: file_asks::can(app, PickKind::Folder),
         }
     }
@@ -135,8 +140,10 @@ impl StackDialog for FindLinksDialog {
         }
         let state = text(&self.fields, "state").to_string();
         let searching = state == "searching";
-        let (missing, found) = (rows(&self.fields, "missing"), rows(&self.fields, "found"));
-        let progress = super::missing_fonts::progress(&Value::Object(self.fields.clone()));
+        // The result rows are read only during drawing. Keep the editable picks separate.
+        let displayed_rows = |key| self.fields.get(key).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+        let (missing, found) = (displayed_rows("missing"), FoundFiles::new(displayed_rows("found")));
+        let progress = super::missing_fonts::progress(&self.fields);
         let mut edit = Edit { picks: rows(&self.fields, "picks"), touched: rows(&self.fields, "touched"), copy: flag(&self.fields, "copy") };
         edit.picks.resize(missing.len(), Value::Null);
         let (can_pick, copy_folder) = (self.can_pick, self.copy_folder.clone());
@@ -153,7 +160,7 @@ impl StackDialog for FindLinksDialog {
                         let (name, path) = (row["name"].as_str().unwrap_or_default(), row["path"].as_str().unwrap_or_default());
                         Text::new(label(name)).role(TypeRole::BodyStrong).show(ui);
                         Text::new(label(path)).shade(Shade::Muted).elide(Elide::Path).tooltip(path.to_string()).show(ui);
-                        let files = files_for(&found, row);
+                        let files = found.of(row);
                         let current = files.iter().position(|f| edit.picks.get(i) == Some(&f["path"]));
                         let mut chosen = current;
                         RadioGroup::new(label(name), Bind::bound(&mut chosen)).show(ui, |ui, _| {
@@ -243,6 +250,8 @@ impl StackDialog for FindLinksDialog {
         Some(Value::Object(self.fields.clone()))
     }
 
+    super::batch::sets_all_or_none!(fields, search_folder);
+
     fn set_json_field(&mut self, ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         match field {
             "searchFolder" => self.search_folder = text_field(field, &value)?,
@@ -269,11 +278,9 @@ impl FindLinksDialog {
         }
         let before = rows(&self.fields, "picks");
         let mut touched = rows(&self.fields, "touched");
-        for (i, pick) in rows_given.iter().enumerate() {
-            if before.get(i) != Some(pick) && !touched.contains(&json!(i)) {
-                touched.push(json!(i));
-            }
-        }
+        let known: HashSet<Value> = touched.iter().cloned().collect();
+        let changed = rows_given.iter().enumerate().filter(|(i, pick)| before.get(*i) != Some(*pick)).map(|(i, _)| json!(i));
+        touched.extend(changed.filter(|i| !known.contains(i)));
         self.fields.insert("picks".into(), json!(rows_given));
         self.fields.insert("touched".into(), json!(touched));
         Ok(())
@@ -426,12 +433,55 @@ fn start_search(app: &mut VectorcraftApp, d: &mut Fields, folder: &str) -> Resul
     Ok(())
 }
 
-/// The files a search found for `row` (`{path?, ids}`), best first: the answer's `links` row with
-/// the same ids and, when both have one, the same path. A row has no `path` when its file is outside
-/// an automation client's read roots.
-fn files_for<'a>(found: &'a [Value], row: &Value) -> &'a [Value] {
-    let same_path = |r: &Value| r["path"].is_null() || row["path"].is_null() || r["path"] == row["path"];
-    found.iter().find(|r| r["ids"] == row["ids"] && same_path(r)).and_then(|r| r["files"].as_array()).map_or(&[], Vec::as_slice)
+#[cfg(test)]
+thread_local! {
+    /// How many rows of a search's answer [`FoundFiles::new`] read.
+    static FOUND_ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The files a search found (its answer's `links`), by the ids of the linked file they were found for.
+struct FoundFiles<'a>(HashMap<&'a Value, SameIds<'a>>);
+
+/// The files of one row of a search's answer, with the row's index.
+type RowFiles<'a> = (usize, &'a [Value]);
+
+/// The rows of a search's answer that have the same ids.
+struct SameIds<'a> {
+    first: RowFiles<'a>,
+    /// The first row without a path.
+    pathless: Option<RowFiles<'a>>,
+    /// The first row of each path.
+    paths: HashMap<&'a Value, RowFiles<'a>>,
+}
+
+impl<'a> FoundFiles<'a> {
+    fn new(found: &'a [Value]) -> Self {
+        #[cfg(test)]
+        FOUND_ROWS_READ.set(FOUND_ROWS_READ.get() + found.len());
+        let mut by_ids: HashMap<&Value, SameIds> = HashMap::with_capacity(found.len());
+        for (at, r) in found.iter().enumerate() {
+            let files = (at, r["files"].as_array().map_or(&[][..], Vec::as_slice));
+            let same = by_ids.entry(&r["ids"]).or_insert_with(|| SameIds { first: files, pathless: None, paths: HashMap::new() });
+            if r["path"].is_null() {
+                same.pathless.get_or_insert(files);
+            } else {
+                same.paths.entry(&r["path"]).or_insert(files);
+            }
+        }
+        Self(by_ids)
+    }
+
+    /// The files found for `row` (`{path?, ids}`), best first: those of the first answer row with
+    /// the same ids and, when both have one, the same path. A row has no `path` when its file is
+    /// outside an automation client's read roots.
+    fn of(&self, row: &Value) -> &'a [Value] {
+        let Some(same) = self.0.get(&row["ids"]) else { return &[] };
+        if row["path"].is_null() {
+            return same.first.1;
+        }
+        let with_path = same.paths.get(&row["path"]).copied();
+        same.pathless.into_iter().chain(with_path).min_by_key(|(at, _)| *at).map_or(&[], |(_, files)| files)
+    }
 }
 
 /// The file chosen at the start among `files`: the only one that is the same file, else the only
@@ -448,13 +498,13 @@ fn first_pick(files: &[Value]) -> Option<&Value> {
 /// file chosen at the start ([`first_pick`]).
 fn update(d: &mut Fields, r: &Value) {
     let missing = rows(d, "missing");
-    let touched = rows(d, "touched");
+    let touched: HashSet<Value> = rows(d, "touched").into_iter().collect();
     let mut picks = rows(d, "picks");
     picks.resize(missing.len(), Value::Null);
-    let found = r["links"].as_array().map_or(&[][..], Vec::as_slice);
+    let found = FoundFiles::new(r["links"].as_array().map_or(&[][..], Vec::as_slice));
     for (i, (row, pick)) in missing.iter().zip(picks.iter_mut()).enumerate() {
         if !touched.contains(&json!(i)) {
-            *pick = first_pick(files_for(found, row)).cloned().unwrap_or(Value::Null);
+            *pick = first_pick(found.of(row)).cloned().unwrap_or(Value::Null);
         }
     }
     d.insert("picks".into(), json!(picks));
@@ -508,8 +558,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if let Some(result) = dialogs.with(|h| h.take::<FindLinksDialog>()) {
         let ask = app.link_asks.take_if(|ask| ask.back);
         match (result.ok(), ask) {
-            (Some(fields), _) => {
-                if let Err(e) = relink(app, &fields) {
+            (Some(fields), ask) => {
+                if let Err(e) = relink(app, &fields, ask) {
                     app.status(e);
                 }
             }
@@ -518,18 +568,26 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         }
         return;
     }
-    let Some((mut fields, request)) = dialogs.with(|h| h.get_mut::<FindLinksDialog>().map(|d| (d.fields.clone(), d.request.take()))) else {
+    let taken = dialogs.with(|h| {
+        let d = h.get_mut::<FindLinksDialog>()?;
+        if d.request.is_none() && text(&d.fields, "state") != "searching" {
+            return None;
+        }
+        let request = d.request.take();
+        if matches!(request, Some(Request::Search(_))) {
+            d.scope = ScopeHandle::capture();
+        }
+        Some((d.fields.clone(), request, d.scope.clone()))
+    });
+    let Some((mut fields, request, scope)) = taken else {
         return;
     };
-    if request.is_none() && text(&fields, "state") != "searching" {
-        return;
-    }
     let before = fields.clone();
     let done = match request {
         Some(Request::Search(folder)) => start_search(app, &mut fields, &folder),
-        Some(Request::Stop) => app.run("links.findFiles", json!({ "stop": true })).map(|_| follow(app, &mut fields)),
+        Some(Request::Stop) => app.run("links.findFiles", json!({ "stop": true })).map(|_| scope.run(|| follow(app, &mut fields))),
         None => {
-            follow(app, &mut fields);
+            scope.run(|| follow(app, &mut fields));
             Ok(())
         }
     };
@@ -549,49 +607,99 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// Relink: each row's file, one `links.relink` each (copied into the document's folder with
-/// `copy`). The status line names the first file that fails to relink, and the other files still
-/// relink. From Linked File Not Found, the rows left without a file and the rows that failed to
-/// relink go back to it, then the modified files are offered for update.
-fn relink(app: &mut VectorcraftApp, d: &Fields) -> Result<Value, String> {
+/// `copy`). The status line names the first file that fails to relink, if any, and gives what the
+/// relinked files warn of, and the other files still relink. From Linked File Not Found, the
+/// rows left without a file and the rows that failed to relink go back to it, then the modified
+/// files are offered for update; what the relinked files warn of joins the open's notes. The files are
+/// read off the UI thread ([`crate::placing::relink`]). Canceling the read shows the notes of `ask`,
+/// the questions Linked File Not Found opened the dialog for, as the dialog's Cancel does.
+fn relink(app: &mut VectorcraftApp, d: &Fields, ask: Option<LinkAsk>) -> Result<(), String> {
     activate(app, d)?;
     let picks = rows(d, "picks");
-    let (mut relinked, mut failed, mut rest) = (vec![], vec![], vec![]);
+    let (mut calls, mut asked) = (vec![], vec![]);
     for (i, row) in rows(d, "missing").into_iter().enumerate() {
-        let Some(path) = picks.get(i).and_then(Value::as_str) else {
+        let path = picks.get(i).and_then(Value::as_str);
+        calls.extend(path.map(|path| row_params(app, d, &row, path)));
+        asked.push((row, path.map(str::to_owned)));
+    }
+    let objects = [super::missing_links::ids(&rows(d, "missing")), rows(d, "modified")].concat();
+    let links = app.session.links_of(&objects);
+    let fields = d.clone();
+    crate::placing::relink(app, calls, Some(links), ask.map(notes_on_cancel), move |app, left, lost| {
+        relink_rows(app, &fields, asked, left, lost);
+        Ok(())
+    })
+}
+
+/// The params of the `links.relink` that points the objects of `row` at the file at `path`.
+fn row_params(app: &VectorcraftApp, d: &Fields, row: &Value, path: &str) -> Value {
+    let mut params = json!({ "ids": row["ids"], "path": path });
+    // A placed document is relinked where its file is.
+    if flag(d, "copy") && row["ids"].as_array().is_some_and(|ids| ids.iter().all(|id| is_image(app, id))) {
+        params["copy"] = json!(true);
+    }
+    params
+}
+
+/// Relinks the rows of `asked` that have a file with the params `calls`, one for each of them in
+/// order. The other rows go back to Linked File Not Found. The objects `lost`
+/// ([`vectorcraft_engine::Session::links_lost`]) are left as they are.
+fn relink_rows(
+    app: &mut VectorcraftApp,
+    d: &Fields,
+    asked: Vec<(Value, Option<String>)>,
+    calls: Vec<Option<Value>>,
+    lost: &std::collections::BTreeSet<u64>,
+) {
+    let (mut relinked, mut warnings, mut failed, mut rest) = (0, Vec::<String>::new(), vec![], vec![]);
+    let mut paths = super::missing_links::RealPaths::default();
+    let mut calls = calls.into_iter();
+    for (mut row, path) in asked {
+        let given = path.as_ref().and_then(|_| calls.next().flatten());
+        super::missing_links::forget(lost, std::slice::from_mut(&mut row));
+        if !super::missing_links::is_asked(&row) {
+            continue;
+        }
+        let Some(path) = path else {
             rest.push(row);
             continue;
         };
-        let mut params = json!({ "ids": row["ids"], "path": path });
-        // A placed document is relinked where its file is.
-        if flag(d, "copy") && row["ids"].as_array().is_some_and(|ids| ids.iter().all(|id| is_image(app, id))) {
-            params["copy"] = json!(true);
-        }
+        let Some(params) = given else { continue };
+        // test-lint: allow link-on-ui placing::relink runs it
         match app.run("links.relink", params) {
-            Ok(r) => relinked.extend(r["relinked"].as_array().cloned().unwrap_or_default()),
+            Ok(r) => {
+                relinked += r["relinked"].as_array().map_or(0, Vec::len);
+                // A file chosen for two rows warns once.
+                let (folder, name) = super::missing_links::folder_and_name(&path);
+                super::missing_links::add_warnings(&mut warnings, &r, &folder, &[&name], &mut paths);
+            }
             Err(e) => {
-                failed.push(json!({ "name": row["name"], "error": e }));
+                failed.push((row["name"].as_str().unwrap_or_default().to_owned(), e));
                 rest.push(row);
             }
         }
     }
-    let n = relinked.len();
-    match failed.first() {
-        Some(f) => {
-            let (name, reason) = (f["name"].as_str().unwrap_or_default(), f["error"].as_str().unwrap_or_default());
-            app.status(crate::i18n::msg_n(
-                n as u64,
-                "Relinked {n} image; {name} couldn't be relinked: {reason}",
-                "Relinked {n} images; {name} couldn't be relinked: {reason}",
-                &[("name", name), ("reason", reason)],
-            ));
-        }
-        None if n > 0 => app.status(crate::panels::links::relinked_status(n)),
-        None => {}
+    let status = match failed.first() {
+        Some((name, reason)) => Some(crate::i18n::msg_n(
+            relinked as u64,
+            "Relinked {n} image; {name} couldn't be relinked: {reason}",
+            "Relinked {n} images; {name} couldn't be relinked: {reason}",
+            &[("name", name.as_str()), ("reason", reason.as_str())],
+        )),
+        None => (relinked > 0).then(|| crate::panels::links::relinked_status(relinked)),
+    };
+    if let Some(status) = status {
+        app.status(crate::panels::links::with_warnings(status, &json!({ "warnings": warnings })));
     }
     if flag(d, "back") {
-        super::missing_links::ask_next(app, rest, rows(d, "modified"), notes(d));
+        let mut notes = notes(d);
+        for warning in &warnings {
+            super::missing_links::add_warning(&mut notes, warning.clone(), &mut paths);
+        }
+        let mut modified = rows(d, "modified");
+        modified.retain(|id| !super::missing_links::is_lost(lost, id));
+        super::missing_links::ask_next(app, rest, modified, notes);
     }
-    Ok(json!({ "relinked": relinked, "failed": failed }))
 }
 
 #[cfg(test)]

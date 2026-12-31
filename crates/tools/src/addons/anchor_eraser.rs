@@ -8,7 +8,7 @@
 use craft_geom::Point;
 use serde_json::{Value, json};
 
-use crate::{Action, Cursor, MAX_STROKE_SAMPLES, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, previews_at};
+use crate::{Action, BrushCircle, Cursor, MAX_STROKE_SAMPLES, Mods, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, previews_at};
 
 /// The tool's id.
 pub const ID: &str = "anchorEraserBrush";
@@ -20,8 +20,6 @@ pub const TOLERANCE: f64 = 10.0;
 pub const TOLERANCE_RANGE: (f64, f64) = (1.0, 100.0);
 /// The undo step's name.
 const LABEL: &str = "Anchor Eraser Brush";
-/// The brush's outline colour.
-const RED: [u8; 3] = [0xe0, 0x30, 0x30];
 
 pub struct AnchorEraserTool {
     /// Diameter on screen (px).
@@ -33,31 +31,33 @@ pub struct AnchorEraserTool {
     /// The modifiers the stroke started with: Alt ignores the tolerance, Cmd/Ctrl skips refitting.
     mods: Mods,
     painting: bool,
-    /// Where the brush is.
-    at: Option<Point>,
+    /// The pointer is over the canvas.
+    hovers: bool,
 }
 
 impl Default for AnchorEraserTool {
     fn default() -> Self {
-        Self { size: SIZE, tolerance: TOLERANCE, pressure: false, points: vec![], mods: Mods::default(), painting: false, at: None }
+        Self { size: SIZE, tolerance: TOLERANCE, pressure: false, points: vec![], mods: Mods::default(), painting: false, hovers: false }
     }
 }
 
 impl AnchorEraserTool {
     /// `addon.pathtools.erase`'s params for the stroke so far.
     fn params(&self, cx: &ToolContext) -> Value {
-        let points: Vec<Value> = self
+        let points = self
             .points
             .iter()
             .map(|(p, f)| if self.pressure && *f < 1.0 { json!([p.x, p.y, (f64::from(*f) * 1000.0).round() / 1000.0]) } else { json!([p.x, p.y]) })
             .collect();
-        json!({
-            "points": points,
+        let mut params = json!({
+            "points": null,
             "diameter": cx.tol(self.size).clamp(0.1, SIZE_RANGE.1),
             "tolerance": self.tolerance,
             "ignoreTolerance": self.mods.alt,
             "plain": self.mods.cmd,
-        })
+        });
+        params["points"] = Value::Array(points);
+        params
     }
 }
 
@@ -74,8 +74,12 @@ impl Tool for AnchorEraserTool {
         true
     }
 
+    fn reads_pen(&self) -> bool {
+        self.pressure
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
-        self.at = Some(ev.pos);
+        self.hovers = true;
         match ev.kind {
             // Nothing selected: nothing to erase from.
             PointerKind::Down if !cx.selection.objects.is_empty() => {
@@ -125,14 +129,12 @@ impl Tool for AnchorEraserTool {
     }
 
     fn hover_ended(&mut self, _cx: &ToolContext) {
-        self.at = None;
+        self.hovers = false;
     }
 
-    fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
-        let Some(at) = self.at else { return vec![] };
-        let r = cx.tol(self.size / 2.0);
-        let circle = kurbo::Shape::to_path(&kurbo::Circle::new(at, r), 0.1 * r.max(1e-6));
-        vec![Overlay::Path { path: circle, color: RED, width: 1.0, dashed: false }]
+    /// The brush round the pointer, as large on screen at every zoom.
+    fn pointer_circle(&self, cx: &ToolContext) -> Option<BrushCircle> {
+        self.hovers.then(|| BrushCircle::new(cx.tol(self.size / 2.0)))
     }
 
     fn cursor(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Cursor {
@@ -224,7 +226,9 @@ mod tests {
         let mut t = AnchorEraserTool::default();
         t.set_option("size", &json!(40));
         t.set_option("tolerance", &json!(500));
+        assert!(!t.reads_pen(), "without the pressure");
         t.set_option("pressure", &json!(true));
+        assert!(t.reads_pen());
         assert_eq!(t.options(), json!({"size": 40.0, "tolerance": 100.0, "pressure": true}));
         let mut down = ev(PointerKind::Down, 10.0, 10.0);
         down.pressure = 0.5;
@@ -232,10 +236,14 @@ mod tests {
         let Some(Action::Preview(_, params)) = a.get(1) else { panic!("{a:?}") };
         assert_eq!(params["diameter"], json!(20.0), "40 px at 200%");
         assert_eq!(params["points"], json!([[10.0, 10.0, 0.5]]));
-        // The brush shows round the pointer, and `]` makes it larger.
-        assert!(matches!(t.overlays(&cx).as_slice(), [Overlay::Path { .. }]));
+        // The pointer has the brush round it, which the canvas does not draw too, and `]` makes it larger.
+        assert_eq!(t.pointer_circle(&cx), Some(BrushCircle::new(10.0)), "40 px across at 200%");
+        assert_eq!(t.overlays(&cx), vec![]);
         t.key(&cx, ToolKey::BracketRight, Mods::default());
         assert_eq!(t.options()["size"], json!(50.0));
+        assert_eq!(t.pointer_circle(&cx), Some(BrushCircle::new(12.5)));
+        t.hover_ended(&cx);
+        assert_eq!(t.pointer_circle(&cx), None, "the pointer left the canvas");
         assert_eq!(t.cursor(&cx, Point::ZERO, Mods::default()), Cursor::AnchorEraser);
     }
 }

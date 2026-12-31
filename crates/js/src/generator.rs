@@ -73,7 +73,7 @@ pub(crate) struct SavedFrame {
     /// [`Interp::finally_sites`] entries.
     pub(crate) sites: Vec<(ThrowSite, usize)>,
     /// [`Interp::finally_marks`] entries.
-    pub(crate) marks: Vec<(ObjId, u32, usize)>,
+    pub(crate) marks: Vec<(Option<ObjId>, u32, usize)>,
 }
 
 /// A generator's [[GeneratorState]] (section 25.4.3), with its frame while it is suspended.

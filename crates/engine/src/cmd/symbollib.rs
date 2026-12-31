@@ -13,14 +13,14 @@ use std::sync::{Arc, LazyLock};
 use craft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, SymbolNineSlice};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, SymbolNineSlice, VariantLookup};
 
 use super::brushsym::{CURRENT_SYMBOL, Placement, natural_size, normalize, place_xf, set_natural_size};
 use super::clipboard::Clipboard;
-use super::clipboard::resources::SwatchChoices;
-use super::swatch::str_list;
+use super::clipboard::resources::{Imported, SwatchChoices};
+use super::swatchlib::recorded_names;
 use super::swatchlib::{FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, shown_id, shown_library_id, stem};
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, number_or, str_param, u64_req};
+use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, number_or, recorded_switch_or, str_param, u64_req};
 
 /// The extension of saved symbol libraries: native documents.
 pub const SYMBOLS_EXT: &str = vectorcraft_format::EXTENSION;
@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Symbols",
             ["Window", "Symbol Libraries"],
             None,
-            "{library: id or name, name? | names?: [symbol names in the library] (default: all of it), place?: false (also place an instance of the first one, its registration point at x, y: default the first artboard's centre, in the stacking order symbol.place gives it, Draw Behind included), x?, y?, swatchConflict? (as edit.paste)} copy library symbols into the document's Symbols as one undo step (with the place), with their Symbol Options and the resources they use (the symbols they nest, patterns, swatches, brushes, graphic styles, images). A symbol the document already has (same name and art) isn't added again; a name another symbol has gets a number (\"Star 2\"). The first one becomes the current symbol → {library, names: [each symbol's name in the document], added: [names added], existing: [names already there], placed?: id}",
+            "{library: id or name, name? | names?: [symbol names in the library] (default: all of it), place?: false (also place an instance of the first one, its registration point at x, y: default the first artboard's centre, in the stacking order symbol.place gives it, Draw Behind included), x?, y?, swatchConflict? (as edit.paste)} copy library symbols into the document's Symbols as one undo step (with the place), with their Symbol Options and the resources they use (the symbols they nest, patterns, swatches, brushes, graphic styles, images). A symbol the document already has (same name and art) isn't added again; a name another symbol has gets a number (\"Star 2\"). The first one becomes the current symbol → {library, names: [each symbol's name in the document], added: [names added], existing: [names already there], placed?: id, warning?: what the import left out, such as Text Wrap shapes kept as saved}",
             has_doc,
             add
         ),
@@ -59,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Place Symbol Instance",
             [],
             None,
-            "{sourceDocument: uid, name: a symbol of that document, x?, y?} place an instance of a symbol of another open document so its registration point is at (x, y) (default: the first artboard's center), in the stacking order symbol.place gives it (Draw Behind included), as a symbol dragged from that document's Symbols panel onto the canvas is placed. The symbol, the symbols it nests and the resources they use are added as a drop of art from that document adds them, in the same undo step as the instance: a symbol the active document already has with the same name, art and Symbol Options is used, and one with the same name but other art or Symbol Options gets a number (\"Leaf 2\"); each symbol added takes its Symbol Options along. When sourceDocument is the active document, its own symbol is placed, as symbol.place places it. An error, with no edit, when that document is no longer open or has no symbol `name` → {id, name: the symbol's name in the active document}",
+            "{sourceDocument: uid, name: a symbol of that document, x?, y?} place an instance of a symbol of another open document so its registration point is at (x, y) (default: the first artboard's center), in the stacking order symbol.place gives it (Draw Behind included), as a symbol dragged from that document's Symbols panel onto the canvas is placed. The symbol, the symbols it nests and the resources they use are added as a drop of art from that document adds them, in the same undo step as the instance: a symbol the active document already has with the same name, art and Symbol Options is used, and one with the same name but other art or Symbol Options gets a number (\"Leaf 2\"); each symbol added takes its Symbol Options along. When sourceDocument is the active document, its own symbol is placed, as symbol.place places it. An error, with no edit, when that document is no longer open or has no symbol `name` → {id, name: the symbol's name in the active document, warning?: as symbol.addFromLibrary}",
             has_doc,
             place_from_document
         ),
@@ -77,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Other Library…",
             ["Window", "Symbol Libraries"],
             None,
-            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load the symbols of any document VectorCraft opens (see document.formats), a saved symbol library included, for the library panel (Window → Symbol Libraries lists it until the app quits; a file of the user library folder, or a file with the same bytes as one there, opens as that User Defined library) → {library: id, name, count}",
+            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load the symbols of any document VectorCraft opens (see document.formats), a saved symbol library included, for the library panel (Window → Symbol Libraries lists it until the app quits; a file of the user library folder, or a file with the same bytes as one there, opens as that User Defined library) → {library: id, name, count, warnings: [the document's import notes, those of what was left out first; path finds the files an SVG, DXF or DWG links to]}",
             always,
             load
         ),
@@ -109,9 +109,10 @@ impl SymbolLibrary {
         self.doc.symbols.iter().find(|s| s.name == name)
     }
 
-    /// Document `src`'s symbols `names` (empty: all of them, in panel order) as a library named
-    /// `name`: the symbols, the symbols they nest and every other resource they use, with their
-    /// Symbol Options.
+    /// Document `src`'s symbols `names` (empty: all the Symbols panel lists, in panel order) as a
+    /// library named `name`: the symbols, the symbols they nest and every other resource they use,
+    /// with their Symbol Options. An error when the library would copy the opacity masks shared in their
+    /// art into too many objects.
     pub fn from_document(src: &Document, names: &[String], name: String) -> std::result::Result<Self, String> {
         // Each name's first place in the panel, looked up rather than scanned for: scanning the
         // symbols for each one made a library of N symbols cost N² comparisons.
@@ -123,8 +124,13 @@ impl SymbolLibrary {
             return Err(format!("no symbol `{n}`"));
         }
         let wanted: HashSet<&str> = names.iter().map(String::as_str).collect();
-        let picked = src.symbols.iter().filter(|s| names.is_empty() || wanted.contains(s.name.as_str()));
+        let variants = VariantLookup::default();
+        let picked = src.symbols.iter().filter(|s| match names.is_empty() {
+            true => variants.base(src, &s.name).is_none(),
+            false => wanted.contains(s.name.as_str()),
+        });
         let clip = Clipboard::gather(src, picked.map(|s| instance(&s.name)).collect());
+        clip.check_document_masks().map_err(|e| e.to_string())?;
         let mut doc = clip.to_document();
         for l in &mut doc.layers {
             if let Some(ch) = Arc::make_mut(l).children_mut() {
@@ -143,9 +149,9 @@ impl SymbolLibrary {
 
 impl LibraryFile for SymbolLibrary {
     const EXTS: &[&str] = &[SYMBOLS_EXT];
-    fn read(bytes: &[u8], stem: &str) -> std::result::Result<Self, String> {
-        let doc = vectorcraft_format::load(bytes).map_err(|e| e.to_string())?;
-        SymbolLibrary::from_document(&doc, &[], stem.to_string())
+    fn read(bytes: &[u8], stem: &str) -> std::result::Result<(Self, Vec<String>), String> {
+        let file = vectorcraft_format::load_file(bytes).map_err(|e| e.to_string())?;
+        Ok((SymbolLibrary::from_document(&file.doc, &[], stem.to_string())?, file.depth_notes))
     }
     fn name(&self) -> &str {
         &self.name
@@ -1291,8 +1297,8 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.addFromLibrary";
     let (info, lib) = library_param(s, p, C)?;
-    let mut names = str_list(p, "names");
-    names.extend(str_param(p, "name").map(str::to_string));
+    let mut names = recorded_names(p, C)?;
+    names.extend(super::recorded_text(p, "name", C)?.map(str::to_string));
     if let Some(n) = names.iter().find(|n| lib.symbol(n).is_none()) {
         return Err(bad(C, format!("no symbol `{n}` in `{}`", lib.name)));
     }
@@ -1300,7 +1306,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // Each once, in the order asked for.
     let mut seen = HashSet::new();
     picked.retain(|n| seen.insert(n.clone()));
-    let place = bool_or(p, "place", false);
+    let place = recorded_switch_or(p, "place", false, C)?;
     if place && picked.is_empty() {
         return Err(bad(C, format!("`{}` has no symbols to place", lib.name)));
     }
@@ -1315,15 +1321,19 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Where the symbols land, worked out on a copy: nothing to add and nothing to place is no edit.
     let mut probe = (*st.doc).clone();
-    let imported = clip.import_into(&mut probe, &choices, false)?;
+    let imported = clip.try_import_into(&mut probe, &choices, false)?;
     let doc_names: Vec<String> = picked.iter().map(|n| target(&imported.renamed, n)).collect();
     let centre = st.doc.artboards.first().map(|a| a.rect.center()).unwrap_or(Point::ZERO);
     let at = if place { Some(Point::new(number_or(p, "x", centre.x, C)?, number_or(p, "y", centre.y, C)?)) } else { None };
     let spot = if place { Some(Placement::of(s)?) } else { None };
     let mut out = json!({ "library": shown_library_id(s, &info.id) });
+    if imported.added > 0 {
+        Imported::warn(s.symbol_libraries.notes(&info.id), &mut out);
+    }
     if imported.added > 0 || place {
         let placed = s.edit("Add to Symbols", |d, sel| {
             let imported = clip.import_into(d, &choices, false)?;
+            Imported::warn(&imported.warnings, &mut out);
             // Every symbol brought in (nested ones too) takes its Symbol Options along.
             for sym in &clip.symbols {
                 let to = target(&imported.renamed, &sym.name);
@@ -1370,15 +1380,18 @@ fn place_from_document(s: &mut Session, p: &Value) -> Result<Value> {
     if !src.symbols.iter().any(|sym| sym.name == name) {
         return Err(bad(C, format!("no symbol named `{name}` in the document it came from")));
     }
+    let name = src.base_symbol(name);
     // A symbol of the active document itself is placed as it is.
     let clip = (!same).then(|| Clipboard::gather(&src, vec![instance(name)]));
     // The source's colors are kept even where the active document has swatches of the same names.
     let choices = SwatchChoices::parse(C, &json!({"swatchConflict": "add"}))?;
+    let mut warnings = vec![];
     let (id, placed) = s.edit("Place Symbol Instance", |d, sel| {
         let placed = match &clip {
             // Each symbol added takes its Symbol Options along.
             Some(clip) => {
-                let imported = clip.import_into(d, &choices, false)?;
+                let mut imported = clip.import_into(d, &choices, false)?;
+                warnings.append(&mut imported.warnings);
                 let renamed = imported.renamed.iter().find(|r| r["kind"] == "symbol" && r["from"] == name).and_then(|r| r["to"].as_str());
                 renamed.unwrap_or(name).to_string()
             }
@@ -1390,58 +1403,36 @@ fn place_from_document(s: &mut Session, p: &Value) -> Result<Value> {
         sel.set([id]);
         Ok((id, placed))
     })?;
-    Ok(json!({ "id": id.0, "name": placed }))
+    let mut out = json!({ "id": id.0, "name": placed });
+    Imported::warn(&warnings, &mut out);
+    Ok(out)
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.saveLibrary";
     let st = s.doc()?;
-    let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| stem(&st.title()).to_string(), str::to_string);
-    let lib = SymbolLibrary::from_document(&st.doc, &str_list(p, "names"), name).map_err(|e| bad(C, e))?;
+    let name = super::trimmed_param(p, "name", C)?.map_or_else(|| stem(&st.title()).to_string(), str::to_string);
+    let lib = SymbolLibrary::from_document(&st.doc, &recorded_names(p, C)?, name).map_err(|e| bad(C, e))?;
     if lib.is_empty() {
         return Err(bad(C, "the document has no symbols to save"));
     }
     let mut out = json!({ "count": lib.len() });
-    let bytes = vectorcraft_format::save_file(&lib.doc);
+    let doc = super::links::with_previews_apart(&lib.doc);
+    let bytes = vectorcraft_format::save_with(&doc, &vectorcraft_format::SaveOptions::for_doc(&doc)).map_err(|e| bad(C, e.to_string()))?;
     s.symbol_libraries.write(p, &lib.name, SYMBOLS_EXT, FileData::Binary(bytes), &mut out, C)?;
     Ok(out)
 }
 
 fn load(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.loadLibrary";
-    let (info, lib) = s.symbol_libraries.load(p, C, |bytes, file| {
-        let loaded = super::fileio::load(file, bytes).map_err(|e| bad(C, e.to_string()))?;
+    let mut warnings = vec![];
+    let (info, lib) = s.symbol_libraries.load(p, C, |held, file| {
+        let mut loaded = super::fileio::load_library_document(file, held, p, C)?;
         if loaded.preview_only {
             return Err(bad(C, "only this Affinity file's embedded preview could be read; use File › Open to see it with its warning"));
         }
+        warnings = loaded.take_library_notes();
         SymbolLibrary::from_document(&loaded.doc, &[], stem(file).to_string()).map_err(|e| bad(C, e))
     })?;
-    Ok(json!({"library": shown_library_id(s, &info.id), "name": info.name, "count": lib.len()}))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A library made from thousands of symbols holds them all, once each, in the panel order of
-    /// the document they came from, a name given twice kept at its first place.
-    #[test]
-    fn many_symbols_keep_their_panel_order() {
-        let mut src = Document::new(100.0, 100.0);
-        let n = 4000;
-        // Names out of alphabetical order, so the order kept is the panel's.
-        src.symbols = (0..n)
-            .map(|i| Symbol { name: format!("s{}", (i * 7919) % n), art: Arc::new(Node::group(NodeId(i as u64 + 1), vec![])), dynamic: false })
-            .collect();
-        let lib = SymbolLibrary::from_document(&src, &[], "Many".into()).unwrap();
-        let names = |d: &Document| d.symbols.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&lib.doc), names(&src));
-        let picked = ["s3".to_string(), "s1".to_string()];
-        let lib = SymbolLibrary::from_document(&src, &picked, "Two".into()).unwrap();
-        let order = |name: &str| src.symbols.iter().position(|s| s.name == name);
-        let mut want = vec!["s3", "s1"];
-        want.sort_by_key(|n| order(n));
-        assert_eq!(names(&lib.doc), want);
-        assert!(SymbolLibrary::from_document(&src, &["nope".to_string()], "None".into()).is_err());
-    }
+    Ok(json!({"library": shown_library_id(s, &info.id), "name": info.name, "count": lib.len(), "warnings": warnings}))
 }

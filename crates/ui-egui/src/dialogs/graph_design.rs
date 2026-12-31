@@ -21,16 +21,17 @@
 //! document's), in Graph Design `name` (the name Rename gives), and in Column `columnType`, `each`
 //! and `fractions`. Setting `selected` to a name finds its library itself.
 
-use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use craft::behavior::{DisplayOrder, ItemSource, Selection};
+use craft::behavior::{ColumnWidth, DisplayOrder, ItemSource, Selection};
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Pad, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, clicked};
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::{Picture, PictureSize, Text};
-use craft::ui::form::Field;
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::form::{Field, FieldGroup};
+use craft::ui::layout::CellAlign;
+use craft::ui::layout_components::{Grid, Stack};
 use craft::ui::list::{List, ListRow, ThumbSize};
 use craft::ui::patterns::form_dialogs::FormDialog;
 use craft::ui::pickers::Select;
@@ -48,6 +49,10 @@ use crate::VectorcraftApp;
 pub const DESIGN: &str = "graphDesign";
 pub const COLUMN: &str = "graphColumn";
 pub const MARKER: &str = "graphMarker";
+
+/// The design list, and the preview beside it or, in a narrow window, under it. The list narrows before the preview's
+/// column, so the buttons there keep their whole names.
+const BESIDE: [ColumnWidth; 2] = [ColumnWidth::fill(1.0), ColumnWidth::Content];
 
 /// The rows the design list shows, empty or not, before it scrolls.
 const LIST_ROWS: u16 = 7;
@@ -581,8 +586,8 @@ struct Side<'a> {
     actions: &'a mut Vec<Action>,
 }
 
-/// The list of designs with a preview of the first one picked beside it; `under_list` and `under_preview` add the
-/// dialog's own rows below each, sharing `side`.
+/// The list of designs with a preview of the first one picked beside it, or under it where the window is too narrow
+/// for both; `under_list` and `under_preview` add the dialog's own rows below each, sharing `side`.
 fn picker<S>(
     ui: &mut egui::Ui,
     kind: Kind,
@@ -594,7 +599,7 @@ fn picker<S>(
 ) {
     let rows = lists.rows(kind);
     let source = Rows(&rows);
-    Row::new().show(ui, |ui, _| {
+    Grid::new(&BESIDE).cells(CellAlign::Top).show(ui, |ui, _| {
         Stack::new().show(ui, |ui, _| {
             design_list(kind, selection).show_items(ui, &source, &mut |key, _| row(key, lists));
             under_list(ui, selection, side);
@@ -636,22 +641,24 @@ fn column_options(ui: &mut egui::Ui, options: &mut ColumnOptions) {
         Entry::new(ColumnType::Repeating, tl!("Repeating").to_owned()),
         Entry::new(ColumnType::Sliding, tl!("Sliding").to_owned()),
     ];
-    Field::new(tl!("Column Type:").to_owned()).show(ui, |ui, _| {
-        Select::new(tl!("Column Type").to_owned(), Bind::bound(&mut options.column_type), &types).show(ui);
-    });
-    Field::new(tl!("Each Design Represents:").to_owned()).show(ui, |ui, _| {
-        let mut each = Some(options.each);
-        NumberField::new(tl!("Each Design Represents").to_owned(), Bind::bound(&mut each))
-            .range(EACH_RANGE)
-            .fixed_decimals(4)
-            .enabled(repeating)
-            .show(ui);
-        // A cleared field keeps the last number.
-        options.each = each.unwrap_or(options.each);
-    });
     let fractions = [Entry::new(Fractions::Chop, tl!("Chop Design").to_owned()), Entry::new(Fractions::Scale, tl!("Scale Design").to_owned())];
-    Field::new(tl!("For Fractions:").to_owned()).show(ui, |ui, _| {
-        Select::new(tl!("For Fractions").to_owned(), Bind::bound(&mut options.fractions), &fractions).enabled(repeating).show(ui);
+    FieldGroup::new(tl!("Graph Column")).show(ui, |ui, _| {
+        Field::new(tl!("Column Type:").to_owned()).show(ui, |ui, _| {
+            Select::new(tl!("Column Type").to_owned(), Bind::bound(&mut options.column_type), &types).show(ui);
+        });
+        Field::new(tl!("Each Design Represents:").to_owned()).show(ui, |ui, _| {
+            let mut each = Some(options.each);
+            NumberField::new(tl!("Each Design Represents").to_owned(), Bind::bound(&mut each))
+                .range(EACH_RANGE)
+                .fixed_decimals(4)
+                .enabled(repeating)
+                .show(ui);
+            // A cleared field keeps the last number.
+            options.each = each.unwrap_or(options.each);
+        });
+        Field::new(tl!("For Fractions:").to_owned()).show(ui, |ui, _| {
+            Select::new(tl!("For Fractions").to_owned(), Bind::bound(&mut options.fractions), &fractions).enabled(repeating).show(ui);
+        });
     });
 }
 
@@ -675,7 +682,7 @@ fn blank() -> egui::ColorImage {
 /// `art` drawn on white at the preview's side.
 fn thumbnail(doc: &Document, art: &Node) -> egui::ColorImage {
     thread_local! {
-        static RENDERER: RefCell<vectorcraft_render::Renderer> = RefCell::new(vectorcraft_render::Renderer::new());
+        static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
     }
     RENDERER
         .with(|r| r.borrow_mut().render_node_thumbnail_words(doc, art, PREVIEW_PX, Some([255, 255, 255, 255])))
@@ -751,6 +758,8 @@ impl StackDialog for GraphDesignDialog {
             }),
         })
     }
+
+    super::batch::sets_all_or_none!(selection, name, column, held);
 
     /// Sets a field as its row does: a design the document and the libraries no longer hold is refused, and in
     /// Column `each` and `fractions` take no input unless `columnType` is `repeating`.
@@ -847,12 +856,14 @@ fn names(app: &VectorcraftApp) -> Result<Vec<String>, String> {
 /// is the one used), by library: its id, its name and the design names, libraries with none left
 /// out.
 fn library_designs(app: &VectorcraftApp) -> Vec<(String, String, Vec<String>)> {
-    let own = names(app).unwrap_or_default();
+    let own: HashSet<&str> = app.session.active().into_iter().flat_map(|st| st.doc.graph_designs.iter()).map(|g| g.name.as_str()).collect();
     app.session
         .graph_design_libraries
         .iter()
-        .map(|l| (l.id.clone(), l.name.clone(), l.doc.graph_designs.iter().map(|g| g.name.clone()).filter(|n| !own.contains(n)).collect::<Vec<_>>()))
-        .filter(|(.., names)| !names.is_empty())
+        .filter_map(|l| {
+            let names: Vec<_> = l.doc.graph_designs.iter().filter(|g| !own.contains(g.name.as_str())).map(|g| g.name.clone()).collect();
+            (!names.is_empty()).then(|| (l.id.clone(), l.name.clone(), names))
+        })
         .collect()
 }
 
@@ -964,6 +975,28 @@ mod tests {
         for designs in [0, 1] {
             assert_eq!(list_height(designs), full, "{designs} designs");
         }
+    }
+
+    /// The buttons under the preview show their whole names in a narrow window, and work there.
+    #[test]
+    fn the_buttons_show_their_whole_names_in_a_narrow_window() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        let (app, _) = app_with_design();
+        let mut panel = Panel::new(crate::testing::windowed(app), crate::tests::picks::dialogs);
+        super::open_design(&mut panel.app()).unwrap();
+        for width in [380.0, 480.0, 420.0] {
+            panel.exact_window(egui::vec2(width, 1200.0));
+            for _ in 0..4 {
+                panel.frame();
+            }
+            panel.assert_whole(&[tl!("Rename"), tl!("Delete Design"), tl!("Paste Design"), tl!("Select Unused")], width);
+        }
+        panel.click_role(tl!("Delete Design"), Role::BUTTON);
+        panel.frame();
+        assert_eq!(super::names(&panel.app()).unwrap(), [""; 0]);
     }
 
     /// The open dialog's fields, as automation lists them.
@@ -1238,6 +1271,18 @@ mod tests {
         set(&app, &ctx, "selected", json!(null)).unwrap();
         ok(&mut app, &ctx);
         assert_eq!(app.session.execute("graph.column", &json!({})).unwrap()["design"], json!(null));
+    }
+
+    /// A refused batch puts back the options of a repeating design, which take input for that column type only.
+    #[test]
+    fn a_refused_batch_keeps_the_options_of_another_column_type() {
+        let (mut app, _) = app_with_design();
+        select_graph(&mut app, "column");
+        super::open_column(&mut app).unwrap();
+        let before = fields(&app);
+        let batch = [("columnType", json!("repeating")), ("each", json!(0.5)), ("fractions", json!("nonsense"))];
+        crate::dialogs::batch::refused_in::<GraphDesignDialog>(&app, &batch);
+        assert_eq!(fields(&app), before);
     }
 
     #[test]

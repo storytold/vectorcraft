@@ -224,7 +224,7 @@ mod tests {
     /// `CRAFT_FONTS_REQUIRED=1`.
     #[test]
     fn the_packaged_site_serves_every_interface_face_as_the_manifest_hashes_it() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let root = crate::root();
         let Some(dir) = std::env::var_os("CRAFT_FONTS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from) else {
             assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "CRAFT_FONTS_REQUIRED=1 but CRAFT_FONTS_DIR is unset");
             eprintln!("skipping: set CRAFT_FONTS_DIR to a craft-fonts checkout");
@@ -232,7 +232,7 @@ mod tests {
         };
         let dir = if dir.is_absolute() { dir } else { root.join(dir) };
         let site = tempfile::tempdir().unwrap();
-        run_with(root, Some(dir.clone()), Some(site.path().to_path_buf())).unwrap();
+        run_with(&root, Some(dir.clone()), Some(site.path().to_path_buf())).unwrap();
 
         let list = std::fs::read_to_string(root.join("crates/text/web-fonts.txt")).unwrap();
         let manifest = std::fs::read_to_string(dir.join("fonts/manifest.txt")).unwrap();
@@ -248,8 +248,9 @@ mod tests {
             assert_eq!(sha256::hex(&bytes), row[6], "{SERVED_URL}{file} differs from the manifest");
             checked.push(e.family.to_owned());
         }
-        // An older craft-fonts without the Gujarati, Lao, Hebrew or Tamil face stays valid; one that has it must publish it.
-        for family in ["Noto Sans Gujarati", "Noto Sans Lao", "Noto Sans Hebrew", "Noto Sans Tamil"] {
+        // An older craft-fonts without the Gujarati, Lao, Hebrew, Tamil or Chinese face stays valid; one that has it must
+        // publish it.
+        for family in ["Noto Sans Gujarati", "Noto Sans Lao", "Noto Sans Hebrew", "Noto Sans Tamil", "Noto Sans CJK SC"] {
             if manifest.lines().any(|l| l.starts_with(&format!("{family} | Regular |"))) {
                 assert!(checked.iter().any(|f| f == family), "{family} was not published: {checked:?}");
             }

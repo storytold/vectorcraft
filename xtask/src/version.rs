@@ -105,6 +105,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
                 crate::run(c, "cargo update --workspace")?;
             }
             println!("version: {old} -> {new}");
+            if let Some(reminder) = crate::whats_new::reminder(root, new) {
+                println!("{reminder}");
+            }
             Ok(())
         }
         _ => Err("usage: cargo xtask version [set X.Y.Z[-pre]]".into()),
@@ -153,6 +156,6 @@ mod tests {
     #[test]
     fn the_real_manifest_has_a_valid_version() {
         let text = std::fs::read_to_string(crate::root().join("Cargo.toml")).unwrap();
-        validate(&read(&text).unwrap()).unwrap();
+        assert_eq!(validate(&read(&text).unwrap()), Ok(()));
     }
 }

@@ -40,8 +40,12 @@ pub(crate) fn trace_header(bytes: &[u8], max_pixels: u64, max_alloc: u64) -> Res
     if gif_first_frame_pixels(bytes).is_some_and(|pixels| pixels > max_pixels) {
         return Err(TraceError::TooLarge { width: 0, height: 0, max: max_pixels >> 20 });
     }
-    if craft_image_codecs::detect(bytes) != Some(Format::Png) {
-        return craft_image_codecs::inspect_raster(bytes).map_err(decode_err);
+    match craft_image_codecs::detect(bytes) {
+        Some(Format::Png) => {}
+        // Read only by file import, which converts its colors: another crate can turn on the
+        // decoder for the whole build.
+        Some(Format::Avif) => return Err(TraceError::Decode("AVIF images can't be traced from their file".into())),
+        _ => return craft_image_codecs::inspect_raster(bytes).map_err(decode_err),
     }
     let (width, height) = craft_image_codecs::probe_allocation_size(bytes).map_err(decode_err)?;
     if u64::from(width) * u64::from(height) > max_pixels {
@@ -276,6 +280,16 @@ impl Raster {
 
     /// Decode and fit the same pixels, retaining the source ICC and sample layout.
     pub fn decode_to_fit_with_profile(bytes: &[u8]) -> Result<ProfiledRaster, TraceError> {
+        let (raster, profile, layout) = Self::decode_source_with_profile(bytes)?;
+        if u64::from(raster.width) * u64::from(raster.height) <= MAX_PIXELS {
+            return Ok((raster, profile, layout));
+        }
+        Ok((Self::fitted(&raster, MAX_PIXELS), profile, layout))
+    }
+
+    /// Decode the source of a fitted trace, with the same size and allocation limits.
+    /// Callers that sample source colors can use this before any averaging takes place.
+    pub fn decode_source_with_profile(bytes: &[u8]) -> Result<ProfiledRaster, TraceError> {
         if let Some(info) = trace_header(bytes, MAX_SOURCE_PIXELS, if cfg!(target_arch = "wasm32") { 512 << 20 } else { MAX_SOURCE_PIXELS * 4 })? {
             if info.width == 0 || info.height == 0 {
                 return Err(TraceError::Empty);
@@ -311,11 +325,7 @@ impl Raster {
         }
         let layout = img.layout();
         let profile = img.icc.take();
-        let rgba = into_rgba8(img);
-        if u64::from(w) * u64::from(h) <= MAX_PIXELS {
-            return Ok((Self { width: w, height: h, rgba }, profile, layout));
-        }
-        Ok((Self::fitted(&Self { width: w, height: h, rgba }, MAX_PIXELS), profile, layout))
+        Ok((Self { width: w, height: h, rgba: into_rgba8(img) }, profile, layout))
     }
     /// `img` scaled down, aspect kept, to the largest size of at most `max` pixels.
     pub fn fitted(img: &Self, max: u64) -> Self {

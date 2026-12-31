@@ -1,5 +1,5 @@
 use craft_geom::PathData;
-use vectorcraft_doc::{AnchorRef, Selection};
+use vectorcraft_doc::{AnchorRef, Selection, TransformedMasks};
 
 use super::spans::Span;
 use super::transform::{scaling_options, transform_patterns};
@@ -7,7 +7,6 @@ use super::{
     Affine, BTreeSet, CornerKind, EngineError, LiveCorners, LiveShape, NodeId, NodeKind, Result, Scaling, Session, Value, bad, check_numbers,
     check_switches, convert_radii_relative, ok, selected_roots, set_corners, targets,
 };
-use crate::MAX_COORD;
 
 /// The largest scale of 0 or more at which `spans`, with the margins that scale grown by `k`,
 /// reach across `size` together. Returns 1 when their geometric boxes reach 1e-9 or less across
@@ -162,7 +161,7 @@ pub(in crate::cmd) fn needs_recut(path: &PathData, live: &LiveShape) -> bool {
 }
 
 /// Whether two outlines differ by more than the rounding differences a move can introduce.
-pub(in crate::cmd) fn drawn_differently(path: &PathData, other: &PathData) -> bool {
+fn drawn_differently(path: &PathData, other: &PathData) -> bool {
     path.subpaths.len() != other.subpaths.len()
         || path.subpaths.iter().zip(&other.subpaths).any(|(a, b)| {
             a.closed != b.closed
@@ -311,7 +310,7 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let angle = |k: &str| Ok::<_, EngineError>(number(k, |_| true, "an angle in degrees")?.map(|a| a.rem_euclid(360.0)));
-    let length = |k: &str| number(k, |x| x > 0.0 && x <= MAX_COORD, "a length in points above 0");
+    let length = |k: &str| number(k, |x| x > 0.0 && x <= crate::coord_limit(), "a length in points above 0");
     // Saved steps ([`Session::replay`]) can hold values a direct call refuses, recorded before these
     // checks: a negative radius is 0, a whole side count of 0 or more is brought into 3 to 1000, and
     // a fractional or negative one is ignored. A whole number written as 5.0 counts as 5, as in a
@@ -361,7 +360,8 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         })
     };
     // A line's Line Properties: its length (its first end stays) and its angle (about its midpoint).
-    // A line's length can reach across the whole canvas, past `MAX_COORD`: its ends are checked below.
+    // A line's length can reach across the whole canvas, past the coordinate limit: its ends are
+    // checked below.
     let line_length = number("lineLength", |x| x > 0.0, "a length in points above 0")?;
     let line_angle = angle("lineAngle")?;
     // An ellipse's pie becomes `pie_of(pie)`. An end of 0 is a full turn (Illustrator shows a whole
@@ -403,8 +403,9 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(NodeKind::Path { live: Some(l), .. }) = st.doc.node(*id).map(|n| &n.kind) else { continue };
             if let Some(new) = line_edit(l, line_length, line_angle) {
                 let LiveShape::Line { a, b } = &new else { continue };
-                if ![a.x, a.y, b.x, b.y].iter().all(|c| c.abs() <= MAX_COORD) {
-                    return Err(bad("object.setLiveShape", format!("coordinate out of range (limit ±{MAX_COORD} pt)")));
+                let limit = st.doc.coord_limit();
+                if ![a.x, a.y, b.x, b.y].iter().all(|c| c.abs() <= limit) {
+                    return Err(bad("object.setLiveShape", format!("coordinate out of range (limit ±{limit} pt)")));
                 }
                 lines.insert(*id, new);
             }
@@ -582,14 +583,20 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let sc = Scaling { patterns: !carried.is_empty() && transform_patterns(s, p, &carried)?, keep_corners: true, ..base };
     s.edit("Live Shape", |d, sel| {
+        let mut masks = TransformedMasks::default();
         // Each object once, however often `ids` or `items` names it.
+        let placements = d.corner_placements(reshaped.keys().copied());
         for (id, (old, new)) in &reshaped {
             let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
             if let Some(xf) = carry(old, new) {
+                if let Some(placement) = placements.get(id) {
+                    n.start_corner_axes(*placement, Some((xf, sc.repeater_extent)));
+                }
                 // The bounding box keeps its angle: a shape angle is the shape's own.
                 let bbox_angle = n.bbox_angle;
-                n.transform(xf, sc);
+                n.transform_with(xf, sc.for_edit(), &mut masks);
                 n.bbox_angle = bbox_angle;
+                n.settle_port_frame();
             } else if matches!(old, LiveShape::Line { a, b } if a == b) && matches!(new, LiveShape::Line { a, b } if a != b) {
                 // Lengthening a point creates new line geometry with no affine map from the old line.
                 let mut extras = n.extras_mut();
@@ -599,6 +606,9 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
             if let NodeKind::Path { path, live, .. } = &mut n.kind {
                 *live = Some(Box::new(new.clone()));
                 *path = new.to_path();
+            }
+            if matches!((old, new), (LiveShape::Ellipse { pie: was, .. }, LiveShape::Ellipse { pie: now, .. }) if was != now) {
+                vectorcraft_tools::addons::box3d::CustomShape::forget_kept_cut(n);
             }
         }
         for id in &ids {
@@ -638,12 +648,12 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         // The snap to the pixel grid moves the patterns of a carried shape when the carry did.
         for id in &ids {
             let snap = Scaling { patterns: sc.patterns && carried.contains(id), ..Scaling::default() };
-            super::pixelgrid::resnap_with(d, *id, snap);
+            super::pixelgrid::resnap_with(d, *id, snap, &mut masks);
         }
         // A shape named in `ids` and not selected is not checked after the edit: one that a turn or
         // a new radius would take past the coordinate limit is an error here, and nothing changes.
         if !crate::sanity::objects_in_range(d, &ids) {
-            return Err(bad("object.setLiveShape", format!("coordinate out of range (limit ±{MAX_COORD} pt)")));
+            return Err(bad("object.setLiveShape", format!("coordinate out of range (limit ±{} pt)", d.coord_limit())));
         }
         Ok(())
     })?;

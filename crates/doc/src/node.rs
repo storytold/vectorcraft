@@ -17,12 +17,14 @@ use crate::text::TextObject;
 mod attributes;
 mod changed;
 mod clip;
+mod clip_live;
 mod extras;
 mod ids;
 mod kind;
 mod live_shape;
 mod opacity;
 mod ops;
+mod shown_image;
 mod wire;
 
 pub(crate) use ops::presized_bezpath;
@@ -33,19 +35,20 @@ pub use attributes::{
 #[cfg(test)]
 pub(crate) use changed::COUNTERPART_LOOKUPS;
 pub use changed::changed_nodes;
-pub use clip::{ClipPaint, Intersector, Uniter};
-pub use extras::{Extras, ExtrasMut, NodeExtras};
+pub use clip::{ClipArea, ClipHooks, ClipPaint, ClipShapes, Intersector, Uniter};
+pub use extras::{BentType, ClipPaintBounds, Extras, ExtrasMut, HiddenTextPaint, ImageMarks, NodeExtras, ShapeSource, WovenPart};
 pub use ids::{LAYER_COLORS, LayerColor, NodeId};
 pub use kind::{ImageObject, MAX_BUFFERED_VALUES, NodeKind, with_buffered_value_budget};
 pub(crate) use kind::{TaggedKind, deserialize_tagged_kind};
-pub use live_shape::{LiveShape, Scaling};
-pub use opacity::{Knockout, OpacityMask, whiten};
-pub use ops::{flattens, keeps_gradient_fit};
-pub(crate) use ops::{held_guides, map_held, strip_held};
+pub use live_shape::{LiveShape, RepeaterExtent, Scaling, ellipse_arc_with_anchors};
+pub use opacity::{ChangedMasks, Knockout, MaskId, OpacityMask, whiten};
+pub use ops::{Clipped, SnappedArt, TransformedMasks, clipping_path_in, flattens, keeps_gradient_fit, split_clipping_path};
+pub(crate) use ops::{MaskChange, held_guides, map_held, shared_box, strip_held, three_d};
+pub(crate) use shown_image::Looked;
 use wire::NodeWire;
 pub(crate) use wire::counted_list;
 pub(crate) use wire::with_separate_node_budget;
-pub use wire::{MAX_READ_NODES, with_node_budget};
+pub use wire::{MAX_READ_NODES, SAVE_LIMITS, with_node_budget, with_node_budget_in_chunks};
 
 fn yes() -> bool {
     true
@@ -60,7 +63,7 @@ fn one() -> f32 {
 /// the objects that have any of it: every undo step of an edit copies the nodes it changed, so a
 /// small node is a cheap step. Files keep the flat field list either way: a node is written field
 /// by field from where each lives, and read through a flat `NodeWire`.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(from = "NodeWire")]
 pub struct Node {
     pub id: NodeId,
@@ -90,6 +93,33 @@ pub struct Node {
 thread_local! {
     /// How many nodes `==` read the fields of on this thread.
     pub(crate) static NODES_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many nodes [`Node::transform`] transformed on this thread, descendants included.
+    pub(crate) static NODES_TRANSFORMED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Written out and never inlined: a derived `clone` is `#[inline]`, so every codegen unit that copies
+/// a node compiles this and the copies of all the node holds again.
+impl Clone for Node {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        // Every field is named, so that a new one is not left out.
+        let Self { id, name, visible, locked, opacity, blend, isolate, knockout, knockout_shape, appearance, kind, bbox_angle, extras } = self;
+        Self {
+            id: *id,
+            name: name.clone(),
+            visible: *visible,
+            locked: *locked,
+            opacity: *opacity,
+            blend: *blend,
+            isolate: *isolate,
+            knockout: *knockout,
+            knockout_shape: *knockout_shape,
+            appearance: appearance.clone(),
+            kind: kind.clone(),
+            bbox_angle: *bbox_angle,
+            extras: extras.clone(),
+        }
+    }
 }
 
 /// A node equals itself without its fields being read, so comparing two copies of a container

@@ -43,6 +43,7 @@ pub struct Hit {
 pub struct View {
     pub query: String,
     pub results: Vec<Hit>,
+    rows: ResultRows,
     pub selected: Option<usize>,
     pub focus: bool,
     /// The menu state ([`menus::model::state_key`]: commands run, shortcuts, the language,
@@ -50,12 +51,14 @@ pub struct View {
     current_for: Option<u64>,
 }
 
-/// The text of a tool's shortcut in the window's keymap, empty when it has none.
-fn tool_shortcut(app: &VectorcraftApp, id: &str) -> String {
-    tool_shortcut_in(&menus::command_shortcuts(app), id)
+impl View {
+    fn replace_results(&mut self, results: Vec<Hit>) {
+        self.rows = ResultRows::of(&results);
+        self.results = results;
+    }
 }
 
-/// [`tool_shortcut`] looked up in `chord` ([`menus::command_shortcuts`]).
+/// The text of a tool's shortcut in the window's keymap lookup, empty when it has none.
 fn tool_shortcut_in(chord: &dyn Fn(&craft::keymap::CommandRef) -> Option<craft::keymap::Chord>, id: &str) -> String {
     chord(&crate::keymap::command_of(&format!("tool:{id}"))).map_or_else(String::new, |chord| chord.display(crate::keymap::platform()))
 }
@@ -64,7 +67,8 @@ fn tool_shortcut_in(chord: &dyn Fn(&craft::keymap::CommandRef) -> Option<craft::
 /// command, a shortcut or the UI language), keeping the query, the results' order and the selected
 /// result. A command result takes its menu item's current label and place (Show Grid becomes Hide
 /// Grid), and leaves the results when no menu lists it any more, such as a recent file that was
-/// removed.
+/// removed. A tool result takes the tool's current label, and leaves the results when the plug-in
+/// that adds the tool was removed.
 fn refresh(app: &mut VectorcraftApp) {
     let stamp = menus::model::state_key(app, None);
     if app.ui.discover.current_for == Some(stamp) {
@@ -79,12 +83,17 @@ fn refresh(app: &mut VectorcraftApp) {
         }
     }
     let selected = app.ui.discover.selected.take();
-    let mut kept = Vec::with_capacity(app.ui.discover.results.len());
-    for (index, mut hit) in std::mem::take(&mut app.ui.discover.results).into_iter().enumerate() {
+    let results = std::mem::take(&mut app.ui.discover.results);
+    let mut kept = Vec::with_capacity(results.len());
+    let mut selected_row = None;
+    let chord = menus::command_shortcuts(app);
+    for (index, mut hit) in results.into_iter().enumerate() {
         match hit.kind {
             "tool" => {
-                hit.label = crate::i18n::tr(lang, &hit.english_label).into();
-                hit.shortcut = tool_shortcut(app, &hit.id);
+                let Some(tool) = vectorcraft_tools::tool_info(&hit.id) else { continue };
+                hit.english_label = tool.label.into();
+                hit.label = crate::i18n::tool_name(lang, tool).into_owned();
+                hit.shortcut = tool_shortcut_in(&chord, &hit.id);
             }
             "command" => {
                 let same = by_command.get(&(hit.id.as_str(), hit.params.to_string())).map_or(&[][..], Vec::as_slice);
@@ -95,19 +104,22 @@ fn refresh(app: &mut VectorcraftApp) {
                 hit.english_path = entry.path.clone();
                 hit.label = menus::shown_label(app, &hit.id, &hit.params, &hit.english_label);
                 hit.path = entry.shown_path.clone();
-                hit.shortcut = menus::item_shortcut(app, &hit.id, &hit.params)
-                    .or_else(|| menus::shortcut_of(app, &hit.id))
-                    .map(|c| c.to_string())
-                    .unwrap_or_default();
+                hit.shortcut = menus::listed_shortcut_in(&chord, &hit.id, &hit.params).map(|c| c.to_string()).unwrap_or_default();
+            }
+            "tutorial" => {
+                hit.label = crate::i18n::tr(lang, &hit.english_label).into();
+                hit.path = hit.english_path.iter().map(|title| crate::i18n::tr(lang, title).into()).collect();
             }
             _ => {}
         }
         if selected == Some(index) {
-            app.ui.discover.selected = Some(kept.len());
+            selected_row = Some(kept.len());
         }
         kept.push(hit);
     }
-    app.ui.discover.results = kept;
+    drop(chord);
+    app.ui.discover.selected = selected_row;
+    app.ui.discover.replace_results(kept);
     app.ui.discover.current_for = Some(stamp);
 }
 
@@ -115,11 +127,12 @@ fn refresh(app: &mut VectorcraftApp) {
 fn tool_hits(app: &VectorcraftApp) -> Vec<(HelpEntry, Hit)> {
     let lang = crate::i18n::current();
     let chord = menus::command_shortcuts(app);
-    vectorcraft_tools::catalog::all_tools()
+    vectorcraft_tools::catalog::tools()
         .map(|tool| {
-            let label: String = crate::i18n::tr(lang, tool.label).into();
+            let label = crate::i18n::tool_name(lang, tool).into_owned();
             let entry = HelpEntry::new(CommandRef::with_params("learn.locateTool", json!({"tool": tool.id})), label.clone())
                 .with_english(tool.label)
+                .with_ids([tool.id])
                 .with_words(tool.id);
             let hit = Hit {
                 kind: "tool",
@@ -167,17 +180,22 @@ fn command_hits(app: &VectorcraftApp) -> Vec<(HelpEntry, Hit)> {
 
 /// The tutorials, each with the entry the search ranks it by.
 fn tutorial_hits() -> Vec<(HelpEntry, Hit)> {
+    let lang = crate::i18n::current();
     let mut hits = Vec::new();
     for skill in super::learn::catalog::SKILLS {
+        let path: String = crate::i18n::tr(lang, skill.title).into();
         for tutorial in skill.tutorials {
-            let entry = HelpEntry::new(CommandRef::with_params("learn.show", json!({"tutorial": tutorial.id})), tutorial.title)
-                .with_path([skill.title])
-                .with_words(tutorial.id);
+            let label: String = crate::i18n::tr(lang, tutorial.title).into();
+            let entry = HelpEntry::new(CommandRef::with_params("learn.show", json!({"tutorial": tutorial.id})), label.clone())
+                .with_english(tutorial.title)
+                .with_path([path.clone()])
+                .with_ids([tutorial.id])
+                .with_words(format!("{} {}", skill.title, tutorial.id));
             let hit = Hit {
                 kind: "tutorial",
                 id: tutorial.id.into(),
-                label: tutorial.title.into(),
-                path: vec![skill.title.into()],
+                label,
+                path: vec![path.clone()],
                 shortcut: String::new(),
                 english_label: tutorial.title.into(),
                 english_path: vec![skill.title.into()],
@@ -213,9 +231,21 @@ fn results(app: &VectorcraftApp) -> Value {
 
 fn set_query(app: &mut VectorcraftApp, query: &str) {
     app.ui.discover.current_for = Some(menus::model::state_key(app, None));
-    app.ui.discover.results = search(app, query);
+    let results = search(app, query);
+    app.ui.discover.replace_results(results);
     app.ui.discover.query = query.into();
     app.ui.discover.selected = None;
+}
+
+/// Shows the Help panel with the menu command `id` picked, so that the panel tells where its menu row is. When several
+/// rows run the command, `params` picks the row with these params; null picks the first.
+pub(crate) fn show_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<Value, String> {
+    let named = |hit: &Hit| hit.kind == "command" && hit.id == id && (params.is_null() || hit.params == *params);
+    let label = command_hits(app).into_iter().find(|(_, hit)| named(hit)).map(|(_, hit)| hit.label);
+    let label = label.ok_or_else(|| format!("no menu has the command {id}"))?;
+    set_query(app, &label);
+    let at = app.ui.discover.results.iter().position(named);
+    app.run("help.discover.choose", json!({"index": at}))
 }
 
 pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
@@ -246,7 +276,7 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
                 set_query(app, query);
             }
             app.ui.discover.focus = true;
-            crate::panel_docking::reveal_panel(app, ID).map(|_| results(app))
+            crate::panel_docking::reveal_tool_panel(app, ID).map(|_| results(app))
         }
         "help.discover.choose" => {
             let hit = p
@@ -263,39 +293,40 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
                 _ => Ok(json!({"command": hit.id, "path": hit.path, "shortcut": hit.shortcut})),
             };
             outcome.and_then(|outcome| {
-                crate::panel_docking::reveal_panel(app, ID)?;
+                crate::panel_docking::reveal_tool_panel(app, ID)?;
                 app.ui.discover.selected = Some(index);
                 app.ui.discover.focus = true;
                 Ok(json!({"result": hit, "location": outcome}))
             })
         }
-        "help.discover.back" => {
+        "help.discover.back" => crate::panel_docking::reveal_tool_panel(app, ID).map(|_| {
             app.ui.discover.selected = None;
             app.ui.discover.focus = true;
-            Ok(results(app))
-        }
+            results(app)
+        }),
         _ => return None,
     })
 }
 
 /// One row of the results list: a section heading, or a result by its position in `View::results`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum ResultRow {
     Heading(&'static str),
     Hit(usize),
 }
 
 /// The results list's rows: each section that has results, under its heading.
+#[derive(Clone, Debug, Default)]
 struct ResultRows(Vec<ResultRow>);
 
 impl ResultRows {
     fn of(results: &[Hit]) -> Self {
         let mut rows = Vec::with_capacity(results.len() + SECTIONS.len());
         for kind in SECTIONS {
-            let hits: Vec<usize> = results.iter().enumerate().filter(|(_, hit)| hit.kind == kind).map(|(index, _)| index).collect();
-            if !hits.is_empty() {
+            let mut hits = results.iter().enumerate().filter(|(_, hit)| hit.kind == kind).map(|(index, _)| index).peekable();
+            if hits.peek().is_some() {
                 rows.push(ResultRow::Heading(kind));
-                rows.extend(hits.into_iter().map(ResultRow::Hit));
+                rows.extend(hits.map(ResultRow::Hit));
             }
         }
         ResultRows(rows)
@@ -386,14 +417,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         if app.ui.discover.results.is_empty() && !query.trim().is_empty() {
             Text::new(tl!("No results").to_string()).show(ui);
         }
-        let rows = ResultRows::of(&app.ui.discover.results);
+        let rows = &app.ui.discover.rows;
         let hits = &app.ui.discover.results;
         let mut selection = Selection::default();
         List::new(tl!("Search").to_string())
             .id_salt("discover-results")
             .select(SelectMode::Single)
             .selection(Bind::bound(&mut selection))
-            .show_items(ui, &rows, &mut |at, _| match rows.0.get(*at) {
+            .show_items(ui, rows, &mut |at, _| match rows.0.get(*at) {
                 Some(ResultRow::Heading(kind)) => ListRow::new(section_title(kind)).section_heading(),
                 Some(ResultRow::Hit(index)) => match hits.get(*index) {
                     Some(hit) => ListRow::new(hit.label.clone()).tooltip(hit.path.join(" › ")),

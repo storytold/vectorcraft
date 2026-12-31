@@ -27,14 +27,13 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Weak};
 
-use craft::behavior::{EditEvent, EditEvents, Mixed, Selection, SelectionChange, keyed};
+use craft::behavior::{EditEvent, EditEvents, Mixed, Selection, keyed};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, Sampler as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, FieldLayout, Props as _, Sampler as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::dialog::{Dialog, DialogId, DialogOutput, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
-use craft::ui::display::Text;
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
-use craft::ui::list::ThumbAspect;
+use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::{HAlign, IconSpec, TextRun};
 use craft::ui::runtime::env::{Env, Label, LengthUnits};
@@ -49,9 +48,11 @@ use egui::{Context, Ui};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Selection as ArtworkSelection;
 use vectorcraft_doc::text::{LIST_HANGING_INDENT, LIST_LEVELS, MAX_LIST_START, NumberStyle, ParaList};
+use vectorcraft_engine::cmd::type_selection::TYPE_SELECTION;
 
 use crate::VectorcraftApp;
 use crate::panels::paragraph::BulletGlyph;
+use crate::tab_picks::picked_tab;
 
 use super::host::preview_canvas;
 use super::preview::LivePreview;
@@ -94,6 +95,20 @@ impl ListTab {
         match self {
             ListTab::Bullets => TABS[0],
             ListTab::Numbers => TABS[1],
+        }
+    }
+
+    /// The strip of the Bullets and Numbers tabs, which shows this tab and sets it to the one picked.
+    fn pick(&mut self, ui: &mut Ui) {
+        let tabs = [(ListTab::Bullets, tl!("Bullets")), (ListTab::Numbers, tl!("Numbers"))];
+        let source = keyed(&tabs[..], |tab: &(ListTab, &'static str)| tab.0).with_text(|tab| Cow::Borrowed(tab.1));
+        let out = TabStrip::new(tl!("Bullets and Numbering")).kind(TabKind::Text).shown(*self).natural_height(true).show_items(
+            ui,
+            &source,
+            &mut |key, _| Tab::new(tabs.iter().find(|tab| tab.0 == *key).map_or("", |tab| tab.1)),
+        );
+        if let Some(tab) = picked_tab(out, Some(&*self)) {
+            *self = tab;
         }
     }
 }
@@ -227,7 +242,9 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     // While typing, the dialog acts on the paragraphs of the text being edited.
     let mut targets = json!({});
     if let Some((id, a, b)) = crate::panels::character::text_editing_kept(app)? {
-        targets = json!({"ids": [id.0], "start": a, "end": b});
+        targets = json!({"ids": [id.0], "start": a, "end": b, TYPE_SELECTION: true});
+    } else {
+        crate::panels::character::target_selected_stories(app, &mut targets);
     }
     let mut values = Map::new();
     let list = shared_para(app, |p| kind(p.list));
@@ -284,7 +301,7 @@ impl BulletsDialog {
     /// The tabs, the Level field, the presets of the shown tab and the Position group.
     fn body(&mut self, ui: &mut Ui) {
         Stack::new().show(ui, |ui, _| {
-            self.tabs(ui);
+            self.tab.pick(ui);
             Field::new(tl!("Level:")).id_salt("listLevel").show(ui, |ui, _| self.level(ui));
             match self.tab {
                 ListTab::Bullets => self.bullet_tab(ui),
@@ -298,24 +315,6 @@ impl BulletsDialog {
                     .show(ui, |ui, _| self.indent(ui, "firstLineIndent", tl!("First Line Indent:")));
             });
         });
-    }
-
-    /// The Bullets and Numbers tabs.
-    fn tabs(&mut self, ui: &mut Ui) {
-        let tabs = [(ListTab::Bullets, tl!("Bullets")), (ListTab::Numbers, tl!("Numbers"))];
-        let source = keyed(&tabs[..], |tab: &(ListTab, &'static str)| tab.0).with_text(|tab| Cow::Borrowed(tab.1));
-        let out = TabStrip::new(tl!("Bullets and Numbering")).kind(TabKind::Text).shown(self.tab).natural_height(true).show_items(
-            ui,
-            &source,
-            &mut |key, _| Tab::new(tabs.iter().find(|tab| tab.0 == *key).map_or("", |tab| tab.1)),
-        );
-        for event in out.response.events {
-            if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
-                && let Some(&picked) = keys.last()
-            {
-                self.tab = picked;
-            }
-        }
     }
 
     /// The Level field: the paragraphs' list level, 1 to 9, blank where they differ.
@@ -339,7 +338,7 @@ impl BulletsDialog {
         }
     }
 
-    /// The Bullets tab: the bullet presets in a row, None first, the one the dialog applies selected.
+    /// The Bullets tab: the bullet presets, None first, the one the dialog applies selected.
     fn bullet_tab(&mut self, ui: &mut Ui) {
         let presets = crate::panels::paragraph::bullet_presets();
         let shown = self.fields.get("bullet").and_then(Value::as_str);
@@ -348,7 +347,6 @@ impl BulletsDialog {
             Some("bullet") => presets.iter().position(|(_, key, _)| shown == Some(*key)),
             _ => None,
         };
-        Text::new(tl!("Bullet Character:")).show(ui);
         let tiles: Vec<Preset> = presets
             .iter()
             .enumerate()
@@ -362,7 +360,7 @@ impl BulletsDialog {
         }
     }
 
-    /// The Numbers tab: None and the number styles in a row, each shown by its first two numbers, the
+    /// The Numbers tab: None and the number styles, each shown by its first two numbers, the
     /// one the dialog applies selected.
     fn number_tab(&mut self, ui: &mut Ui) {
         let shown = self.fields.get("number").and_then(|v| serde_json::from_value::<NumberStyle>(v.clone()).ok());
@@ -371,7 +369,6 @@ impl BulletsDialog {
             Some("number") => shown.and_then(|s| NumberStyle::ALL.iter().position(|&n| n == s)).map(|i| i + 1),
             _ => None,
         };
-        Text::new(tl!("Number Style:")).show(ui);
         // Screen readers name each style by its first three numbers, as the Numbered List presets do.
         let none = Preset { at: 0, name: tl!("None").to_owned(), face: Face::Glyph(BulletGlyph::of(None)) };
         let styles = NumberStyle::ALL.iter().enumerate().map(|(i, &style)| Preset {
@@ -434,23 +431,26 @@ impl BulletsDialog {
     }
 }
 
-/// A row of preset tiles named `label`, `current` selected, one tile of each of `presets`. Returns the tile the user
-/// picked this pass, never the one already selected.
+/// The caption `label` over the preset tiles that it names, one of each of `presets` in as many rows as they need,
+/// `current` selected.
+/// Returns the tile the user picked this pass, never the one already selected.
 fn preset_row(ui: &mut Ui, label: &'static str, presets: &[Preset], current: Option<usize>) -> Option<usize> {
     let mut selection = current.map_or_else(Selection::default, Selection::single);
     let source = keyed(presets, |p: &Preset| p.at);
-    let grid = TileGrid::new(label).select(SelectMode::Single).caption(CaptionPlace::None).natural_height(true);
-    let _ = grid.selection(Bind::bound(&mut selection)).show_items(ui, &source, &mut |at, _| {
-        let Some(preset) = presets.get(*at) else { return Tile::new(String::new()) };
-        let face = preset.face.clone();
-        Tile::new(preset.name.clone()).thumb(ThumbAspect::SQUARE, move |cx, rect| {
-            cx.with_draw(|draw| match &face {
-                Face::Glyph(glyph) => draw.icon(rect, &IconSpec::glyph(*glyph)),
-                Face::Text(text) => {
-                    let _ = draw.text(rect, &TextRun::new(text.as_str()).align(HAlign::Center));
-                }
+    Field::new(label).layout(FieldLayout::Above).show(ui, |ui, _| {
+        let grid = TileGrid::new(label).select(SelectMode::Single).caption(CaptionPlace::None).natural_height(true);
+        let _ = grid.thumb_size(ThumbSize::Large).selection(Bind::bound(&mut selection)).show_items(ui, &source, &mut |at, _| {
+            let Some(preset) = presets.get(*at) else { return Tile::new(String::new()) };
+            let face = preset.face.clone();
+            Tile::new(preset.name.clone()).thumb(ThumbAspect::SQUARE, move |cx, rect| {
+                cx.with_draw(|draw| match &face {
+                    Face::Glyph(glyph) => draw.icon(rect, &IconSpec::glyph(*glyph)),
+                    Face::Text(text) => {
+                        let _ = draw.text(rect, &TextRun::new(text.as_str()).align(HAlign::Center));
+                    }
+                })
             })
-        })
+        });
     });
     selection.lead.filter(|at| Some(*at) != current)
 }
@@ -554,7 +554,7 @@ fn params(d: &BulletsDialog) -> Map<String, Value> {
 
 /// Does `p` change anything (more than the targets)?
 fn changes(p: &Map<String, Value>) -> bool {
-    p.keys().any(|k| !matches!(k.as_str(), "ids" | "start" | "end"))
+    p.keys().any(|k| !matches!(k.as_str(), "ids" | "start" | "end" | TYPE_SELECTION))
 }
 
 impl StackDialog for BulletsDialog {
@@ -619,6 +619,8 @@ impl StackDialog for BulletsDialog {
         fields.insert("tab".into(), json!(self.tab.key()));
         Some(Value::Object(fields))
     }
+
+    super::batch::sets_all_or_none!(tab, fields);
 
     fn set_json_field(&mut self, _: &Context, field: &str, value: Value) -> Result<(), String> {
         if field == "tab" {
@@ -773,6 +775,19 @@ mod tests {
         with_dialog(app, |d| params(d))
     }
 
+    #[test]
+    fn selecting_one_frame_targets_the_whole_story() {
+        let (mut app, first) = app();
+        let second = app.run("shape.rectangle", json!({"x": 230, "y": 10, "width": 150, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [first, second]})).unwrap();
+        app.run("text.thread.create", json!({})).unwrap();
+        app.run("select.set", json!({"ids": [second]})).unwrap();
+        app.run("ui.bulletsAndNumbering", json!({})).unwrap();
+        let p = sent(&app);
+        assert_eq!(p.get("ids"), Some(&json!([first, second])));
+        assert_eq!(p.get(TYPE_SELECTION), Some(&json!(true)));
+    }
+
     fn other_drawing(app: &mut VectorcraftApp) -> u64 {
         app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
         let id = app.run("text.create", json!({"x": 15, "y": 10, "text": "Other\nDrawing", "area": {"width": 200, "height": 100}})).unwrap()["id"]
@@ -780,6 +795,32 @@ mod tests {
             .unwrap();
         app.run("select.set", json!({"ids": [id]})).unwrap();
         id
+    }
+
+    /// A refused batch leaves out a list field that the paragraphs do not have.
+    #[test]
+    fn a_refused_batch_adds_no_list_field() {
+        let (mut app, _) = app();
+        app.run("ui.bulletsAndNumbering", json!({})).unwrap();
+        let before = fields(&app);
+        assert!(before.get("bullet").is_none(), "{before}");
+        crate::dialogs::batch::refused_in::<BulletsDialog>(&app, &[("bullet", json!("square")), ("tab", json!("nowhere"))]);
+        assert_eq!(fields(&app), before);
+    }
+
+    /// In a strip too narrow for both tabs, the More tabs menu opens the tab that does not fit.
+    #[test]
+    fn the_more_tabs_menu_opens_the_numbers_tab() {
+        let shown = std::rc::Rc::new(std::cell::Cell::new(ListTab::Bullets));
+        let drawn = std::rc::Rc::clone(&shown);
+        let app = VectorcraftApp::new(Session::new(), Default::default());
+        let mut panel = crate::tests::panel_harness::Panel::showing(app, move |_, ui| {
+            let mut tab = drawn.get();
+            tab.pick(ui);
+            drawn.set(tab);
+        });
+        panel.pick_hidden_tab("Numbers");
+        assert_eq!(shown.get(), ListTab::Numbers);
     }
 
     #[test]
@@ -1101,7 +1142,10 @@ mod tests {
         let undo = app.session.active().unwrap().history.undo.len();
         app.run("ui.bulletsAndNumbering", json!({})).unwrap();
         set(&mut app, "listAlign", json!("right"));
-        assert!(!changes(&sent(&app)));
+        let p = sent(&app);
+        assert_eq!(p.get("ids"), Some(&json!([id])));
+        assert_eq!(p.get(TYPE_SELECTION), Some(&json!(true)));
+        assert!(!changes(&p));
         frame(&mut app);
         assert!(!app.session.in_interaction(), "no preview");
         ok(&mut app);

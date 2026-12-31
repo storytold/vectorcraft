@@ -106,7 +106,7 @@ fn example_desaturate_keeps_the_geometry_exactly() {
     let id = d.insert(Some(layer), usize::MAX, n).unwrap();
     let before = d.node(id).unwrap().kind.clone();
     let out = p.run(&objects::encode_input(&d, &[id]), b"{}").unwrap();
-    objects::apply_output(&mut d, &[id], objects::decode(&out).unwrap(), None, &|fx, _| Ok(fx.to_vec())).unwrap();
+    objects::apply_output(&mut d, &[id], objects::decode(&out).unwrap(), None, &|_, fx, _| Ok(fx.to_vec())).unwrap();
     let after = d.node(id).unwrap();
     assert!(after.kind == before, "the path or its live shape changed");
     assert!(after.appearance != red, "the fill was not desaturated");
@@ -387,7 +387,8 @@ fn a_heavy_filter_finishes_what_a_light_one_cannot() {
     assert_eq!(run_err(&light, Limits::default()), Error::Limit(INSTRUCTION_BUDGET.into()));
     let p = Plugin::load(&heavy, Limits::default()).unwrap();
     assert_eq!((p.limits().fuel_base, p.limits().wall_time_ms), (HEAVY_FUEL, HEAVY_WALL_TIME_MS));
-    assert_eq!(heavy_terms(), (5, 20));
+    assert_eq!(heavy_terms(Kind::Filter), (5, 20));
+    assert_eq!(heavy_terms(Kind::Exporter), (5, 10));
     assert_eq!(p.run(INPUT.as_bytes(), b"{}").unwrap(), INPUT.as_bytes());
 }
 
@@ -427,6 +428,23 @@ fn an_exporter_returns_its_file_with_an_export_s_budget() {
     let importer = Plugin::load(&build(&tpl::returning(&tpl::importer("test.reads", r#"["tst"]"#, "{}"), "{}")), Limits::default()).unwrap();
     let e = export::run(&importer, b"{}", &Value::Null, target).unwrap_err();
     assert!(e.to_string().contains("is a plug-in of kind `importer`, not an exporter"), "{e}");
+}
+
+/// A heavy exporter's export gets the larger budget its host allows for one: an export that needs
+/// more than an export's usual instructions finishes when its exporter is heavy and is stopped when
+/// it isn't.
+#[test]
+fn a_heavy_exporter_finishes_what_a_plain_one_cannot() {
+    use vectorcraft_plugins::export::{self, Target};
+    let target = Target { extension: "tst", name: "a" };
+    let limits = Limits { fuel_per_byte: 0, export_fuel: 500_000, heavy_export_fuel: 100_000_000, ..Limits::default() };
+    let plain = tpl::exporter("test.export.plain", r#"["tst"]"#, "{}");
+    let heavy = plain.replace("test.export.plain", "test.export.heavy").replace(r#""kind":"exporter""#, r#""kind":"exporter","budget":"heavy""#);
+    let load = |m: &str| Plugin::load(&build(&tpl::spinning(m, 1_000_000, r#"{"dataBase64":"SGk="}"#)), limits.clone()).unwrap();
+    let (plain, heavy) = (load(&plain), load(&heavy));
+    let run = |p: &Plugin| export::run(p, b"{}", &Value::Null, target).map(|out| out.data_base64);
+    assert_eq!(run(&plain), Err(Error::Limit("instruction budget".into())));
+    assert_eq!(run(&heavy), Ok("SGk=".to_string()));
 }
 
 /// An importer runs on an import's budget, which replaces its own instruction and time budgets and
@@ -477,8 +495,67 @@ fn the_echo_exporter_writes_what_it_is_given() {
     for doc in ["{}", r#"{"a":1}"#, r#"{"ab":12}"#, r#"{"format":"vectorcraft","é":"\u0000"}"#] {
         assert_eq!(decoded(export::run(&input, doc.as_bytes(), &Value::Null, target).unwrap()), doc);
     }
-    let sent: Value = serde_json::from_str(&decoded(export::run(&params, b"{}", &Value::Null, target).unwrap())).unwrap();
+    let mut sent: Value = serde_json::from_str(&decoded(export::run(&params, b"{}", &Value::Null, target).unwrap())).unwrap();
+    for key in ["fuel", "timeMs"] {
+        assert!(sent["_context"][key].as_u64().is_some_and(|f| f > 0), "{key}: {sent}");
+        sent["_context"].as_object_mut().unwrap().remove(key);
+    }
     assert_eq!(sent, json!({"_context": {"mode": "export", "extension": "txt", "name": "a"}}));
+}
+
+/// An export's `_context.fuel` is the instructions the run gets: an export that needs more than it
+/// is told is stopped, one that needs less finishes, and a longer document is told more. Its
+/// `_context.timeMs` is the time budget it runs on, an export's, not the plug-in's own.
+#[test]
+fn an_export_is_told_the_instructions_it_may_run() {
+    use vectorcraft_plugins::export::{self, Target};
+    let target = Target { extension: "tst", name: "a" };
+    let limits = Limits { export_fuel: 500_000, fuel_per_byte: 1_000, wall_time_ms: 8_000, export_wall_time_ms: 7_000, ..Limits::default() };
+    let manifest = tpl::exporter("test.export.fuel", r#"["tst"]"#, "{}");
+    let echo = Plugin::load(&build(&tpl::echo_exporter(&manifest, tpl::Echo::Params)), limits.clone()).unwrap();
+    let told = |doc: &[u8], key: &str| -> u64 {
+        let out = export::run(&echo, doc, &Value::Null, target).unwrap();
+        let sent: Value = serde_json::from_slice(&base64_decode(&out.data_base64)).unwrap();
+        sent["_context"][key].as_u64().unwrap()
+    };
+    let (short, long) = (told(b"{}", "fuel"), told(br#"{"objects":[1,2,3,4,5,6,7,8,9]}"#, "fuel"));
+    assert!(long > short, "{long} {short}");
+    let time = told(b"{}", "timeMs");
+    assert_eq!(time, export::limits(&echo).wall_time_ms);
+    assert_ne!(time, limits.wall_time_ms);
+    // A run of more steps than it is told instructions is stopped; one of a fiftieth of them finishes.
+    let spin = |steps: u64| Plugin::load(&build(&tpl::spinning(&manifest, steps, r#"{"dataBase64":""}"#)), limits.clone()).unwrap();
+    assert_eq!(export::run(&spin(short), b"{}", &Value::Null, target).map(|_| ()), Err(Error::Limit("instruction budget".into())));
+    assert!(export::run(&spin(short / 50), b"{}", &Value::Null, target).is_ok());
+}
+
+/// An import's and a place's `_context` name the instructions the run gets and its time budget, as
+/// an export's do: an import that needs more instructions than it is told is stopped, one that
+/// needs less finishes, a longer file is told more, and the time is an import's budget.
+#[test]
+fn an_import_is_told_the_instructions_it_may_run() {
+    use vectorcraft_plugins::import::{self, Mode, Source};
+    let source = Source { extension: "tst", name: "a" };
+    let limits = Limits { export_fuel: 500_000, fuel_per_byte: 1_000, wall_time_ms: 8_000, export_wall_time_ms: 7_000, ..Limits::default() };
+    let manifest = r#"{"id":"test.import.fuel","name":"Test","version":"1","kind":"importer","extensions":["tst"],"place":true,"params":{}}"#;
+    let one = r#"{"objects":[{"type":"path","path":{"subpaths":[{"closed":false,"anchors":[{"p":[0,0]},{"p":[1,0]}]}]}}]}"#;
+    let budget = import::limits(&Plugin::load(&build(&tpl::returning(manifest, one)), limits.clone()).unwrap());
+    let (short, long) = (br#"{}"#.as_slice(), br#"{"objects":[1,2,3,4,5,6,7,8,9]}"#.as_slice());
+    assert!(budget.run_fuel(long.len()) > budget.run_fuel(short.len()));
+    assert_ne!(budget.wall_time_ms, limits.wall_time_ms);
+    // The importer finds what it is told among its parameters, or declines.
+    for (file, mode) in [(short, Mode::Import), (long, Mode::Import), (short, Mode::Place)] {
+        for needle in [format!(r#""fuel":{},"#, budget.run_fuel(file.len())), format!(r#""timeMs":{}}}"#, budget.wall_time_ms)] {
+            let wasm = build(&tpl::when_given_else(manifest, tpl::Given::Params, &needle, one, r#"{"error":"not told"}"#));
+            let p = Plugin::load(&wasm, limits.clone()).unwrap();
+            assert_eq!(import::run_as(&p, file, &Value::Null, source, mode).map(|i| i.objects.len()), Ok(1), "{needle}");
+        }
+    }
+    // A run of more steps than it is told instructions is stopped; one of a fiftieth of them finishes.
+    let told = budget.run_fuel(short.len());
+    let spin = |steps: u64| Plugin::load(&build(&tpl::spinning(manifest, steps, one)), limits.clone()).unwrap();
+    assert_eq!(import::run(&spin(told), short, &Value::Null, source).map(|_| ()), Err(Error::Limit("instruction budget".into())));
+    assert!(import::run(&spin(told / 50), short, &Value::Null, source).is_ok());
 }
 
 /// Standard base64 (RFC 4648, padded), decoded here so the test needs no other crate.
@@ -709,6 +786,23 @@ fn a_sectioned_module_s_imports_and_exports_are_checked_before_it_runs() {
     let at_limits = tpl::sectioned(SECTION, tpl::ECHO, "(table 100000 funcref) (table 0 funcref) (table 0 externref) (table 2 3 funcref)", 1);
     let p = Plugin::load(&build(&at_limits), Limits::default()).unwrap();
     assert_eq!(p.run(INPUT.as_bytes(), b"{}").unwrap(), INPUT.as_bytes());
+}
+
+/// A tool whose initial memory is past the smaller limit of a tool's runs doesn't load, whichever
+/// way its manifest is read.
+#[test]
+fn a_tool_s_initial_memory_fits_the_limit_of_its_runs() {
+    let manifest =
+        r#"{"id":"test.tool.memory","name":"T","version":"1.0.0","abi":1,"api":8,"kind":"tool","toolGroup":"pen","permissions":["ui.tool"]}"#;
+    let most = (vectorcraft_plugins::tool::MAX_MEMORY >> 16) as u32;
+    for text in [tpl::module, tpl::sectioned] {
+        let load = |pages: u32| Plugin::load(&build(&text(manifest, tpl::ECHO, "", pages)), Limits::default());
+        assert!(load(most).is_ok());
+        let e = load(most + 1).unwrap_err().to_string();
+        assert!(e.contains("the module's initial memory"), "{e}");
+    }
+    let e = Plugin::load_checked(&build(&tpl::module(manifest, tpl::ECHO, "", most + 1)), Limits::default(), manifest.as_bytes()).unwrap_err();
+    assert!(e.to_string().contains("the module's initial memory"), "{e}");
 }
 
 /// Progress is clamped and passed on to the caller's sink as a share; the run's last report is kept.
@@ -1287,12 +1381,9 @@ fn vc_event_is_given_the_event_and_its_code_is_checked() {
     let (r, report) = p.run_event(event, None);
     r.unwrap();
     assert_eq!(report.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), [std::str::from_utf8(event).unwrap()]);
-    for (handler, says) in [
-        ("(i32.const 3)", "vc_event returned 3"),
-        ("unreachable", "trapped"),
-        // The instruction budget, or the time budget on a loaded machine.
-        ("(loop $l (br $l)) (i32.const 0)", "budget"),
-    ] {
+    for (handler, says) in
+        [("(i32.const 3)", "vc_event returned 3"), ("unreachable", "trapped"), ("(loop $l (br $l)) (i32.const 0)", INSTRUCTION_BUDGET)]
+    {
         let p = Plugin::load(&build(&tpl::reacting(&manifest, tpl::HOST_IMPORTS, handler)), Limits::default()).unwrap();
         let e = p.run_event(event, None).0.unwrap_err().to_string();
         assert!(e.contains(says), "{handler}: {e}");
@@ -1307,8 +1398,7 @@ fn vc_event_is_given_the_event_and_its_code_is_checked() {
 
 /// The start function, `vc_alloc` and `vc_event` share one event budget: work that fits it in the
 /// handler alone fits it no longer when the start function has done as much first. The budget is
-/// 200,000 instructions, which run in far less than the 200 ms an event is given, so the run that
-/// fails is stopped by its instruction budget.
+/// 200,000 instructions, and the run that fails is stopped by it.
 #[test]
 fn a_handler_and_its_start_function_share_the_event_budget() {
     let manifest = reacting_manifest("test.events.shared", r#"["layer.changed"]"#);
@@ -1336,6 +1426,128 @@ fn a_handler_and_its_start_function_share_the_event_budget() {
     assert!(plugin(0, k).run_event(event, None).0.is_ok());
     let e = plugin(k, k).run_event(event, None).0.unwrap_err().to_string();
     assert!(e.contains("instruction budget"), "{e}");
+}
+
+/// In a test build a tool event and an event handler that take half a minute, far longer than the app
+/// gives them, still finish, so a loaded machine doesn't end the ones of other tests. Both still end
+/// with the time budget once the longer one has passed, and at once when they are given no time. A
+/// filter's run keeps the time it is given.
+#[test]
+fn a_test_build_gives_events_time_on_a_loaded_machine() {
+    use vectorcraft_plugins::steady::{EVENT_WALL_TIME_MS, with_time_passed};
+    let out_of_time = || Error::Limit(TIME_BUDGET.into());
+    let half = EVENT_WALL_TIME_MS / 2;
+
+    let manifest =
+        r#"{"id":"test.tool.slow","name":"T","version":"1.0.0","abi":1,"api":8,"kind":"tool","toolGroup":"pen","permissions":["ui.tool"]}"#;
+    let tool = Plugin::load(&module(manifest, tpl::ECHO, ""), Limits::default()).unwrap();
+    let run = || tool.run(b"{}", b"{}");
+    assert_eq!(with_time_passed(half, run), Ok(b"{}".to_vec()));
+    assert_eq!(with_time_passed(EVENT_WALL_TIME_MS, run), Err(out_of_time()));
+    let no_time = Limits { wall_time_ms: 0, ..tool.limits().clone() };
+    assert_eq!(tool.run_limited(b"{}", b"{}", &no_time), Err(out_of_time()));
+
+    // Its manifest is in a custom section, so it also loads when its code gets no time.
+    let manifest = r#"{"id":"test.events.slow","name":"T","kind":"filter","api":2,"permissions":["events"],"events":["layer.changed"],"abi":1}"#;
+    let handles = r#"(func (export "vc_event") (param i32 i32) (result i32) (i32.const 0))"#;
+    let handler = build(&tpl::sectioned(manifest, tpl::ECHO, handles, 1));
+    let event = br#"{"type":"layer.changed","document":1}"#;
+    let given = |limits: Limits| Plugin::load(&handler, limits).unwrap().run_event(event, None).0;
+    assert_eq!(with_time_passed(half, || given(Limits::default())), Ok(()));
+    assert_eq!(with_time_passed(EVENT_WALL_TIME_MS, || given(Limits::default())), Err(out_of_time()));
+    assert_eq!(given(Limits { wall_time_ms: 0, ..Limits::default() }), Err(out_of_time()));
+
+    let filter = Plugin::load(&ok_module(tpl::ECHO), Limits::default()).unwrap();
+    let short = Limits { wall_time_ms: half, ..filter.limits().clone() };
+    assert_eq!(with_time_passed(half, || filter.run_limited(b"{}", b"{}", &short)), Err(out_of_time()));
+}
+
+/// Work that a press has the instructions for is too much for a hover event, and a tool without
+/// `ui.hover` gets none.
+#[test]
+fn a_hover_event_has_a_smaller_budget_than_a_press() {
+    use vectorcraft_plugins::tool::{self, EventKind, Gesture, Given};
+    let run = |permissions: &str, kind: EventKind, turns: u32| {
+        let manifest = format!(
+            r#"{{"id":"test.tool.hovers","name":"T","version":"1.0.0","abi":1,"api":10,"kind":"tool","toolGroup":"pen","permissions":{permissions}}}"#
+        );
+        let burn = format!(
+            "(local $k i32) (local.set $k (i32.const {turns}))
+    (loop $l (br_if $l (local.tee $k (i32.sub (local.get $k) (i32.const 1)))))"
+        );
+        let plugin = Plugin::load(&build(&tpl::with_imports(&manifest, "", &burn, "{}")), Limits::default()).unwrap();
+        let at = craft_geom::Point::new(1.0, 2.0);
+        let gesture =
+            Gesture { kind, press: at, pos: at, shift: false, alt: false, cmd: false, pressure: 1.0, steps: [0, 0], tolerance: 4.0, moved: false };
+        let params = serde_json::Map::new();
+        tool::run(&plugin, &Given { gesture, state: &Value::Null, params: &params, objects: None, selection: None, selected: None }).map(drop)
+    };
+    let hovers = r#"["ui.tool","ui.hover"]"#;
+    let mut turns = 1u32 << 16;
+    while run(hovers, EventKind::Hover, turns).is_ok() {
+        turns *= 2;
+        assert!(turns < 1 << 30, "a hover event that never runs out of its budget");
+    }
+    assert_eq!(run(hovers, EventKind::Hover, turns), Err(Error::Limit(INSTRUCTION_BUDGET.into())));
+    assert_eq!(run(hovers, EventKind::Down, turns), Ok(()));
+    let refused = run(r#"["ui.tool"]"#, EventKind::Hover, 1).unwrap_err().to_string();
+    assert!(refused.contains("ui.hover"), "{refused}");
+}
+
+#[test]
+fn hover_events_stop_at_the_runtime_deadline() {
+    use vectorcraft_plugins::steady::{EVENT_WALL_TIME_MS, with_time_passed};
+    use vectorcraft_plugins::tool::{self, EventKind, Gesture, Given};
+
+    let manifest = r#"{"id":"test.tool.deadline","name":"T","version":"1.0.0","abi":1,"api":10,"kind":"tool","toolGroup":"pen","permissions":["ui.tool","ui.hover"]}"#;
+    let plugin = Plugin::load(&build(&tpl::returning(manifest, "{}")), Limits::default()).unwrap();
+    let at = craft_geom::Point::new(1.0, 2.0);
+    let params = serde_json::Map::new();
+    for kind in [EventKind::Hover, EventKind::HoverEnd] {
+        let gesture =
+            Gesture { kind, press: at, pos: at, shift: false, alt: false, cmd: false, pressure: 0.0, steps: [0, 0], tolerance: 4.0, moved: false };
+        let given = Given { gesture, state: &Value::Null, params: &params, objects: None, selection: None, selected: None };
+        let run = || tool::run(&plugin, &given).map(drop);
+        assert_eq!(with_time_passed(EVENT_WALL_TIME_MS / 2, run), Ok(()));
+        assert_eq!(with_time_passed(EVENT_WALL_TIME_MS, run), Err(Error::Limit(TIME_BUDGET.into())));
+    }
+}
+
+/// The start function, both `vc_alloc` calls and `vc_run` of a tool share one event's budget of
+/// 200,000 instructions: work that fits it in any one of them doesn't fit twice.
+#[test]
+fn a_tool_s_start_function_allocations_and_run_share_the_event_budget() {
+    let manifest =
+        r#"{"id":"test.tool.shared","name":"T","version":"1.0.0","abi":1,"api":8,"kind":"tool","toolGroup":"pen","permissions":["ui.tool"]}"#;
+    let run = |start: u32, alloc: u32, run: u32| {
+        let extra = format!(
+            r#"(func $burn (param $k i32) (block $b (loop $l
+      (br_if $b (i32.eqz (local.get $k)))
+      (local.set $k (i32.sub (local.get $k) (i32.const 1)))
+      (br $l))))
+  (func $s (call $burn (i32.const {start}))) (start $s)"#
+        );
+        let text = tpl::module(manifest, &format!("(call $burn (i32.const {run})) {}", tpl::ECHO), &extra, 1);
+        let grow = "(local.set $old (memory.grow";
+        assert_eq!(text.matches(grow).count(), 1, "`vc_alloc` grows memory once");
+        let text = text.replace(grow, &format!("(call $burn (i32.const {alloc})) {grow}"));
+        let limits = Limits { fuel_base: 200_000, fuel_per_byte: 0, ..Limits::default() };
+        Plugin::load(&build(&text), limits).unwrap().run(b"{}", b"{}")
+    };
+    let over = || Err(Error::Limit(INSTRUCTION_BUDGET.into()));
+    // The most loop turns, doubling, that fit the budget in `vc_run` alone.
+    let mut k = 1u32 << 8;
+    while run(0, 0, k * 2).is_ok() {
+        k *= 2;
+        assert!(k < 1 << 30, "a run that never runs out of its budget");
+    }
+    assert_eq!(run(0, 0, k * 2), over());
+    let done = || Ok(b"{}".to_vec());
+    assert_eq!((run(k, 0, 0), run(0, k / 2, 0), run(0, 0, k)), (done(), done(), done()), "each alone fits");
+    assert_eq!(run(k, 0, k), over(), "the start function and `vc_run`");
+    assert_eq!(run(0, k, 0), over(), "the two `vc_alloc` calls");
+    assert_eq!(run(k, k / 2, 0), over(), "the start function and `vc_alloc`");
+    assert_eq!(run(0, k / 2, k), over(), "`vc_alloc` and `vc_run`");
 }
 
 /// A heavy filter installs once the user agrees, which loading a folder doesn't ask: it is skipped
@@ -1402,5 +1614,19 @@ fn a_live_effect_shows_an_overlay_with_or_instead_of_its_geometry() {
     assert!(why.contains("`overlay`") && why.contains(&format!("`api` {level}")), "{why}");
     for id in ["test.overlay.only", "test.overlay.both", "test.overlay.none", "test.overlay.bad", "test.overlay.early"] {
         registry::remove(id);
+    }
+}
+
+#[test]
+fn content_subscriptions_validate_new_names_and_reject_duplicates() {
+    let manifest = reacting_manifest("test.events.content", r#"["document.changed"]"#);
+    assert!(Plugin::load(&build(&tpl::reacting(&manifest, tpl::HOST_IMPORTS, tpl::LOG_EVENT)), Limits::default()).is_ok());
+    let duplicate = reacting_manifest("test.events.content", r#"["document.changed","document.changed"]"#);
+    assert!(Plugin::load(&build(&tpl::reacting(&duplicate, tpl::HOST_IMPORTS, tpl::LOG_EVENT)), Limits::default()).is_err());
+
+    for (subscriptions, valid) in [(r#"["document","selection"]"#, true), (r#"["document","document"]"#, false), (r#"["document.changed"]"#, false)] {
+        let manifest = tpl::panel("test.panel.content", r#"["select.all"]"#, subscriptions);
+        let wasm = build(&tpl::returning(&manifest, r#"{"panel":{}}"#));
+        assert_eq!(Plugin::load(&wasm, Limits::default()).is_ok(), valid, "{subscriptions}");
     }
 }

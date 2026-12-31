@@ -7,6 +7,8 @@ use vectorcraft_render::effects;
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, fileio, has_doc, switch_or, text_param};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ambientcg;
 mod formats;
 pub(crate) mod gltf;
 #[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
@@ -37,7 +39,7 @@ const C: &str = "material";
 const LIBRARY_SUFFIX: &str = ".vcmaterial.zip";
 
 pub(super) fn specs() -> Vec<CommandSpec> {
-    vec![
+    let specs = vec![
         cmd!(query "material.list", "Materials", [], None, "{} → {materials, builtIn} document materials and built-in surfaces", has_doc, list),
         cmd!(query "material.get", "Material Properties", [], None, "{name, builtIn?: false} → the material's editable surface and map references", has_doc, get),
         cmd!(
@@ -133,7 +135,10 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             always,
             library_remove
         ),
-    ]
+    ];
+    #[cfg(not(target_arch = "wasm32"))]
+    let specs = specs.into_iter().chain(ambientcg::specs()).collect();
+    specs
 }
 
 fn name<'a>(p: &'a Value, key: &str) -> Result<&'a str> {
@@ -446,6 +451,7 @@ fn apply_surface(s: &mut Session, p: &Value, surface: Option<SurfaceMaterial>) -
     let rendered = surface.as_ref().is_some_and(|s| s.base_color.is_some() || !s.maps.is_empty() || s.unlit || s.emissive != [0.0; 3]);
     let value = surface.as_ref().map_or_else(|| json!({"roughness": 1.0, "metallic": 0.0}), |s| json!(s));
     let mut changes = Vec::new();
+    let within = effects::three_d_document(doc, ids.iter().filter_map(|id| doc.node(*id)));
     for id in ids {
         let node = doc.node(id).ok_or(EngineError::NoNode(id))?;
         let found = effect_at(node);
@@ -468,7 +474,7 @@ fn apply_surface(s: &mut Session, p: &Value, surface: Option<SurfaceMaterial>) -
             effect.params[effects::RENDER]["mode"] = json!("rendered");
         }
         if effect.visible {
-            effects::validate_three_d_at_in(Some(doc), node, &effect.id, &effect.params, (item, index)).map_err(|e| bad(C, e))?;
+            effects::validate_three_d_at_in(Some(&within), node, &effect.id, &effect.params, (item, index)).map_err(|e| bad(C, e))?;
         } else {
             effects::validate_three_d_params(&effect.id, &effect.params).map_err(|e| bad(C, e))?;
         }
@@ -479,7 +485,8 @@ fn apply_surface(s: &mut Session, p: &Value, surface: Option<SurfaceMaterial>) -
         } else {
             stack.push(effect.clone());
         }
-        if rendered && let Some(warning) = effects::rendered_warning(doc, &candidate) {
+        // The effects of a group around the object do not stop its material: the object has it outside them.
+        if rendered && let Some(warning) = effects::own_rendered_warning(&within, &candidate) {
             return Err(bad(C, warning));
         }
         if found.is_some_and(|(_, _, old)| old == &effect) {

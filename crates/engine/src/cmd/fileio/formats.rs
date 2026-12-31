@@ -1,60 +1,16 @@
-use super::super::unique_name;
+use super::super::{place, unique_name};
 use super::{
-    Result, Session, TEMPLATE_FORMATS, UNSUPPORTED, Unsupported, Value, bad, cmx, dxf, eps, hpgl, json, metafile, native, pdf, screens, svg, text,
-    unsupported,
+    Result, Session, TEMPLATE_FORMATS, UNSUPPORTED, Unsupported, Value, bad, bundles, cmx, dxf, dxfimport, eps, hpgl, in_order, json, load, metafile,
+    native, pdf, screens, svg, text, unsupported,
 };
 
-/// One option a format's encoder reads from the export params.
-#[derive(Clone, Copy, Debug)]
-pub struct FormatOption {
-    pub name: &'static str,
-    /// JSON type: `number`, `integer`, `boolean`, `string`, `array` or `object`.
-    pub ty: &'static str,
-    /// The default as a JSON literal (`"1"`, `"false"`, `"null"`).
-    pub default: &'static str,
-    pub description: &'static str,
-}
+pub use vectorcraft_engine_base::{DOC_EXTS, DOCX_EXTS, FormatOption, RTF_EXTS, TEXT_EXTS, extension};
+use vectorcraft_text_import as text_import;
 
-/// One file format: how `document.open` recognises it and what `document.export` writes.
-#[derive(Clone, Copy, Debug)]
-pub struct Format {
-    /// The `format` param value (`svg`, `png`, …).
-    pub id: &'static str,
-    /// Open/save dialog filter name.
-    pub label: &'static str,
-    /// Lower-case extensions without the dot; the first is the one exports use.
-    pub extensions: &'static [&'static str],
-    pub mime: &'static str,
-    pub read: bool,
-    pub write: bool,
-    /// Pixels (export `scale` applies) rather than vectors.
-    pub raster: bool,
-    /// Options the encoder reads (writable formats).
-    pub options: &'static [FormatOption],
-}
+use super::reader::Reader;
 
-impl Format {
-    pub fn to_json(&self) -> Value {
-        let options: serde_json::Map<String, Value> = self
-            .options
-            .iter()
-            .map(|o| {
-                let default: Value = serde_json::from_str(o.default).unwrap_or(Value::Null);
-                (o.name.to_string(), json!({"type": o.ty, "default": default, "description": o.description}))
-            })
-            .collect();
-        json!({
-            "id": self.id,
-            "label": self.label,
-            "extensions": self.extensions,
-            "mime": self.mime,
-            "read": self.read,
-            "write": self.write,
-            "raster": self.raster,
-            "options": options,
-        })
-    }
-}
+/// A file format of VectorCraft, with what reads its files ([`Reader`]).
+pub type Format = vectorcraft_engine_base::Format<Reader>;
 
 pub(super) const ARTBOARD: FormatOption = FormatOption {
     name: "artboard",
@@ -88,7 +44,7 @@ const WIDTH: FormatOption = FormatOption {
     name: "width",
     ty: "number",
     default: "null",
-    description: "the width of each file in pixels: each artboard, rect or art bounds gets its own scale (0.01–64 pixels per point, stored in the file except in GIF, WebP and Targa); wins over height, ppi and scale",
+    description: "the width of each file in pixels: each artboard, rect or art bounds gets its own scale (0.01–64 pixels per point, stored in the file except in GIF, WebP, JPEG XL and Targa); wins over height, ppi and scale",
 };
 
 const HEIGHT: FormatOption = FormatOption {
@@ -119,7 +75,7 @@ const PPI: FormatOption = FormatOption {
     name: "ppi",
     ty: "number",
     default: "null",
-    description: "resolution in pixels per inch (72 = one pixel per point; 150, 300…), stored in the file except in GIF, WebP and Targa; wins over scale; without either, uses the document's raster effects resolution",
+    description: "resolution in pixels per inch (72 = one pixel per point; 150, 300…), stored in the file except in GIF, WebP, JPEG XL and Targa; wins over scale; without either, uses the document's raster effects resolution",
 };
 
 const BACKGROUND: FormatOption = FormatOption {
@@ -166,7 +122,7 @@ const IMAGE_MAP: FormatOption = FormatOption {
     name: "imageMap",
     ty: "string",
     default: "\"none\"",
-    description: "none, client (an HTML page with <map>, <stem>.html) or server (an NCSA <stem>.map): the areas of objects with a URL and an Image Map shape (attributes.set)",
+    description: "none, client (an HTML page with <map>, <stem>.html) or server (an NCSA <stem>.map): the areas of objects with a URL and an Image Map shape (attributes.set); javascript:, vbscript:, data: and file: URLs are left out with a warning",
 };
 
 const COLORS: FormatOption =
@@ -332,21 +288,21 @@ const PSD_LAYERS: FormatOption = FormatOption {
     name: "layers",
     ty: "boolean",
     default: "true",
-    description: "write layers: each top-level layer a pixel layer with its opacity and blend mode (a background colour is a Background layer); false: one flat image, on white where transparent. The user and object slices are written either way",
+    description: "write layers: each top-level layer a pixel layer with its opacity and blend mode (a background colour is a Background layer); a layer holding objects that blend with the layers below it becomes a group of those objects, each a layer with its blend mode, and pixel layers of the art between them; a warning names the art whose blend modes the layers can't keep; false: one flat image, on white where transparent. The user and object slices are written either way",
 };
 
 const MAX_EDITABILITY: FormatOption = FormatOption {
     name: "maxEditability",
     ty: "boolean",
     default: "false",
-    description: "with layers: layers and sublayers become groups and every object a layer of its own, named as the Layers panel names it (text by its text); clipping, masked or knockout layers stay one layer",
+    description: "with layers: layers and sublayers become groups and every object a layer of its own, named as the Layers panel names it (text by its text); clipping, masked or knockout layers stay one layer, and so do groups, unless objects in them blend with the art below (see layers)",
 };
 
 const PRESERVE_TEXT: FormatOption = FormatOption {
     name: "preserveText",
     ty: "boolean",
     default: "false",
-    description: "with layers: horizontal and vertical point type in solid colors, with left-to-right paragraphs that set only their alignment, without strokes, effects or an appearance of its own, becomes editable type layers (with their pixels); a layer holding such type becomes a group of its type layers and pixel layers of the art between them, unless other art in it blends in a mode other than normal; refused with layers: false",
+    description: "with layers: horizontal and vertical point type in solid colors, with left-to-right paragraphs that set only their alignment, without strokes, effects or an appearance of its own, becomes editable type layers (with their pixels); a layer holding such type becomes a group of its type layers and pixel layers of the art between them, unless other art in it has a blend mode that a layer of its own can't keep; refused with layers: false",
 };
 
 const PSD_HIDDEN_LAYERS: FormatOption = FormatOption {
@@ -377,9 +333,42 @@ const PSD_OPTIONS: &[FormatOption] = &[
 ];
 
 /// A format `document.open` reads but nothing writes yet.
-const fn reader(id: &'static str, label: &'static str, extensions: &'static [&'static str], mime: &'static str, raster: bool) -> Format {
-    Format { id, label, extensions, mime, read: true, write: false, raster, options: &[] }
+const fn reader(
+    id: &'static str,
+    label: &'static str,
+    extensions: &'static [&'static str],
+    mime: &'static str,
+    raster: bool,
+    reader: Reader,
+) -> Format {
+    Format { id, label, extensions, mime, read: true, write: false, raster, options: &[], reader }
 }
+
+/// Text files, which File › Place sets as type and File › Open opens as a document of their text.
+/// The `txt` row of [`FORMATS`] is what exports write.
+pub(crate) static TEXT_FILE: Format = Format { id: "txt", ..text_import::text::FORMAT.with_reader(Reader::Source(place::read_txt)) };
+/// RTF files, read as [`TEXT_FILE`] is.
+pub(crate) static RTF_FILE: Format = Format { id: "rtf", ..text_import::rtf::FORMAT.with_reader(Reader::Source(place::read_rtf)) };
+/// Word documents, read as [`TEXT_FILE`] is.
+pub(crate) static DOCX_FILE: Format = Format { id: "docx", ..text_import::docx::FORMAT.with_reader(Reader::Source(place::read_docx)) };
+/// Word 97-2003 documents, read as [`TEXT_FILE`] is.
+pub(crate) static DOC_FILE: Format = Format { id: "doc", ..text_import::doc::FORMAT.with_reader(Reader::Source(place::read_doc)) };
+
+/// The description of the built-in format `f`, for a crate that doesn't read files through it.
+pub(crate) fn described(f: &Format) -> Option<&'static vectorcraft_engine_base::Format> {
+    static ALL: std::sync::LazyLock<Vec<vectorcraft_engine_base::Format>> =
+        std::sync::LazyLock::new(|| FORMATS.iter().map(|f| f.with_reader(())).collect());
+    ALL.iter().find(|d| d.id == f.id)
+}
+
+/// A format that reads has a reader, and one that is only written has none.
+const _: () = {
+    let mut i = 0;
+    while i < FORMATS.len() {
+        assert!(FORMATS[i].read != matches!(FORMATS[i].reader, Reader::ExportOnly), "`read` and `reader` disagree");
+        i += 1;
+    }
+};
 
 /// Every format VectorCraft reads or writes. Append-only: new formats go at the end.
 pub const FORMATS: &[Format] = &[
@@ -392,8 +381,19 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: false,
         options: native::OPTIONS,
+        reader: Reader::Source(native::read),
     },
-    Format { id: "svg", label: "SVG", extensions: &["svg"], mime: "image/svg+xml", read: true, write: true, raster: false, options: svg::OPTIONS },
+    Format {
+        id: "svg",
+        label: "SVG",
+        extensions: &["svg"],
+        mime: "image/svg+xml",
+        read: true,
+        write: true,
+        raster: false,
+        options: svg::OPTIONS,
+        reader: Reader::Source(svg::read),
+    },
     Format {
         id: "svgz",
         label: "SVG Compressed",
@@ -403,8 +403,19 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: false,
         options: svg::OPTIONS,
+        reader: Reader::Source(svg::read),
     },
-    Format { id: "pdf", label: "PDF", extensions: &["pdf"], mime: "application/pdf", read: true, write: true, raster: false, options: pdf::OPTIONS },
+    Format {
+        id: "pdf",
+        label: "PDF",
+        extensions: &["pdf"],
+        mime: "application/pdf",
+        read: true,
+        write: true,
+        raster: false,
+        options: pdf::OPTIONS,
+        reader: Reader::Excerpt(super::pdfimport::excerpt),
+    },
     Format {
         id: "ai",
         label: "PDF-compatible .ai",
@@ -415,6 +426,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: false,
         options: native::AI_OPTIONS,
+        reader: Reader::Excerpt(super::pdfimport::excerpt),
     },
     Format {
         id: "ait",
@@ -426,6 +438,7 @@ pub const FORMATS: &[Format] = &[
         write: false,
         raster: false,
         options: native::AI_OPTIONS,
+        reader: Reader::Excerpt(super::pdfimport::excerpt),
     },
     Format {
         id: "png",
@@ -436,6 +449,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: true,
         options: &[ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, RECT, PPI, SCALE, WIDTH, HEIGHT, BACKGROUND, ANTI_ALIAS, INTERLACED, EMBED_ICC],
+        reader: Reader::Image(load::read_image),
     },
     Format {
         id: "jpg",
@@ -464,8 +478,19 @@ pub const FORMATS: &[Format] = &[
             EMBED_ICC,
             IMAGE_MAP,
         ],
+        reader: Reader::Image(load::read_image),
     },
-    Format { id: "gif", label: "GIF", extensions: &["gif"], mime: "image/gif", read: true, write: true, raster: true, options: PALETTE_OPTIONS },
+    Format {
+        id: "gif",
+        label: "GIF",
+        extensions: &["gif"],
+        mime: "image/gif",
+        read: true,
+        write: true,
+        raster: true,
+        options: PALETTE_OPTIONS,
+        reader: Reader::Image(load::read_image),
+    },
     Format {
         id: "webp",
         label: "WebP",
@@ -490,6 +515,7 @@ pub const FORMATS: &[Format] = &[
             WEBP_QUALITY,
             EMBED_ICC,
         ],
+        reader: Reader::Image(load::read_image),
     },
     Format {
         id: "tiff",
@@ -500,8 +526,19 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: true,
         options: TIFF_OPTIONS,
+        reader: Reader::Image(super::tiffread::read),
     },
-    Format { id: "bmp", label: "BMP", extensions: &["bmp"], mime: "image/bmp", read: true, write: true, raster: true, options: BMP_OPTIONS },
+    Format {
+        id: "bmp",
+        label: "BMP",
+        extensions: &["bmp"],
+        mime: "image/bmp",
+        read: true,
+        write: true,
+        raster: true,
+        options: BMP_OPTIONS,
+        reader: Reader::Image(in_order::read),
+    },
     Format {
         id: "template",
         label: "VectorCraft Template",
@@ -511,10 +548,41 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: false,
         options: native::OPTIONS,
+        reader: Reader::Source(native::read),
     },
-    Format { id: "png8", label: "PNG-8", extensions: &["png"], mime: "image/png", read: false, write: true, raster: true, options: PALETTE_OPTIONS },
-    Format { id: "txt", label: "Text", extensions: TEXT_EXTS, mime: "text/plain", read: false, write: true, raster: false, options: text::OPTIONS },
-    Format { id: "dxf", label: "DXF", extensions: &["dxf"], mime: "image/vnd.dxf", read: true, write: true, raster: false, options: dxf::OPTIONS },
+    Format {
+        id: "png8",
+        label: "PNG-8",
+        extensions: &["png"],
+        mime: "image/png",
+        read: false,
+        write: true,
+        raster: true,
+        options: PALETTE_OPTIONS,
+        reader: Reader::ExportOnly,
+    },
+    Format {
+        id: "txt",
+        label: "Text",
+        extensions: TEXT_EXTS,
+        mime: "text/plain",
+        read: false,
+        write: true,
+        raster: false,
+        options: text::OPTIONS,
+        reader: Reader::ExportOnly,
+    },
+    Format {
+        id: "dxf",
+        label: "DXF",
+        extensions: &["dxf"],
+        mime: "image/vnd.dxf",
+        read: true,
+        write: true,
+        raster: false,
+        options: dxf::OPTIONS,
+        reader: Reader::Source(dxfimport::read),
+    },
     Format {
         id: "eps",
         label: "EPS",
@@ -524,9 +592,30 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: false,
         options: eps::OPTIONS,
+        reader: Reader::Source(eps::read),
     },
-    Format { id: "emf", label: "EMF", extensions: &["emf"], mime: "image/emf", read: true, write: true, raster: false, options: metafile::OPTIONS },
-    Format { id: "wmf", label: "WMF", extensions: &["wmf"], mime: "image/wmf", read: true, write: true, raster: false, options: metafile::OPTIONS },
+    Format {
+        id: "emf",
+        label: "EMF",
+        extensions: &["emf"],
+        mime: "image/emf",
+        read: true,
+        write: true,
+        raster: false,
+        options: metafile::OPTIONS,
+        reader: Reader::Source(metafile::read),
+    },
+    Format {
+        id: "wmf",
+        label: "WMF",
+        extensions: &["wmf"],
+        mime: "image/wmf",
+        read: true,
+        write: true,
+        raster: false,
+        options: metafile::OPTIONS,
+        reader: Reader::Source(metafile::read),
+    },
     // HP-GL/2 plot files, read by `vectorcraft_cad::hpgl` into paths and written as pen moves.
     Format {
         id: "hpgl",
@@ -537,6 +626,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: false,
         options: hpgl::OPTIONS,
+        reader: Reader::Source(hpgl::read),
     },
     Format {
         id: "tga",
@@ -547,35 +637,68 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: true,
         options: TGA_OPTIONS,
+        reader: Reader::Image(in_order::read),
     },
-    Format { id: "psd", label: "PSD", extensions: &["psd"], mime: "image/x-psd", read: true, write: true, raster: true, options: PSD_OPTIONS },
+    Format {
+        id: "psd",
+        label: "PSD",
+        extensions: &["psd"],
+        mime: "image/x-psd",
+        read: true,
+        write: true,
+        raster: true,
+        options: PSD_OPTIONS,
+        reader: Reader::Source(super::load::read_psd),
+    },
     // Affinity Photo's `.afphoto` opens by its content but isn't listed: Finder shouldn't offer a
     // vector app for a raster editor's documents.
-    reader("affinity", "Affinity", &["af", "afdesign", "afpub"], "application/x-affinity", false),
+    reader("affinity", "Affinity", &["af", "afdesign", "afpub"], "application/x-affinity", false, Reader::Source(bundles::read_affinity)),
     // The large document form of PSD: read like a PSD (its layers, or its merged image), never
     // written.
-    reader("psb", "PSB", &["psb"], "image/x-psb", true),
+    reader("psb", "PSB", &["psb"], "image/x-psb", true, Reader::Source(super::load::read_psd)),
     // PostScript programs, read as EPS files are; Print to PostScript writes them, exports don't.
-    reader("ps", "PostScript", &["ps"], "application/postscript", false),
+    reader("ps", "PostScript", &["ps"], "application/postscript", false, Reader::Source(eps::read)),
     // ZSoft PCX images, read by `pcxread` and stored as PNG; exports don't write them.
-    reader("pcx", "PCX", &["pcx"], "image/x-pcx", true),
+    reader("pcx", "PCX", &["pcx"], "image/x-pcx", true, Reader::Image(in_order::read)),
     // Pixar picture files, read by `pxrread` and stored as PNG; exports don't write them.
-    reader("pxr", "Pixar", &["pxr"], "image/x-pixar", true),
+    reader("pxr", "Pixar", &["pxr"], "image/x-pixar", true, Reader::Image(in_order::read)),
     // JP2 and raw codestreams are decoded to PNG; JPX composition is not supported.
-    reader("jpeg2000", "JPEG 2000", &["jpf", "jpx", "jp2", "j2k", "j2c", "jpc"], "image/jp2", true),
+    reader("jpeg2000", "JPEG 2000", &["jpf", "jpx", "jp2", "j2k", "j2c", "jpc"], "image/jp2", true, Reader::Image(load::read_image)),
     // HEVC-coded HEIF still images, decoded to PNG; image sequences are not read.
-    reader("heif", "HEIC/HEIF", &["heic", "heif"], "image/heic", true),
-    // jxl-oxide reads a JPEG XL file's first frame, which is stored as PNG. Exports don't write it.
-    reader("jxl", "JPEG XL", &["jxl"], "image/jxl", true),
+    reader("heif", "HEIC/HEIF", &["heic", "heif"], "image/heic", true, Reader::Image(load::read_image)),
+    // AV1-coded AVIF still images, decoded to PNG; an image sequence opens as its still image.
+    reader("avif", "AVIF", &["avif"], "image/avif", true, Reader::Image(load::read_image)),
+    // jxl-oxide reads a JPEG XL file's first frame, which is stored as PNG; exports write lossless files.
+    Format {
+        id: "jxl",
+        label: "JPEG XL",
+        extensions: &["jxl"],
+        mime: "image/jxl",
+        read: true,
+        write: true,
+        raster: true,
+        options: &[ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, RECT, PPI, SCALE, WIDTH, HEIGHT, BACKGROUND, ANTI_ALIAS],
+        reader: Reader::Image(load::read_image),
+    },
     // `.cdr` drawings of versions 1 to 27 (`WL` files, RIFF files from version 3, and the ZIP packages of 14 on), read by
     // `craft-cdr`; a `.cdt` template opens as a new untitled document. Exports don't write
     // them.
-    reader("cdr", "CDR Drawing", &["cdr"], "application/vnd.corel-draw", false), // brand-ok: shared MIME type
-    reader("cdt", "CDR Template", &["cdt"], "application/vnd.corel-draw", false), // brand-ok: shared MIME type
+    reader("cdr", "CDR Drawing", &["cdr"], "application/vnd.corel-draw", false, Reader::Source(load::read_cdr)), // brand-ok: shared MIME type
+    reader("cdt", "CDR Template", &["cdt"], "application/vnd.corel-draw", false, Reader::Source(load::read_cdr)), // brand-ok: shared MIME type
     // `.cmx` exchange files with 32-bit coordinates, read and written by `craft-cdr`: a page for
     // each chosen artboard, with the art's fills and strokes in their colors.
-    Format { id: "cmx", label: "CMX", extensions: &["cmx"], mime: "image/x-cmx", read: true, write: true, raster: false, options: cmx::OPTIONS },
-    // QuickDraw pictures, read by `vectorcraft_metafile::import_pict` into paths, type and images,
+    Format {
+        id: "cmx",
+        label: "CMX",
+        extensions: &["cmx"],
+        mime: "image/x-cmx",
+        read: true,
+        write: true,
+        raster: false,
+        options: cmx::OPTIONS,
+        reader: Reader::Source(load::read_cmx),
+    },
+    // QuickDraw pictures, read by `vectorcraft_metafile::import_pict_from` into paths, type and images,
     // and written by `vectorcraft_metafile::export` as version 2 pictures (`.pct`).
     Format {
         id: "pict",
@@ -586,13 +709,14 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: false,
         options: metafile::OPTIONS,
+        reader: Reader::Source(metafile::read_pict),
     },
-    // Binary Computer Graphics Metafiles, read by `vectorcraft_metafile::import_cgm` into paths,
+    // Binary Computer Graphics Metafiles, read by `vectorcraft_metafile::import_cgm_from` into paths,
     // type and images.
-    reader("cgm", "CGM", &["cgm"], "image/cgm", false),
+    reader("cgm", "CGM", &["cgm"], "image/cgm", false, Reader::Source(metafile::read_cgm)),
     // Layered raster `.pcraft` documents, read by `pcraftread` as one image: the full-size
     // composite, the layers combined, or the preview with a note. Exports don't write them.
-    reader("pcraft", "PCRAFT", &["pcraft"], "application/x-pcraft", true),
+    reader("pcraft", "PCRAFT", &["pcraft"], "application/x-pcraft", true, Reader::Image(bundles::read_pcraft)),
     // FreeHand templates share the drawing format. Never written.
     reader(
         "freehand",
@@ -600,6 +724,7 @@ pub const FORMATS: &[Format] = &[
         &["fh", "fh3", "fh4", "fh5", "fh7", "fh8", "fh9", "fh10", "fh11", "ft8", "ft9", "ft10", "ft11"],
         "application/x-freehand",
         false,
+        Reader::Source(super::load::read_freehand),
     ),
     // DWG drawings, converted to DXF by craft-dwg (`vectorcraft_cad::dwg`) and read by the DXF
     // reader with the DXF import options; `.dws` drawing standards files are DWG drawings too.
@@ -614,10 +739,11 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: false,
         options: dxf::DWG_OPTIONS,
+        reader: Reader::Source(dxfimport::read),
     },
     // `.dwt` drawing templates, DWG drawings read as `dwg` is; a template opens as a new untitled
     // document. Exports don't write them.
-    reader("dwt", "DWG Template", &["dwt"], "image/vnd.dwg", false),
+    reader("dwt", "DWG Template", &["dwt"], "image/vnd.dwg", false, Reader::Source(dxfimport::read)),
 ];
 
 /// Is `id` a format read as a DWG drawing: `dwg` (also `.dws` files) or a `dwt` template?
@@ -663,6 +789,7 @@ pub const OPEN_EXTS: &[&str] = &[
     "jpc",
     "heic",
     "heif",
+    "avif",
     "psd",
     "pdd",
     "psb",
@@ -709,7 +836,7 @@ pub const OPEN_EXTS: &[&str] = &[
 
 /// Extensions in [`OPEN_EXTS`] the packaging declares no type for: Photoshop documents belong to
 /// raster editors, so Finder and file managers don't offer a vector app for them, and there is no
-/// `.epsf`, `.ps`, Targa, PCX, Pixar, JPEG 2000, HEIC/HEIF, JPEG XL, `.cdr` or `.cmx` type, nor one for the `.pns`, `.dib`, `.rle` and `.jpe`
+/// `.epsf`, `.ps`, Targa, PCX, Pixar, JPEG 2000, HEIC/HEIF, AVIF, JPEG XL, `.cdr` or `.cmx` type, nor one for the `.pns`, `.dib`, `.rle` and `.jpe`
 /// names of PNG, BMP and JPEG files, or the JFIF names `.jfif`, `.jfi` and `.jif` of JPEG files
 /// (File › Open and Place still read them all). On Linux the desktop entry's EPS and JPEG types
 /// (shared-mime-info's) also cover `.epsf` and `.jpe`, so file managers offer VectorCraft for them.
@@ -717,33 +844,22 @@ pub const OPEN_EXTS: &[&str] = &[
 /// either.
 pub const UNASSOCIATED_EXTS: &[&str] = &[
     "psd", "pdd", "psb", "epsf", "ps", "pns", "dib", "rle", "jpe", "jfif", "jfi", "jif", "tga", "vda", "icb", "vst", "pcx", "pxr", "jpf", "jpx",
-    "jp2", "j2k", "j2c", "jpc", "heic", "heif", "jxl", "cdr", "cdt", "cmx", "pct", "pic", "pict", "cgm", "pcraft",
+    "jp2", "j2k", "j2c", "jpc", "heic", "heif", "avif", "jxl", "cdr", "cdt", "cmx", "pct", "pic", "pict", "cgm", "pcraft",
 ];
 
-/// The extension that picks each writable format when exporting (the format's first; PNG-8 shares
-/// `.png` with PNG, so `.png` comes once), in [`FORMATS`] order.
+/// The extension that picks each format this build writes when exporting (the format's first; PNG-8
+/// shares `.png` with PNG, so `.png` comes once), in [`FORMATS`] order.
 pub fn export_extensions() -> Vec<&'static str> {
-    let mut v: Vec<&'static str> = Vec::new();
-    let added = plugin_formats();
-    for e in FORMATS.iter().chain(added.iter().copied()).filter(|f| f.write).filter_map(|f| f.extensions.first()) {
-        if !v.contains(e) {
-            v.push(e);
-        }
-    }
-    v
+    export_extensions_in(Decoders::BUILT)
 }
 
-/// Text files: File → Place sets them as area type (Text Import Options).
-pub const TEXT_EXTS: &[&str] = &["txt"];
-
-/// RTF files: File → Place sets them as area type with their formatting.
-pub const RTF_EXTS: &[&str] = &["rtf"];
-
-/// Word documents: File → Place sets them as area type with their formatting.
-pub const DOCX_EXTS: &[&str] = &["docx"];
-
-/// Word 97-2003 documents: File → Place sets them as area type with their formatting.
-pub const DOC_EXTS: &[&str] = &["doc"];
+/// [`export_extensions`] in a build with `decoders`.
+fn export_extensions_in(decoders: Decoders) -> Vec<&'static str> {
+    let added = plugin_formats();
+    let mut seen = std::collections::HashSet::new();
+    let written = FORMATS.iter().chain(added.iter().copied()).filter(|f| writes_in(f, decoders));
+    written.filter_map(|f| f.extensions.first().copied()).filter(|e| seen.insert(*e)).collect()
+}
 
 /// The Open and Place dialogs' Word filter: Word documents and Word 97-2003 documents.
 const WORD_EXTS: &[&str] = &["docx", "doc"];
@@ -752,7 +868,7 @@ const WORD_EXTS: &[&str] = &["docx", "doc"];
 /// sets it ([`TEXT_EXTS`], [`RTF_EXTS`], [`DOCX_EXTS`] and [`DOC_EXTS`]).
 pub const TEXT_DOCUMENT_EXTS: &[&str] = &["txt", "rtf", "docx", "doc"];
 
-/// The Open and Place dialogs' filters of text, RTF and Word files, after the document formats.
+/// The Open and Place dialogs' filters of text, RTF and Word files.
 fn text_document_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
     [("Text", TEXT_EXTS), ("RTF", RTF_EXTS), ("Word", WORD_EXTS)].into_iter()
 }
@@ -796,6 +912,7 @@ pub const PLACE_EXTS: &[&str] = &[
     "jpc",
     "heic",
     "heif",
+    "avif",
     "psd",
     "pdd",
     "psb",
@@ -859,51 +976,98 @@ pub fn read_extensions(f: &Format) -> &'static [&'static str] {
 /// The built-in readable format of extension `ext` (any case, leading dot allowed): [`format`]'s
 /// when it reads, else the one [`READ_ALIASES`] gives it (`.dib` is BMP). Importer plug-ins are
 /// not looked at ([`importer_formats`]).
-/// DWG drawings are readable only in a build with a DWG decoder ([`vectorcraft_cad::dwg::DECODES`]).
+/// DWG drawings and AVIF images are readable only in a build with their decoder ([`Decoders`]).
 pub fn readable_format(ext: &str) -> Option<&'static Format> {
-    readable_format_in(ext, vectorcraft_cad::dwg::DECODES)
+    readable_format_in(ext, Decoders::BUILT)
 }
 
 /// The built-in format a file of extension `ext` is taken for ([`super::load::detect`]): [`readable_format`]'s,
-/// with DWG also in a build without a DWG decoder.
+/// with DWG and AVIF also in a build without their decoder.
 pub(crate) fn recognized_format(ext: &str) -> Option<&'static Format> {
-    readable_format_in(ext, true)
+    readable_format_in(ext, Decoders { dwg: true, avif: true })
 }
 
-/// [`readable_format`] in a build that decodes DWG drawings when `dwg`.
-fn readable_format_in(ext: &str, dwg: bool) -> Option<&'static Format> {
+/// The decoders that only some builds have.
+#[derive(Clone, Copy)]
+struct Decoders {
+    /// DWG drawings ([`vectorcraft_cad::dwg::DECODES`]). A build without the decoder has no DWG writer either.
+    dwg: bool,
+    /// AVIF images ([`super::avifread::DECODES`]).
+    avif: bool,
+}
+
+impl Decoders {
+    /// The decoders of this build.
+    const BUILT: Self = Self { dwg: vectorcraft_cad::dwg::DECODES, avif: super::avifread::DECODES };
+}
+
+/// [`readable_format`] in a build with `decoders`.
+fn readable_format_in(ext: &str, decoders: Decoders) -> Option<&'static Format> {
     let k = ext.trim_start_matches('.').to_ascii_lowercase();
     builtin(&k)
-        .filter(|f| reads_in(f, dwg))
+        .filter(|f| reads_in(f, decoders))
         .or_else(|| READ_ALIASES.iter().find(|(_, exts)| exts.contains(&k.as_str())).and_then(|(id, _)| builtin(id)))
 }
 
-/// Whether format `f` reads in this build: DWG drawings only where a DWG decoder is built in.
+/// Whether format `f` reads in this build: DWG drawings and AVIF images only where their decoder is
+/// built in.
 pub(crate) fn reads(f: &Format) -> bool {
-    reads_in(f, vectorcraft_cad::dwg::DECODES)
+    reads_in(f, Decoders::BUILT)
 }
 
-/// Whether format `f` reads in a build that decodes DWG drawings when `dwg`.
-fn reads_in(f: &Format, dwg: bool) -> bool {
-    f.read && (dwg || !reads_as_dwg(f.id))
+/// Whether format `f` reads in a build with `decoders`.
+fn reads_in(f: &Format, decoders: Decoders) -> bool {
+    f.read && (decoders.dwg || !reads_as_dwg(f.id)) && (decoders.avif || f.id != "avif")
 }
 
-/// `exts` less `.dwg`, `.dws` and `.dwt` in a build without a DWG decoder (`dwg` false).
-fn listed_in(exts: &[&'static str], dwg: bool) -> Vec<&'static str> {
-    exts.iter().copied().filter(|e| dwg || !matches!(*e, "dwg" | "dws" | "dwt")).collect()
+/// Whether this build writes format `f`: DWG drawings only where craft-dwg is built in.
+pub(crate) fn writes(f: &Format) -> bool {
+    writes_in(f, Decoders::BUILT)
 }
 
-/// The extensions File › Open reads as a document in this build: [`OPEN_EXTS`], less `.dwg`, `.dws` and `.dwt` where
-/// no DWG decoder is built in ([`vectorcraft_cad::dwg::DECODES`]).
+/// Whether a build with `decoders` writes format `f`.
+fn writes_in(f: &Format, decoders: Decoders) -> bool {
+    f.write && (decoders.dwg || !reads_as_dwg(f.id))
+}
+
+/// Why this build can't write format `f`, which other builds write. `None` for a format it writes
+/// and for one that no build writes.
+pub fn unwritten_in_this_build(f: &Format) -> Option<String> {
+    unwritten_in(f, Decoders::BUILT)
+}
+
+/// [`unwritten_in_this_build`] in a build with `decoders`.
+fn unwritten_in(f: &Format, decoders: Decoders) -> Option<String> {
+    (f.write && !writes_in(f, decoders)).then(|| format!("{} files can't be written in this build; save as DXF", f.label))
+}
+
+/// The built-in formats this build reads, in the order of [`FORMATS`].
+pub fn read_formats() -> impl Iterator<Item = &'static Format> {
+    FORMATS.iter().filter(|f| reads(f))
+}
+
+/// The built-in formats this build writes, in the order of [`FORMATS`].
+pub fn written_formats() -> impl Iterator<Item = &'static Format> {
+    FORMATS.iter().filter(|f| writes(f))
+}
+
+/// `exts` less `.dwg`, `.dws` and `.dwt` in a build without a DWG decoder, and less `.avif` in one
+/// without an AVIF decoder.
+fn listed_in(exts: &[&'static str], decoders: Decoders) -> Vec<&'static str> {
+    exts.iter().copied().filter(|e| (decoders.dwg || !matches!(*e, "dwg" | "dws" | "dwt")) && (decoders.avif || *e != "avif")).collect()
+}
+
+/// The extensions File › Open reads as a document in this build: [`OPEN_EXTS`], less those whose
+/// decoder is not built in ([`Decoders`]).
 pub fn open_exts() -> &'static [&'static str] {
-    static EXTS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| listed_in(OPEN_EXTS, vectorcraft_cad::dwg::DECODES));
+    static EXTS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| listed_in(OPEN_EXTS, Decoders::BUILT));
     &EXTS
 }
 
-/// The extensions File › Place reads in this build: [`PLACE_EXTS`], less `.dwg` where no DWG
-/// decoder is built in ([`vectorcraft_cad::dwg::DECODES`]).
+/// The extensions File › Place reads in this build: [`PLACE_EXTS`], less those whose decoder is not
+/// built in ([`Decoders`]).
 pub fn place_exts() -> &'static [&'static str] {
-    static EXTS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| listed_in(PLACE_EXTS, vectorcraft_cad::dwg::DECODES));
+    static EXTS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| listed_in(PLACE_EXTS, Decoders::BUILT));
     &EXTS
 }
 
@@ -912,14 +1076,17 @@ pub fn readable_format_for_name(name: &str) -> Option<&'static Format> {
     Some(extension(name)).filter(|e| !e.is_empty()).and_then(|e| readable_format(&e))
 }
 
-/// One dialog filter per readable format.
-fn format_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
-    format_filters_in(vectorcraft_cad::dwg::DECODES)
+/// One filter of an open dialog: its name and the extensions it lists.
+pub type DialogFilter = (&'static str, &'static [&'static str]);
+
+/// One dialog filter per readable format, in the order of [`FORMATS`].
+fn format_filters() -> impl Iterator<Item = DialogFilter> {
+    format_filters_in(Decoders::BUILT)
 }
 
-/// [`format_filters`] in a build that decodes DWG drawings when `dwg`.
-fn format_filters_in(dwg: bool) -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
-    FORMATS.iter().filter(move |f| reads_in(f, dwg)).map(|f| (f.label, read_extensions(f)))
+/// [`format_filters`] in a build with `decoders`.
+fn format_filters_in(decoders: Decoders) -> impl Iterator<Item = DialogFilter> {
+    FORMATS.iter().filter(move |f| reads_in(f, decoders)).map(|f| (f.label, read_extensions(f)))
 }
 
 /// Whether a file named `name` can only be opened, by an importer plug-in: an installed importer lists
@@ -946,7 +1113,7 @@ pub fn places_with_importer(name: &str) -> bool {
 
 /// Whether File › Open opens a file of extension `ext` (lower case) as something other than a
 /// document: a plug-in (installed), a shortcut set, a script (checked), flattener, PDF, print,
-/// perspective grid or export presets or composite fonts (imported), a Libraries panel library, or a
+/// perspective grid or export presets, composite fonts or Mojikumi sets (imported), a Libraries panel library, or a
 /// swatch or graphic style library.
 pub fn opens_as_other(ext: &str) -> bool {
     [
@@ -959,6 +1126,7 @@ pub fn opens_as_other(ext: &str) -> bool {
         crate::cmd::perspgrid::PRESET_EXTS,
         screens::PRESET_FILE_EXTS,
         crate::cmd::compositefonts::EXTS,
+        crate::cmd::mojikumi_sets::EXTS,
         crate::cmd::library::LIBRARY_EXTS,
         crate::cmd::swatchlib::LIBRARY_EXTS,
         std::slice::from_ref(&vectorcraft_doc::style_libs::STYLES_EXT),
@@ -1022,29 +1190,51 @@ pub fn open_extensions() -> &'static [&'static str] {
     importer_open_part().0
 }
 
+/// The key that sorts format names in dialogs: alphabetically, ignoring letter case.
+pub fn label_sort_key(label: &str) -> String {
+    label.to_lowercase()
+}
+
+/// `filters` in the order dialogs list them: the VectorCraft format, then the others by name
+/// ([`label_sort_key`]). Filters of one name keep their order.
+pub(super) fn in_dialog_order(filters: impl IntoIterator<Item = DialogFilter>) -> Vec<DialogFilter> {
+    let mut filters: Vec<DialogFilter> = filters.into_iter().collect();
+    // By extension: a plug-in can take the format's name but not its extension.
+    filters.sort_by_cached_key(|(label, exts)| (!exts.contains(&"vectorcraft"), label_sort_key(label)));
+    filters
+}
+
+/// File › Open's filters ([`open_filters_with`]) for the files the engine opens.
+pub fn open_filters() -> impl Iterator<Item = DialogFilter> {
+    open_filters_with([])
+}
+
 /// File › Open's filters: "All readable files" first ([`open_extensions`] with
-/// [`TEXT_DOCUMENT_EXTS`]), then one per readable format, then text, RTF and Word (`.docx` and
-/// `.doc`), then one per importer plug-in (under its name, with the extensions [`open_extensions`]
-/// takes from it), then swatch and graphic style libraries (which open in their library panels),
-/// Libraries panel libraries, flattener, PDF, print, perspective grid and export presets and
-/// composite fonts (imported), shortcut sets, scripts (checked without running them) and plug-ins
-/// (installed).
-pub fn open_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+/// [`TEXT_DOCUMENT_EXTS`]), then VectorCraft, then the other documents by name: the readable
+/// formats, text, RTF and Word (`.docx` and `.doc`) and one per importer plug-in (under its name,
+/// with the extensions [`open_extensions`] takes from it). The files that are not documents follow
+/// as a group of their own, by name: swatch and graphic style libraries (which open in their library
+/// panels), Libraries panel libraries, flattener, PDF, print, perspective grid and export presets,
+/// composite fonts and Mojikumi sets (imported), shortcut sets, scripts (checked without running them), plug-ins
+/// (installed) and `others`, the ones only the caller opens.
+pub fn open_filters_with(others: impl IntoIterator<Item = DialogFilter>) -> impl Iterator<Item = DialogFilter> {
     let (_, all, importers) = importer_open_part();
-    std::iter::once(("All readable files", all)).chain(format_filters()).chain(text_document_filters()).chain(importers).chain(other_open_filters())
+    std::iter::once(("All readable files", all))
+        .chain(in_dialog_order(format_filters().chain(text_document_filters()).chain(importers)))
+        .chain(in_dialog_order(other_open_filters().chain(others)))
 }
 
-/// [`open_filters`] without the importer plug-ins: "All readable files" lists [`OPEN_EXTS`]. For
-/// open dialogs whose files the built-in readers read (New from Template, Load Styles, a document
-/// picked for its swatches, symbols, brushes or graphic styles).
-pub fn builtin_open_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
-    std::iter::once(("All readable files", open_exts())).chain(format_filters()).chain(other_open_filters())
+/// [`open_filters`] without text, RTF and Word files and the importer plug-ins: "All readable files"
+/// lists [`OPEN_EXTS`]. For open dialogs whose files the built-in readers read (New from Template,
+/// Load Styles, a document picked for its swatches, symbols, brushes or graphic styles).
+pub fn builtin_open_filters() -> impl Iterator<Item = DialogFilter> {
+    std::iter::once(("All readable files", open_exts())).chain(in_dialog_order(format_filters())).chain(in_dialog_order(other_open_filters()))
 }
 
-/// The open-dialog filters after the document formats: swatch and graphic style libraries,
-/// Libraries panel libraries, presets (perspective grid presets among them), composite fonts,
-/// shortcut sets, scripts and plug-ins.
-fn other_open_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+/// The open-dialog filters of files that are not documents, unsorted: swatch and graphic style
+/// libraries, Libraries panel libraries, presets (perspective grid presets among them), composite
+/// fonts, Mojikumi sets, shortcut sets, scripts and plug-ins.
+fn other_open_filters() -> impl Iterator<Item = DialogFilter> {
     std::iter::once(("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS))
         .chain(std::iter::once(("Graphic Style Libraries", std::slice::from_ref(&vectorcraft_doc::style_libs::STYLES_EXT))))
         .chain(std::iter::once(("Libraries", crate::cmd::library::LIBRARY_EXTS)))
@@ -1054,6 +1244,7 @@ fn other_open_filters() -> impl Iterator<Item = (&'static str, &'static [&'stati
         .chain(std::iter::once(("Perspective grid presets", crate::cmd::perspgrid::PRESET_EXTS)))
         .chain(std::iter::once(("Export presets", screens::PRESET_FILE_EXTS)))
         .chain(std::iter::once(("Composite fonts", crate::cmd::compositefonts::EXTS)))
+        .chain(std::iter::once(("Mojikumi Set", crate::cmd::mojikumi_sets::EXTS)))
         .chain(std::iter::once(("Shortcut sets", crate::cmd::shortcutset::EXTS)))
         .chain(std::iter::once(("Scripts", crate::cmd::scripts::EXTS)))
         .chain(std::iter::once(("Plug-ins", crate::cmd::plugin::EXTS)))
@@ -1071,12 +1262,15 @@ pub fn library_open_filters(
     std::iter::once((library_label, library_exts)).chain(builtin_open_filters().filter(move |f| f.0 != library_label))
 }
 
-/// File → Place dialog filters: "All placeable files", then one per placeable format, then text,
-/// RTF and Word (`.docx` and `.doc`).
-pub fn place_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
-    std::iter::once(("All placeable files", place_exts()))
-        .chain(format_filters().filter(|(_, exts)| exts.iter().all(|ext| PLACE_EXTS.contains(ext))))
-        .chain(text_document_filters())
+/// File → Place dialog filters: "All placeable files", then VectorCraft, then the other placeable
+/// formats, text, RTF and Word (`.docx` and `.doc`) by name.
+pub fn place_filters() -> impl Iterator<Item = DialogFilter> {
+    std::iter::once(("All placeable files", place_exts())).chain(in_dialog_order(placeable_filters()))
+}
+
+/// One dialog filter per built-in format File › Place reads, text, RTF and Word among them, unsorted.
+fn placeable_filters() -> impl Iterator<Item = DialogFilter> {
+    format_filters().filter(|(_, exts)| exts.iter().all(|ext| PLACE_EXTS.contains(ext))).chain(text_document_filters())
 }
 
 /// File › Place's part for the installed importer plug-ins whose manifests set `place`: the
@@ -1123,11 +1317,11 @@ fn importer_place_part() -> ImporterPart {
 
 /// File › Place's own dialog filters: [`place_filters`], with the extensions of the installed
 /// importer plug-ins that place their files in "All placeable files" and one filter per such
-/// importer after the others, under its name ([`places_with_importer`]). Pickers that relink an
-/// image use [`place_filters`].
-pub fn place_dialog_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+/// importer, under its name ([`places_with_importer`]) and sorted among the others. Pickers that
+/// relink an image use [`place_filters`].
+pub fn place_dialog_filters() -> impl Iterator<Item = DialogFilter> {
     let (all, importers) = importer_place_part();
-    std::iter::once(("All placeable files", all)).chain(place_filters().skip(1)).chain(importers)
+    std::iter::once(("All placeable files", all)).chain(in_dialog_order(placeable_filters().chain(importers)))
 }
 
 /// A format by id or extension (any case, leading dot allowed; `jpeg` finds `jpg`): a built-in
@@ -1180,6 +1374,7 @@ pub fn plugin_formats() -> Vec<&'static Format> {
                 write: m.kind == Kind::Exporter,
                 raster: false,
                 options: &[],
+                reader: if m.kind == Kind::Importer { Reader::Plugin } else { Reader::ExportOnly },
             }));
             made.push((p.serial(), f));
             f
@@ -1190,11 +1385,6 @@ pub fn plugin_formats() -> Vec<&'static Format> {
 /// The formats the installed importer plug-ins add ([`plugin_formats`] that read), by plug-in id.
 pub fn importer_formats() -> Vec<&'static Format> {
     plugin_formats().into_iter().filter(|f| f.read).collect()
-}
-
-/// The lower-case extension of a file name or path (empty when it has none).
-pub fn extension(name: &str) -> String {
-    std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
 }
 
 /// A file name or path without its folder and extension (`/a/Poster.svg` → `Poster`).
@@ -1249,7 +1439,8 @@ pub fn format_for_name(name: &str) -> Option<&'static Format> {
 }
 
 /// The format to write: `format` (an id or extension), else the path's extension, else PNG. For a
-/// `.ait` template it returns an error that names `file.saveAsTemplate`, which writes it.
+/// `.ait` template it returns an error that names `file.saveAsTemplate`, which writes it, and for a
+/// format only other builds write the reason ([`unwritten_in_this_build`]).
 pub fn writable_format(format_param: Option<&str>, path: Option<&str>) -> std::result::Result<&'static Format, String> {
     // Formats that can't be written say what to use instead.
     let unknown = |what: String, key: &str| unsupported(key).map_or(what, |u| u.hint.to_string());
@@ -1264,8 +1455,10 @@ pub fn writable_format(format_param: Option<&str>, path: Option<&str>) -> std::r
         (None, Some(e)) => format(&e).ok_or_else(|| unknown(format!("unknown extension `.{e}`: pass `format` (see document.formats)"), &e))?,
         (None, None) => format("png").ok_or("no PNG encoder")?,
     };
-    if f.write {
+    if writes(f) {
         Ok(f)
+    } else if let Some(refusal) = unwritten_in_this_build(f) {
+        Err(refusal)
     } else if TEMPLATE_FORMATS.contains(&f.id) {
         Err(format!("{} files are written by file.saveAsTemplate", f.label))
     } else if let Some(hint) = super::dxf::write_hint(f.id) {
@@ -1280,15 +1473,20 @@ pub(super) fn writable(cmd: &str, format_param: Option<&str>, path: Option<&str>
     writable_format(format_param, path).map_err(|e| bad(cmd, e))
 }
 
+/// `document.formats`.
 pub(super) fn formats(_: &mut Session, _: &Value) -> Result<Value> {
+    Ok(formats_in(Decoders::BUILT, open_extensions()))
+}
+
+/// What `document.formats` answers in a build with `decoders` whose File › Open reads `open_extensions`.
+fn formats_in(decoders: Decoders, open_extensions: &[&str]) -> Value {
     let added = plugin_formats();
     let all = || FORMATS.iter().chain(added.iter().copied());
-    let ids = |pick: fn(&Format) -> bool| all().filter(|f| pick(f)).map(|f| f.id).collect::<Vec<_>>();
+    let ids = |pick: fn(&Format, Decoders) -> bool| all().filter(|f| pick(f, decoders)).map(|f| f.id).collect::<Vec<_>>();
     let listed = |f: &Format| {
         let mut v = f.to_json();
-        if f.read && !reads(f) {
-            v["read"] = json!(false);
-        }
+        v["read"] = json!(reads_in(f, decoders));
+        v["write"] = json!(writes_in(f, decoders));
         if let Some(id) = vectorcraft_plugins::export::plugin_id(f.id) {
             v["plugin"] = json!(id);
             if vectorcraft_plugins::import::by_format(f.id).is_some_and(|p| p.manifest().place) {
@@ -1297,39 +1495,88 @@ pub(super) fn formats(_: &mut Session, _: &Value) -> Result<Value> {
         }
         v
     };
-    Ok(json!({
+    json!({
         "formats": all().map(listed).collect::<Vec<_>>(),
-        "readable": ids(reads),
-        "writable": ids(|f| f.write),
-        "openExtensions": open_extensions(),
+        "readable": ids(reads_in),
+        "writable": ids(writes_in),
+        "openExtensions": open_extensions,
         "unsupported": UNSUPPORTED.iter().map(Unsupported::to_json).collect::<Vec<_>>(),
-    }))
+    })
 }
 
 #[cfg(test)]
-mod dwg_listing_tests {
+mod decoder_listing_tests {
     use super::*;
+
+    const ALL: Decoders = Decoders { dwg: true, avif: true };
+
+    /// A build with every decoder lists `ext`; one with `without` lists none of `gone`, and every
+    /// other extension.
+    fn listed_only_with_its_decoder(ext: &'static str, without: Decoders, gone: &[&'static str]) {
+        assert_eq!(readable_format_in(ext, ALL).map(|f| f.id), Some(ext));
+        assert_eq!(listed_in(OPEN_EXTS, ALL), OPEN_EXTS);
+        assert_eq!(listed_in(PLACE_EXTS, ALL), PLACE_EXTS);
+        assert!(format_filters_in(ALL).any(|(_, exts)| exts.contains(&ext)));
+        for e in gone {
+            assert!(readable_format_in(e, without).is_none(), ".{e} is not readable");
+            assert!(!listed_in(OPEN_EXTS, without).contains(e), "File › Open does not list .{e}");
+            assert!(!listed_in(PLACE_EXTS, without).contains(e), "File › Place does not list .{e}");
+            assert!(format_filters_in(without).all(|(_, exts)| !exts.contains(e)), "no filter lists .{e}");
+        }
+        assert_eq!(listed_in(OPEN_EXTS, without).len(), OPEN_EXTS.len() - gone.len(), "every other extension stays");
+    }
 
     #[test]
     fn dwg_is_listed_only_in_a_build_that_decodes_it() {
-        assert_eq!(readable_format_in("dwg", true).map(|f| f.id), Some("dwg"));
-        assert_eq!(listed_in(OPEN_EXTS, true), OPEN_EXTS);
-        assert_eq!(listed_in(PLACE_EXTS, true), PLACE_EXTS);
-        assert!(format_filters_in(true).any(|(_, exts)| exts.contains(&"dwg")));
         // Without a decoder, nothing offers DWG drawings, standards files or templates.
-        for e in ["dwg", "dws", "dwt"] {
-            assert!(readable_format_in(e, false).is_none(), ".{e} is not readable");
-            assert!(!listed_in(OPEN_EXTS, false).contains(&e), "File › Open does not list .{e}");
-            assert!(!listed_in(PLACE_EXTS, false).contains(&e), "File › Place does not list .{e}");
-            assert!(format_filters_in(false).all(|(_, exts)| !exts.contains(&e)), "no filter lists .{e}");
-        }
-        assert!(readable_format_in("dxf", false).is_some(), "DXF still is");
-        let drawing_exts = OPEN_EXTS.iter().filter(|e| matches!(**e, "dwg" | "dws" | "dwt")).count();
-        assert_eq!(listed_in(OPEN_EXTS, false).len(), OPEN_EXTS.len() - drawing_exts, "every other extension stays");
+        let without = Decoders { dwg: false, avif: true };
+        listed_only_with_its_decoder("dwg", without, &["dwg", "dws", "dwt"]);
+        assert!(readable_format_in("dxf", without).is_some(), "DXF still is");
         // This build lists DWG exactly when it decodes it.
         let dwg = vectorcraft_cad::dwg::DECODES;
         assert_eq!(open_exts().contains(&"dwg"), dwg);
         assert_eq!(place_exts().contains(&"dwg"), dwg);
         assert_eq!(readable_format("dwg").is_some(), dwg);
+    }
+
+    #[test]
+    fn dwg_is_offered_for_writing_only_in_a_build_that_reads_it() {
+        let without = Decoders { dwg: false, avif: true };
+        for (decoders, dwg) in [(ALL, true), (without, false)] {
+            let listed = formats_in(decoders, &listed_in(OPEN_EXTS, decoders));
+            let names = |key: &str| listed[key].as_array().unwrap().iter().any(|id| id == "dwg");
+            assert_eq!([names("readable"), names("writable"), names("openExtensions")], [dwg; 3], "document.formats lists");
+            let row = listed["formats"].as_array().unwrap().iter().find(|f| f["id"] == "dwg").unwrap();
+            assert_eq!((&row["read"], &row["write"]), (&json!(dwg), &json!(dwg)), "the format's own row");
+            assert_eq!(export_extensions_in(decoders).contains(&"dwg"), dwg);
+        }
+        // Nothing else depends on the DWG converter, and an AVIF decoder has no bearing on writing.
+        let written = |decoders| FORMATS.iter().filter(|f| writes_in(f, decoders)).map(|f| f.id).collect::<Vec<_>>();
+        let mut others = written(ALL);
+        others.retain(|id| *id != "dwg");
+        assert_eq!(written(without), others);
+        assert_eq!(written(Decoders { dwg: true, avif: false }), written(ALL));
+        // The export dialogs refuse DWG by name there, and nothing else.
+        let refused = |decoders| FORMATS.iter().filter(|f| unwritten_in(f, decoders).is_some()).map(|f| f.id).collect::<Vec<_>>();
+        assert_eq!((refused(ALL), refused(without)), (vec![], vec!["dwg"]));
+        // This build offers DWG exactly when it has the converter.
+        assert_eq!(written_formats().any(|f| f.id == "dwg"), vectorcraft_cad::dwg::DECODES);
+        // An export that names DWG, by format or by path, is refused in the other builds, with what to save instead.
+        let dwg = format("dwg").unwrap();
+        assert!(unwritten_in(dwg, without).unwrap().contains("DXF"));
+        let asked = unwritten_in_this_build(dwg).map_or(Ok("dwg"), Err);
+        assert_eq!(writable_format(Some("dwg"), None).map(|f| f.id), asked);
+        assert_eq!(writable_format(None, Some("plan.dwg")).map(|f| f.id), asked);
+    }
+
+    #[test]
+    fn avif_is_listed_only_in_a_build_that_decodes_it() {
+        listed_only_with_its_decoder("avif", Decoders { dwg: true, avif: false }, &["avif"]);
+        let avif = super::super::avifread::DECODES;
+        assert_eq!(open_exts().contains(&"avif"), avif);
+        assert_eq!(place_exts().contains(&"avif"), avif);
+        assert_eq!(readable_format("avif").is_some(), avif);
+        assert_eq!(read_formats().any(|f| f.id == "avif"), avif);
+        assert_eq!(recognized_format("avif").map(|f| f.id), Some("avif"), "a file is still recognized, and refused with a message");
     }
 }

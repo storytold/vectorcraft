@@ -220,10 +220,11 @@ Cargo's `bin` folder with its fonts compiled in, and release packages ship it be
 `Remove-Item Env:VECTORCRAFT_EMBED_FONTS` (see [`docs/mcp.md`](docs/mcp.md#from-a-checkout)).
 
 To let the agent work in the open VectorCraft window, turn on agents in *Edit › Preferences › AI Integrations*
-(*Let AI agents use this window* and Allow Agent Control on) and register plain `mcp`:
+(*Let AI agents use this window* and Allow Agent Control on) and register plain `mcp`. **Copy Setup Command** on
+that page copies this command with your install's path in it:
 
 ```sh
-claude mcp add vectorcraft -- /absolute/path/to/vectorcraft-cli mcp
+claude mcp add --scope user vectorcraft -- /absolute/path/to/vectorcraft-cli mcp
 ```
 
 To run without a window and keep the agent to one project's files, give both folders, as existing absolute
@@ -241,11 +242,21 @@ VectorCraft is under active development. [**ROADMAP.md**](ROADMAP.md) has the st
 and what's next; [`docs/target-app-parity.md`](docs/target-app-parity.md) the full parity assessment and
 [`docs/gaps.md`](docs/gaps.md) the ranked list of what's missing.
 
-**Where we are (2026-11-30): alpha.** About 96% of core menu items, tools, effects and formats exist
-(99.9% of menu items do something), feature depth is ~79%, and we estimate ~65% ready for real work for a mainstream illustrator (~67% across all tracked features): everyday
+**Current main status (2026-12-22 UTC):** recent merged work includes the standalone
+Quick Actions panel, Expand in the canvas context menu, timed Hold shortcuts,
+smart connectors, SVG Source editing for selected attributes, and Retype font
+ranking for readable raster lettering. Of nine tracked feature requests, seven
+are closed and two have partial implementations. See the
+[current feature review](docs/target-app-parity.md#current-status-review-2026-12-28)
+and [open pull requests](docs/roadmap.md#open-work-snapshot-2026-12-22-utc).
+These describe the source on main and work in review; check the release notes
+for the features in a distributed build.
+
+**Last scored assessment (2026-12-28): alpha.** About 99% of core menu items, tools, effects and formats exist
+(every menu item does something), feature depth is ~98%, and we estimate ~75% ready for real work for a mainstream illustrator (also ~75% for full Illustrator use, including hardware, stability, and localization): everyday
 vector illustration is close to usable: drawing and path tools,
 Pathfinder and Shape Builder, paint, gradients, appearance and transparency, type with styles, threading and Hebrew/Arabic bidirectional layout, and
-files (SVG, PDF and PDF-compatible `.ai` with PDF/X, legacy version 7 `.ai` keeping layers, groups and type, EPS, DXF, EMF/WMF, raster formats, PSD out, PSD/PSB opened with their layers and placed as their merged image, JPEG XL in, Print, Package).
+files (SVG, PDF and PDF-compatible `.ai` with PDF/X, legacy version 7 `.ai` keeping layers, groups and type, EPS, DXF, EMF/WMF, raster formats, PSD out, PSD/PSB opened with their layers and placed as their merged image, JPEG XL in and out, Print, Package).
 Affinity documents (`.af` from Affinity 3, `.afdesign`, `.afpub` and, by their content, `.afphoto` from Affinity 1 and 2) open
 and place natively: layers, groups, artboards and pages, curves and shapes, fills, gradients and strokes, clipping
 and masks, text with each paragraph's indents, spacing and leading, tables (as text frames and lines), master
@@ -257,31 +268,35 @@ and every-board SVG/PDF/PSD export, with fixes for Affinity 3 artboards, source-
 The interface
 is available in languages such as English, German, Japanese, Korean, Vietnamese, Traditional and Simplified Chinese, Spanish, French, Hungarian, Italian, Polish, Brazilian Portuguese, Russian, Swedish, Ukrainian, Finnish, Bulgarian, Greek, Czech, Georgian and Catalan;
 [localization-parity.md](docs/localization-parity.md) has the details.
-The scores are self-assessed from our code against public documentation;
+The scores are self-assessed from our code against public documentation. The scores and lists count a feature as finished when its code is
+written, also while its pull request is open. The scores also count what is being built for 0.28.0. A build can therefore lack some of it;
 [target-app-parity.md](docs/target-app-parity.md#how-this-was-measured-2026-10-10) explains how far to trust them.
 
 All 57 approximated Photoshop-style raster filters are available. The Effect Gallery includes filter thumbnails and an in-dialog preview.
 
 **What's missing:**
-- reliable exchange of .ai files (layer structure in real files; the editing copy a save writes keeps live effects only on paths, compound paths and groups that qualify (at most a fill and a stroke, a non-zero fill rule when filled, no large canvas) and whose appearance and effects the art-style writer supports (see [docs/file-format-parity.md](docs/file-format-parity.md)), leaves out other objects' effects other than geometry effects, and writes live objects as their art);
+- some `.ai` files open with the wrong layer structure. The saved editing copy keeps live effects only on paths, compound paths, groups and, except on a large canvas, symbol instances, gradient meshes, blends and envelopes that qualify (at most a fill and a stroke, a non-zero fill rule when filled) and whose appearance and effects the art-style writer supports, and on qualifying type and images (see [docs/file-format-parity.md](docs/file-format-parity.md)), and leaves out other objects' effects except geometry effects. The copy saves some live objects as drawn art. Qualifying graphs and Objects on Path groups keep their settings.
 - an interaction-fidelity pass covering every tool's modifiers and small behaviours;
-- the rest of 3D and Materials (Adobe Substance materials, adding or deleting materials, shadows from lights after the first, ray-traced rendering, Turntable; the base material's Roughness and Metallic are built; see [docs/three-d.md](docs/three-d.md));
-- CJK composition for vertical type (vertical type itself has initial support, with a Japanese interface);
-- scripting, and the rest of Variables (image and graph kinds, dataset import);
-- generative AI features.
+- the rest of 3D and Materials (Adobe Substance materials, ray-traced rendering, exact visibility in the shaded view, and gradients, patterns and mapped graphics in the Rendered mode; material libraries and the base material's Roughness and Metallic are built; see [docs/three-d.md](docs/three-d.md));
+- type core still needs automatic hyphenation without a Language pack for some languages;
+- advanced type still needs the rest of Retype recognition;
+- remaining scripting compatibility and advanced workflow coverage; text, visibility, image and graph variables, CSV/TSV data set import and Actions Batch data set sources already exist. Direct workbook import and dedicated print-merge layout remain open ([#6029](https://github.com/storytold/vectorcraft/issues/6029));
+- Turntable views. VectorCraft has no generative AI features: [target-app-parity.md](docs/target-app-parity.md#parity-area-generative-ai-text-to-vector-generative-recolor-shape-fill-concept-to-vector-prompt-to-edit-rewrite-text) lists what it leaves out.
 
 **Where we're going:** next is the interaction-fidelity pass, `.ai` files from real users and start-up stability,
 alongside the raster-effects package; then type, recent additions and 3D. The ranked list is in
 [`docs/gaps.md`](docs/gaps.md).
 
-**Workspace:** `crates/{geom, color, doc, pathops, text, effects, three-d, trace, brush, render, svg, pdf, eps, cad, metafile, format, tools, engine, ui-egui, mcp, testkit}`
-and `apps/{vectorcraft, vectorcraft-cli, vectorcraft-web}`. The egui frontend is its own crate, so
-the UI can be swapped without touching the engine.
+**Workspace:** VectorCraft contains 28 local crate manifests and six app manifests. The main apps
+are `apps/{vectorcraft, vectorcraft-cli, vectorcraft-web}`. Geometry and path operations are supplied by
+`craft-geom` and `craft-pathops` in Craft Libs. The app also retains its own `vectorcraft-trace` crate.
+The egui frontend is separate from the engine. See [architecture](docs/architecture.md) for the current crate map.
 
 Agent and contributor rules are the shared rules in
 [`AGENTS.md`](AGENTS.md), which also lists the checks for the crates you change; [`docs/development.md`](docs/development.md#robustness-vectorcraft-never-crashes)
 explains how VectorCraft avoids crashing, and [`docs/releasing.md`](docs/releasing.md) how releases are built,
-signed and published. Every bundled asset is listed with its licence in [`ASSETS.md`](ASSETS.md).
+signed and published. [When CI runs](docs/development.md#when-ci-runs) describes which checks a pull request gets
+on each push, and how its builds and tests are started after the review. Every bundled asset is listed with its licence in [`ASSETS.md`](ASSETS.md).
 
 ## Downloads
 
@@ -316,10 +331,12 @@ registration, so register the portable copy only when the installer's copy is no
 
 ### macOS
 
+Choose `aarch64` for Apple silicon or `x86_64` for Intel wherever the filename uses `<arch>`. The `universal` download runs on either Mac.
+
 | Build | File | Notes |
 |---|---|---|
-| App, universal (Apple silicon + Intel) | `vectorcraft-<ver>-macos-universal.dmg` | Signed and notarized |
-| Command-line tool, universal | `vectorcraft-cli-<ver>-macos-universal.zip` | Signed and notarized |
+| App, Apple silicon or Intel | `vectorcraft-<ver>-macos-<arch>.dmg` | Signed and notarized |
+| Command-line tool, Apple silicon or Intel | `vectorcraft-cli-<ver>-macos-<arch>.zip` | Signed and notarized |
 
 ### Linux
 
@@ -420,6 +437,9 @@ And [**ArtCraft**](https://getartcraft.com/) itself, our AI image and video stud
 
 VectorCraft is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 Copyright (c) 2026 ArtCraft Team and the VectorCraft contributors. Required notices are in [NOTICE](NOTICE).
+
+Some of VectorCraft's code is written with AI tools. The models credited in its commits are listed under
+About > Models.
 
 Bundled fonts, icons, images and other assets keep their own open licenses; each one is listed
 with its author, source and license in [ASSETS.md](ASSETS.md). Release builds also embed the

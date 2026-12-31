@@ -48,6 +48,17 @@ pub struct Artboard {
     pub guide_label: Option<LayerColor>,
 }
 
+impl Artboard {
+    /// The sRGB paper the canvas displays, with this artboard's color multiplied into the base paper.
+    pub fn canvas_paper_rgb(&self, paper: [u8; 3]) -> [u8; 3] {
+        let Some(color) = self.color else { return paper };
+        let [r, g, b, _] = color.to_rgba8(1.0);
+        let [pr, pg, pb] = paper;
+        let multiply = |a: u8, b: u8| ((u16::from(a) * u16::from(b) + 127) / 255) as u8;
+        [multiply(r, pr), multiply(g, pg), multiply(b, pb)]
+    }
+}
+
 /// A file's guide label: a preset index outside [`super::LAYER_COLORS`] reads as no label.
 fn label_within_palette<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<LayerColor>, D::Error> {
     Ok(Option::<LayerColor>::deserialize(d)?.filter(|c| !matches!(c, LayerColor::Preset(i) if usize::from(*i) >= super::LAYER_COLORS.len())))
@@ -128,13 +139,15 @@ impl super::Document {
     }
 
     /// Where an artboard the size of artboard `i` goes on `side` of it, [`ARTBOARD_GAP`] away,
-    /// when there is room for it there: every side within [`crate::MAX_COORD`] of the origin and
-    /// no other artboard overlapping it (touching edges don't overlap). `None` when there is no
+    /// when there is room for it there: every side within [`Document::coord_limit`] of the origin
+    /// and no other artboard overlapping it (touching edges don't overlap). `None` when there is no
     /// such artboard or no room.
     pub fn room_beside_artboard(&self, i: usize, side: ArtboardSide) -> Option<Rect> {
         let src = self.artboards.get(i)?.rect;
         let r = src + side.offset(src);
-        let in_canvas = [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD);
+        let limit = self.coord_limit();
+        let in_canvas = [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= limit)
+            && (!self.artboard_fits_drawing_area(src) || self.artboard_fits_drawing_area(r));
         let clear = self.artboards.iter().all(|a| !(r.x0 < a.rect.x1 && a.rect.x0 < r.x1 && r.y0 < a.rect.y1 && a.rect.y0 < r.y1));
         (in_canvas && clear).then_some(r)
     }
@@ -184,11 +197,11 @@ impl ArtboardSide {
 
 #[cfg(any(test, feature = "locked-artboard-count"))]
 thread_local! {
-    /// How many objects [`LockedArtboards::overlaps`] has measured on this thread.
+    /// How many objects [`LockedArtboards`] has measured on this thread.
     static LOCKED_ARTBOARD_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// How many objects [`LockedArtboards::overlaps`] has measured on this thread, for other crates'
+/// How many objects [`LockedArtboards`] has measured on this thread, for other crates'
 /// tests that count how often art is measured to find what a locked artboard holds (the
 /// `locked-artboard-count` feature, dev-dependencies only).
 #[cfg(any(test, feature = "locked-artboard-count"))]
@@ -227,7 +240,12 @@ impl LockedArtboards<'_> {
     /// [`LockedArtboards::holds`] for new art too: is `n` on a locked artboard, whether or not it
     /// is new art?
     pub fn overlaps(&self, n: &Node) -> bool {
-        if self.rects.is_empty() || !n.visible || n.is_layer() || n.is_guide() || self.pattern_art.contains(&n.id) {
+        n.visible && self.covers(n)
+    }
+    /// [`LockedArtboards::overlaps`] whether `n` is shown or hidden: a hidden object is measured as
+    /// it is when shown.
+    fn covers(&self, n: &Node) -> bool {
+        if self.rects.is_empty() || n.is_layer() || n.is_guide() || self.pattern_art.contains(&n.id) {
             return false;
         }
         if let Some(held) = self.held.borrow().get(&n.id) {
@@ -244,6 +262,35 @@ impl LockedArtboards<'_> {
     /// itself when it is one, a group counting as one object) on one ([`LockedArtboards::holds`])?
     pub fn holds_id(&self, id: NodeId) -> bool {
         !self.rects.is_empty() && self.symbols.document().layer_object(id).is_some_and(|n| self.holds(n))
+    }
+    /// The first `most` objects on a locked artboard among `rows` and, at any depth, in the layers
+    /// and sublayers among them, as [`LockedArtboards::holds_id`] finds them. Hidden objects count
+    /// too, where they are when shown.
+    pub fn held_in(&self, rows: &[NodeId], most: usize) -> Vec<NodeId> {
+        let on = |n: &Node| !self.new_art.contains(&n.id) && self.covers(n);
+        let mut held = vec![];
+        if self.is_empty() {
+            return held;
+        }
+        for id in rows {
+            let Some(row) = self.symbols.document().node(*id) else { continue };
+            let mut left = vec![row];
+            while let Some(n) = left.pop() {
+                if held.len() >= most {
+                    return held;
+                }
+                if n.is_layer() {
+                    left.extend(n.children().into_iter().flatten().rev().map(|c| &**c));
+                    continue;
+                }
+                // A row inside a group is on the artboards its group is on.
+                let object = if n.id == *id { self.symbols.document().layer_object(*id) } else { Some(n) };
+                if object.is_some_and(on) {
+                    held.push(n.id);
+                }
+            }
+        }
+        held
     }
 }
 

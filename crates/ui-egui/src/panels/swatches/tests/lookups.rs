@@ -109,6 +109,35 @@ fn a_one_row_drag_after_a_swatch_edit_builds_no_name_index() {
     assert_eq!(dnd::follow(&mut app, held), ["Ink 0"], "the drag holds its row");
 }
 
+/// The name lookup work of the drags of each swatch of [`crowded`]`(n)` alone, as the Swatch Strip builds them, after an
+/// edit of the swatches: the state before the edit has other swatch lists.
+fn lookups_in_single_drags(n: usize) -> usize {
+    let mut app = crowded(n);
+    app.run("swatch.new", json!({"name": "Fresh", "color": "#336699"})).unwrap();
+    let names: Vec<String> = doc(&app).swatches_iter().map(|s| s.name.clone()).collect();
+    let index = index_of(&app);
+    index::counts::take();
+    let scans = vectorcraft_doc::swatches::swatch_scans();
+    let start = DragStart::of(app.session.active().unwrap(), index).for_many();
+    let drags: Vec<PanelDrag> = names.iter().map(|name| start.swatch(name)).collect();
+    let (lookups, builds) = index::counts::take();
+    let work = lookups + vectorcraft_doc::swatches::swatch_scans() - scans;
+    let single = rows_drag(&app, "Ink 0", &["Ink 0"]);
+    assert!(drags.contains(&single), "each drag is the one its row starts");
+    assert_eq!(builds, 1, "only the state before the edit is indexed, and once");
+    work
+}
+
+/// Building the drags of every swatch does name lookup work in proportion to the swatch count: twice the swatches, at
+/// most twice the work.
+#[test]
+fn single_swatch_drags_look_up_names_in_proportion_to_the_swatch_count() {
+    let small = lookups_in_single_drags(200);
+    let large = lookups_in_single_drags(400);
+    assert!(small > 0, "the drags look names up");
+    assert!(large <= 2 * small, "name lookup work of the drags: {small} with 200 swatches, {large} with 400");
+}
+
 /// Highlighting a selection looks each selected name up once in the index, however many color groups the document
 /// holds, and lights every selected name.
 #[test]
@@ -209,9 +238,9 @@ fn repeated_names_find_what_the_document_finds() {
 }
 
 /// The panel lights the swatches of a selected group and deletes what it deleted before; after a rename at a new
-/// revision, the selection drops the old name and the index finds the new one.
+/// revision, the selection holds the new name in place of the old one and the index finds it.
 #[test]
-fn renamed_names_leave_the_selection_and_the_index() {
+fn the_selection_and_the_index_follow_a_rename() {
     let mut app = app();
     {
         let d = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
@@ -230,7 +259,7 @@ fn renamed_names_leave_the_selection_and_the_index() {
     assert_eq!(kinds, ["Pair", "Deep Sea"]);
     panel.app().run("swatch.edit", json!({"name": "Solo", "newName": "Renamed"})).unwrap();
     hovered(&mut panel);
-    assert_eq!(selected(&panel.app()), ["Pair"], "the old name leaves the selection");
+    assert_eq!(selected(&panel.app()), ["Pair", "Renamed"], "the renamed swatch stays selected");
     check_index(&panel.app());
     let app = panel.app();
     let index = index_of(&app);

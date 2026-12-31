@@ -5,42 +5,10 @@ use vectorcraft_engine::Session;
 
 use super::*;
 
-fn app() -> VectorcraftApp {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
-    app
-}
-
-/// One app frame: the pumps run and the dialogs draw.
-fn frame(app: &mut VectorcraftApp) {
-    let ctx = app.ui_ctx.clone().unwrap();
-    crate::testing::app_frame(app, &ctx, egui::RawInput::default());
-}
-
-fn with<R>(app: &VectorcraftApp, f: impl FnOnce(&mut DialogHost) -> R) -> R {
-    app.dialogs().unwrap().with(f)
-}
+include!("../../tests/support/dialogs/cut/tests.rs");
 
 fn fields(app: &VectorcraftApp) -> DialogFields {
     fields_of(app).expect("Cut is open")
-}
-
-fn set(app: &mut VectorcraftApp, key: &str, value: Value) {
-    put(app, key, value);
-    frame(app);
-}
-
-/// Sets `key` without a frame, so the pump has not seen it.
-fn put(app: &mut VectorcraftApp, key: &str, value: Value) {
-    let ctx = app.ui_ctx.clone().unwrap();
-    with(app, |h| h.set_json_field(&ctx, dialog_id(KIND), key, value)).unwrap();
-}
-
-fn confirm(app: &mut VectorcraftApp) {
-    let ctx = app.ui_ctx.clone().unwrap();
-    with(app, |h| h.confirm_by_id(&ctx, dialog_id(KIND)));
-    frame(app);
-    frame(app);
 }
 
 fn reply(app: &VectorcraftApp, key: &str) -> Value {
@@ -48,16 +16,6 @@ fn reply(app: &VectorcraftApp, key: &str) -> Value {
         Some(FieldValue::Json(v)) => v.clone(),
         other => panic!("{key} is {other:?}"),
     }
-}
-
-/// A document with a 72 pt (25.4 mm) square selected, and Cut opened from the File menu.
-fn opened() -> VectorcraftApp {
-    let mut app = app();
-    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
-    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
-    frame(&mut app);
-    app
 }
 
 #[test]
@@ -177,27 +135,6 @@ fn choosing_a_machine_loads_its_tool_settings() {
     app.run("select.none", json!({})).unwrap();
     frame(&mut app);
     assert!(fields(&app).get(TRANSCRIPT).is_none());
-}
-
-#[test]
-fn a_graphtec_gpgl_job_sends_its_tool_condition_and_acceleration() {
-    let mut app = opened();
-    set(&mut app, "machine", json!("graphtec-ce8000-60"));
-    set(&mut app, "language", json!("gpgl"));
-    for (key, value) in [("toolCondition", 4), ("toolSpeed", 25), ("toolForce", 15), ("toolAcceleration", 2)] {
-        set(&mut app, key, json!(value));
-    }
-    let dry = app.run("ui.cutDryRun", json!({})).unwrap();
-    assert_eq!(dry["transcript"].as_array().unwrap()[..3], [json!("J4"), json!("!125,4"), json!("*2,15,4")], "{dry}");
-    assert_eq!(app.ui.cut["presets"]["graphtec-ce8000-60"]["toolCondition"], 4);
-    // HP-GL leaves the GP-GL condition and acceleration out of its job.
-    set(&mut app, "language", json!("hpgl"));
-    let dry = app.run("ui.cutDryRun", json!({})).unwrap();
-    assert_eq!(dry["transcript"][0], "IN;", "{dry}");
-    for command in ["VS25;", "FS15;"] {
-        assert!(dry["transcript"].as_array().unwrap().contains(&json!(command)), "{dry}");
-    }
-    assert!(!dry["transcript"].as_array().unwrap().iter().any(|line| line.as_str().is_some_and(|line| line.starts_with("AS"))), "{dry}");
 }
 
 #[test]
@@ -531,23 +468,6 @@ fn a_send_failure_warns_only_after_a_program_write_was_attempted() {
 }
 
 #[test]
-fn a_machine_chosen_before_the_first_frame_loads_its_own_settings() {
-    let mut app = app();
-    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
-    app.ui.cut = json!({"machine": "silhouette-cameo-4", "presets": {
-        "silhouette-cameo-4": {"toolForce": 12},
-        "silhouette-cameo-4-plus": {"toolForce": 3},
-    }});
-    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
-    // Cut opened on the CAMEO 4 with force 12; the Plus is chosen before any frame.
-    put(&mut app, "machine", json!("silhouette-cameo-4-plus"));
-    let dry = app.run("ui.cutDryRun", json!({})).unwrap();
-    assert!(dry["transcript"].as_array().unwrap().iter().any(|l| l == "FX3,1"), "{dry}");
-    assert_eq!(app.ui.cut["presets"]["silhouette-cameo-4-plus"]["toolForce"], 3);
-}
-
-#[test]
 fn closing_the_last_document_clears_the_preview_and_the_dry_run() {
     let mut app = opened();
     app.run("ui.cutDryRun", json!({})).unwrap();
@@ -611,53 +531,6 @@ fn ok_does_not_write_over_the_file_a_lossy_open_read() {
     assert!(other.exists());
 }
 
-#[test]
-fn ok_asks_before_the_save_panel_s_pick_writes_over_the_file_a_lossy_open_read() {
-    let mut app = opened();
-    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy-pick");
-    let file = dir.join("source.plt");
-    std::fs::write(&file, b"original").unwrap();
-    let path = file.to_string_lossy().to_string();
-    let st = app.session.doc_mut().unwrap();
-    st.imported_from = Some(path.clone());
-    st.import_losses = vec!["hidden type".into()];
-    let picked = path.clone();
-    super::super::tests_export::save_panel(&mut app, move |_| Some(picked.clone()));
-    confirm(&mut app);
-    super::super::tests_export::answer_saves(&mut app);
-    frame(&mut app);
-    assert_eq!(std::fs::read(&file).unwrap(), b"original");
-    let open = with(&app, |h| h.open_dialogs());
-    assert!(open.iter().any(|d| d.key.as_deref() == Some(crate::dialogs::confirm::KIND)), "the replace question is asked");
-}
-
-#[test]
-fn an_encoding_warning_reaches_the_status_line_when_the_replace_question_allows_the_write() {
-    let mut app = opened();
-    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy-warning");
-    let file = dir.join("source.plt");
-    std::fs::write(&file, b"original").unwrap();
-    let path = file.to_string_lossy().to_string();
-    let st = app.session.doc_mut().unwrap();
-    st.imported_from = Some(path.clone());
-    st.import_losses = vec!["hidden type".into()];
-    // HP-GL measures y up from the bottom of 1,000 mm of media: past what older devices read.
-    set(&mut app, "mediaLength", json!(1000.0));
-    super::super::tests_export::save_panel(&mut app, move |_| Some(path.clone()));
-    confirm(&mut app);
-    super::super::tests_export::answer_saves(&mut app);
-    frame(&mut app);
-    let question = with(&app, |h| h.open_dialogs())
-        .into_iter()
-        .find(|d| d.key.as_deref() == Some(crate::dialogs::confirm::KIND))
-        .expect("the replace question is asked")
-        .id;
-    app.ui.status.clear();
-    crate::tests_picks::answer_dialog(&mut app, question, &[], true);
-    assert_ne!(std::fs::read(&file).unwrap(), b"original", "OK wrote the cut file");
-    assert!(app.ui.status.contains("older HP-GL devices"), "{}", app.ui.status);
-}
-
 /// A document read from `source.plt` with losses, and the bytes OK would write for it now.
 fn lossy_source(app: &mut VectorcraftApp, dir: &vectorcraft_testkit::TempDir) -> (std::path::PathBuf, Vec<u8>) {
     let file = dir.join("source.plt");
@@ -681,22 +554,6 @@ fn question(app: &VectorcraftApp) -> craft::ui::dialog::DialogId {
 }
 
 #[test]
-fn cut_saves_summa_files_with_the_extension_the_cutter_lists() {
-    let mut app = opened();
-    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-summa");
-    let picked = dir.join("job").to_string_lossy().to_string();
-    super::super::tests_export::save_panel(&mut app, move |_| Some(picked.clone()));
-    set(&mut app, "machine", json!("summa-s2-75"));
-    confirm(&mut app);
-    super::super::tests_export::answer_saves(&mut app);
-    frame(&mut app);
-
-    assert!(!dir.join("job.dmpl").exists(), "the Cut Save panel used the generic .dmpl extension");
-    let bytes = std::fs::read(dir.join("job.dmp")).unwrap();
-    assert!(bytes.starts_with(b";:\nEC1\nA\n"));
-}
-
-#[test]
 fn the_replace_question_s_ok_writes_the_program_made_before_the_selection_changed() {
     let mut app = opened();
     let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy-selection");
@@ -711,6 +568,29 @@ fn the_replace_question_s_ok_writes_the_program_made_before_the_selection_change
     app.run("shape.rectangle", json!({"x": 100, "y": 150, "width": 30, "height": 20})).unwrap();
     crate::tests_picks::answer_dialog(&mut app, asked, &[], true);
     assert_eq!(std::fs::read(&file).unwrap(), expected);
+}
+
+/// A file that only the writer finds at the picked name is kept until the replace question's OK.
+#[test]
+fn ok_asks_about_a_file_that_only_its_writer_finds() {
+    for proceed in [false, true] {
+        let mut app = opened();
+        let dir = vectorcraft_testkit::TempDir::new("cut-dialog-writer");
+        let file = dir.join("late.plt");
+        std::fs::write(&file, b"another program's file").unwrap();
+        // The file is not there yet when the save panel's answer is checked.
+        app.services.exists = Some(Arc::new(|_: &str| false));
+        app.services.write = Some(Box::new(|p: &str, b: &[u8]| fileio::write_file_with(p, &mut |w| w.write_all(b)).map_err(|e| e.to_string())));
+        let picked = file.to_string_lossy().to_string();
+        super::super::tests_export::save_panel(&mut app, move |_| Some(picked.clone()));
+        confirm(&mut app);
+        super::super::tests_export::answer_saves(&mut app);
+        assert_eq!(crate::tests_picks::replace_asked(&app).as_deref(), Some("late.plt"), "{}", app.ui.status);
+        assert_eq!(std::fs::read(&file).unwrap(), b"another program's file");
+        crate::tests_picks::answer_replace(&mut app, proceed);
+        frame(&mut app);
+        assert_eq!(std::fs::read(&file).unwrap() == b"another program's file", !proceed);
+    }
 }
 
 #[test]
@@ -823,23 +703,6 @@ fn usb_is_offered_and_taken_by_default_only_where_the_build_sends_to_usb() {
 }
 
 #[test]
-fn ok_does_not_write_over_a_lossy_source_picked_in_the_save_panel() {
-    let mut app = opened();
-    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy-picked");
-    let file = dir.join("source.plt");
-    std::fs::write(&file, b"original").unwrap();
-    let st = app.session.doc_mut().unwrap();
-    st.imported_from = Some(file.to_string_lossy().to_string());
-    st.import_losses = vec!["hidden type".into()];
-    let files = std::sync::Arc::new(craft::host::ScriptedFiles::answering([craft::host::Picked::Saved { path: file.clone(), file_type: None }]));
-    crate::tests_picks::install_files(&mut app, files);
-    // No path: OK asks for one in the save panel, which picks the file the document was read from.
-    confirm(&mut app);
-    frame(&mut app);
-    assert_eq!(std::fs::read(&file).unwrap(), b"original");
-}
-
-#[test]
 fn the_cut_order_is_listed_as_text_by_start_point() {
     assert_eq!(cut_order(&json!({"mediaPaths": []})), None);
     let two = json!({"mediaPaths": [[[5.0, 0.4], [9.0, 0.4]], [[0.0, 12.5], [3.0, 12.5]]]});
@@ -896,18 +759,15 @@ fn accept_send(app: &VectorcraftApp, listener: &std::net::TcpListener) -> std::n
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
         Err(e) => panic!("{e}"),
     };
-    loop {
-        if let Some(cutter) = accept() {
-            return cutter;
-        }
+    let mut cutter = None;
+    vectorcraft_testkit::wait_until("the send to connect or to end", || {
+        cutter = accept();
         // A send the dialog shows as ended, or whose thread has returned, may have connected just
         // before it ended.
         let sending = app.cut_dialog.as_ref().and_then(|o| o.sending.as_ref());
-        if sending.is_none_or(|s| s.thread.as_ref().is_none_or(std::thread::JoinHandle::is_finished)) {
-            return accept().unwrap_or_else(|| panic!("no send connected: {:?}", fields_of(app).and_then(|f| f.get(SENT).cloned())));
-        }
-        std::thread::yield_now();
-    }
+        cutter.is_some() || sending.is_none_or(|s| s.thread.as_ref().is_none_or(std::thread::JoinHandle::is_finished))
+    });
+    cutter.or_else(accept).unwrap_or_else(|| panic!("no send connected: {:?}", fields_of(app).and_then(|f| f.get(SENT).cloned())))
 }
 
 #[test]
@@ -1598,9 +1458,7 @@ fn a_closed_cut_waits_for_its_canceled_send_before_using_the_same_file() {
     assert!(start_send(&mut app).is_err(), "a second send reached a destination still owned by the canceled send");
     assert!(app.cut_dialog.as_ref().unwrap().sending.is_none());
     release.send(()).unwrap();
-    while app.canceled_cut_worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
-        std::thread::yield_now();
-    }
+    vectorcraft_testkit::wait_until("the canceled worker to end", || app.canceled_cut_worker.as_ref().is_none_or(|worker| worker.is_finished()));
     confirm(&mut app);
     assert!(!std::fs::read(&file).unwrap().is_empty(), "export proceeds after the canceled worker finishes");
 }

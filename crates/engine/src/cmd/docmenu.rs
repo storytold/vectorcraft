@@ -12,7 +12,7 @@ use vectorcraft_doc::{CharStyle, Guide, Node, NodeId, NodeKind, SavedSelection, 
 use super::edit::selected_roots;
 use super::panelcmds::artboard_at;
 use super::pathops::Beside;
-use super::select::{first_selectable, is_selectable, selectable_ids, walk_selectable};
+use super::select::{first_selectable, is_selectable, select_whole, selectable_ids, walk_selectable};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, f64_req, has_doc, has_selection, id_param, number_or, ok, str_param,
     switch_or, text_param,
@@ -27,10 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{} select the instances of the symbol of the first selected object that can be selected, including a group member selected on its own; when that object is not a symbol instance, such as a group, nothing is selected; objects that are hidden or locked, inside a hidden or locked object or layer, on a template layer, on a locked artboard while nothing is isolated (new art while it stays selected excepted), or outside the isolated group or layer are passed over → {count}",
             has_selection,
-            |s, _| same(s, "select.same.symbolInstance", |a, b| match (&a.kind, &b.kind) {
-                (NodeKind::SymbolInstance { symbol: x, .. }, NodeKind::SymbolInstance { symbol: y, .. }) => x == y,
-                _ => false,
-            })
+            same_symbol_instance
         ),
         cmd!(
             "select.same.linkBlockSeries",
@@ -145,7 +142,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Recall Selection",
             ["Select"],
             None,
-            "{name} select the objects of a saved selection, leaving out those deleted since and those that are hidden or locked, inside a hidden or locked object or layer, on a template layer, or outside the isolated group or layer → {count}",
+            "{name} select the whole objects of a saved selection and clear picked mesh points, leaving out objects that were deleted, are hidden or locked, are inside a hidden or locked object or layer, are on a template layer, or are outside the isolated group or layer → {count}",
             has_saved_selection,
             recall_selection
         ),
@@ -175,7 +172,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release Guides",
             ["View", "Guides"],
             Some("Cmd+Alt+5"),
-            "{index?: a ruler guide's index, ids?: [guide path id…]} turn guides into paths: index releases that ruler guide and ids release those guide paths (and the guide paths inside them); otherwise the selected guide paths and ruler guides are released, and with no guide selected every guide path is released; a ruler guide becomes a straight path with no fill or stroke, across its artboard or, for a canvas guide, across the bounds of all the artboards; an angled artboard guide that misses its artboard or touches only one of its corners stays a ruler guide, counted in skipped, and an error says so when nothing else is released; index and ids need guides unlocked; one undo step, the released paths selected → {count, skipped}",
+            "{index?: a ruler guide's index, ids?: [guide path id…]} turn guides into paths: index releases that ruler guide and ids release those guide paths (and the guide paths inside them); otherwise the selected guide paths and ruler guides are released, and with no guide selected every guide path is released; a ruler guide becomes a straight path with no fill or stroke, across its artboard or, for a canvas guide, across the bounds of all the artboards; an angled artboard guide that misses its artboard or touches only one of its corners stays a ruler guide, counted in skipped, and an error says so when nothing else is released; index and ids need guides unlocked; one undo step, the released paths selected, without those that are hidden or locked or that isolation mode leaves out → {count, skipped}",
             has_doc,
             release_guides
         ),
@@ -238,7 +235,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Guide",
             [],
             None,
-            "{index, pos: pt} | {dx?, dy?: pt, copy?: bool, interpolate?: bool (with art selected too: as object.move's)} put ruler guide `index` at `pos`, or move the selected guides (vertical ones by dx, horizontal ones by dy, angled ones by the part of the move square to their line); copy leaves them and selects the moved copies",
+            "{index, pos: pt} | {dx?, dy?: pt, copy?: bool, interpolate?: bool (with art selected too: as object.move's)} put ruler guide `index` at `pos`, or move the selected guides and art (vertical guides by dx, horizontal guides by dy, angled guides by the part of the move square to their line); copy leaves the originals and selects the moved copies",
             guides_unlocked,
             guide_move
         ),
@@ -266,7 +263,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "File Info…",
             ["File"],
             Some("Cmd+Alt+Shift+I"),
-            "{title?, author?, authorTitle?, description?, keywords?: [string…]|\"a, b\" (each once), rating?: 0–5, copyrightStatus?: \"unknown\"|\"copyrighted\"|\"publicDomain\", copyrightNotice?, copyrightUrl?, created?, modified?, colorMode?, units?, artboards?, objects? (the last six only as read back; ignored)} set the File Info in one undo step (SVG with metadata, PDF and PNG exports carry it); no params → {title, author, authorTitle, description, keywords, rating, copyrightStatus, copyrightNotice, copyrightUrl, created, modified (ISO 8601 UTC or null; read-only), colorMode, units, artboards, objects}",
+            "{title?, author?, authorTitle?, description?, keywords?: [string…]|\"a, b\" (each once), rating?: 0–5, copyrightStatus?: \"unknown\"|\"copyrighted\"|\"publicDomain\", copyrightNotice?, copyrightUrl?, created?, modified?, colorMode?, units?, artboards?, objects? (the last six only as read back; ignored)} set the File Info in one undo step (SVG with metadata, PDF, PNG, JPEG, TIFF, WebP and PSD exports carry it); no params → {title, author, authorTitle, description, keywords, rating, copyrightStatus, copyrightNotice, copyrightUrl, created, modified (ISO 8601 UTC or null; read-only), colorMode, units, artboards, objects}",
             has_doc,
             super::fileinfo::file_info
         ),
@@ -347,11 +344,23 @@ fn finish_same(s: &mut Session, cmd: &str, ids: Vec<NodeId>) -> Result<Value> {
     Ok(json!({ "count": s.doc()?.selection.objects.len() }))
 }
 
-/// The objects `eq` matches with the [`first_selectable`] selected object.
-fn same(s: &mut Session, cmd: &str, eq: fn(&Node, &Node) -> bool) -> Result<Value> {
-    let r = first_selectable(s.doc()?).cloned().ok_or_else(|| bad(cmd, "nothing selected"))?;
-    let ids = candidates(s, |n| eq(n, &r))?;
-    finish_same(s, cmd, ids)
+/// The instances of the symbol that the [`first_selectable`] selected object places, those with a
+/// nested symbol replaced among them.
+fn same_symbol_instance(s: &mut Session, _: &Value) -> Result<Value> {
+    const C: &str = "select.same.symbolInstance";
+    fn symbol_of<'a>(d: &'a vectorcraft_doc::Document, n: &'a Node) -> Option<&'a str> {
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => Some(d.base_symbol(symbol)),
+            _ => None,
+        }
+    }
+    let st = s.doc()?;
+    let picked = first_selectable(st).ok_or_else(|| bad(C, "nothing selected"))?;
+    let ids = match symbol_of(&st.doc, picked) {
+        Some(symbol) => candidates(s, |n| symbol_of(&st.doc, n) == Some(symbol))?,
+        None => vec![],
+    };
+    finish_same(s, C, ids)
 }
 
 /// The first character style of the first type object [`each_selected_text`] gives.
@@ -493,6 +502,9 @@ fn direction_handles(s: &mut Session, _: &Value) -> Result<Value> {
     }
     let total: usize = items.iter().map(|x| x.1.len()).sum();
     s.select(|_, sel| select_anchors(sel, items))?;
+    // `select` takes out locked guides and art on a locked artboard, which clears the mark.
+    let sel = &mut s.doc_mut()?.selection;
+    sel.direction_handles = !sel.anchors.is_empty();
     Ok(json!({ "anchors": total }))
 }
 
@@ -538,7 +550,7 @@ fn recall_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = saved.get(i).map(|x| x.objects.clone()).unwrap_or_default();
     let st = s.doc()?;
     let can = selectable_ids(&st.doc, st.isolation);
-    s.select(|_, sel| sel.set(ids.into_iter().filter(|id| can.contains(id))))?;
+    select_whole(s, ids.into_iter().filter(|id| can.contains(id)))?;
     let st = s.doc_mut()?;
     st.recalled_selection.recall(&st.doc.saved_selections, i);
     Ok(json!({ "count": st.selection.len() }))
@@ -588,10 +600,7 @@ fn update_selection(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn edit_saved(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.editSaved";
-    let edits = match p.get("edits").and_then(Value::as_array) {
-        Some(list) => list.as_slice(),
-        None => std::slice::from_ref(p),
-    };
+    let edits = super::list_param(p, "edits", C)?.unwrap_or(std::slice::from_ref(p));
     let before = s.doc()?.doc.saved_selections.clone();
     // Edits name the selections as they are now, so they don't depend on each other's order.
     let mut after: Vec<Option<SavedSelection>> = before.iter().cloned().map(Some).collect();
@@ -702,11 +711,12 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
         let roots = if ids.is_some() { checked_ids_param(s, p, "ids", C)? } else { vec![] };
         let d = &s.doc()?.doc;
         let mut paths = vec![];
+        let mut seen = HashSet::new();
         let editable = d.editable();
         for r in roots {
             if let Some(n) = d.node(r) {
                 n.walk(&mut |c| {
-                    if matches!(c.kind, NodeKind::Path { guide: true, .. }) && editable(c.id) && !paths.contains(&c.id) {
+                    if matches!(c.kind, NodeKind::Path { guide: true, .. }) && editable(c.id) && seen.insert(c.id) {
                         paths.push(c.id);
                     }
                 });
@@ -748,6 +758,7 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
             if skipped == 0 { "Release Guides: no guides" } else { "Release Guides: the selected guides have no line on their artboards to release" };
         return Err(EngineError::Other(message.into()));
     }
+    let isolation = st.isolation;
     s.edit("Release Guides", |d, sel| {
         for id in &paths {
             if let Some(NodeKind::Path { guide, .. }) = d.node_mut(*id).map(|n| &mut n.kind) {
@@ -762,7 +773,9 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
             made.push(id);
         }
         d.retain_guides(sel, |g| !lines.iter().any(|l| Some(l.0) == g.id));
-        sel.set(paths.iter().copied().chain(made));
+        // A released path that is hidden or locked, or that isolation mode leaves out, is not selected.
+        let released = paths.iter().copied().chain(made);
+        sel.set(released.filter(|id| super::select::is_selectable_on_any_artboard(d, isolation, *id)));
         Ok(())
     })?;
     Ok(json!({ "count": n, "skipped": skipped }))
@@ -771,6 +784,7 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
 fn lock_guides(s: &mut Session, p: &Value) -> Result<Value> {
     let v = switch_or(p, "locked", !s.menu.guides_locked, "view.guides.lock")?;
     s.set_guides_locked(v);
+    s.menu.guides_locked_by_view = (s.menu.guides_locked_by_view.0 + 1, v);
     Ok(json!({ "locked": v }))
 }
 
@@ -819,6 +833,9 @@ pub(crate) fn guide_ids(d: &vectorcraft_doc::Document) -> Vec<NodeId> {
 /// The `guide.list` indexes of ruler guides `ids`, in the order of `ids` (an id that is not a ruler
 /// guide is left out).
 pub fn guide_indexes(d: &vectorcraft_doc::Document, ids: &[NodeId]) -> Vec<usize> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
     let all = guide_ids(d);
     ids.iter().filter_map(|id| all.binary_search(id).ok()).collect()
 }
@@ -976,7 +993,7 @@ fn guide_set_layer(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "count": moving.len() }))
 }
 
-/// Put ruler guide `index` at `pos`, else move (or copy) the selected guides, in one undo step.
+/// Places a ruler guide by index or moves or copies the selected guides and art.
 pub(crate) fn guide_move(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(v) = p.get("index") {
         let i = editable_guide_index(s, Some(v), "guide.move")?;
@@ -988,8 +1005,8 @@ pub(crate) fn guide_move(s: &mut Session, p: &Value) -> Result<Value> {
         return ok();
     }
     let moving = s.doc()?.selection.guides.clone();
-    if moving.is_empty() {
-        return Err(bad("guide.move", "no guide selected (or give an index)"));
+    if moving.is_empty() && s.doc()?.selection.is_empty() {
+        return Err(bad("guide.move", "select a guide or art (or give an index)"));
     }
     let dx = number_or(p, "dx", 0.0, "guide.move")?;
     let dy = number_or(p, "dy", 0.0, "guide.move")?;

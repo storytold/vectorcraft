@@ -257,7 +257,6 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             catalog::WINDOW => self.pending = Pending::Window(line),
             catalog::XMP_FILE => self.acc.feature(FeatureId::XmpFile, line),
             _ if catalog::XMP_LANGUAGE.contains(&n) => self.acc.feature(FeatureId::Xmp, line),
-            _ if catalog::XMP.contains(&n) => self.acc.feature(FeatureId::XmpOther, line),
             _ if catalog::XML.contains(&n) => self.acc.feature(FeatureId::Xml, line),
             _ => {}
         }
@@ -433,6 +432,9 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 self.acc.outside(OutsideId::FilesWritten, line, None);
             } else if catalog::DOM_FILE_READS.contains(&name.as_str()) && self.app_call("[]()", h3, self.h4) {
                 self.acc.feature(FeatureId::FileRead, line);
+            } else if name == catalog::DOM_PRESET_IMPORT {
+                self.acc.feature(FeatureId::FileRead, line);
+                self.acc.outside(OutsideId::Preferences, line, None);
             }
             // `app['open'](f)` and `app.documents['index'](0)` give a document, as `app.open(f)` and
             // `app.documents.index(0)` do.
@@ -474,6 +476,9 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             {
                 self.acc.feature(FeatureId::FileWrite, line);
                 self.acc.outside(OutsideId::FilesWritten, line, None);
+            } else if n == catalog::DOM_PRESET_IMPORT {
+                self.acc.feature(FeatureId::FileRead, line);
+                self.acc.outside(OutsideId::Preferences, line, None);
             } else if n == catalog::EXECUTE {
                 self.acc.feature(FeatureId::FileExecute, line);
                 self.acc.outside(OutsideId::FilesOpened, line, None);
@@ -921,15 +926,91 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         }
     }
 
-    /// `import` or `export` starting a statement outside any bracket, unless a call, member or
-    /// property (`import(…)`, `export.x`, `import: 1`) follows: a module.
-    pub(super) fn module_check(&mut self, t: &Sig<'s>) {
-        if std::mem::take(&mut self.module_candidate) && !(t.kind == T::Punct && matches!(t.text, "(" | "." | "=" | ":" | "," | ")")) {
-            self.module = true;
+    /// Tracks module declarations and engine statements. Returns true for tokens in an engine
+    /// statement's name list.
+    pub(super) fn module_check(&mut self, t: &Sig<'s>) -> bool {
+        let punct = |list: &[&str]| t.kind == T::Punct && list.contains(&t.text);
+        let top = self.depth() == 0;
+        let ident = t.kind == T::Ident;
+        self.module_candidate = match std::mem::take(&mut self.module_candidate) {
+            ModuleStart::Keyword { export: true } if t.word("let") => ModuleStart::ExportLet,
+            ModuleStart::Keyword { export } if ident && !(export && DECLARES.contains(&t.text)) => ModuleStart::Name { export },
+            ModuleStart::Keyword { .. } if !punct(&["(", ".", "=", ":", ",", ")"]) => {
+                self.module |= top;
+                ModuleStart::None
+            }
+            ModuleStart::ExportLet if (ident && !(t.nl && starts_after_let(t.text))) || punct(&["[", "{"]) => {
+                self.module |= top;
+                ModuleStart::None
+            }
+            ModuleStart::Name { export: true } | ModuleStart::ExportLet if t.is(",") => ModuleStart::ExportNext,
+            ModuleStart::ExportNext if ident => ModuleStart::Name { export: true },
+            ModuleStart::Name { export: false } if t.is(".") => ModuleStart::Dot,
+            ModuleStart::Name { export: false } => {
+                self.module |= top;
+                ModuleStart::None
+            }
+            ModuleStart::Name { export: true } if !t.nl && !punct(&[";", "}"]) => {
+                self.module |= top;
+                ModuleStart::None
+            }
+            ModuleStart::Dot if ident || t.is("*") => ModuleStart::Imported,
+            ModuleStart::Imported if t.is(",") => ModuleStart::Keyword { export: false },
+            ModuleStart::Keyword { .. }
+            | ModuleStart::Name { export: true }
+            | ModuleStart::ExportLet
+            | ModuleStart::ExportNext
+            | ModuleStart::Dot
+            | ModuleStart::Imported
+            | ModuleStart::None => ModuleStart::None,
+        };
+        if !matches!(self.module_candidate, ModuleStart::None) {
+            return true;
         }
-        let starts = self.h[0].is_none() || t.nl || is(self.h[0], ";") || is(self.h[0], "}");
-        if t.kind == T::Ident && matches!(t.text, "import" | "export") && self.depth() == 0 && !member_mark(self.h[0]) && starts {
-            self.module_candidate = true;
+        let starts = t.stmt || (top && (self.h[0].is_none() || t.nl || is(self.h[0], ";") || is(self.h[0], "}")));
+        if ident && matches!(t.text, "import" | "export") && !member_mark(self.h[0]) && starts {
+            self.module_candidate = ModuleStart::Keyword { export: t.text == "export" };
         }
+        false
+    }
+}
+
+/// The words after `export` that make it a module's declaration.
+const DECLARES: [&str; 5] = ["default", "function", "class", "var", "const"];
+
+/// Whether `word` after `export` makes it a module's declaration, or may with what follows (`let`).
+pub(super) fn declares(word: &str) -> bool {
+    word == "let" || DECLARES.contains(&word)
+}
+
+/// Whether `word` on the line after `export let` starts a statement, so that `let` is the name a
+/// script exports: no `let` declaration can bind it.
+fn starts_after_let(word: &str) -> bool {
+    RESERVED.contains(&word) || matches!(word, "class" | "const" | "debugger" | "export" | "import" | "let")
+}
+
+/// How far a statement that may be a module's `import` or `export` was read.
+#[derive(Clone, Copy, Default)]
+pub(super) enum ModuleStart {
+    #[default]
+    None,
+    /// Its keyword, or the `,` before another engine's name.
+    Keyword { export: bool },
+    /// The keyword and one name.
+    Name { export: bool },
+    /// `export let`, which needs the next token to tell whether it starts a declaration.
+    ExportLet,
+    /// The comma before another exported name.
+    ExportNext,
+    /// The `.` after the name of a script engine.
+    Dot,
+    /// The name imported from a script engine, or `*`.
+    Imported,
+}
+
+impl ModuleStart {
+    /// Whether a file that ends there is a module.
+    pub(super) fn module_at_end(self) -> bool {
+        matches!(self, Self::Keyword { .. } | Self::Name { export: false })
     }
 }

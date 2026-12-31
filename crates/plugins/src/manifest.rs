@@ -6,7 +6,11 @@ use serde_json::{Map, Value, json};
 
 use crate::dialog::ParamUi;
 use crate::events::{EVENTS_API, Event};
-use crate::permissions::{self, API_LEVEL, APPEARANCE_API, CONTEXT_API, INPUTS_API, OUTPUT_KINDS_API, PROGRESS_API, Permission, WRITES_API};
+use crate::permissions::{
+    self, API_LEVEL, APPEARANCE_API, CONTEXT_API, DELETE_INPUTS_API, FILES_API, HOVER_API, IMPORT_PARTS_API, INPUTS_API, OUTPUT_KINDS_API,
+    PROGRESS_API, Permission, SCOPE_API, TOOL_API, TOOL_ICON_API, WRITES_API,
+};
+use crate::picked::MAX_FILES;
 use crate::translations::Translations;
 use crate::{Error, Result};
 
@@ -247,18 +251,29 @@ pub enum Kind {
     /// A panel: a panel of its own whose contents it declares, answering the events of its fields
     /// with new contents and commands to run (`plugin.panelEvent`; see [`crate::panel`]).
     Panel,
+    /// A tool: a tool of its own in the toolbar, which answers the presses and drags made with it on
+    /// the canvas with guides and with new or changed paths (see [`crate::tool`]).
+    Tool,
 }
 
 /// An event a panel asks for in its manifest (`panelEvents`), besides those of its own fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PanelEvent {
-    /// The selection changed: another document came to the front, or other objects were selected
-    /// ([`crate::panel::Event::Selection`]).
+    /// The selection changed: another document came to the front, or other objects, or other
+    /// anchors or segments of them, were selected ([`crate::panel::Event::Selection`]).
     Selection,
+    /// The active document or its persistent content changed.
+    Document,
+    /// The application interface theme changed.
+    Theme,
 }
 
 impl Kind {
+    /// Every kind, in the order the docs list them.
+    pub const ALL: [Kind; 7] = [Kind::Filter, Kind::Effect, Kind::Exporter, Kind::Importer, Kind::Generator, Kind::Panel, Kind::Tool];
+
+    /// Its name in a manifest's `kind`.
     pub fn name(self) -> &'static str {
         match self {
             Kind::Filter => "filter",
@@ -267,6 +282,7 @@ impl Kind {
             Kind::Importer => "importer",
             Kind::Generator => "generator",
             Kind::Panel => "panel",
+            Kind::Tool => "tool",
         }
     }
 }
@@ -301,6 +317,53 @@ impl InputKind {
     /// The kind named `name`.
     pub fn parse(name: &str) -> Option<InputKind> {
         InputKind::ALL.into_iter().find(|k| k.name() == name)
+    }
+}
+
+/// Where a filter run takes its objects from. A manifest or command's `inputScope` can read
+/// beyond the selection only at [`SCOPE_API`] with an explicit `doc.read` permission.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InputScope {
+    /// The selected objects, including eligible objects inside selected groups and layers.
+    #[default]
+    Selection,
+    /// The active layer's eligible objects, including its groups and sublayers.
+    ActiveLayer,
+    /// Every layer's eligible objects, within the current isolation when one is active.
+    Document,
+}
+
+impl InputScope {
+    /// Every scope in documentation order.
+    pub const ALL: [InputScope; 3] = [InputScope::Selection, InputScope::ActiveLayer, InputScope::Document];
+
+    /// Its manifest name.
+    pub fn name(self) -> &'static str {
+        match self {
+            InputScope::Selection => "selection",
+            InputScope::ActiveLayer => "activeLayer",
+            InputScope::Document => "document",
+        }
+    }
+
+    /// The scope named `name`.
+    pub fn parse(name: &str) -> Option<InputScope> {
+        Self::ALL.into_iter().find(|scope| scope.name() == name)
+    }
+
+    /// Whether it is the default selection scope.
+    pub fn is_selection(&self) -> bool {
+        *self == InputScope::Selection
+    }
+
+    /// The error when this source exceeds the input's share of the memory budget.
+    pub fn too_large(self) -> &'static str {
+        match self {
+            InputScope::Selection => crate::runtime::SELECTION_TOO_LARGE,
+            InputScope::ActiveLayer => "memory budget (the layer is too large to hand over)",
+            InputScope::Document => "memory budget (the document is too large to hand over)",
+        }
     }
 }
 
@@ -386,9 +449,11 @@ pub enum Budget {
     #[default]
     Light,
     /// A filter's larger budget for heavy but legitimate work (routing, packing, simulation):
-    /// [`crate::HEAVY_FUEL`] instructions and [`crate::HEAVY_WALL_TIME_MS`]. The
-    /// user allows it once, when the plug-in is installed, and the app runs it in the background
-    /// with Cancel.
+    /// [`crate::HEAVY_FUEL`] instructions and [`crate::HEAVY_WALL_TIME_MS`]; an exporter's for a
+    /// machine file that takes far more work than drawing the document:
+    /// [`crate::export::HEAVY_FUEL`] instructions per export. The user allows it once, when the
+    /// plug-in is installed. The app runs a heavy filter in the background with Cancel, and a heavy
+    /// exporter where the export runs.
     Heavy,
 }
 
@@ -481,13 +546,29 @@ pub enum ParamSpec {
         #[serde(default)]
         default: Value,
     },
+    /// Files a person picks for the run in its dialog, which the plug-in reads with the host import
+    /// `vc_file_read` ([`crate::picked`]). The plug-in is given a list of `{"handle", "name", "size"}`,
+    /// empty when no file was picked. A file is never given as a parameter: any value but an empty
+    /// list is an error. Only a filter's parameters and a command's may be files, at `api`
+    /// [`FILES_API`] with the permission `files.read`.
+    #[serde(rename_all = "camelCase")]
+    File {
+        /// The file extensions the dialog offers, lower case and without the dot; none: any file.
+        #[serde(default)]
+        extensions: Vec<String>,
+        /// Most files it holds, 1 to [`crate::picked::MAX_FILES`] (1 when left out).
+        #[serde(default = "one_file")]
+        max_files: usize,
+    },
 }
 
 /// A color parameter's value: a color object, or a hex string (display sRGB, converted into the
 /// active working RGB space as the color picker's choices are), its components clamped into range.
+/// The alpha part of a hex string is left out.
 pub fn color_value(v: &Value) -> Option<vectorcraft_color::Color> {
     use vectorcraft_color::{Color, cms};
     let c = match v {
+        // test-lint: allow hex-alpha installed manifests, stored effects and recorded steps can hold one
         Value::String(s) => match Color::from_hex(s)? {
             Color::Rgb { r, g, b } => {
                 let [r, g, b] = cms::active().srgb_to_rgb([r, g, b]);
@@ -512,6 +593,22 @@ fn text_max() -> usize {
 }
 fn list_max() -> usize {
     16
+}
+fn one_file() -> usize {
+    1
+}
+
+/// Checks a list of file extensions: each 1 to 16 lower-case letters and digits, and none twice.
+fn check_extensions(exts: &[String]) -> std::result::Result<(), String> {
+    for (i, e) in exts.iter().enumerate() {
+        if !(1..=16).contains(&e.len()) || !e.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+            return Err(format!("extension {e:?}: use 1-16 lower-case letters and digits, without the dot"));
+        }
+        if exts.get(..i).is_some_and(|before| before.contains(e)) {
+            return Err(format!("extension {e:?} is listed twice"));
+        }
+    }
+    Ok(())
 }
 fn first_api() -> u32 {
     1
@@ -544,6 +641,10 @@ pub struct Command {
     /// Parameters in declaration (dialog) order, declared as the manifest's own are.
     #[serde(default, deserialize_with = "ordered_params", serialize_with = "params_as_object")]
     pub params: Vec<(String, Param)>,
+    /// Overrides the filter's input scope. An omitted value inherits the manifest's scope;
+    /// an explicit `selection` restricts even a manifest that declares a broader scope.
+    #[serde(default, rename = "inputScope")]
+    pub input_scope: Option<InputScope>,
     /// The menu it is listed in instead of the plug-in's submenu (`menu`, read at
     /// [`crate::permissions::MENU_API`] and later).
     #[serde(skip)]
@@ -577,11 +678,13 @@ impl Serialize for Command {
             label: &'a str,
             #[serde(serialize_with = "params")]
             params: &'a [(String, Param)],
+            #[serde(rename = "inputScope", skip_serializing_if = "Option::is_none")]
+            input_scope: Option<InputScope>,
             #[serde(skip_serializing_if = "Option::is_none")]
             menu: Option<Menu<'a>>,
         }
         let menu = (self.place.is_some() || !self.context.is_empty()).then_some(Menu { place: self.place.as_ref(), context: &self.context });
-        Shown { id: &self.id, label: &self.label, params: &self.params, menu }.serialize(s)
+        Shown { id: &self.id, label: &self.label, params: &self.params, input_scope: self.input_scope, menu }.serialize(s)
     }
 }
 
@@ -622,6 +725,15 @@ impl ParamSpec {
             ParamSpec::Text { default, max_length } => json!(default.chars().take(*max_length).collect::<String>()),
             ParamSpec::NumberList { min, max, default, .. } => json!(default.iter().map(|x| x.clamp(*min, *max)).collect::<Vec<f64>>()),
             ParamSpec::Color { default } => serde_json::to_value(color_value(default).unwrap_or_default()).unwrap_or_default(),
+            ParamSpec::File { .. } => json!([]),
+        }
+    }
+
+    /// Most files the parameter holds: 0 unless it is a [`ParamSpec::File`].
+    fn max_files(&self) -> usize {
+        match self {
+            ParamSpec::File { max_files, .. } => *max_files,
+            _ => 0,
         }
     }
 
@@ -656,6 +768,15 @@ impl ParamSpec {
                 }
                 Ok(())
             }
+            ParamSpec::File { extensions, max_files } => {
+                if !(1..=MAX_FILES).contains(max_files) {
+                    return bad(&format!("`maxFiles` must be 1-{MAX_FILES}"));
+                }
+                if extensions.len() > MAX_EXTENSIONS {
+                    return bad(&format!("at most {MAX_EXTENSIONS} `extensions`"));
+                }
+                check_extensions(extensions).or_else(|e| bad(&e))
+            }
             _ => Ok(()),
         }
     }
@@ -689,6 +810,10 @@ pub struct Manifest {
     /// lists them. Left out or empty, it is given paths and compound paths alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "input_names")]
     pub inputs: Vec<String>,
+    /// The objects a filter reads without explicit `ids`. A non-selection scope needs
+    /// [`SCOPE_API`] and a permissions list containing `doc.read`.
+    #[serde(default, skip_serializing_if = "InputScope::is_selection", deserialize_with = "scope_name")]
+    pub input_scope: InputScope,
     /// The kinds of content an importer returns besides paths and compound paths, by
     /// [`OutputKind::name`]: only an importer at `api` 4 or later lists them. Left out or empty, it
     /// returns paths and compound paths alone.
@@ -699,6 +824,9 @@ pub struct Manifest {
     /// empty, every kind it reads stays read-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "write_names")]
     pub writes: Vec<String>,
+    /// The typed input kinds a filter may explicitly delete with `{"id": …, "delete": true}`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "delete_input_names")]
+    pub delete_inputs: Vec<String>,
     /// The parts of the document a run is given in `_context.document`, by
     /// [`ContextSection::name`]: only a filter, or a live effect with `commands` (for its command
     /// runs), at `api` 3 or later whose `permissions` list `doc.read` lists them. Left out or empty,
@@ -716,12 +844,34 @@ pub struct Manifest {
     /// declare them.
     #[serde(default, rename = "panelEvents", skip_serializing_if = "Vec::is_empty")]
     pub panel_events: Vec<PanelEvent>,
+    /// The toolbar group a tool joins, by the id of the group's first tool (one of
+    /// [`crate::tool::GROUPS`]). Every tool gives it, and only a tool does.
+    #[serde(default, rename = "toolGroup", skip_serializing_if = "Option::is_none", deserialize_with = "tool_key")]
+    pub tool_group: Option<String>,
+    /// The icon of a tool, one of [`crate::tool::ICONS`] (the first of them when left out). Only a
+    /// tool gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "tool_key")]
+    pub icon: Option<String>,
+    /// The icon a tool draws itself, as an SVG document, shown in place of `icon`
+    /// ([`crate::tool_icon::ToolIcon`]). Only a tool gives it. Hosts from before [`TOOL_ICON_API`]
+    /// ignore the key, so a tool of any level may give it beside an `icon` for them.
+    #[serde(default, rename = "iconSvg", skip_serializing_if = "Option::is_none", deserialize_with = "tool_key")]
+    pub icon_svg: Option<String>,
+    /// The pointer shown while a tool is chosen, one of [`crate::tool::CURSORS`] (the first of them
+    /// when left out). Only a tool gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "tool_key")]
+    pub cursor: Option<String>,
     /// An importer whose files File › Place also reads (`file.place`), into the open document as one
     /// group ([`crate::import::Mode::Place`]): `true` when the manifest has `"place": true`. Only an
     /// importer sets it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub place: bool,
-    /// How much a run may compute: only a filter may be [`Budget::Heavy`].
+    /// An importer at `api` 10 that is handed no bytes of its file and reads the ranges it needs with
+    /// `vc_import_read` ([`crate::host::IMPORTS`]): `true` when the manifest has `"readsParts": true`.
+    /// Only an importer sets it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_parts: bool,
+    /// How much a run may compute: only a filter or an exporter may be [`Budget::Heavy`].
     #[serde(default, skip_serializing_if = "Budget::is_light")]
     pub budget: Budget,
     /// A live effect at `api` 2 that returns painted pieces ([`crate::painted`]): `true` when the
@@ -778,6 +928,14 @@ impl Manifest {
             return Err(Error::Manifest("`appearanceOutput` may only be true".into()));
         }
         let mut man: Manifest = serde_json::from_str(text).map_err(|e| Error::Manifest(format!("manifest: {e}")))?;
+        // Below the level that adds tools, their keys are ignored like any other key this host
+        // doesn't read.
+        if man.api < TOOL_API && man.kind != Kind::Tool {
+            (man.tool_group, man.icon, man.cursor) = (None, None, None);
+        }
+        if man.api < TOOL_ICON_API && man.kind != Kind::Tool {
+            man.icon_svg = None;
+        }
         man.validate()?;
         man.read_places()?;
         Ok(man)
@@ -795,13 +953,20 @@ impl Manifest {
             api: 1,
             permissions: None,
             inputs: Vec::new(),
+            input_scope: InputScope::Selection,
             output_kinds: Vec::new(),
             writes: Vec::new(),
+            delete_inputs: Vec::new(),
             context: Vec::new(),
             params: Vec::new(),
             extensions: Vec::new(),
             panel_events: Vec::new(),
+            tool_group: None,
+            icon: None,
+            icon_svg: None,
+            cursor: None,
             place: false,
+            reads_parts: false,
             budget: Budget::Light,
             paint_output: false,
             appearance_output: false,
@@ -817,7 +982,14 @@ impl Manifest {
     /// parameters as its own, so dialogs show them and [`Manifest::resolve_params`] checks them,
     /// and with `c`'s text in each language as its translations.
     pub fn for_command(&self, c: &Command) -> Manifest {
-        Manifest { name: c.label.clone(), params: c.params.clone(), commands: Vec::new(), translations: self.command_translations(c), ..self.clone() }
+        Manifest {
+            name: c.label.clone(),
+            params: c.params.clone(),
+            commands: Vec::new(),
+            input_scope: c.input_scope.unwrap_or(self.input_scope),
+            translations: self.command_translations(c),
+            ..self.clone()
+        }
     }
 
     /// The command with id `id`.
@@ -867,7 +1039,7 @@ impl Manifest {
     }
 
     /// Checks what the module declared: its id, name and text lengths, its extensions, a budget its
-    /// kind may have (only a filter may be heavy), and each parameter and its dialog layout.
+    /// kind may have (only a filter or an exporter may be heavy), and each parameter and its dialog layout.
     fn validate(&self) -> Result<()> {
         if !valid_id(&self.id) {
             return Err(Error::Manifest(format!("invalid id {:?}: use 1-64 characters from A-Z a-z 0-9 . _ -", self.id)));
@@ -891,8 +1063,10 @@ impl Manifest {
             return Err(Error::Manifest(format!("permission `{permission}` needs plug-in API level {PROGRESS_API}: give `api` {PROGRESS_API}")));
         }
         self.validate_inputs()?;
+        self.validate_scope(self.input_scope, false)?;
         self.validate_output_kinds()?;
-        self.validate_writes()?;
+        self.validate_typed_output("writes", &self.writes, WRITES_API)?;
+        self.validate_typed_output("deleteInputs", &self.delete_inputs, DELETE_INPUTS_API)?;
         self.validate_context()?;
         if self.paint_output && (self.kind != Kind::Effect || self.api < 2) {
             return Err(Error::Manifest("`paintOutput` is only for a live effect (`kind` \"effect\") at `api` 2".into()));
@@ -906,16 +1080,15 @@ impl Manifest {
         if self.kind == Kind::Panel && self.permissions.is_none() {
             return Err(Error::Manifest("a panel lists its `permissions`, `ui.panel` among them".into()));
         }
+        self.validate_tool()?;
         if self.place && self.kind != Kind::Importer {
             return Err(Error::Manifest("`place` is only for an importer (`kind` \"importer\")".into()));
         }
+        self.validate_reads_parts()?;
         match (self.budget, self.kind) {
-            (Budget::Light, _) | (Budget::Heavy, Kind::Filter) => {}
+            (Budget::Light, _) | (Budget::Heavy, Kind::Filter | Kind::Exporter) => {}
             (Budget::Heavy, Kind::Effect) => {
                 return Err(Error::Manifest("a live effect runs while the document is drawn, so it can't be `heavy`".into()));
-            }
-            (Budget::Heavy, Kind::Exporter) => {
-                return Err(Error::Manifest("an exporter always gets an export's budget: leave `budget` out".into()));
             }
             (Budget::Heavy, Kind::Importer) => {
                 return Err(Error::Manifest("an importer always gets an import's budget: leave `budget` out".into()));
@@ -926,13 +1099,63 @@ impl Manifest {
             (Budget::Heavy, Kind::Panel) => {
                 return Err(Error::Manifest("a panel answers its events while the user waits, so it can't be `heavy`".into()));
             }
+            (Budget::Heavy, Kind::Tool) => {
+                return Err(Error::Manifest("a tool answers the pointer while the user drags, so it can't be `heavy`".into()));
+            }
         }
         self.validate_params()?;
         self.validate_commands()?;
+        self.validate_files()?;
         self.validate_allowlist()?;
         self.validate_events()?;
         self.validate_translations()?;
         self.validate_runtime()
+    }
+
+    /// A tool needs `api` [`TOOL_API`], lists its `permissions`, names the toolbar group it joins
+    /// and may choose its icon and pointer from the host's lists; another kind gives none of those
+    /// keys. The permission `ui.hover` needs `api` [`HOVER_API`]. Each error names the key it is
+    /// about.
+    fn validate_tool(&self) -> Result<()> {
+        if self.kind != Kind::Tool {
+            let given = [("toolGroup", &self.tool_group), ("icon", &self.icon), ("iconSvg", &self.icon_svg), ("cursor", &self.cursor)];
+            return match given.into_iter().find(|(_, v)| v.is_some()) {
+                Some((key, _)) => Err(Error::Manifest(format!("only a tool (`kind` \"tool\") declares `{key}`"))),
+                None => Ok(()),
+            };
+        }
+        if self.api < TOOL_API {
+            return Err(Error::Manifest(format!("a tool needs plug-in API level {TOOL_API}: give `api` {TOOL_API}")));
+        }
+        // Installing a tool always asks the user: its manifest lists what it may do.
+        if self.permissions.is_none() {
+            return Err(Error::Manifest("a tool lists its `permissions`, `ui.tool` among them".into()));
+        }
+        let hovers = self.permissions.iter().flatten().any(|name| name == Permission::UiHover.name());
+        if hovers && self.api < HOVER_API {
+            return Err(Error::Manifest(format!("the permission `ui.hover` needs plug-in API level {HOVER_API}: give `api` {HOVER_API}")));
+        }
+        let one_of = |key: &str, what: &str, given: &str, list: &[&str]| {
+            if list.contains(&given) {
+                return Ok(());
+            }
+            let shown = permissions::display_text(given, permissions::MAX_SHOWN_FIELD);
+            Err(Error::Manifest(format!("`{key}` names an unknown {what} `{shown}`: use {}", list.join(", "))))
+        };
+        let Some(group) = &self.tool_group else {
+            return Err(Error::Manifest(format!("a tool names its toolbar group in `toolGroup`: use {}", crate::tool::GROUPS.join(", "))));
+        };
+        one_of("toolGroup", "toolbar group", group, crate::tool::GROUPS)?;
+        if let Some(icon) = &self.icon {
+            one_of("icon", "icon", icon, crate::tool::ICONS)?;
+        }
+        if let Some(svg) = &self.icon_svg {
+            crate::tool_icon::ToolIcon::parse(svg)?;
+        }
+        match &self.cursor {
+            Some(cursor) => one_of("cursor", "pointer", cursor, crate::tool::CURSORS),
+            None => Ok(()),
+        }
     }
 
     /// `events` names each [`Event`] at most once, and a list needs `api` 2 or later and the
@@ -942,7 +1165,7 @@ impl Manifest {
             let shown = permissions::display_text(name, permissions::MAX_SHOWN_FIELD);
             if Event::parse(name).is_none() {
                 return Err(Error::Manifest(format!(
-                    "`events` names an unknown event `{shown}`: use selection.changed, document.opened, document.saved or layer.changed"
+                    "`events` names an unknown event `{shown}`: use selection.changed, document.opened, document.saved, layer.changed, document.changed, document.activated or document.closed"
                 )));
             }
             if self.events.get(..i).is_some_and(|before| before.contains(name)) {
@@ -970,7 +1193,8 @@ impl Manifest {
     }
 
     /// A JavaScript plug-in (`"runtime": "js"`) is an object filter, and of the host's permissions
-    /// it lists only `progress`: its realm has no settings, cache, command calls or `vc_event`.
+    /// it lists only `progress`: its realm has no settings, cache, command calls, picked files or
+    /// `vc_event`.
     fn validate_runtime(&self) -> Result<()> {
         if self.runtime == Runtime::Wasm {
             return Ok(());
@@ -980,7 +1204,7 @@ impl Manifest {
             return Err(Error::Manifest(format!("`runtime` \"js\" is for an object filter (`kind` \"filter\"), not `kind` \"{kind}\"")));
         }
         let listed = self.permissions.as_deref().unwrap_or_default();
-        for p in [Permission::Settings, Permission::Cache, Permission::Commands, Permission::Events] {
+        for p in [Permission::Settings, Permission::Cache, Permission::Commands, Permission::Events, Permission::FilesRead] {
             if listed.iter().any(|n| n == p.name()) {
                 let name = p.name();
                 return Err(Error::Manifest(format!(
@@ -1032,8 +1256,21 @@ impl Manifest {
             p.spec.validate(k)?;
             p.ui.validate(self, i, k)?;
         }
-        if self.params.iter().filter(|(_, p)| p.ui.group.is_none()).count() > MAX_UNGROUPED {
+        let mut ungrouped = std::collections::HashMap::new();
+        for (_, p) in self.params.iter().filter(|(_, p)| p.ui.group.is_none()) {
+            *ungrouped.entry(p.ui.tab.as_deref()).or_insert(0usize) += 1;
+        }
+        let shared = ungrouped.remove(&None).unwrap_or_default();
+        if shared > MAX_UNGROUPED || ungrouped.values().any(|count| shared + count > MAX_UNGROUPED) {
             return Err(Error::Manifest(format!("at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`")));
+        }
+        // A tool starts with its defaults, which can take more room written out than in the manifest.
+        if self.kind == Kind::Tool {
+            let most = crate::tool::MAX_PARAMS_BYTES;
+            let defaults: Map<String, Value> = self.params.iter().map(|(k, p)| (k.clone(), p.spec.default_value())).collect();
+            if serde_json::to_vec(&defaults).map_or(usize::MAX, |b| b.len()) > most {
+                return Err(Error::Manifest(format!("the defaults of `params` are larger than the {most} bytes a tool keeps")));
+            }
         }
         Ok(())
     }
@@ -1082,6 +1319,33 @@ impl Manifest {
         Ok(())
     }
 
+    fn validate_scope(&self, scope: InputScope, command: bool) -> Result<()> {
+        if scope.is_selection() {
+            return Ok(());
+        }
+        if !command && self.kind != Kind::Filter {
+            return Err(Error::Manifest("only a filter or a command declares `inputScope`".into()));
+        }
+        if self.api < SCOPE_API {
+            return Err(Error::Manifest(format!("`inputScope` needs plug-in API level {SCOPE_API}: give `api` {SCOPE_API}")));
+        }
+        if !self.permissions.as_ref().is_some_and(|names| names.iter().any(|name| name == Permission::DocRead.name())) {
+            return Err(Error::Manifest("`inputScope` needs the permission `doc.read`".into()));
+        }
+        Ok(())
+    }
+
+    /// Only an importer at `api` [`IMPORT_PARTS_API`] or later sets `readsParts`.
+    fn validate_reads_parts(&self) -> Result<()> {
+        if self.reads_parts && self.kind != Kind::Importer {
+            return Err(Error::Manifest("`readsParts` is only for an importer (`kind` \"importer\")".into()));
+        }
+        if self.reads_parts && self.api < IMPORT_PARTS_API {
+            return Err(Error::Manifest(format!("`readsParts` needs plug-in API level {IMPORT_PARTS_API}: give `api` {IMPORT_PARTS_API}")));
+        }
+        Ok(())
+    }
+
     /// `outputKinds` names each [`OutputKind`] at most once, and only an importer at `api`
     /// [`OUTPUT_KINDS_API`] or later lists any.
     fn validate_output_kinds(&self) -> Result<()> {
@@ -1106,33 +1370,32 @@ impl Manifest {
         Ok(())
     }
 
-    /// `writes` names each [`InputKind`] at most once, each one `inputs` lists, and only a filter at
-    /// `api` 3 or later lists any, with a `permissions` list that holds `doc.read` and `doc.write`.
-    fn validate_writes(&self) -> Result<()> {
-        if self.writes.is_empty() {
+    /// A filter can write or delete only a typed kind it reads, and must have document write
+    /// permission. Each kind is listed once.
+    fn validate_typed_output(&self, key: &str, kinds: &[String], level: u32) -> Result<()> {
+        if kinds.is_empty() {
             return Ok(());
         }
         if self.kind != Kind::Filter {
-            return Err(Error::Manifest("only a filter declares `writes`".into()));
+            return Err(Error::Manifest(format!("only a filter declares `{key}`")));
         }
-        for (i, name) in self.writes.iter().enumerate() {
+        for (i, name) in kinds.iter().enumerate() {
             let shown = permissions::display_text(name, permissions::MAX_SHOWN_FIELD);
             if InputKind::parse(name).is_none() {
-                return Err(Error::Manifest(format!("`writes` names an unknown object kind `{shown}`: use type, image or symbolInstance")));
+                return Err(Error::Manifest(format!("`{key}` names an unknown object kind `{shown}`: use type, image or symbolInstance")));
             }
-            if self.writes.get(..i).is_some_and(|before| before.contains(name)) {
-                return Err(Error::Manifest(format!("`writes` lists `{shown}` twice")));
+            if kinds[..i].contains(name) {
+                return Err(Error::Manifest(format!("`{key}` lists `{shown}` twice")));
             }
             if !self.inputs.contains(name) {
-                return Err(Error::Manifest(format!("`writes` lists `{shown}`, which `inputs` doesn't list")));
+                return Err(Error::Manifest(format!("`{key}` lists `{shown}`, which `inputs` doesn't list")));
             }
         }
-        if self.api < WRITES_API {
-            return Err(Error::Manifest(format!("`writes` needs `api` {WRITES_API} or later")));
+        if self.api < level {
+            return Err(Error::Manifest(format!("`{key}` needs `api` {level} or later")));
         }
-        let listed = |p: Permission| self.permissions.as_ref().is_some_and(|names| names.iter().any(|n| n == p.name()));
-        if !listed(Permission::DocWrite) {
-            return Err(Error::Manifest("`writes` needs the permission `doc.write`".into()));
+        if !self.permissions.as_ref().is_some_and(|names| names.iter().any(|n| n == Permission::DocWrite.name())) {
+            return Err(Error::Manifest(format!("`{key}` needs the permission `doc.write`")));
         }
         Ok(())
     }
@@ -1176,7 +1439,7 @@ impl Manifest {
         if self.commands.is_empty() {
             return Ok(());
         }
-        if matches!(self.kind, Kind::Exporter | Kind::Importer | Kind::Generator | Kind::Panel) {
+        if matches!(self.kind, Kind::Exporter | Kind::Importer | Kind::Generator | Kind::Panel | Kind::Tool) {
             return Err(Error::Manifest("only a filter or a live effect declares `commands`".into()));
         }
         if self.budget == Budget::Heavy {
@@ -1199,7 +1462,8 @@ impl Manifest {
             if self.commands.get(..i).is_some_and(|before| before.iter().any(|b| b.id == c.id)) {
                 return Err(Error::Manifest(format!("command {name} is declared twice")));
             }
-            self.for_command(c).validate_params().map_err(|e| {
+            let run = self.for_command(c);
+            c.input_scope.map_or(Ok(()), |scope| run.validate_scope(scope, true)).and_then(|()| run.validate_params()).map_err(|e| {
                 let e = match e {
                     Error::Manifest(why) => why,
                     other => other.to_string(),
@@ -1220,6 +1484,11 @@ impl Manifest {
         self.writes.iter().filter_map(|n| InputKind::parse(n)).collect()
     }
 
+    /// The kinds among those it reads that it may explicitly delete (`deleteInputs`).
+    pub fn delete_kinds(&self) -> Vec<InputKind> {
+        self.delete_inputs.iter().filter_map(|n| InputKind::parse(n)).collect()
+    }
+
     /// An exporter or an importer lists 1 to [`MAX_EXTENSIONS`] distinct extensions of 1 to 16
     /// lower-case letters and digits; other kinds list none.
     fn validate_extensions(&self) -> Result<()> {
@@ -1232,15 +1501,37 @@ impl Manifest {
             _ if exts.is_empty() => return Ok(()),
             _ => return Err(Error::Manifest("only an exporter or an importer declares `extensions`".into())),
         }
-        for (i, e) in exts.iter().enumerate() {
-            if !(1..=16).contains(&e.len()) || !e.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
-                return Err(Error::Manifest(format!("extension {e:?}: use 1-16 lower-case letters and digits, without the dot")));
-            }
-            if exts.get(..i).is_some_and(|before| before.contains(e)) {
-                return Err(Error::Manifest(format!("extension {e:?} is listed twice")));
-            }
+        check_extensions(exts).map_err(Error::Manifest)
+    }
+
+    /// Only a filter's own parameters and a command's may be files ([`ParamSpec::File`]), at `api`
+    /// [`FILES_API`] or later with the permission `files.read`, which needs one: a person picks the
+    /// files in the dialog of a run they start. One run has at most [`MAX_FILES`] files.
+    fn validate_files(&self) -> Result<()> {
+        let files = |params: &[(String, Param)]| params.iter().fold(0usize, |sum, (_, p)| sum.saturating_add(p.spec.max_files()));
+        let own = files(&self.params);
+        if own > 0 && self.kind != Kind::Filter {
+            return Err(Error::Manifest("only a filter's parameters or a command's may be of type `file`".into()));
+        }
+        let most = self.commands.iter().map(|c| files(&c.params)).fold(own, usize::max);
+        if most > MAX_FILES {
+            return Err(Error::Manifest(format!("the `maxFiles` of one dialog's `file` parameters come to {most}: use at most {MAX_FILES}")));
+        }
+        let listed = self.permissions.as_ref().is_some_and(|names| names.iter().any(|n| n == Permission::FilesRead.name()));
+        if (most > 0) != listed {
+            return Err(Error::Manifest(
+                "a parameter of type `file` needs the permission `files.read`, and `files.read` needs a parameter of type `file`".into(),
+            ));
+        }
+        if listed && self.api < FILES_API {
+            return Err(Error::Manifest(format!("`files.read` needs plug-in API level {FILES_API}: give `api` {FILES_API}")));
         }
         Ok(())
+    }
+
+    /// The names of its parameters that are files ([`ParamSpec::File`]).
+    pub fn file_params(&self) -> impl Iterator<Item = &str> {
+        self.params.iter().filter(|(_, p)| matches!(p.spec, ParamSpec::File { .. })).map(|(k, _)| k.as_str())
     }
 
     /// The parameters documented the way command and effect parameters are
@@ -1262,6 +1553,7 @@ impl Manifest {
                     format!("{k}: {min_items} to {max_items} numbers {min}..{max} ({})", p.spec.default_value())
                 }
                 ParamSpec::Color { default } => format!("{k}: color object or hex ({})", color_value(default).unwrap_or_default().to_hex()),
+                ParamSpec::File { max_files, .. } => format!("{k}: [] (up to {max_files} files a person picks in the plug-in's dialog)"),
             })
             .collect();
         format!("{{{}}}", parts.join(", "))
@@ -1343,6 +1635,10 @@ impl Manifest {
                     let c = color_value(v).ok_or_else(|| wrong("a color object or a hex string such as \"#3a7bd5\""))?;
                     serde_json::to_value(c).map_err(|e| Error::Params(format!("`{k}`: {e}")))?
                 }
+                ParamSpec::File { .. } if v.as_array().is_some_and(Vec::is_empty) => spec.default_value(),
+                ParamSpec::File { .. } => {
+                    return Err(Error::Params(format!("`{k}`: a person picks its files in the plug-in's dialog; give no value or []")));
+                }
             };
             out.insert(k.clone(), resolved);
         }
@@ -1389,6 +1685,20 @@ fn input_names<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Ve
     }
 }
 
+const SCOPE_NAMES: &str = "`inputScope` must be selection, activeLayer or document";
+
+fn scope_value(value: Value) -> std::result::Result<InputScope, &'static str> {
+    match value {
+        Value::String(name) => InputScope::parse(&name).ok_or(SCOPE_NAMES),
+        _ => Err(SCOPE_NAMES),
+    }
+}
+
+/// A manifest scope must name a supported scope. [`ordered_commands`] handles command inheritance.
+fn scope_name<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<InputScope, D::Error> {
+    scope_value(Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+}
+
 /// Reads `outputKinds`: a list of names (`null`: none). Anything else is an error that names the
 /// key, as [`Manifest::validate_output_kinds`] names a wrong entry.
 fn output_kind_names<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
@@ -1400,9 +1710,28 @@ fn output_kind_names<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Res
     }
 }
 
+/// Reads one of a tool's keys, `toolGroup`, `icon` and `cursor`: its text (`null`: left out).
+/// Another value is kept as its JSON, which [`Manifest::validate_tool`] refuses naming the key when
+/// the manifest is one that reads it.
+fn tool_key<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Null => None,
+        Value::String(s) => Some(s),
+        other => Some(other.to_string()),
+    })
+}
+
 /// Reads `writes` as [`input_names`] reads `inputs`.
 fn write_names<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
-    let wrong = || serde::de::Error::custom("`writes` must be a list of object kinds: type, image or symbolInstance");
+    typed_output_names(d, "writes")
+}
+
+fn delete_input_names<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
+    typed_output_names(d, "deleteInputs")
+}
+
+fn typed_output_names<'de, D: serde::Deserializer<'de>>(d: D, key: &str) -> std::result::Result<Vec<String>, D::Error> {
+    let wrong = || serde::de::Error::custom(format!("`{key}` must be a list of object kinds: type, image or symbolInstance"));
     match Value::deserialize(d)? {
         Value::Null => Ok(Vec::new()),
         Value::Array(names) => names.into_iter().map(|n| if let Value::String(s) = n { Ok(s) } else { Err(wrong()) }).collect(),
@@ -1506,6 +1835,7 @@ fn ordered_commands<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Resu
         }
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Command, A::Error> {
             let (mut id, mut label, mut params, mut menu) = (None::<String>, None::<String>, None::<Params>, Vec::<Value>::new());
+            let mut scope = None::<InputScope>;
             let named = |id: &Option<String>, e: &dyn std::fmt::Display| {
                 A::Error::custom(format!("command {}: {e}", command_name(self.0, id.as_deref().unwrap_or_default())))
             };
@@ -1524,12 +1854,17 @@ fn ordered_commands<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Resu
                         params = Some(map.next_value().map_err(|e| named(&id, &e))?);
                         false
                     }
+                    "inputScope" if scope.is_none() => {
+                        let value = map.next_value::<Value>()?;
+                        scope = Some(scope_value(value).map_err(|error| named(&id, &error))?);
+                        false
+                    }
                     // A repeated `menu` is refused only where the key is read ([`Manifest::parse`]).
                     "menu" => {
                         menu.push(map.next_value().map_err(|e| named(&id, &e))?);
                         false
                     }
-                    "id" | "label" | "params" => true,
+                    "id" | "label" | "params" | "inputScope" => true,
                     _ => {
                         map.next_value::<IgnoredAny>()?;
                         false
@@ -1545,7 +1880,15 @@ fn ordered_commands<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Resu
             let Some(label) = label else {
                 return Err(named(&Some(id), &"missing field `label`"));
             };
-            Ok(Command { id, label, params: params.map(|p| p.0).unwrap_or_default(), place: None, context: Vec::new(), declared_menu: menu })
+            Ok(Command {
+                id,
+                label,
+                params: params.map(|p| p.0).unwrap_or_default(),
+                input_scope: scope,
+                place: None,
+                context: Vec::new(),
+                declared_menu: menu,
+            })
         }
     }
 
@@ -1635,12 +1978,47 @@ fn valid_key(k: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     const FULL: &str = r#"{"id":"org.example.tone","name":"Tone","version":"1.2","kind":"effect",
         "params":{"amount":{"type":"number","min":0,"max":100,"default":50},
                   "mode":{"type":"choice","options":["soft","hard"],"default":"hard"},
                   "mono":{"type":"bool"},"seed":{"type":"int","min":0,"max":9}}}"#;
+
+    /// Keeps the names of the variants an enum's `Deserialize` accepts, and reads no value.
+    struct VariantNames<'a>(&'a mut BTreeSet<&'static str>);
+
+    impl<'de> serde::Deserializer<'de> for VariantNames<'_> {
+        type Error = serde::de::value::Error;
+
+        fn deserialize_any<V: serde::de::Visitor<'de>>(self, _: V) -> std::result::Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom("not an enum"))
+        }
+
+        fn deserialize_enum<V: serde::de::Visitor<'de>>(
+            self,
+            _: &'static str,
+            variants: &'static [&'static str],
+            _: V,
+        ) -> std::result::Result<V::Value, Self::Error> {
+            self.0.extend(variants);
+            Err(serde::de::Error::custom("only the names are read"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit unit_struct
+            newtype_struct seq tuple tuple_struct map struct identifier ignored_any
+        }
+    }
+
+    #[test]
+    fn the_list_of_kinds_has_every_kind_a_manifest_may_name() {
+        let mut accepted = BTreeSet::new();
+        Kind::deserialize(VariantNames(&mut accepted)).unwrap_err();
+        assert_eq!(accepted, BTreeSet::from(Kind::ALL.map(Kind::name)));
+    }
 
     #[test]
     fn parses_and_keeps_param_order() {
@@ -1858,13 +2236,41 @@ mod tests {
         }
     }
 
-    /// A filter may ask for a heavy budget; a live effect runs while the document is drawn and an
-    /// exporter has an export's budget, so they can't. Light, the default, isn't written back.
+    /// Only an importer at API level 10 sets `readsParts`, to a boolean, and it asks for no permission
+    /// beyond `import.read`; false, the default, isn't written back.
     #[test]
-    fn only_a_filter_asks_for_a_heavy_budget() {
-        let heavy = Manifest::parse(br#"{"id":"org.example.route","name":"Route","kind":"filter","budget":"heavy"}"#).unwrap();
-        assert_eq!(heavy.budget, Budget::Heavy);
-        assert_eq!(serde_json::to_value(&heavy).unwrap()["budget"], json!("heavy"));
+    fn only_an_importer_of_level_10_reads_its_file_in_parts() {
+        let parse = |rest: &str| Manifest::parse(format!(r#"{{"id":"a","name":"x",{rest}}}"#).as_bytes());
+        let m = parse(r#""kind":"importer","api":10,"extensions":["plt"],"readsParts":true"#).unwrap();
+        assert!(m.reads_parts);
+        assert_eq!(m.permissions(), [Permission::ImportRead]);
+        assert_eq!(serde_json::to_value(&m).unwrap()["readsParts"], json!(true));
+        let whole = parse(r#""kind":"importer","extensions":["plt"],"readsParts":false"#).unwrap();
+        assert!(!whole.reads_parts && serde_json::to_value(&whole).unwrap().get("readsParts").is_none());
+        for (bad, says) in [
+            (r#""kind":"importer","api":9,"extensions":["plt"],"readsParts":true"#, "`readsParts` needs plug-in API level 10"),
+            (r#""kind":"exporter","api":10,"extensions":["plt"],"readsParts":true"#, "`readsParts` is only for an importer"),
+            (r#""kind":"filter","api":10,"readsParts":true"#, "`readsParts` is only for an importer"),
+            (r#""kind":"importer","api":10,"extensions":["plt"],"readsParts":1"#, "invalid type"),
+        ] {
+            let e = parse(bad).unwrap_err().to_string();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+    }
+
+    /// A filter or an exporter may ask for a heavy budget; a live effect runs while the document is
+    /// drawn and an importer has an import's budget, so they can't. Light, the default, isn't
+    /// written back.
+    #[test]
+    fn only_a_filter_or_an_exporter_asks_for_a_heavy_budget() {
+        for asks in [
+            r#"{"id":"org.example.route","name":"Route","kind":"filter","budget":"heavy"}"#,
+            r#"{"id":"org.example.stitch","name":"Stitch","kind":"exporter","extensions":["pes"],"budget":"heavy"}"#,
+        ] {
+            let heavy = Manifest::parse(asks.as_bytes()).unwrap();
+            assert_eq!(heavy.budget, Budget::Heavy, "{asks}");
+            assert_eq!(serde_json::to_value(&heavy).unwrap()["budget"], json!("heavy"), "{asks}");
+        }
         for light in [r#"{"id":"a","name":"x","kind":"filter"}"#, r#"{"id":"a","name":"x","kind":"effect","budget":"light"}"#] {
             let m = Manifest::parse(light.as_bytes()).unwrap();
             assert_eq!(m.budget, Budget::Light);
@@ -1872,7 +2278,7 @@ mod tests {
         }
         for bad in [
             r#"{"id":"a","name":"x","kind":"effect","budget":"heavy"}"#,
-            r#"{"id":"a","name":"x","kind":"exporter","extensions":["plt"],"budget":"heavy"}"#,
+            r#"{"id":"a","name":"x","kind":"importer","extensions":["plt"],"budget":"heavy"}"#,
             r#"{"id":"a","name":"x","kind":"panel","budget":"heavy"}"#,
             r#"{"id":"a","name":"x","kind":"filter","budget":"huge"}"#,
             r#"{"id":"a","name":"x","kind":"filter","budget":true}"#,
@@ -1921,7 +2327,7 @@ mod tests {
         assert!(!plain2.permissions().iter().any(|p| permissions::HOST.contains(p)), "never implied");
         for (bad, says) in [
             (r#"{"id":"a","name":"x","kind":"filter","permissions":["doc.read","net.fetch"]}"#, "unknown permission `net.fetch`"),
-            (r#"{"id":"a","name":"x","kind":"filter","permissions":["ui.tool"]}"#, "reserved"),
+            (r#"{"id":"a","name":"x","kind":"filter","permissions":["ui.tool"]}"#, "doesn't apply to a plug-in of kind `filter`"),
             (r#"{"id":"a","name":"x","kind":"filter","permissions":["ui.panel"]}"#, "doesn't apply to a plug-in of kind `filter`"),
             (r#"{"id":"a","name":"x","kind":"effect","permissions":["doc.read"]}"#, "effect.render"),
             (r#"{"id":"a","name":"x","kind":"filter","permissions":"doc.read"}"#, "manifest"),
@@ -1929,12 +2335,230 @@ mod tests {
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["progress"]}"#, "`progress` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","permissions":["settings"]}"#, "`settings` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["doc.read","cache"]}"#, "`cache` needs plug-in API level 2"),
-            (r#"{"id":"a","name":"x","kind":"filter","api":6}"#, "`api` is 6; this host implements plug-in API levels 1 to 5"),
             (r#"{"id":"a","name":"x","kind":"filter","api":0}"#, "`api` is 0"),
             (r#"{"id":"a","name":"x","kind":"filter","api":-1}"#, "manifest"),
         ] {
             let e = Manifest::parse(bad.as_bytes()).unwrap_err().to_string();
             assert!(e.contains(says), "{bad}: {e}");
+        }
+        let above = format!(r#"{{"id":"a","name":"x","kind":"filter","api":{}}}"#, API_LEVEL + 1);
+        let e = Manifest::parse(above.as_bytes()).unwrap_err().to_string();
+        assert!(e.contains(&format!("`api` is {}; this host implements plug-in API levels 1 to {API_LEVEL}", API_LEVEL + 1)), "{e}");
+    }
+
+    /// A file parameter starts empty and takes no value: only the host fills it, from what a person
+    /// picked.
+    #[test]
+    fn a_file_parameter_takes_no_value() {
+        let m = Manifest::parse(
+            br#"{"id":"a","name":"x","kind":"filter","api":8,"permissions":["files.read"],
+                "params":{"art":{"type":"file","extensions":["svg","png"],"maxFiles":3},"n":{"type":"int"},"any":{"type":"file"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(m.file_params().collect::<Vec<_>>(), ["art", "any"]);
+        assert_eq!(m.params[0].1.spec, ParamSpec::File { extensions: vec!["svg".into(), "png".into()], max_files: 3 });
+        assert_eq!(m.params[2].1.spec, ParamSpec::File { extensions: vec![], max_files: 1 });
+        assert_eq!(Manifest::parse(&serde_json::to_vec(&m).unwrap()).unwrap(), m, "the manifest is written as it is read");
+        for none in [json!({}), json!({"art": null}), json!({"art": []})] {
+            assert_eq!(m.resolve_params(&none).unwrap()["art"], json!([]), "{none}");
+        }
+        for given in [json!("/etc/hosts"), json!(["art.svg"]), json!([{"handle": 1, "name": "art.svg", "size": 4}]), json!(1), json!({})] {
+            let e = m.resolve_params(&json!({"art": given})).unwrap_err().to_string();
+            assert!(e.contains("`art`: a person picks its files in the plug-in's dialog"), "{given}: {e}");
+        }
+        assert!(m.params_doc().starts_with("{art: [] (up to 3 files a person picks in the plug-in's dialog)"), "{}", m.params_doc());
+    }
+
+    /// Files are picked in the dialog of a run a person starts, so only a filter's parameters and a
+    /// command's are files, with their permission and API level, and one dialog holds a limited number.
+    #[test]
+    fn file_parameters_need_a_dialog_a_permission_and_level_8() {
+        let filter = |rest: &str| format!(r#"{{"id":"a","name":"x","kind":"filter",{rest}}}"#);
+        let file = |spec: &str| filter(&format!(r#""api":8,"permissions":["files.read"],"params":{{"f":{{"type":"file"{spec}}}}}"#));
+        let effect = |rest: &str| {
+            format!(
+                r#"{{"id":"a","name":"x","kind":"effect","api":8,"permissions":["doc.read","effect.render","files.read"],
+                    "commands":[{{"id":"load","label":"Load","params":{{"f":{{"type":"file"}}}}}}]{rest}}}"#
+            )
+        };
+        let command = Manifest::parse(effect("").as_bytes()).unwrap();
+        assert_eq!(command.for_command(&command.commands[0]).file_params().collect::<Vec<_>>(), ["f"]);
+        assert_eq!(command.file_params().count(), 0);
+        let both = "`files.read` needs a parameter of type `file`";
+        for (bad, says) in [
+            (effect(r#","params":{"g":{"type":"file"}}"#), "only a filter's parameters or a command's may be of type `file`"),
+            (r#"{"id":"a","name":"x","kind":"generator","api":8,"params":{"f":{"type":"file"}}}"#.to_string(), "only a filter's parameters"),
+            (
+                r#"{"id":"a","name":"x","kind":"tool","api":8,"permissions":["ui.tool"],"toolGroup":"rectangle","params":{"f":{"type":"file"}}}"#
+                    .to_string(),
+                "only a filter's parameters",
+            ),
+            (filter(r#""api":8,"params":{"f":{"type":"file"}}"#), both),
+            (filter(r#""api":8,"permissions":["doc.read"],"params":{"f":{"type":"file"}}"#), both),
+            (filter(r#""api":8,"permissions":["files.read"]"#), both),
+            (filter(r#""api":7,"permissions":["files.read"],"params":{"f":{"type":"file"}}"#), "`files.read` needs plug-in API level 8"),
+            (file(r#","maxFiles":0"#), "parameter `f`: `maxFiles` must be 1-32"),
+            (file(r#","maxFiles":33"#), "parameter `f`: `maxFiles` must be 1-32"),
+            (file(r#","extensions":["SVG"]"#), "parameter `f`: extension \"SVG\": use 1-16 lower-case letters and digits"),
+            (file(r#","extensions":["svg","svg"]"#), "extension \"svg\" is listed twice"),
+            (file(r#","extensions":["a","b","c","d","e","f","g","h","i"]"#), "at most 8 `extensions`"),
+            (
+                filter(r#""api":8,"permissions":["files.read"],"params":{"f":{"type":"file","maxFiles":32},"g":{"type":"file"}}"#),
+                "come to 33: use at most 32",
+            ),
+            (
+                filter(r#""runtime":"js","script":"a.js","api":8,"permissions":["files.read"],"params":{"f":{"type":"file"}}"#),
+                "a JavaScript plug-in can't list the permission `files.read`",
+            ),
+        ] {
+            let e = Manifest::parse(bad.as_bytes()).unwrap_err().to_string();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+    }
+
+    /// A tool at `api` 8 lists its permissions and names its toolbar group; its icon and pointer
+    /// come from the host's lists. Each error names the key it is about, the keys of other kinds
+    /// are refused, and a manifest for an earlier level may still hold keys of those names.
+    #[test]
+    fn a_tool_names_its_group_icon_and_cursor() {
+        let tool = |extra: Value| {
+            let mut m = json!({"id": "a", "name": "x", "kind": "tool", "api": 8, "permissions": ["ui.tool"], "toolGroup": "rectangle"});
+            for (k, v) in extra.as_object().unwrap() {
+                m[k] = v.clone();
+            }
+            Manifest::parse(m.to_string().as_bytes())
+        };
+        let plain = tool(json!({})).unwrap();
+        assert_eq!((plain.kind, plain.tool_group.as_deref(), &plain.icon, &plain.cursor), (Kind::Tool, Some("rectangle"), &None, &None));
+        assert_eq!(plain.permissions(), [Permission::UiTool]);
+        assert!(plain.asks_permissions(), "installing a tool always asks");
+        let all = tool(json!({"icon": "ruler", "cursor": "pen", "permissions": ["doc.read", "doc.write", "ui.tool"]})).unwrap();
+        let written = serde_json::to_value(&all).unwrap();
+        assert_eq!((&written["toolGroup"], &written["icon"], &written["cursor"]), (&json!("rectangle"), &json!("ruler"), &json!("pen")));
+        assert!(tool(json!({"toolGroup": "pen"})).is_ok(), "another drawing group");
+        assert!(tool(json!({"icon": "star"})).is_ok(), "another icon of the list");
+        let hovers = tool(json!({"api": HOVER_API, "permissions": ["ui.hover", "ui.tool"]})).unwrap();
+        assert_eq!(hovers.permissions(), [Permission::UiTool, Permission::UiHover]);
+        for (extra, says) in [
+            (json!({"toolGroup": null}), "names its toolbar group in `toolGroup`"),
+            (json!({"toolGroup": "selection"}), "`toolGroup` names an unknown toolbar group `selection`"),
+            (json!({"toolGroup": 3}), "`toolGroup` names an unknown toolbar group `3`"),
+            (json!({"icon": "nope"}), "`icon` names an unknown icon `nope`"),
+            (json!({"icon": {"svg": ""}}), "`icon` names an unknown icon"),
+            (json!({"cursor": "none"}), "`cursor` names an unknown pointer `none`"),
+            (json!({"permissions": null}), "a tool lists its `permissions`"),
+            (json!({"permissions": ["doc.read"]}), "needs the permission `ui.tool`"),
+            (json!({"api": 7}), "a tool needs plug-in API level 8"),
+            (json!({"api": HOVER_API - 1, "permissions": ["ui.tool", "ui.hover"]}), "`ui.hover` needs plug-in API level 10"),
+            (json!({"api": HOVER_API, "permissions": ["ui.hover"]}), "needs the permission `ui.tool`"),
+            (json!({"budget": "heavy"}), "a tool answers the pointer while the user drags"),
+            (json!({"commands": [{"id": "c", "label": "C"}]}), "only a filter or a live effect declares `commands`"),
+            (json!({"commandAllowlist": ["shape.rectangle"]}), "`commandAllowlist` needs the permission `commands`"),
+            (json!({"events": ["selection.changed"]}), "`events` needs the permission `events`"),
+            (json!({"panelEvents": ["selection"]}), "only a panel declares `panelEvents`"),
+            (json!({"inputs": ["type"]}), "only a filter declares `inputs`"),
+            (json!({"writes": ["type"]}), "only a filter declares `writes`"),
+            (json!({"extensions": ["plt"]}), "extensions"),
+            (json!({"place": true}), "`place` is only for an importer"),
+            (json!({"paintOutput": true}), "`paintOutput` is only for a live effect"),
+            (json!({"runtime": "js"}), "`runtime` \"js\" is for an object filter"),
+        ] {
+            let e = tool(extra.clone()).unwrap_err().to_string();
+            assert!(e.contains(says), "{extra}: {e}");
+        }
+        // Each 0 of the defaults is 0.0 in the options, so they outgrow the limit the manifest is within.
+        let lists = |n: usize| {
+            let list = json!({"type": "numberList", "min": 0, "max": 1, "maxItems": MAX_LIST, "default": vec![0; MAX_LIST]});
+            tool(json!({"params": (0..n).map(|i| (format!("list{i}"), list.clone())).collect::<Map<_, _>>()}))
+        };
+        assert!(lists(32).is_ok());
+        let e = lists(64).unwrap_err().to_string();
+        assert!(e.contains("the defaults of `params` are larger than the 65536 bytes"), "{e}");
+        for key in ["toolGroup", "icon", "cursor"] {
+            let filter = |api: u32| {
+                let mut m = json!({"id": "a", "name": "x", "kind": "filter", "api": api});
+                m[key] = json!("rectangle");
+                Manifest::parse(m.to_string().as_bytes())
+            };
+            let e = filter(8).unwrap_err().to_string();
+            assert!(e.contains(&format!("only a tool (`kind` \"tool\") declares `{key}`")), "{e}");
+            let old = filter(7).unwrap();
+            assert!(old.tool_group.is_none() && old.icon.is_none() && old.cursor.is_none(), "`{key}` is ignored below level 8");
+        }
+    }
+
+    /// A tool of any level may bring its own icon beside a named one, a drawing the host refuses
+    /// refuses the manifest, and another kind may not give the key from the level that adds it.
+    #[test]
+    fn a_tool_may_bring_its_own_icon() {
+        let parse = |kind: &str, api: u32, svg: &str| {
+            let mut m = json!({"id": "a", "name": "x", "kind": kind, "api": api, "iconSvg": svg});
+            if kind == "tool" {
+                (m["permissions"], m["toolGroup"], m["icon"]) = (json!(["ui.tool"]), json!("pen"), json!("star"));
+            }
+            Manifest::parse(m.to_string().as_bytes())
+        };
+        let svg = r#"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="teal"/></svg>"#;
+        for api in [TOOL_API, TOOL_ICON_API] {
+            let tool = parse("tool", api, svg).unwrap();
+            assert_eq!((tool.icon.as_deref(), tool.icon_svg.as_deref()), (Some("star"), Some(svg)), "api {api}");
+            assert_eq!(serde_json::to_value(&tool).unwrap()["iconSvg"], json!(svg));
+            let e = parse("tool", api, &svg.replace("teal", "#088")).unwrap_err().to_string();
+            assert!(e.contains("`iconSvg`: `fill` is `#088`"), "{e}");
+        }
+        let e = parse("filter", TOOL_ICON_API, svg).unwrap_err().to_string();
+        assert!(e.contains("declares `iconSvg`"), "{e}");
+        assert!(parse("filter", TOOL_ICON_API - 1, svg).unwrap().icon_svg.is_none(), "ignored below the level that adds it");
+    }
+
+    #[test]
+    fn scoped_input_requires_permission_and_preserves_command_overrides() {
+        let mut manifest = serde_json::json!({
+            "id": "scope", "name": "Scope", "kind": "filter", "api": SCOPE_API,
+            "permissions": ["doc.read"], "inputScope": "activeLayer",
+            "commands": [
+                {"id": "inherit", "label": "Inherit"},
+                {"id": "selected", "label": "Selected", "inputScope": "selection"},
+                {"id": "all", "label": "All", "inputScope": "document"}
+            ]
+        });
+        let installed = Manifest::parse(manifest.to_string().as_bytes()).unwrap();
+        let scopes = installed.commands.iter().map(|c| installed.for_command(c).input_scope).collect::<Vec<_>>();
+        assert_eq!(scopes, [InputScope::ActiveLayer, InputScope::Selection, InputScope::Document]);
+        manifest["api"] = serde_json::json!(SCOPE_API - 1);
+        assert!(Manifest::parse(manifest.to_string().as_bytes()).unwrap_err().to_string().contains("needs plug-in API level"));
+        manifest["api"] = serde_json::json!(SCOPE_API);
+        manifest["inputScope"] = Value::Null;
+        assert!(Manifest::parse(manifest.to_string().as_bytes()).unwrap_err().to_string().contains(SCOPE_NAMES));
+        manifest["inputScope"] = serde_json::json!("activeLayer");
+        manifest["commands"][0]["inputScope"] = Value::Null;
+        assert!(Manifest::parse(manifest.to_string().as_bytes()).unwrap_err().to_string().contains(SCOPE_NAMES));
+        manifest["commands"][0].as_object_mut().unwrap().remove("inputScope");
+        manifest["permissions"] = serde_json::json!([]);
+        assert!(Manifest::parse(manifest.to_string().as_bytes()).unwrap_err().to_string().contains("needs the permission"));
+    }
+
+    #[test]
+    fn typed_filter_deletion_manifest_checks_api_kinds_and_document_permissions() {
+        let valid = serde_json::json!({
+            "id": "delete", "name": "Delete", "kind": "filter", "api": DELETE_INPUTS_API,
+            "permissions": ["doc.read", "doc.write"],
+            "inputs": ["type", "image", "symbolInstance"],
+            "deleteInputs": ["type", "image", "symbolInstance"]
+        });
+        let parse = |value: &Value| Manifest::parse(value.to_string().as_bytes());
+        assert_eq!(parse(&valid).unwrap().delete_kinds(), InputKind::ALL);
+        for (key, value, reason) in [
+            ("api", serde_json::json!(DELETE_INPUTS_API - 1), "`deleteInputs` needs `api`"),
+            ("permissions", serde_json::json!(["doc.read"]), "`deleteInputs` needs the permission `doc.write`"),
+            ("deleteInputs", serde_json::json!(["type", "type"]), "`deleteInputs` lists `type` twice"),
+            ("inputs", serde_json::json!(["image", "symbolInstance"]), "which `inputs` doesn't list"),
+            ("deleteInputs", serde_json::json!(["layer"]), "unknown object kind `layer`"),
+        ] {
+            let mut manifest = valid.clone();
+            manifest[key] = value;
+            let err = parse(&manifest).unwrap_err().to_string();
+            assert!(err.contains(reason), "{err}");
         }
     }
 
@@ -2221,7 +2845,16 @@ mod tests {
         let effect = Manifest::parse(br#"{"id":"a","name":"x","kind":"effect","commands":[{"id":"c","label":"C"}]}"#).unwrap();
         assert_eq!(effect.commands.len(), 1);
         let label = |l: &str| {
-            Command { id: "c".into(), label: l.into(), params: Vec::new(), place: None, context: Vec::new(), declared_menu: Vec::new() }.shown_label()
+            Command {
+                id: "c".into(),
+                label: l.into(),
+                params: Vec::new(),
+                input_scope: None,
+                place: None,
+                context: Vec::new(),
+                declared_menu: Vec::new(),
+            }
+            .shown_label()
         };
         assert_eq!(label("Flip\u{202E}txt.exe"), "Flip\\u{202E}txt.exe");
 

@@ -4,10 +4,15 @@
 //! testing need nothing special; after an edit the engine joins the slices and re-distributes them
 //! with [`distribute`].
 
+use std::borrow::Cow;
+use std::collections::HashSet;
+
+use craft_geom::Affine;
 use vectorcraft_doc::text::ListCounts;
-use vectorcraft_doc::{CharStyle, ParaStyle, RubySpan, TextKind, TextObject, TextRun, TypeFragment};
+use vectorcraft_doc::{CharStyle, ParaStyle, PolytonicEnds, RubySpan, TextKind, TextObject, TextRun, TypeFragment};
 
 use crate::edit::{floor_char, normalize, runs_len};
+use crate::hyphen::{Language, has_polytonic_letter};
 use crate::{FontDb, layout};
 
 /// The story: every frame's runs joined in thread order.
@@ -15,6 +20,164 @@ pub fn story(frames: &[&TextObject]) -> Vec<TextRun> {
     let mut runs: Vec<TextRun> = frames.iter().flat_map(|f| f.runs.iter().cloned()).collect();
     normalize(&mut runs);
     runs
+}
+
+/// [`story`] for one type object placed by `to` to hold: the patterns and placed gradients of every
+/// frame's characters stay where the document has them.
+pub fn story_placed(frames: &[&TextObject], to: Affine) -> Vec<TextRun> {
+    let mut runs = story(frames);
+    if let Some(spaces) = PaintSpaces::of(&runs, frames) {
+        spaces.place(&mut runs, 0, to);
+    }
+    runs
+}
+
+/// `runs`, the [`story`] that the frames `held` hold, as [`distribute`] fits it into frames: with its
+/// patterns and placed gradients all in one space, so that characters are in one run when they are
+/// painted alike on the page. A letter pair joins into one glyph only within a run.
+pub fn runs_to_fit<'a>(runs: &'a [TextRun], held: &[&TextObject]) -> Cow<'a, [TextRun]> {
+    let Some(spaces) = PaintSpaces::of(runs, held) else { return Cow::Borrowed(runs) };
+    let Some(to) = spaces.fitted_in() else { return Cow::Borrowed(runs) };
+    let mut fitted = runs.to_vec();
+    spaces.place(&mut fitted, 0, to);
+    Cow::Owned(fitted)
+}
+
+/// Keep the patterns and placed gradients of `parts` where the document has them. `parts` are the
+/// slices of [`runs_to_fit`] of `runs` and `held`, each for type placed by the transform at its place
+/// in `to`.
+pub fn place_paints(parts: &mut [Slice], runs: &[TextRun], held: &[&TextObject], to: impl IntoIterator<Item = Affine>) {
+    let Some(spaces) = PaintSpaces::of(runs, held) else { return };
+    let fitted_in = spaces.fitted_in();
+    let mut rest = Rest { runs, run: 0, skip: 0, raw: true, len: runs_len(runs) };
+    let mut start = 0;
+    for (part, to) in parts.iter_mut().zip(to) {
+        let len = runs_len(&part.runs);
+        match fitted_in {
+            // A frame without text has the style of the story as it was fitted.
+            Some(from) if len == 0 => part.runs.iter_mut().for_each(|r| {
+                map_paints(&mut r.style, from, to);
+            }),
+            _ => {
+                if fitted_in.is_some() {
+                    part.runs = rest.slice(0, len);
+                }
+                spaces.place(&mut part.runs, start, to);
+            }
+        }
+        rest = rest.after(len);
+        start += len;
+    }
+}
+
+/// The text spaces that the patterns and placed gradients of a story are in: a frame's are in its
+/// own.
+struct PaintSpaces {
+    /// Where the text of each stretch of frames in one space ends in the story, and the transform of
+    /// that space. Frames without text are left out, unless no frame has any.
+    ends: Vec<(usize, Affine)>,
+}
+
+impl PaintSpaces {
+    /// The spaces of `runs`, the story of `frames`, or `None` when no character has such a paint. The
+    /// characters' styles can differ from the frames': a frame can take the paragraph style of the one
+    /// before it.
+    fn of(runs: &[TextRun], frames: &[&TextObject]) -> Option<Self> {
+        if !runs.iter().any(|r| r.style.has_placed_paints()) {
+            return None;
+        }
+        let mut ends: Vec<(usize, Affine)> = vec![];
+        let mut at = 0;
+        for f in frames {
+            let len = runs_len(&f.runs);
+            at += len;
+            match ends.last_mut() {
+                _ if len == 0 => {}
+                Some((end, xf)) if *xf == f.xf => *end = at,
+                _ => ends.push((at, f.xf)),
+            }
+        }
+        if ends.is_empty() {
+            ends.push((0, frames.first()?.xf));
+        }
+        Some(Self { ends })
+    }
+
+    /// The space [`runs_to_fit`] puts the story in, or `None` when all of it is in one already.
+    fn fitted_in(&self) -> Option<Affine> {
+        match self.ends.as_slice() {
+            [(_, first), _, ..] => Some(*first),
+            _ => None,
+        }
+    }
+
+    /// The space of byte `at` of the story and where it ends. The end of the story is in the space of
+    /// the last character.
+    fn at(&self, at: usize) -> Option<(usize, Affine)> {
+        let i = self.ends.partition_point(|(end, _)| *end <= at);
+        self.ends.get(i).or(self.ends.last()).copied()
+    }
+
+    /// Map the paints of `runs`, the story's text from byte `start`, into the space of type placed by
+    /// `to`. Text that was in that space already keeps its paints as they are, and a paint mapped to
+    /// within rounding of the one beside it takes that one.
+    fn place(&self, runs: &mut Vec<TextRun>, start: usize, to: Affine) {
+        let (mut at, count) = (start, runs.len());
+        let mut out: Vec<(TextRun, bool)> = Vec::with_capacity(runs.len());
+        for mut run in runs.drain(..) {
+            let len = run.text.len();
+            let placed = run.style.has_placed_paints();
+            let mut done = 0;
+            // The story joins equal runs of frames in different spaces, whose paints differ on the page.
+            while placed
+                && let Some((end, from)) = self.at(at + done)
+                && let Some(cut) = end.checked_sub(at).filter(|cut| (done + 1..len).contains(cut) && run.text.is_char_boundary(*cut))
+            {
+                let mut style = run.style.clone();
+                let moved = map_paints(&mut style, from, to);
+                out.push((TextRun { text: run.text[done..cut].into(), style, inline: run.inline.clone() }, moved));
+                // A glyph choice is for the run's first character.
+                run.style.glyph_alternate = None;
+                done = cut;
+            }
+            let moved = self.at(at + done).is_some_and(|(_, from)| map_paints(&mut run.style, from, to));
+            if done > 0 {
+                run.text = run.text[done..].into();
+            }
+            at += len;
+            out.push((run, moved));
+        }
+        let changed = out.len() != count || out.iter().any(|(_, moved)| *moved);
+        for i in 0..out.len() {
+            let (before, rest) = out.split_at_mut(i);
+            let Some(((run, true), after)) = rest.split_first_mut() else { continue };
+            if let Some((beside, _)) = before.last() {
+                run.style.snap_placed_paints(&beside.style);
+            }
+            if let Some((beside, false)) = after.first() {
+                run.style.snap_placed_paints(&beside.style);
+            }
+        }
+        runs.extend(out.into_iter().map(|(run, _)| run));
+        if changed {
+            normalize(runs);
+        }
+    }
+}
+
+/// Map the patterns and placed gradients of `style` from type placed by `from` to type placed by
+/// `to`, so that they stay where the document has them. Returns whether they were mapped: paints
+/// already in that space, and those for type flattened to a line or a point, stay as they are.
+pub fn map_paints(style: &mut CharStyle, from: Affine, to: Affine) -> bool {
+    if from == to || !style.has_placed_paints() {
+        return false;
+    }
+    let map = to.inverse() * from;
+    if !map.is_finite() {
+        return false;
+    }
+    style.transform_placed_paints(map);
+    true
 }
 
 /// Every frame's ruby in story byte coordinates.
@@ -77,9 +240,14 @@ pub fn story_paras_restyled(frames: &[&TextObject], later_wins: &[bool], earlier
     out
 }
 
+/// How many paragraph breaks `runs` hold.
+fn paragraph_breaks(runs: &[TextRun]) -> usize {
+    runs.iter().map(|r| r.text.bytes().filter(|&b| b == b'\n').count()).sum()
+}
+
 /// Paragraph styles of the slice `runs` of a story starting at story paragraph `first`.
 fn slice_paras(paras: &[ParaStyle], first: usize, runs: &[TextRun]) -> Vec<ParaStyle> {
-    let n = 1 + runs.iter().map(|r| r.text.bytes().filter(|&b| b == b'\n').count()).sum::<usize>();
+    let n = 1 + paragraph_breaks(runs);
     let fallback = paras.last().cloned().unwrap_or_default();
     (first..first + n).map(|i| paras.get(i).cloned().unwrap_or_else(|| fallback.clone())).collect()
 }
@@ -374,6 +542,9 @@ pub struct Slice {
     /// The first paragraph continues from the frame before
     /// ([`TextObject::first_para_continues`]).
     pub continues: bool,
+    /// Whether the first and the last paragraph are in polytonic Greek, their parts in other frames
+    /// counted ([`TextObject::polytonic_ends`]).
+    pub polytonic_ends: PolytonicEnds,
 }
 
 impl Slice {
@@ -419,6 +590,72 @@ pub fn continued(frames: &[&TextObject]) -> Vec<bool> {
         .collect()
 }
 
+/// The paragraphs of the text of `runs`, by index, whose Greek holds a letter that only polytonic
+/// spelling has ([`has_polytonic_letter`]). One pass over the runs, and none past their languages
+/// when no run is in Greek. Neighboring Greek runs are read as one text, as the layout reads them.
+fn polytonic_paragraphs<'a>(runs: impl Iterator<Item = &'a TextRun> + Clone) -> HashSet<usize> {
+    let greek = |r: &TextRun| Language::from_tag(r.style.language.as_deref()).is_greek();
+    let mut found = HashSet::new();
+    if !runs.clone().any(greek) {
+        return found;
+    }
+    let mut paragraph = 0;
+    let mut stretch = String::new();
+    let mut end_stretch = |stretch: &mut String, paragraph: usize| {
+        if has_polytonic_letter(stretch) {
+            found.insert(paragraph);
+        }
+        stretch.clear();
+    };
+    for r in runs {
+        let greek = greek(r);
+        for (k, piece) in r.text.split('\n').enumerate() {
+            if k > 0 {
+                end_stretch(&mut stretch, paragraph);
+                paragraph += 1;
+            }
+            if greek {
+                stretch.push_str(piece);
+            } else if !piece.is_empty() {
+                end_stretch(&mut stretch, paragraph);
+            }
+        }
+    }
+    end_stretch(&mut stretch, paragraph);
+    found
+}
+
+/// [`TextObject::polytonic_ends`] of each of `frames`, the frames of a thread in order, from the
+/// text they hold.
+pub fn polytonic_ends(frames: &[&TextObject]) -> Vec<PolytonicEnds> {
+    let polytonic = polytonic_paragraphs(frames.iter().flat_map(|f| &f.runs));
+    let mut first = 0;
+    frames
+        .iter()
+        .map(|f| {
+            let last = first + paragraph_breaks(&f.runs);
+            let ends = PolytonicEnds { first: polytonic.contains(&first), last: polytonic.contains(&last) };
+            first = last;
+            ends
+        })
+        .collect()
+}
+
+/// [`TextObject::polytonic_ends`] of a copy of `frame` that holds only `head`, the start of its
+/// text: the paragraph `head` ends in keeps the spelling it has in the whole text of `frame`.
+pub fn polytonic_ends_of_head(frame: &TextObject, head: &[TextRun]) -> PolytonicEnds {
+    let ends = frame.polytonic_ends;
+    let last = paragraph_breaks(head);
+    let marked = (last == 0 && ends.first) || (last == paragraph_breaks(&frame.runs) && ends.last);
+    PolytonicEnds { first: ends.first, last: marked || polytonic_paragraphs(frame.runs.iter()).contains(&last) }
+}
+
+/// Whether text put at the end of a frame is in one paragraph with text of `later`, the frames
+/// after it that keep their text: the first character they hold is not a paragraph break.
+pub fn joins_later<'a>(later: impl IntoIterator<Item = &'a TextObject>) -> bool {
+    later.into_iter().flat_map(|t| &t.runs).find_map(|r| r.text.bytes().next()).is_some_and(|b| b != b'\n')
+}
+
 /// The story `runs` (with paragraph styles `paras`, one per story paragraph; empty = each
 /// frame's own) split across `frames` in order (the last frame takes any overflow). Empty slices
 /// keep one empty run carrying the style at the split, so typing there has a style. A paragraph
@@ -455,13 +692,35 @@ pub fn distribute_continuing_levels(
     continued: bool,
     counts: ListCounts,
 ) -> Vec<Slice> {
-    distribute_ruby(db, frames, runs, paras, &[], continued, counts)
+    distribute_ruby(db, frames, (runs, paras, &[]), StoryPlace { continued, ..Default::default() }, counts)
+}
+
+/// Where a fragment stands in its story: whether its first paragraph continues from the text before
+/// it, and whether its first and last paragraphs are in polytonic Greek by text around the fragment.
+/// The default is a whole story.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StoryPlace {
+    pub continued: bool,
+    pub polytonic_ends: PolytonicEnds,
+}
+
+impl StoryPlace {
+    /// The place of the text of `frames`, neighbors in one thread.
+    pub fn of(frames: &[&TextObject]) -> Self {
+        Self {
+            continued: frames.first().is_some_and(|t| t.first_para_continues),
+            polytonic_ends: PolytonicEnds {
+                first: frames.first().is_some_and(|t| t.polytonic_ends.first),
+                last: frames.last().is_some_and(|t| t.polytonic_ends.last),
+            },
+        }
+    }
 }
 
 /// Distribute copied story text with its annotations. Ruby base characters stay together when
 /// they would otherwise straddle a frame boundary; the last frame keeps any overflow.
-pub fn distribute_fragment(db: &FontDb, frames: &[&TextObject], fragment: &TypeFragment, continued: bool, counts: ListCounts) -> Vec<Slice> {
-    distribute_ruby(db, frames, &fragment.runs, &fragment.paras, &fragment.ruby, continued, counts)
+pub fn distribute_fragment(db: &FontDb, frames: &[&TextObject], fragment: &TypeFragment, place: StoryPlace, counts: ListCounts) -> Vec<Slice> {
+    distribute_ruby(db, frames, (&fragment.runs, &fragment.paras, &fragment.ruby), place, counts)
 }
 
 fn ruby_slice(ruby: &[RubySpan], start: usize, end: usize) -> Vec<RubySpan> {
@@ -474,13 +733,18 @@ fn ruby_slice(ruby: &[RubySpan], start: usize, end: usize) -> Vec<RubySpan> {
 fn distribute_ruby(
     db: &FontDb,
     frames: &[&TextObject],
-    runs: &[TextRun],
-    paras: &[ParaStyle],
-    ruby: &[RubySpan],
-    continued: bool,
+    (runs, paras, ruby): (&[TextRun], &[ParaStyle], &[RubySpan]),
+    place: StoryPlace,
     mut counts: ListCounts,
 ) -> Vec<Slice> {
     let story_len = runs_len(runs);
+    let mut polytonic = polytonic_paragraphs(runs.iter());
+    if place.polytonic_ends.first {
+        polytonic.insert(0);
+    }
+    if place.polytonic_ends.last {
+        polytonic.insert(paragraph_breaks(runs));
+    }
     // A split must be a character boundary, including when a fragment bypasses story_ruby.
     // Discard malformed annotations before either layout or redistribution reads them.
     let ruby = if ruby.is_empty() {
@@ -497,10 +761,13 @@ fn distribute_ruby(
     let mut used_up: Option<TextRun> = None;
     let mut out = Vec::with_capacity(frames.len());
     let mut next_para = 0;
-    let mut continues = continued;
+    let mut continues = place.continued;
     let mut want = MIN_MEASURE;
     for (i, f) in frames.iter().enumerate() {
         let first_para = next_para;
+        // A frame is measured with whole paragraphs of the rest: with the fragment's last one, or up
+        // to a paragraph break, with no text in the last one.
+        let mut polytonic_ends = PolytonicEnds { first: polytonic.contains(&next_para), last: place.polytonic_ends.last };
         let empty_story: [TextRun; 1];
         let rest = match used_up.clone() {
             Some(empty) => {
@@ -520,6 +787,8 @@ fn distribute_ruby(
             let mut base = copy_to_measure(f);
             base.runs = Vec::new();
             base.paras = Vec::new();
+            // The share it takes isn't the text its file laid out: it is composed.
+            base.source_lines = None;
             let probe = |runs: Vec<TextRun>| {
                 let mut probe = copy_to_measure(&base);
                 let styles = slice_paras(paras, first_para, &runs);
@@ -528,6 +797,7 @@ fn distribute_ruby(
                 probe.set_paragraph_styles(styles);
                 probe.set_list_counts(counts);
                 probe.first_para_continues = continues;
+                probe.polytonic_ends = polytonic_ends;
                 probe
             };
             // The rest is the story after its first `story_len - len` bytes.
@@ -561,6 +831,7 @@ fn distribute_ruby(
         }
         let head_paras = slice_paras(paras, first_para, &head);
         next_para += head_paras.len().saturating_sub(1);
+        polytonic_ends.last = polytonic.contains(&next_para);
         let next_counts = count_list_paragraphs(&head, &head_paras, counts);
         let starts_continued = continues;
         continues = continues_after(head.iter().rev().find_map(|r| r.text.bytes().last()), continues);
@@ -572,6 +843,7 @@ fn distribute_ruby(
             list_count,
             list_level_counts,
             continues: starts_continued,
+            polytonic_ends,
         });
         counts = next_counts;
     }

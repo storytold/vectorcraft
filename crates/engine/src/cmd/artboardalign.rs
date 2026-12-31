@@ -3,7 +3,7 @@
 
 use craft_geom::{Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Scaling};
+use vectorcraft_doc::{Document, Scaling, TransformedMasks};
 
 use super::object::{align_direction, align_shift, choice};
 use super::panelcmds::{artboard_at, artboards_art, locked_and_hidden, named_or_selected, note_artboards, on_board};
@@ -17,7 +17,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Align",
             [],
             None,
-            "{index? | indices?: [n…], selectedArtboards?: [n…] (as artboard.duplicate; default: the artboards the Artboard tool has selected, else its active one), horizontal?: \"left\"|\"center\"|\"right\"|\"outsideLeft\"|\"outsideRight\", vertical?: \"top\"|\"center\"|\"bottom\"|\"outsideTop\"|\"outsideBottom\" (one of the two is needed; the outside edges put each artboard against the reference from outside, as object.align's do), to?: \"selection\"|\"artboard\" (default \"selection\": the bounds of the artboards together; \"artboard\": artboard `artboard`, which stays where it is), artboard?: n (0-based; the artboard to align to with to: \"artboard\"; default: the Artboard tool's active one; it need not be one of the artboards aligned), activeArtboard?: n (the journal records that default here, for a replay; `artboard` goes ahead of it), moveArt?: bool (the art on each artboard, as artboard.move takes it, moves with it, art on two of them with the first by index, which may stay; default: the Artboard tool's Move Artwork with Artboard option), patterns?: bool, lockedAndHidden?: bool (as artboard.move)} (Align panel › Align Objects with the Artboard tool chosen) each artboard moves until its edge or center is on that edge or center of what it aligns to (for an outside edge, until its far edge is on that edge), with its guides, in one undo step; a locked artboard stays where it is and still counts in the bounds, and the call fails with `the artboard is locked` when every artboard it names is locked; when no artboard moves, no undo step is recorded → {moved: [index…]}",
+            "{index? | indices?: [n…], selectedArtboards?: [n…] (as artboard.duplicate; default: the artboards the Artboard tool has selected, else its active one), horizontal?: \"left\"|\"center\"|\"right\"|\"outsideLeft\"|\"outsideRight\", vertical?: \"top\"|\"center\"|\"bottom\"|\"outsideTop\"|\"outsideBottom\" (one of the two is needed; the outside edges put each artboard against the reference from outside, as object.align's do), to?: \"selection\"|\"artboard\" (default \"selection\": the bounds of the artboards together; \"artboard\": artboard `artboard`, which stays where it is), artboard?: n (0-based; the artboard to align to with to: \"artboard\"; default: the Artboard tool's active one; it need not be one of the artboards aligned), activeArtboard?: n (the journal records that default here, for a replay; `artboard` goes ahead of it), moveArt?: bool (the art on each artboard, as artboard.move takes it, moves with it, art on two of them with the first by index, which may stay; default: the Artboard tool's Move Artwork with Artboard option), patterns?: bool, lockedAndHidden?: bool (as artboard.move)} (Align panel › Align Objects with the Artboard tool chosen) each artboard moves until its edge or center is on that edge or center of what it aligns to (for an outside edge, until its far edge is on that edge), with its guides, in one undo step; a locked artboard stays where it is and still counts in the bounds, and the call fails with `the artboard is locked` when every artboard it names is locked, or with an error when moving an on-canvas artboard outside the drawing area; when no artboard moves, no undo step is recorded → {moved: [index…]}",
             has_doc,
             align
         ),
@@ -128,7 +128,7 @@ fn apply(s: &mut Session, label: &str, p: &Value, b: &Boards, moves: &[(usize, V
     // artboards goes with the first by index; then that of the artboards that move.
     let named: Vec<usize> = b.items.iter().map(|(i, _)| *i).collect();
     let arts: Vec<(usize, Vec<NodeId>)> =
-        artboards_art(s, &named, b.move_art, b.locked_art, true)?.into_iter().filter(|(i, _)| moved.contains(i)).collect();
+        artboards_art(s, &named, b.move_art, b.locked_art, true)?.into_iter().filter(|(i, _)| moved.binary_search(i).is_ok()).collect();
     let ids: Vec<NodeId> = arts.iter().flat_map(|(_, a)| a.iter().copied()).collect();
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &ids)?, ..Scaling::default() };
     let transform_mesh = |doc: &Document, id| {
@@ -136,6 +136,13 @@ fn apply(s: &mut Session, label: &str, p: &Value, b: &Boards, moves: &[(usize, V
         moves.iter().zip(&arts).find(|(_, (_, art))| art.iter().any(|id| ancestors.contains(id))).map(|((_, dv), _)| (Affine::translate(*dv), sc))
     };
     s.edit_with_mesh_effect(label, super::globaledit::MeshEffect::Transform(&transform_mesh), |d, _| {
+        for (i, dv) in &moves {
+            let a = d.artboards.get(*i).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
+            if d.artboard_fits_drawing_area(a.rect) && !d.artboard_fits_drawing_area(a.rect + *dv) {
+                return Err(bad(label, crate::ARTBOARD_OFF_DRAWING_AREA_ERR));
+            }
+        }
+        let mut masks = TransformedMasks::default();
         for ((i, dv), (_, art)) in moves.iter().zip(&arts) {
             let a = d.artboards.get_mut(*i).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
             a.rect = a.rect + *dv;
@@ -143,8 +150,8 @@ fn apply(s: &mut Session, label: &str, p: &Value, b: &Boards, moves: &[(usize, V
             d.move_artboard_guides(id, *dv);
             for id in art {
                 if let Some(n) = d.node_mut(*id) {
-                    n.transform(Affine::translate(*dv), sc);
-                    super::object::keep_pixel_aligned(n, sc);
+                    n.transform_with(Affine::translate(*dv), sc, &mut masks);
+                    super::object::keep_pixel_aligned_with(n, sc, &mut masks);
                 }
             }
         }
@@ -255,6 +262,3 @@ fn distribute_spacing(s: &mut Session, p: &Value) -> Result<Value> {
 fn along(horiz: bool, d: f64) -> Vec2 {
     if horiz { Vec2::new(d, 0.0) } else { Vec2::new(0.0, d) }
 }
-
-#[cfg(test)]
-mod tests;

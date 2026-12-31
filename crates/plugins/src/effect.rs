@@ -29,9 +29,11 @@ use std::sync::{Arc, Mutex};
 
 use craft_geom::{FillRule, PathData, Rect};
 use serde_json::{Value, json};
+use vectorcraft_doc::open_fills::is_open_row;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document};
 
 use crate::deferred::{Allowance, Reason, Stage};
+use crate::gradients::GivenGradients;
 use crate::objects::{declined, decode_value, output_geometry, paint_lists};
 pub use crate::overlay::Overlay;
 use crate::painted::{self, Piece, Scope};
@@ -100,21 +102,26 @@ struct Given {
     fills: Vec<Value>,
     strokes: Vec<Value>,
     item: Value,
+    /// The settings of the gradients of `fills` and `strokes`, which a painted result may return
+    /// past the ranges it is checked against.
+    gradients: GivenGradients,
 }
 
 impl Paints<'_> {
     /// What the plug-in is given: `item` is `"object"`, or `{"fill": i}` / `{"stroke": i}` with `i`
     /// counting the object's fills or strokes from the bottom.
     fn given(&self) -> Given {
-        let Some(ap) = self.appearance else { return Given { fills: Vec::new(), strokes: Vec::new(), item: json!("object") } };
+        let Some(ap) = self.appearance else {
+            return Given { fills: Vec::new(), strokes: Vec::new(), item: json!("object"), gradients: GivenGradients::default() };
+        };
         let (fills, strokes) = paint_lists(ap);
         let at = self.item.and_then(|i| Some((ap.items.get(i)?, ap.items.get(..i)?)));
         let item = match at {
-            Some((AppearanceItem::Fill(_), below)) => json!({"fill": below.iter().filter(|i| i.is_fill()).count()}),
+            Some((AppearanceItem::Fill(_), below)) => json!({"fill": below.iter().filter(|i| i.is_fill() && !is_open_row(i)).count()}),
             Some((AppearanceItem::Stroke(_), below)) => json!({"stroke": below.iter().filter(|i| !i.is_fill()).count()}),
             None => json!("object"),
         };
-        Given { fills, strokes, item }
+        Given { fills, strokes, item, gradients: GivenGradients::of(ap.items.iter().map(AppearanceItem::paint)) }
     }
 
     /// Where the effect sits: what the pieces of an effect that declares `paintOutput` may paint.
@@ -423,14 +430,21 @@ pub fn apply(id: &str, params: &Value, path: &PathData, bounds: Rect, rule: Fill
     Some(out.geometry())
 }
 
+/// Does live-effect plug-in `id` return, from the run [`apply`] makes of these inputs, pieces that
+/// name a swatch or pattern, so that [`apply`] refuses them without a document? `false` when the run
+/// fails.
+pub fn needs_document(id: &str, params: &Value, path: &PathData, bounds: Rect, rule: FillRule, paints: Paints) -> bool {
+    matches!(evaluate(id, params, path, bounds, rule, paints), Some((_, Out::Pieces(pieces))) if painted::check_references(&pieces, None).is_err())
+}
+
 /// Runs live-effect plug-in `id`, which declares `paintOutput`, as [`apply`] does: its painted
 /// pieces, each to draw by itself in order with the paints it gives ([`painted::appearance`],
 /// [`painted::items`]). Every swatch and pattern the pieces name must be in `doc`; without a
 /// document, pieces that name one are refused ([`painted::check_references`]). A paint linked to a
-/// global swatch has that swatch's current color. `None` when the
-/// plug-in isn't installed, doesn't declare `paintOutput`, fails, or Safe Mode is on; the caller then
-/// draws its input unchanged, and [`last_error`] says why a run failed (a refusal for want of a
-/// document is not recorded).
+/// global swatch has that swatch's current color, and a gradient stop with process plates the color
+/// of its mix. `None` when the plug-in isn't installed, doesn't declare `paintOutput`, fails, or Safe
+/// Mode is on; the caller then draws its input unchanged, and [`last_error`] says why a run failed (a
+/// refusal for want of a document is not recorded).
 pub fn apply_painted(
     id: &str,
     params: &Value,
@@ -445,7 +459,7 @@ pub fn apply_painted(
     let Out::Pieces(pieces) = out else { return None };
     references_found(id, &plugin, &pieces, doc, at)?;
     Some(match doc {
-        Some(d) => painted::with_swatch_colors(pieces, d),
+        Some(d) => painted::with_swatch_colors(pieces, d, paints.appearance),
         None => pieces,
     })
 }
@@ -523,9 +537,16 @@ fn evaluate(id: &str, params: &Value, path: &PathData, bounds: Rect, rule: FillR
         Some(v) => v.allowance(),
         None => Allowance::Unlimited,
     };
+    let per_call_ms = WALL_TIME_MS;
+    #[cfg(any(test, feature = "test-steady"))]
+    let per_call_ms = per_call_ms.max(crate::steady::EFFECT_WALL_TIME_MS);
     let (wall_time_ms, until) = match allowance {
-        Allowance::Unlimited => (WALL_TIME_MS, None),
-        Allowance::Until { ms, until } => (ms.min(WALL_TIME_MS), Some(until)),
+        Allowance::Unlimited => (per_call_ms, None),
+        Allowance::Until { ms, until } => {
+            #[cfg(any(test, feature = "test-steady"))]
+            let ms = view.as_ref().map_or(ms, |v| v.steady_ms(ms));
+            (ms.min(per_call_ms), Some(until))
+        }
         Allowance::Spent => {
             defer(Reason::Budget, h);
             return None;
@@ -546,7 +567,7 @@ fn evaluate(id: &str, params: &Value, path: &PathData, bounds: Rect, rule: FillR
     // A run the budget cut short, or whose result came after the budget ran out, says nothing
     // about the plug-in either: the stage waits for a later run.
     let late = until.is_some_and(|u| view.as_ref().is_some_and(|v| v.passed(u)));
-    if (timed_out && wall_time_ms < WALL_TIME_MS) || late {
+    if (timed_out && wall_time_ms < per_call_ms) || late {
         defer(Reason::Budget, h);
         return None;
     }
@@ -623,7 +644,7 @@ fn run(
     let output = plugin.run_limited(&input, &params, &limits)?;
     if plugin.manifest().paint_output {
         let looks = plugin.manifest().appearance_output.then(painted::effect_check);
-        return Ok(Out::Pieces(Arc::new(painted::decode_with(&output, scope, rule, looks)?)));
+        return Ok(Out::Pieces(Arc::new(painted::decode_with(&output, scope, rule, looks, &given.gradients)?)));
     }
     read(&output, path, plugin.manifest().api)
 }
@@ -650,6 +671,7 @@ mod tests {
     use vectorcraft_doc::{FillLayer, StrokeLayer};
 
     use super::*;
+    use crate::steady::{EFFECT_WALL_TIME_MS, OPENING_BUDGET_MS, with_time_passed};
 
     thread_local! {
         /// How many plug-in runs this thread started ([`run`]).
@@ -755,6 +777,34 @@ mod tests {
         registry::remove(ID);
     }
 
+    /// A painted effect may return a gradient whose aspect is past the range it could set, where the
+    /// object it is given has that aspect; without it the result is refused and names the field.
+    #[test]
+    fn a_painted_effect_returns_the_out_of_range_aspect_it_was_given() {
+        let _lock = crate::safe_mode::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::safe_mode::set_active(None);
+        const ID: &str = "test.effect.givenaspect";
+        let manifest = format!(r#"{{"id":"{ID}","name":"Test","version":"1","kind":"effect","api":2,"paintOutput":true,"params":{{}}}}"#);
+        let mut flat = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+        flat.gradient.kind = vectorcraft_color::GradientKind::Radial;
+        flat.geom = Some(vectorcraft_color::GradientGeom { start: Point::ZERO, end: Point::new(9.0, 0.0), aspect: 0.0001, focal: None });
+        let flat = Paint::Gradient(Box::new(flat));
+        let square = PathData::single(SubPath::polyline(&[(0.0, 0.0), (9.0, 0.0), (9.0, 9.0)].map(|(x, y)| Point::new(x, y)), true));
+        let output = json!({"objects": [{"path": square, "fills": [flat]}]}).to_string();
+        let src = crate::wat::with_imports(&manifest, "", "", &output);
+        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), Limits::default()).unwrap()).unwrap();
+        let doc = Document::new(100.0, 100.0);
+        let draw = |fill: Paint| {
+            let ap = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(fill))], ..Appearance::default() };
+            let paints = Paints { appearance: Some(&ap), ..Paints::default() };
+            apply_painted(ID, &json!({}), &square, Rect::new(0.0, 0.0, 9.0, 9.0), FillRule::NonZero, paints, Some(&doc)).is_some()
+        };
+        assert!(draw(flat.clone()), "{:?}", last_error(ID));
+        assert!(!draw(Paint::solid(Color::WHITE)));
+        assert!(last_error(ID).unwrap().contains("fills[0].geom.aspect"));
+        registry::remove(ID);
+    }
+
     /// A cached result whose gradient stop prints `plates` beside a spot swatch is refused once that
     /// swatch is no longer a spot swatch, and used again when it is one again.
     #[test]
@@ -849,8 +899,7 @@ mod tests {
         crate::safe_mode::set_active(None);
         const ID: &str = "test.effect.deferfailed";
         // Runs to its instruction budget: 100,000 instructions, not the default 50 million and 4,000
-        // per byte of input. The view's budget is measured in real time, and a run that the view's
-        // budget cuts short is deferred for time, not as failed.
+        // per byte of input.
         let src = crate::wat::spinning(&crate::wat::manifest(ID, "effect", "{}"), 1_000_000_000, r#"{"objects":[]}"#);
         let limits = Limits { fuel_base: 100_000, fuel_per_byte: 0, ..Limits::default() };
         registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), limits).unwrap()).unwrap();
@@ -886,25 +935,43 @@ mod tests {
         let _lock = crate::safe_mode::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::safe_mode::set_active(None);
         const ID: &str = "test.effect.cutshort";
-        const FAST: &str = "test.effect.cutshort.fast";
-        let src = crate::wat::spinning(&crate::wat::manifest(ID, "effect", "{}"), 10_000_000, r#"{"objects":[]}"#);
-        let limits = Limits { fuel_base: 1_000_000_000, ..Limits::default() };
-        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), limits).unwrap()).unwrap();
-        let fast = crate::wat::returning(&crate::wat::manifest(FAST, "effect", "{}"), r#"{"objects":[]}"#);
-        registry::install(crate::Plugin::load(&wat::parse_str(&fast).unwrap(), Limits::default()).unwrap()).unwrap();
-        // The first run starts the budget at 0 ms and ends at 1,999: the next has 1 ms left, and
-        // ten million steps take longer.
+        let src = crate::wat::returning(&crate::wat::manifest(ID, "effect", "{}"), r#"{"objects":[]}"#);
+        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), Limits::default()).unwrap()).unwrap();
+        // The first run starts the budget at 0 ms and ends at 1,999: the next have 1 ms left on this
+        // clock, for which a test build gives them longer on the real one.
         let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let clock: crate::deferred::Clock =
             Arc::new(move || Some(if reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 { 0 } else { 1_999 }));
         let view = crate::deferred::Deferrals::with_clock(clock);
-        assert!(view.view(|| drawn(FAST, &line(2), 0)));
-        assert!(!view.view(|| drawn(ID, &line(2), 1)));
-        assert_eq!(view.list().iter().map(|d| (d.stage.effect, d.reason)).collect::<Vec<_>>(), [(1, Reason::Budget)]);
+        assert!(view.view(|| drawn(ID, &line(2), 0)));
+        let after = |ms: u64, n: usize, effect: usize| with_time_passed(ms, || view.view(|| drawn(ID, &line(n), effect)));
+        assert!(after(OPENING_BUDGET_MS / 2, 3, 1), "a run on a loaded machine still finishes");
+        assert!(!after(OPENING_BUDGET_MS - 1_000, 4, 2), "a run gets what is left of the budget, not all of it");
+        assert_eq!(view.list().iter().map(|d| (d.stage.effect, d.reason)).collect::<Vec<_>>(), [(2, Reason::Budget)]);
         assert_eq!(last_error(ID), None);
-        assert!(drawn(ID, &line(2), 1), "not cached: outside the view it runs to the end");
+        assert!(drawn(ID, &line(4), 2), "not cached: outside the view it runs to the end");
         registry::remove(ID);
-        registry::remove(FAST);
+    }
+
+    /// In a test build a live effect that takes a minute, far longer than the app gives it, still
+    /// gives its result, so a loaded machine doesn't end the runs of other tests. It still ends with
+    /// its per-call limit once the longer time has passed.
+    #[test]
+    fn a_test_build_gives_an_effect_time_on_a_loaded_machine() {
+        let _lock = crate::safe_mode::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::safe_mode::set_active(None);
+        const ID: &str = "test.effect.slow";
+        let src = crate::wat::returning(&crate::wat::manifest(ID, "effect", "{}"), r#"{"objects":[]}"#);
+        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), Limits::default()).unwrap()).unwrap();
+        let view = crate::deferred::Deferrals::with_clock(stepping(1));
+        view.first_view_done();
+        let after = |ms: u64, n: usize, effect: usize| with_time_passed(ms, || view.view(|| drawn(ID, &line(n), effect)));
+        assert!(after(EFFECT_WALL_TIME_MS / 2, 2, 0));
+        assert_eq!(last_error(ID), None);
+        assert!(!after(EFFECT_WALL_TIME_MS, 3, 1));
+        assert_eq!(view.list().iter().map(|d| (d.stage.effect, d.reason)).collect::<Vec<_>>(), [(1, Reason::Timeout)]);
+        assert!(last_error(ID).is_some_and(|e| e.contains(crate::TIME_BUDGET)));
+        registry::remove(ID);
     }
 
     /// A first run that is cancelled leaves the next run to be the first: the launch marker names

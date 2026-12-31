@@ -1,6 +1,6 @@
 //! Select menu.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
@@ -13,8 +13,8 @@ use super::panelcmds::artboard_at;
 use super::pathops::{hairline_slivers, sliver_width, unmeasured_warning};
 use super::wand::{fill_of, stroke_of};
 use super::{
-    CommandSpec, Result, Session, bad, bool_or, checked_id, checked_ids_param, cmd, color_value, has_doc, has_selection, index_opt, ok, str_param,
-    switch_or, text_param,
+    CommandSpec, Result, Session, bad, checked_id, checked_ids_param, cmd, color_value, f64_req, has_doc, has_selection, index_opt, number_or, ok,
+    recorded_switch_or, recorded_text, switch_or, text_param,
 };
 use crate::{DocState, LastSelectionCommand};
 
@@ -40,6 +40,24 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("select.none", "Deselect", ["Select"], Some("Cmd+Shift+A"), "{}", has_doc, none),
         cmd!("select.reselect", "Reselect", ["Select"], Some("Cmd+6"), "{}", has_doc, reselect),
+        cmd!(
+            "select.markSizeReference",
+            "Mark Size Reference",
+            [],
+            None,
+            "{} store the selected objects' width and height in points and snap a resize in this document to them; turns the snapToSizeReference preference on and, when it was off, clears the sizes marked in other open documents → {width, height, warning?: given while Allow Snapping is off, which suspends the snap}",
+            has_selection,
+            mark_size_reference
+        ),
+        cmd!(
+            "select.clearSizeReference",
+            "Clear Size Reference",
+            [],
+            None,
+            "{} stop snapping a resize to the marked size in this document; turns the snapToSizeReference preference off when no other open document has a marked size",
+            has_doc,
+            clear_size_reference
+        ),
         cmd!("select.inverse", "Inverse", ["Select"], None, "{}", has_doc, inverse),
         cmd!("select.nextAbove", "Next Object Above", ["Select"], Some("Cmd+Alt+]"), "{}", has_selection, |s, _| step(s, 1)),
         cmd!("select.nextBelow", "Next Object Below", ["Select"], Some("Cmd+Alt+["), "{}", has_selection, |s, _| step(s, -1)),
@@ -66,7 +84,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Selection",
             [],
             None,
-            "{ids: [id…]} all ids must be non-negative integers naming existing objects → {count, ids} (resulting selection)",
+            "{ids: [id…], whole?: bool (default false)} all ids must be non-negative integers naming existing objects. A listed object that is selected already stays selected as it is, with only the anchors or segments picked on it; with whole: true every listed object is selected whole, and the anchors and segments picked on it or on a path inside it are not picked any more. The rest of the selection stays, the key object, guide or anchor included → {count, ids} (resulting selection)",
             has_doc,
             add
         ),
@@ -97,13 +115,21 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             key
         ),
-        cmd!("select.anchors", "Select Anchors", [], None, "{id, anchors: [[subpath, anchor]…], mode: \"set\"|\"add\"|\"toggle\"}", has_doc, anchors),
+        cmd!(
+            "select.anchors",
+            "Select Anchors",
+            [],
+            None,
+            "{id, anchors: [[subpath, anchor]…], mode?: \"set\"|\"add\"|\"toggle\" (set by default)} add and toggle deselect the path's picked segments and their ends first, then change the listed anchors and keep its other selected anchors",
+            has_doc,
+            anchors
+        ),
         cmd!(
             "select.typePath",
             "Select Type Path",
             [],
             None,
-            "{ids: [id…], mode?: \"set\"|\"add\"|\"toggle\" (set by default)} select the type path of area type or type on a path, as Direct Selection does with a click on an area's frame or on an anchor of its frame or of a path type's path, and Group Selection with a click on an area's frame. While only type paths are selected, paint.setFill, paint.setStroke, paint.none, paint.swap, paint.default, paint.invert, paint.complement, paint.editGradient, paint.setGradientGeom, stroke.set, stroke.setAdvanced, stroke.widthProfile.set, stroke.weightUp, stroke.weightDown and appearance.setItem without ids or id paint the type paths (drawn behind the characters) instead of the characters, and paint.proxies shows their paint. add and toggle keep the type paths already selected; removing selected type paths keeps the remaining type paths in this mode, and selecting ordinary objects ends it. Attaching selected type to perspective ends type path mode and keeps the object selection. Point type, type in perspective, other objects and targets that are hidden, locked or outside the isolated object are errors that leave the selection unchanged → {count, ids} (resulting selection)",
+            "{ids: [id…], mode?: \"set\"|\"add\"|\"toggle\" (set by default)} select the type path of area type or type on a path, as Direct Selection does with a click on an area's frame or on an anchor of its frame or of a path type's path, and Group Selection with a click on an area's frame. While only type paths are selected, paint.setFill, paint.setStroke, paint.none, paint.swap, paint.default, paint.invert, paint.complement, paint.editGradient, paint.setGradientGeom, stroke.set, stroke.setAdvanced, stroke.widthProfile.set, stroke.weightUp, stroke.weightDown and appearance.setItem without ids or id paint the type paths (drawn behind the characters) instead of the characters, and paint.proxies shows their paint. add and toggle keep the type paths already selected, the selected ruler guides, the key guide while a type path stays selected, and the key object while it stays selected together with another object or a ruler guide; with other objects selected they deselect those objects first; set starts a new selection. Removing selected type paths keeps the remaining type paths in this mode, and selecting ordinary objects ends it. Attaching selected type to perspective ends type path mode and keeps the object selection. Point type, type in perspective, other objects and targets that are hidden, locked or outside the isolated object are errors that leave the selection unchanged → {count, ids} (resulting selection)",
             has_doc,
             type_path
         ),
@@ -117,11 +143,20 @@ pub fn specs() -> Vec<CommandSpec> {
             segments
         ),
         cmd!(
+            "select.sharedPoints",
+            "Select Shared Points",
+            [],
+            None,
+            "{x, y, tolerance?: pt (1; how far from (x, y) the nearest anchor or segment can be, from 0), mode?: \"set\" (default) | \"add\"} select what shares the place nearest to (x, y), as the Shared Points tool does: coincident anchors at the closest anchor within the tolerance, or the closest segment and those that overlap it. Only visible, unlocked paths are eligible. Clipping masks can hide anchors and limit the closest segment hit. A fill can cover an anchor without excluding it → {anchors: [{id, anchors: [[subpath, anchor], ...]}, ...]} or {segments: [{id, segments: [[subpath, segment], ...]}, ...]}. An error when nothing is that near; the selection then stays as it is",
+            has_doc,
+            shared_points
+        ),
+        cmd!(
             "select.anchorsMany",
             "Select Anchors",
             [],
             None,
-            "{items: [{id, anchors}], mode?: \"set\"|\"add\"|\"toggle\"|\"subtract\"|\"replace\" (set by default; add: true is mode add), add?: bool (an older way to ask for mode add), openGroups?: bool (true by default; for toggle and subtract)}: toggle selects the anchors not selected and deselects the others, subtract deselects them; replace gives each listed selected path exactly the listed existing anchors; a path left with none leaves the selection; a path (or other object) that toggle or subtract changes inside a selected group or compound path starts from all its anchors, unless some of its own are selected: the outermost selected object around it gives way to the objects inside it on the way down, so the rest of the group stays selected. Live objects such as Objects on Path and Live Paint groups stay selected. Set openGroups: false to leave any enclosing group selected",
+            "{items: [{id, anchors, segments?: [[subpath, segment]…] (mode replace only)}], mode?: \"set\"|\"add\"|\"toggle\"|\"subtract\"|\"replace\" (set by default; add: true is mode add), add?: bool (an older way to ask for mode add), openGroups?: bool (true by default; for toggle and subtract), directionHandles?: bool (modes set and replace only: Direct Selection shows and drags the handles of the listed anchors, and the ones of the anchors next to them that face them, until the selection changes, also with showHandlesMultipleAnchors off; without effect when a listed object is not a path, is hidden or is locked, or when replace leaves an object or a guide selected that is not listed; an error with segments)}: toggle selects the anchors not selected and deselects the others, subtract deselects them; replace gives each listed selected path exactly the listed existing anchors, and the listed segments with their endpoints; a path left with none leaves the selection; a path (or other object) that toggle or subtract changes inside a selected group or compound path starts from all its anchors, unless some of its own are selected: the outermost selected object around it gives way to the objects inside it on the way down, so the rest of the group stays selected. Live objects such as Objects on Path and Live Paint groups stay selected. Set openGroups: false to leave any enclosing group selected",
             has_doc,
             anchors_many
         ),
@@ -265,6 +300,39 @@ pub fn specs() -> Vec<CommandSpec> {
             similar
         ),
     ]
+}
+
+/// Marks the selection's size in the current document and turns on the snap to it. When the snap was off, the marks of
+/// the other open documents are cleared, so it does not come back in them. A selection without a usable size is an
+/// error that keeps the earlier marks and the preference.
+fn mark_size_reference(s: &mut Session, _: &Value) -> Result<Value> {
+    const CMD: &str = "select.markSizeReference";
+    let bounds = s.shown_box(&s.doc()?.selection.objects).ok_or_else(|| bad(CMD, "the selection has no bounds"))?;
+    let [width, height] = [bounds.rect.width(), bounds.rect.height()];
+    if !width.is_finite() || !height.is_finite() || (width <= 0.0 && height <= 0.0) {
+        return Err(bad(CMD, "the selection has no usable dimensions"));
+    }
+    if !s.prefs.snap_to_size_reference {
+        for st in &mut s.docs {
+            st.snap_size_reference = None;
+        }
+    }
+    s.doc_mut()?.snap_size_reference = Some([width, height]);
+    s.prefs.snap_to_size_reference = true;
+    let mut marked = json!({"width": width, "height": height});
+    if !s.prefs.allow_snapping {
+        marked["warning"] = json!("The size is marked. Resizing does not snap to it while Allow Snapping is off.");
+    }
+    Ok(marked)
+}
+
+/// Clears the current document's marked size, and turns the snap off unless another open document has a marked size.
+fn clear_size_reference(s: &mut Session, _: &Value) -> Result<Value> {
+    s.doc_mut()?.snap_size_reference = None;
+    if !s.docs.iter().any(DocState::has_size_reference) {
+        s.prefs.snap_to_size_reference = false;
+    }
+    ok()
 }
 
 /// The attributes Select Similar Objects (`select.similar`) selects by, in its menu's order, each
@@ -527,8 +595,16 @@ fn all(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let st = s.doc()?;
     let ids = selectable(&st.doc, st.isolation);
-    s.select(|_, sel| sel.set(ids.iter().copied()))?;
+    select_whole(s, ids)?;
     Ok(json!({ "count": s.doc()?.selection.len() }))
+}
+
+/// Select the objects `ids` whole, for a command that finds them. Mesh points picked before are
+/// unpicked: Delete then removes the meshes and envelopes, not their mesh lines or anchors.
+pub(super) fn select_whole(s: &mut Session, ids: impl IntoIterator<Item = NodeId>) -> Result<()> {
+    s.select(|_, sel| sel.set(ids))?;
+    s.unpick_mesh_points();
+    Ok(())
 }
 
 fn all_on_artboard(s: &mut Session, p: &Value) -> Result<Value> {
@@ -538,7 +614,7 @@ fn all_on_artboard(s: &mut Session, p: &Value) -> Result<Value> {
     let symbols = st.doc.symbol_boxes();
     let ids: Vec<NodeId> =
         selectable(&st.doc, st.isolation).into_iter().filter(|id| st.doc.node(*id).is_some_and(|n| on_artboard(n, &symbols, r))).collect();
-    s.select(|_, sel| sel.set(ids.iter().copied()))?;
+    select_whole(s, ids)?;
     ok()
 }
 
@@ -633,7 +709,7 @@ fn inverse(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc()?;
     let selected: HashSet<NodeId> = st.selection.objects.iter().copied().collect();
     let ids: Vec<NodeId> = selectable(&st.doc, st.isolation).into_iter().filter(|id| !selected.contains(id)).collect();
-    s.select(|_, sel| sel.set(ids.iter().copied()))?;
+    select_whole(s, ids)?;
     ok()
 }
 
@@ -641,7 +717,7 @@ fn step(s: &mut Session, dir: i64) -> Result<Value> {
     let st = s.doc()?;
     let Some(cur) = st.selection.objects.first().copied() else { return ok() };
     let Some(id) = step_target(&st.doc, st.isolation, cur, dir) else { return ok() };
-    s.select(|_, sel| sel.set([id]))?;
+    select_whole(s, vec![id])?;
     ok()
 }
 
@@ -688,7 +764,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = checked_ids_param(s, p, "ids", "select.add")?;
-    s.select(|_, sel| sel.add_all(ids))?;
+    let whole = switch_or(p, "whole", false, "select.add")?;
+    s.select(|d, sel| if whole { sel.add_all_whole(d, ids) } else { sel.add_all(ids) })?;
     selection_result(s)
 }
 
@@ -765,18 +842,10 @@ fn type_path(s: &mut Session, p: &Value) -> Result<Value> {
         s.select_recorded_objects(ids, new_art, true, p[CLEAR_MISSING_SELECTION] == true)?;
         return selection_result(s);
     }
-    s.select(|_, sel| {
-        let mut picked: Vec<NodeId> = if mode == "set" || !sel.is_type_paths() { vec![] } else { sel.objects.clone() };
-        for id in ids {
-            match picked.iter().position(|x| *x == id) {
-                Some(i) if mode == "toggle" => {
-                    picked.remove(i);
-                }
-                Some(_) => {}
-                None => picked.push(id),
-            }
-        }
-        sel.set_type_paths(picked);
+    s.select(|_, sel| match mode {
+        "add" => sel.add_type_paths(ids),
+        "toggle" => sel.toggle_type_paths(ids),
+        _ => sel.set_type_paths(ids),
     })?;
     selection_result(s)
 }
@@ -990,8 +1059,8 @@ fn key(s: &mut Session, p: &Value) -> Result<Value> {
         let st = s.doc()?;
         // A selected top-level object is the only top-level object among the selected ones of
         // itself and its ancestors.
-        let selected = st.doc.ancestry(id).unwrap_or_default().into_iter().filter(|a| st.selection.contains(*a)).collect();
-        if super::edit::roots_of(&st.doc, selected) != [id] {
+        let selected: Vec<NodeId> = st.doc.ancestry(id).unwrap_or_default().into_iter().filter(|a| st.selection.contains(*a)).collect();
+        if super::edit::roots_in_paint_order(&st.doc, &selected) != [id] {
             return Err(bad("select.key", format!("object {id} is not a selected top-level object")));
         }
     }
@@ -1106,11 +1175,59 @@ pub(crate) fn recorded_segment_endpoints(doc: &Document, id: NodeId, refs: &BTre
     Some(Value::Array(endpoints))
 }
 
+/// `select.sharedPoints`: selects the anchors, or the segments, that share the place nearest to a point.
+fn shared_points(s: &mut Session, p: &Value) -> Result<Value> {
+    use vectorcraft_tools::shared::{SharedSet, set_at};
+    const C: &str = "select.sharedPoints";
+    let at = craft_geom::Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
+    let tolerance = number_or(p, "tolerance", 1.0, C)?;
+    if !(at.x.is_finite() && at.y.is_finite()) {
+        return Err(bad(C, "x and y must be finite"));
+    }
+    if !(tolerance.is_finite() && tolerance >= 0.0) {
+        return Err(bad(C, "`tolerance` must be 0 or more"));
+    }
+    let add = super::object::choice(p, C, "mode", &["set", "add"])? == Some("add");
+    s.doc()?;
+    let found = s.with_tool_cx(crate::ViewInfo::default(), |_, cx| set_at(cx, at, tolerance));
+    let found = found.ok_or_else(|| bad(C, "no anchor or segment within the tolerance of the point"))?;
+    let (key, sets) = match &found {
+        SharedSet::Anchors(sets) => ("anchors", sets),
+        SharedSet::Segments(sets) => ("segments", sets),
+    };
+    let mut picks = vec![];
+    for (&id, refs) in sets {
+        let (ends, segments) = match &found {
+            SharedSet::Anchors(_) => (refs.clone(), BTreeSet::new()),
+            SharedSet::Segments(_) => (segment_endpoints(&s.doc()?.doc, id, refs, C)?, refs.clone()),
+        };
+        picks.push((id, ends, segments));
+    }
+    let listed: Vec<Value> = sets.iter().map(|(id, refs)| json!({"id": id.0, key: refs})).collect();
+    s.select(|_, sel| {
+        sel.direction_handles = false;
+        if !add {
+            sel.clear();
+        }
+        for (id, ends, segments) in picks {
+            if sel.contains(id) && sel.partial(id).is_none() {
+                continue;
+            }
+            sel.add(id);
+            sel.anchors.entry(id).or_default().extend(ends);
+            if !segments.is_empty() {
+                sel.segments.entry(id).or_default().extend(segments);
+            }
+        }
+    })?;
+    Ok(json!({ key: listed }))
+}
+
 fn segments(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.segments";
     let id = checked_id(s, p.get("id").ok_or_else(|| bad(C, "missing id"))?, C)?;
     let refs: BTreeSet<_> = checked_refs(p.get("segments"), C)?.into_iter().collect();
-    let mode = match str_param(p, "mode") {
+    let mode = match recorded_text(p, "mode", C)? {
         None | Some("set") => "set",
         Some("add") => "add",
         Some("toggle") => "toggle",
@@ -1130,6 +1247,7 @@ fn segments(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let endpoints = endpoints?;
     s.select(|d, sel| {
+        sel.direction_handles = false;
         if mode == "set" {
             sel.clear();
             if !refs.is_empty() {
@@ -1195,7 +1313,7 @@ fn anchors(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.anchors";
     let id = checked_id(s, p.get("id").ok_or_else(|| bad(C, "missing id"))?, C)?;
     let refs = checked_refs(p.get("anchors"), C)?;
-    let mode = match str_param(p, "mode") {
+    let mode = match recorded_text(p, "mode", C)? {
         None | Some("set") => "set",
         Some("add") => "add",
         Some("toggle") => "toggle",
@@ -1221,11 +1339,12 @@ fn anchors(s: &mut Session, p: &Value) -> Result<Value> {
         let in_group = || d.ancestry(id).is_some_and(|c| c.len() >= 2 && d.node(c[c.len() - 2]).is_some_and(|n| !n.is_layer()));
         let whole = (inside && sel.partial(id).is_none()) || (own && ((sel.anchors.is_empty() && sel.objects.len() <= 1) || (toggle && in_group())));
         sel.add(id);
-        // A segment pick's endpoints aren't selected anchors: start from none of them.
-        if sel.segments.remove(&id).is_some() {
-            sel.anchors.remove(&id);
-        }
+        // The ends of the picked segments aren't selected anchors: start from the others.
+        let ends = sel.segments.remove(&id).and_then(|segments| segment_endpoints(d, id, &segments, C).ok());
         let e = sel.anchors.entry(id).or_default();
+        if let Some(ends) = ends {
+            e.retain(|r| !ends.contains(r));
+        }
         if whole && let Some(path) = d.node(id).and_then(|n| n.path_data()) {
             e.extend(path.anchors().map(|(s, i, _)| (s, i)));
         }
@@ -1245,7 +1364,20 @@ fn anchors(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.anchorsMany";
+    // `add: true` is the older spelling of mode add.
+    let add = recorded_switch_or(p, "add", false, C)?;
+    let mode = match recorded_text(p, "mode", C)? {
+        Some(m @ ("set" | "add" | "toggle" | "subtract" | "replace")) => m,
+        Some(m) => return Err(bad("select.anchorsMany", format!("unknown mode {m:?}"))),
+        None if add => "add",
+        None => "set",
+    };
+    let handles = switch_or(p, "directionHandles", false, C)?;
+    if handles && !matches!(mode, "set" | "replace") {
+        return Err(bad(C, "`directionHandles` needs mode set or replace"));
+    }
     let raw = p.get("items").and_then(Value::as_array).ok_or_else(|| bad(C, "`items` must be an array of {id, anchors}"))?;
+    let mut segments: HashMap<NodeId, BTreeSet<(usize, usize)>> = HashMap::new();
     let mut items: Vec<(NodeId, BTreeSet<(usize, usize)>)> = raw
         .iter()
         .map(|it| {
@@ -1255,17 +1387,36 @@ fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
             } else {
                 checked_id(s, id, C)?
             };
-            let refs = checked_refs(it.get("anchors"), C)?;
-            Ok((id, refs.into_iter().collect()))
+            let mut refs: BTreeSet<_> = checked_refs(it.get("anchors"), C)?.into_iter().collect();
+            // Items apply in order: a later one replaces the picks of an earlier one on the same path.
+            segments.remove(&id);
+            if let Some(picks) = it.get("segments") {
+                if mode != "replace" {
+                    return Err(bad(C, "`segments` needs mode replace"));
+                }
+                if handles {
+                    return Err(bad(C, "give `segments` or `directionHandles`, not both"));
+                }
+                if !picks.is_array() {
+                    return Err(bad(C, "`segments` must be an array of [subpath, segment] pairs"));
+                }
+                let picks: BTreeSet<_> = checked_refs(Some(picks), C)?.into_iter().collect();
+                if !picks.is_empty() {
+                    match segment_endpoints(&s.doc()?.doc, id, &picks, C) {
+                        Ok(endpoints) => {
+                            refs.extend(endpoints);
+                            segments.insert(id, picks);
+                        }
+                        // Playback leaves out segments the path no longer has.
+                        Err(_) if s.restoring_selection => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Ok((id, refs))
         })
         .collect::<Result<_>>()?;
-    // `add: true` is the older spelling of mode add.
-    let mode = match str_param(p, "mode") {
-        Some(m @ ("set" | "add" | "toggle" | "subtract" | "replace")) => m,
-        Some(m) => return Err(bad("select.anchorsMany", format!("unknown mode {m:?}"))),
-        None if bool_or(p, "add", false) => "add",
-        None => "set",
-    };
+    let listed: BTreeSet<NodeId> = if handles { items.iter().map(|(id, _)| *id).collect() } else { BTreeSet::new() };
     if s.restoring_selection {
         let doc = &s.doc()?.doc;
         let editable = doc.editable();
@@ -1277,13 +1428,36 @@ fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
     // leave the whole object selected in its place.
     let drop_non_paths = s.restoring_selection && mode == "replace";
     s.select(|d, sel| {
+        let marked = (mode != "set" && sel.direction_handles).then(|| sel.clone());
         if open {
             let parts: Vec<NodeId> =
                 items.iter().filter(|(id, refs)| !locked_guide_path(d, *id, guides_locked) && names_part(d, *id, refs)).map(|(id, _)| *id).collect();
             open_groups(d, sel, &parts);
         }
         select_anchor_items(d, sel, items, mode, drop_non_paths);
+        // A listed path that is not selected has no picked anchors, and takes no segments.
+        sel.segments.extend(segments.into_iter().filter(|(id, _)| sel.anchors.contains_key(id)));
+        if let Some(marked) = marked {
+            list_same_picks(d, sel, marked);
+        }
     })?;
+    if handles {
+        // `select` leaves out locked guides and art on a locked artboard.
+        let st = s.doc_mut()?;
+        let (d, sel) = (&st.doc, &mut st.selection);
+        let path = |id: &NodeId| d.node(*id).and_then(|n| n.path_data());
+        let editable = d.editable();
+        // `replace` leaves a listed path out that is not selected or that gets no anchors.
+        let listed_only = !sel.objects.is_empty() && (mode == "replace" || sel.objects.len() == listed.len()) && sel.guides.is_empty();
+        let can_show = |id: &NodeId| path(id).is_some() && editable(*id);
+        if listed_only && listed.iter().all(can_show) && sel.objects.iter().all(|id| listed.contains(id)) {
+            // A path listed with all its anchors is selected whole; Direction Handles lists them.
+            for id in &sel.objects {
+                sel.anchors.entry(*id).or_insert_with(|| path(id).into_iter().flat_map(|p| p.anchors().map(|(s, i, _)| (s, i))).collect());
+            }
+            sel.direction_handles = true;
+        }
+    }
     ok()
 }
 
@@ -1319,13 +1493,14 @@ fn names_part(d: &Document, id: NodeId, refs: &BTreeSet<AnchorRef>) -> bool {
 /// through `sel.objects`.
 /// With `drop_non_paths`, replace mode deselects a listed object that is not a path instead of
 /// leaving it selected.
-fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BTreeSet<AnchorRef>)>, mode: &str, drop_non_paths: bool) {
+pub(super) fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BTreeSet<AnchorRef>)>, mode: &str, drop_non_paths: bool) {
     if mode == "set" {
         sel.clear();
     }
     if items.is_empty() {
         return;
     }
+    sel.direction_handles = false;
     let mut members = Members::of(sel);
     for (id, refs) in items {
         let endpoints = sel.segments.remove(&id).and_then(|segments| segment_endpoints(d, id, &segments, "select.anchorsMany").ok());
@@ -1383,6 +1558,19 @@ fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BT
         }
     }
     members.finish(sel);
+}
+
+/// List the anchors in `sel` as `marked` lists them when both hold the same picks. Direction Handles
+/// lists all the anchors of a path, and [`select_anchor_items`] selects such a path as a whole.
+fn list_same_picks(d: &Document, sel: &mut Selection, marked: Selection) {
+    let same = |(id, picked): (&NodeId, &BTreeSet<AnchorRef>)| match sel.anchors.get(id) {
+        Some(now) => now == picked,
+        None => d.node(*id).and_then(|n| n.path_data()).is_some_and(|p| p.anchors().map(|(s, i, _)| (s, i)).eq(picked.iter().copied())),
+    };
+    let same_picks = marked.anchors.iter().all(same) && sel.anchors.keys().all(|id| marked.anchors.contains_key(id));
+    if same_picks && sel.objects == marked.objects {
+        sel.anchors = marked.anchors;
+    }
 }
 
 /// The selected objects of a [`Selection`] while [`select_anchor_items`] changes them. Each
@@ -1550,7 +1738,7 @@ fn by_note(s: &mut Session, p: &Value) -> Result<Value> {
 ///
 /// Letter case is compared one character at a time ([`fold_case`]), so a final Σ still matches σ,
 /// and each folded character keeps the byte offset of the character of `note` it comes from.
-fn note_matches(note: &str, query: &str, case_sensitive: bool, whole_word: bool) -> bool {
+pub(crate) fn note_matches(note: &str, query: &str, case_sensitive: bool, whole_word: bool) -> bool {
     if note.is_empty() || query.is_empty() {
         return false;
     }
@@ -1617,6 +1805,11 @@ fn note_matches(note: &str, query: &str, case_sensitive: bool, whole_word: bool)
 /// `c` in lowercase for a comparison that ignores letter case, with the final sigma ς read as σ.
 fn fold_case(c: char) -> impl Iterator<Item = char> {
     c.to_lowercase().map(|l| if l == 'ς' { 'σ' } else { l })
+}
+
+/// Whether `a` and `b` are the same name, apart from letter case ([`fold_case`]).
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
+    a.chars().flat_map(fold_case).eq(b.chars().flat_map(fold_case))
 }
 
 /// Does `document.inspect` report a fill and stroke for `n`, held by `parent`? A compound path's
@@ -1705,7 +1898,7 @@ pub(super) fn select_and_remember(s: &mut Session, cmd: &str, p: &Value, ids: Ve
             .appearance_item()
             .and_then(|i| refn.and(indexed_rows(s)).filter(|(_, rows)| i < rows.len()).map(|(owner, rows)| (i, owner, rows.to_vec()))),
     };
-    s.select(|_, sel| sel.set(ids))?;
+    select_whole(s, ids)?;
     let st = s.doc_mut()?;
     if let Some(group) = &mut st.undo_group {
         group.undone_target = None;
@@ -1838,7 +2031,7 @@ fn same_layers(s: &mut Session, _: &Value) -> Result<Value> {
     }
     // The objects Select All takes there (in isolation mode, those in the isolated group or layer).
     let ids: Vec<NodeId> = selectable(&st.doc, st.isolation).into_iter().filter(|id| on.contains(id)).collect();
-    s.select(|_, sel| sel.set(ids.iter().copied()))?;
+    select_whole(s, ids)?;
     ok()
 }
 
@@ -1851,7 +2044,7 @@ fn by_kind(s: &mut Session, f: fn(&Node) -> bool) -> Result<Value> {
         }
         true
     });
-    s.select(|_, sel| sel.set(ids))?;
+    select_whole(s, ids)?;
     // The objects selected, after Lock Guides has left out guide paths.
     Ok(json!({ "count": s.doc()?.selection.objects.len() }))
 }
@@ -1866,7 +2059,7 @@ fn select_hairline_slivers(s: &mut Session, p: &Value) -> Result<Value> {
     let locks = d.locked_artboards();
     let found = hairline_slivers(d, width, &|id| is_selectable(d, iso, &locks, id));
     let warning = unmeasured_warning(found.unmeasured.len());
-    s.select(|_, sel| sel.set(found.ids))?;
+    select_whole(s, found.ids)?;
     let count = s.doc()?.selection.objects.len();
     Ok(match warning {
         Some(w) => json!({ "count": count, "warning": w }),
@@ -1886,7 +2079,7 @@ fn not_pixel_aligned(s: &mut Session, _: &Value) -> Result<Value> {
         }
         !matches!(n.kind, NodeKind::Compound { .. })
     });
-    s.select(|_, sel| sel.set(ids))?;
+    select_whole(s, ids)?;
     Ok(json!({ "count": s.doc()?.selection.objects.len() }))
 }
 

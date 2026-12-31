@@ -1,9 +1,9 @@
 //! Selection state (objects and, for direct selection, anchors and segments; ruler guides).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::PathData;
+use craft_geom::{Affine, PathData, SubPath};
 use serde::{Deserialize, Serialize};
 
 use crate::{Document, NodeId, NodeKind};
@@ -35,6 +35,10 @@ pub struct Selection {
     /// `objects` with no entry here is fully selected; `segments` distinguishes segment picks.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub anchors: BTreeMap<NodeId, BTreeSet<AnchorRef>>,
+    /// Whether Direction Handles selected these anchors and made their handles visible regardless
+    /// of the multiple-anchor handle preference.
+    #[serde(skip)]
+    pub direction_handles: bool,
     /// The endpoint selected by the Pen when it appended an anchor.
     #[serde(skip)]
     pub pen_endpoint: PenEndpoint,
@@ -126,17 +130,22 @@ impl Selection {
     pub fn contains_object(&self, doc: &Document, id: NodeId) -> bool {
         !self.objects.is_empty() && (self.contains(id) || doc.ancestry(id).is_some_and(|a| a.iter().any(|x| self.contains(*x))))
     }
+    /// Keep the selected objects and guides while clearing individual point and segment picks.
+    pub fn clear_path_picks(&mut self) {
+        self.anchors.clear();
+        self.direction_handles = false;
+        self.segments.clear();
+        self.key_anchor = None;
+        self.pen_endpoint.0 = None;
+    }
     pub fn clear(&mut self) {
         self.objects.clear();
-        self.anchors.clear();
-        self.pen_endpoint.0 = None;
-        self.segments.clear();
+        self.clear_path_picks();
         self.key = None;
         self.target = None;
         self.slices.clear();
         self.guides.clear();
         self.key_guide = None;
-        self.key_anchor = None;
         self.symbol_part = None;
         self.on_path_member = None;
         self.type_paths.clear();
@@ -147,6 +156,42 @@ impl Selection {
         let ids: Vec<NodeId> = ids.into_iter().collect();
         self.set(ids.iter().copied());
         self.type_paths.extend(ids);
+    }
+    /// Select the type paths of `ids` too (see [`Selection::type_paths`]). Selected type paths, the
+    /// ruler guides and the key guide stay, and so does the key object while it is still selected.
+    /// Other objects can't be selected with type paths: they leave the selection, with their picked
+    /// anchors and segments, the key anchor and a key object that is not one of `ids`.
+    pub fn add_type_paths(&mut self, ids: impl IntoIterator<Item = NodeId>) {
+        self.each_type_path(ids, false);
+    }
+    /// [`Self::add_type_paths`] for those of `ids` that are not selected type paths; the ones that
+    /// are leave the selection, and a key object among them stops being the key. An id listed twice
+    /// changes twice.
+    pub fn toggle_type_paths(&mut self, ids: impl IntoIterator<Item = NodeId>) {
+        self.each_type_path(ids, true);
+    }
+    fn each_type_path(&mut self, ids: impl IntoIterator<Item = NodeId>, toggle: bool) {
+        let ids: Vec<NodeId> = ids.into_iter().collect();
+        if ids.is_empty() {
+            return;
+        }
+        let mut type_paths = BTreeSet::new();
+        if self.is_type_paths() {
+            type_paths = std::mem::take(&mut self.type_paths);
+        } else {
+            self.objects.clear();
+            self.clear_path_picks();
+        }
+        self.each(ids.iter().copied(), toggle);
+        type_paths.extend(ids);
+        if toggle {
+            let selected: HashSet<NodeId> = self.objects.iter().copied().collect();
+            type_paths.retain(|id| selected.contains(id));
+        }
+        self.type_paths = type_paths;
+        if self.key.is_some_and(|key| !self.contains(key)) {
+            self.key = None;
+        }
     }
     /// Is [`Selection::type_paths`] nonempty, with every selected object id in it?
     /// Other selection kinds, such as guides, are not checked.
@@ -182,6 +227,7 @@ impl Selection {
         self.objects.extend(ids.into_iter().filter(|id| seen.insert(*id)));
     }
     pub fn add(&mut self, id: NodeId) {
+        self.direction_handles = false;
         self.target = None;
         self.slices.clear();
         self.symbol_part = None;
@@ -192,6 +238,7 @@ impl Selection {
         }
     }
     pub fn remove(&mut self, id: NodeId) {
+        self.direction_handles = false;
         self.target = None;
         self.slices.clear();
         self.symbol_part = None;
@@ -207,9 +254,70 @@ impl Selection {
             self.key_anchor = None;
         }
     }
+    /// [`Self::set`] after an edit made document `before` into `after`, keeping the direct-selected
+    /// anchors and segments of each of `ids` that was selected before and is a path whose anchors
+    /// still have their numbers ([`keeps_numbers`]). In place of a compound path that was not
+    /// selected itself, its selected members stay selected when any of them has such picks, unless a
+    /// member was added, removed or numbered anew: the others may then hold another's subpaths. Any
+    /// other object is selected whole.
+    pub fn set_keeping_picks(&mut self, ids: impl IntoIterator<Item = NodeId>, before: &Document, after: &Document) {
+        let marked = self.direction_handles.then(|| self.clone());
+        let mut anchors = std::mem::take(&mut self.anchors);
+        let mut segments = std::mem::take(&mut self.segments);
+        let was: HashSet<NodeId> = self.objects.iter().copied().collect();
+        // Do the anchors of paths `ids`, taken together, keep their numbers?
+        let keep = |ids: &[NodeId]| {
+            let (mut old, mut new) = (Vec::new(), Vec::new());
+            for id in ids {
+                let paths = before.node(*id).and_then(|n| n.path_data()).zip(after.node(*id).and_then(|n| n.path_data()));
+                let Some((b, a)) = paths.filter(|(b, a)| b.subpaths.len() == a.subpaths.len()) else { return false };
+                old.extend(&b.subpaths);
+                new.extend(&a.subpaths);
+            }
+            keeps_numbers(&old, &new)
+        };
+        anchors.retain(|id, _| was.contains(id) && keep(&[*id]));
+        segments.retain(|id, _| anchors.contains_key(id));
+        let mut objects = Vec::new();
+        for id in ids {
+            let members: Vec<NodeId> = match (before.node(id).map(|n| &n.kind), after.node(id).map(|n| &n.kind)) {
+                (Some(NodeKind::Compound { children: old, .. }), Some(NodeKind::Compound { children: new, .. })) if !was.contains(&id) => {
+                    let members: Vec<NodeId> = new.iter().map(|c| c.id).collect();
+                    let same = old.iter().map(|c| c.id).eq(members.iter().copied()) && keep(&members);
+                    let picked = same && members.iter().any(|c| anchors.contains_key(c));
+                    members.into_iter().filter(|c| picked && was.contains(c)).collect()
+                }
+                _ => Vec::new(),
+            };
+            if members.is_empty() { objects.push(id) } else { objects.extend(members) }
+        }
+        self.set(objects);
+        let selected: HashSet<NodeId> = self.objects.iter().copied().collect();
+        anchors.retain(|id, _| selected.contains(id));
+        segments.retain(|id, _| anchors.contains_key(id));
+        (self.anchors, self.segments) = (anchors, segments);
+        if let Some(marked) = marked {
+            self.keep_direction_handles(&marked);
+        }
+    }
+    /// Turn [`Self::direction_handles`] back on when it was on in `before` and the same objects, anchors, segments
+    /// and guides are selected now.
+    pub fn keep_direction_handles(&mut self, before: &Selection) {
+        if before.direction_handles
+            && self.objects == before.objects
+            && self.anchors == before.anchors
+            && self.segments == before.segments
+            && self.guides == before.guides
+        {
+            self.direction_handles = true;
+        }
+    }
     /// Clear path `id`'s direct-selected anchors and segments and any key anchor on it after an
     /// edit renumbered its anchors. If the path was selected, it stays selected whole.
     pub fn select_path_whole(&mut self, id: NodeId) {
+        if self.anchors.contains_key(&id) {
+            self.direction_handles = false;
+        }
         self.anchors.remove(&id);
         self.segments.remove(&id);
         if self.pen_endpoint.0.is_some_and(|(path, _)| path == id) {
@@ -280,6 +388,7 @@ impl Selection {
         if ids.is_empty() {
             return;
         }
+        self.direction_handles = false;
         self.target = None;
         self.slices.clear();
         self.symbol_part = None;
@@ -318,16 +427,27 @@ impl Selection {
     /// objects around every one of them leave the selection, and the objects inside those take
     /// their place. Returns whether the selection changed.
     pub fn expand_to_each(&mut self, doc: &Document, ids: impl IntoIterator<Item = NodeId>) -> bool {
+        if self.objects.is_empty() {
+            return false;
+        }
         // The objects around each id, outermost first.
+        let ids: Vec<_> = ids.into_iter().collect();
+        // Large part selections can cover much of a document. Look up the paths together
+        // while still following the requested order, rather than looking each id up separately.
+        // On a cold document, ancestry builds the reusable lookup cache on its first lookup.
+        let paths = (ids.len() > 1 && doc.has_lookup_cache()).then(|| doc.index_paths(ids.iter().copied()));
         let chains: Vec<(NodeId, Vec<NodeId>)> = ids
             .into_iter()
             .filter_map(|id| {
-                let mut chain = doc.ancestry(id)?;
+                let mut chain = match &paths {
+                    Some(paths) => doc.ancestry_at(paths.get(&id)?)?,
+                    None => doc.ancestry(id)?,
+                };
                 chain.pop();
                 Some((id, chain))
             })
             .collect();
-        if chains.is_empty() || self.objects.is_empty() {
+        if chains.is_empty() {
             return false;
         }
         let selected: HashSet<NodeId> = self.objects.iter().copied().collect();
@@ -384,6 +504,46 @@ impl Selection {
     pub fn add_all(&mut self, ids: impl IntoIterator<Item = NodeId>) {
         self.each(ids, false);
     }
+    /// [`Self::add_all`], with each of `ids` selected whole: the direct-selected anchors and
+    /// segments of its own path and of the paths inside it are cleared. The key object, guide or
+    /// anchor stays.
+    pub fn add_all_whole(&mut self, doc: &Document, ids: impl IntoIterator<Item = NodeId>) {
+        let ids: Vec<NodeId> = ids.into_iter().collect();
+        self.add_all(ids.iter().copied());
+        if self.anchors.is_empty() && self.segments.is_empty() {
+            return;
+        }
+        let ids: HashSet<NodeId> = ids.into_iter().collect();
+        for around in self.picked_ancestries(doc) {
+            if around.iter().any(|x| ids.contains(x))
+                && let Some(path) = around.last()
+            {
+                self.anchors.remove(path);
+                self.segments.remove(path);
+            }
+        }
+    }
+    /// For each path with direct-selected anchors or segments, the ids from its layer down to it,
+    /// all found with one search of the tree.
+    fn picked_ancestries(&self, doc: &Document) -> Vec<Vec<NodeId>> {
+        let found = doc.index_paths(self.anchors.keys().chain(self.segments.keys()).copied());
+        found.values().filter_map(|p| doc.ancestry_at(p)).collect()
+    }
+    /// Is only a part of the object `id` itself selected: direct-selected anchors or segments, its
+    /// type path, an object of its dynamic symbol's art or one of its objects on a path? The
+    /// anchors and segments of a path inside `id` are not looked at
+    /// ([`Self::with_picked_paths`]).
+    pub fn is_part_selected(&self, id: NodeId) -> bool {
+        self.anchors.contains_key(&id)
+            || self.segments.contains_key(&id)
+            || self.type_paths.contains(&id)
+            || self.symbol_part.as_ref().is_some_and(|p| p.instance == id)
+            || (self.on_path_member.is_some() && self.objects == [id])
+    }
+    /// The paths with direct-selected anchors or segments, and every object and layer around them.
+    pub fn with_picked_paths(&self, doc: &Document) -> HashSet<NodeId> {
+        self.picked_ancestries(doc).into_iter().flatten().collect()
+    }
     /// [`Self::toggle`] for each of `ids` in order, going through the selected objects once. An id
     /// listed twice is removed and then added again at the end. Removing objects keeps the remaining
     /// type paths selected as type paths; adding an object ends that mode.
@@ -400,6 +560,7 @@ impl Selection {
         if ids.is_empty() {
             return;
         }
+        self.direction_handles = false;
         self.target = None;
         self.slices.clear();
         self.symbol_part = None;
@@ -464,6 +625,7 @@ impl Selection {
     /// Add ruler guide `i` to the selection, or take it out, keeping the selected objects (a
     /// Shift-click on a guide).
     pub fn toggle_guide(&mut self, i: NodeId) {
+        self.direction_handles = false;
         self.symbol_part = None;
         self.on_path_member = None;
         if let Some(k) = self.guides.iter().position(|g| *g == i) {
@@ -494,13 +656,40 @@ impl Selection {
         }
         craft_geom::union_opt(doc.bounds_of(&self.whole(), visual), self.anchors_box(doc))
     }
+    /// The angle the selection's bounding box stands at in `doc` (counter-clockwise degrees): the
+    /// one the outermost selected objects share ([`Document::bbox_angle`]), so an object inside
+    /// another selected one adds none. 0 when their angles differ, and with direct-selected
+    /// anchors, whose box ([`Self::anchor_bounds`]) is square to the page.
+    pub fn box_angle(&self, doc: &Document) -> f64 {
+        // The first anchor found settles it. The bounds of the whole objects count only without one.
+        let mut anchors = self.anchors.iter().filter_map(|(id, set)| match &doc.node(*id)?.kind {
+            NodeKind::Path { path, .. } => set.iter().find_map(|&(si, ai)| path.subpaths.get(si)?.anchors.get(ai)),
+            _ => None,
+        });
+        if anchors.next().is_some() || self.anchor_bounds(doc, false).is_some() {
+            return 0.0;
+        }
+        doc.bbox_angle(&crate::hit::outermost(doc, &self.objects))
+    }
     /// The box around the anchors selected with Direct Selection. `None` without any.
     pub fn anchors_box(&self, doc: &Document) -> Option<craft_geom::Rect> {
+        self.anchors_box_in(doc, |_| Affine::IDENTITY)
+    }
+
+    /// The box around selected anchors where the canvas draws them.
+    pub fn drawn_anchors_box(&self, doc: &Document) -> Option<craft_geom::Rect> {
+        let frames: HashMap<_, _> = crate::hit::drawn_transforms(doc, self.anchors.keys().copied()).into_iter().collect();
+        self.anchors_box_in(doc, |id| frames.get(&id).copied().unwrap_or(Affine::IDENTITY))
+    }
+
+    fn anchors_box_in(&self, doc: &Document, frame: impl Fn(NodeId) -> Affine) -> Option<craft_geom::Rect> {
         let mut acc = None;
         for (id, set) in &self.anchors {
             let Some(NodeKind::Path { path, .. }) = doc.node(*id).map(|n| &n.kind) else { continue };
+            let frame = frame(*id);
             for a in set.iter().filter_map(|&(si, ai)| path.subpaths.get(si)?.anchors.get(ai)) {
-                acc = craft_geom::union_opt(acc, Some(craft_geom::Rect::from_points(a.p, a.p)));
+                let p = if frame == Affine::IDENTITY { a.p } else { frame * a.p };
+                acc = craft_geom::union_opt(acc, Some(craft_geom::Rect::from_points(p, p)));
             }
         }
         acc
@@ -519,13 +708,19 @@ impl Selection {
         let mut found = doc.index_paths(ids);
         // A ruler guide is selected in `guides` only, never as an object, an anchor or the key.
         found.retain(|_, p| !doc.node_at(p).is_some_and(|n| n.is_ruler_guide()));
+        let previous_count = self.objects.len();
         self.objects.retain(|id| found.contains_key(id));
+        if self.objects.len() != previous_count {
+            self.direction_handles = false;
+        }
         // A type path stays selected while its type is and still has a type path outside
         // perspective, and while the selected objects are all type paths.
-        let objects: std::collections::HashSet<NodeId> =
-            if self.type_paths.is_empty() { Default::default() } else { self.objects.iter().copied().collect() };
+        // Share the membership set with segment pruning when several paths have selected
+        // segments, so each path need not look through the whole selection.
+        let objects: Option<std::collections::HashSet<NodeId>> =
+            (!self.type_paths.is_empty() || self.segments.len() > 1).then(|| self.objects.iter().copied().collect());
         self.type_paths.retain(|id| {
-            objects.contains(id)
+            objects.as_ref().is_some_and(|set| set.contains(id))
                 && found.get(id).and_then(|p| doc.node_at(p)).is_some_and(|n| {
                     n.extras().perspective.is_none() && matches!(&n.kind, crate::NodeKind::Text(t) if t.type_path_outline().is_some())
                 })
@@ -540,7 +735,7 @@ impl Selection {
         self.segments.retain(|id, refs| {
             let Some(path) = found.get(id).and_then(|p| doc.node_at(p)).and_then(|n| n.path_data()) else { return false };
             refs.retain(|&(si, seg)| path.subpaths.get(si).is_some_and(|sp| seg < sp.segment_count()));
-            !refs.is_empty() && self.objects.contains(id) && self.anchors.contains_key(id)
+            !refs.is_empty() && objects.as_ref().map_or_else(|| self.objects.contains(id), |set| set.contains(id)) && self.anchors.contains_key(id)
         });
         // Guides that are gone, or hidden or locked (themselves or by their layer), can't stay
         // selected.
@@ -585,6 +780,10 @@ impl Selection {
                 .take(2)
                 .count()
         };
+        // An edit that leaves a path selected whole changes which anchors are selected.
+        if self.direction_handles && (points() == 0 || self.objects.iter().any(|id| !self.anchors.contains_key(id))) {
+            self.direction_handles = false;
+        }
         let anchor_kept = self.key_anchor.is_some_and(|(id, (si, ai))| {
             self.objects.contains(&id)
                 && !self.segments.contains_key(&id)
@@ -603,12 +802,11 @@ impl Selection {
             self.key_anchor = None;
         }
         // A selected part needs its instance selected alone, with no guides, its symbol dynamic
-        // and the object still in the symbol's art as a path, compound path or type, where neither
-        // it nor a group or layer around it is hidden, locked or a template.
+        // and the object still in the symbol's art as a path, compound path, type or symbol
+        // instance that Direct Selection reaches there.
         let editable_part = |art: &crate::Node, path: &[u32]| {
-            crate::symbol_overrides::part(art, path).is_some_and(crate::symbol_overrides::takes_part_paint)
-                && (0..=path.len())
-                    .all(|k| crate::symbol_overrides::part(art, &path[..k]).is_some_and(|n| n.visible && !n.locked && !n.is_template()))
+            crate::symbol_overrides::part(art, path).is_some_and(crate::symbol_overrides::selectable_part)
+                && crate::symbol_overrides::reachable_part(art, path)
         };
         let part_kept = self.symbol_part.as_ref().is_some_and(|sp| {
             self.objects == [sp.instance]
@@ -668,6 +866,7 @@ impl Selection {
         if gone.is_empty() {
             return;
         }
+        self.direction_handles = false;
         self.target = None;
         self.slices.clear();
         if self.symbol_part.as_ref().is_some_and(|sp| gone.contains(&sp.instance)) {
@@ -746,6 +945,51 @@ impl Selection {
     pub fn in_paint_order(&self, doc: &Document) -> Vec<NodeId> {
         doc.paint_order(self.objects.iter().copied())
     }
+}
+
+/// Do the anchors of subpaths `before` have the same numbers in `after`: as many subpaths, each as
+/// open or closed and with as many anchors, none with its points in another order, as reversing a
+/// path or moving its start point leaves them, and none that traded places with another? Points that
+/// were moved as well as put in another order can't be told from points that were only moved.
+fn keeps_numbers(before: &[&SubPath], after: &[&SubPath]) -> bool {
+    if before.len() != after.len() || before.iter().zip(after).any(|(b, a)| b.closed != a.closed || b.anchors.len() != a.anchors.len()) {
+        return false;
+    }
+    // Each subpath's points in order, and sorted. Adding 0 makes -0 the same as 0.
+    let points = |s: &&SubPath| -> Vec<(u64, u64)> { s.anchors.iter().map(|a| ((a.p.x + 0.0).to_bits(), (a.p.y + 0.0).to_bits())).collect() };
+    let sorted = |subpaths: &[&SubPath]| -> Vec<Vec<(u64, u64)>> {
+        let sort = |mut points: Vec<(u64, u64)>| {
+            points.sort_unstable();
+            points
+        };
+        subpaths.iter().map(|s| sort(points(s))).collect()
+    };
+    let (was, is) = (sorted(before), sorted(after));
+    if (0..was.len()).any(|i| was[i] == is[i] && points(&before[i]) != points(&after[i])) {
+        return false;
+    }
+    // Subpaths traded places when the steps from old points to new ones form a ring. A row of
+    // subpaths that all moved one place along has an end: taking the steps to points no step leaves,
+    // again and again, takes them all. Two subpaths may have the same points.
+    let mut leaving: HashMap<_, usize> = HashMap::new();
+    let mut from: HashMap<_, Vec<_>> = HashMap::new();
+    for (was, is) in was.iter().zip(&is).filter(|(was, is)| was != is) {
+        *leaving.entry(was).or_default() += 1;
+        from.entry(is).or_default().push(was);
+    }
+    let mut ends: Vec<_> = from.keys().copied().filter(|points| !leaving.contains_key(points)).collect();
+    while let Some(end) = ends.pop() {
+        for was in from.remove(end).into_iter().flatten() {
+            if let Some(steps) = leaving.get_mut(was) {
+                *steps -= 1;
+                if *steps == 0 {
+                    leaving.remove(was);
+                    ends.push(was);
+                }
+            }
+        }
+    }
+    leaving.is_empty()
 }
 
 #[cfg(test)]

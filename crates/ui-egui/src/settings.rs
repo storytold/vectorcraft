@@ -1,15 +1,17 @@
 //! The preferences file: `config.toml` in the settings folder, held by craft-settings' store.
 //! The UI state is the one saved section; the engine preferences ride in `UiState::engine_prefs`.
 
-use craft::settings::{SectionError, Settings};
+use craft::settings::{MergeRule, SectionError, Settings};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
+use vectorcraft_engine::cmd::prefscmds::CONFINED_FOLDERS;
 
+use crate::panels::actions::scribble;
 use crate::{UiState, VectorcraftApp};
 
 /// What VectorCraft saves between runs.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppSettings {
     /// The UI state with the engine preferences (`engine_prefs`).
     pub ui: UiState,
@@ -19,21 +21,127 @@ impl Settings for AppSettings {
     const APP_ID: &'static str = "vectorcraft";
     const FOLDER_NAME: &'static str = "VectorCraft";
     const SCHEMA_VERSION: u32 = 1;
+
+    /// The last Export As is one choice: two windows' exports never save the format of one with the artboards of the other.
+    /// So are the last Export for Screens and the record of who chose a folder ([`CONFINED_FOLDERS`]): it always names the folder it is about.
+    fn merge_rule(path: &[&str]) -> MergeRule {
+        match path {
+            ["ui", "export_as_last"] | ["ui", "engine_prefs", "lastScreenExport"] => MergeRule::Whole,
+            [key] if CONFINED_FOLDERS.contains(key) => MergeRule::Whole,
+            _ => MergeRule::ByKey,
+        }
+    }
 }
 
 /// Reads an old `ui.json` (VectorCraft's or DrawCraft's): older layouts converted, what this version
-/// cannot read of the docking data dropped and reported as a reset `docking` value.
+/// cannot read of the docking data dropped and reported as a reset `docking` value, and any other value
+/// it cannot read reset and reported by its key.
 pub fn parse_legacy(bytes: &[u8]) -> Result<(AppSettings, Vec<SectionError>), String> {
     let mut raw: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     name_current_action_set(&mut raw);
     let bytes = serde_json::to_vec(&raw).map_err(|e| e.to_string())?;
-    let read = UiState::read_preferences(&bytes).ok_or_else(|| "the preferences are not readable".to_string())?;
-    let errors = if read.intact {
-        Vec::new()
-    } else {
-        vec![SectionError { section: "docking".into(), message: "part of the saved layout could not be read and was reset".into() }]
-    };
+    let mut read = UiState::read_preferences(&bytes).ok_or_else(|| "the preferences are not readable".to_string())?;
+    scribble::convert_read_list(&mut read.ui.actions);
+    // The report is logged, so it has the names of the settings and none of the saved values.
+    let reset = |section| SectionError { section, message: "a saved value could not be read and was reset".into() };
+    let mut errors: Vec<SectionError> = read.unread.into_iter().map(reset).collect();
+    if !read.intact {
+        errors.push(SectionError { section: "docking".into(), message: "part of the saved layout could not be read and was reset".into() });
+    }
     Ok((AppSettings { ui: read.ui }, errors))
+}
+
+/// Reads `saved` as `T`, one value at a time when it does not fit whole. A value that does not fit is
+/// read as its default and returned by its dotted key path, and every other value is kept: what the
+/// settings store does for `config.toml`, here for JSON. A path ends before a key the user chose, such
+/// as a file's path. Every field of `T` needs a default. None when the values that fit one by one do not
+/// fit together (a field saved under two of its names).
+pub(crate) fn read_values<T: Default + Serialize + DeserializeOwned>(saved: &Map<String, Value>) -> Option<(T, Vec<String>)> {
+    if let Ok(whole) = serde_json::from_value(Value::Object(saved.clone())) {
+        return Some((whole, Vec::new()));
+    }
+    let defaults = serde_json::to_value(T::default()).ok()?;
+    let mut unread = Vec::new();
+    let mut read = Map::new();
+    for (key, value) in saved {
+        let fits = |value| serde_json::from_value::<T>(object_with(&Map::new(), key, value)).is_ok();
+        if let Some(value) = readable_part(value, defaults.get(key), key, &fits, &mut unread) {
+            read.insert(key.clone(), value);
+        }
+    }
+    Some((serde_json::from_value(Value::Object(read)).ok()?, unread))
+}
+
+/// `base` with `value` under `key`.
+fn object_with(base: &Map<String, Value>, key: &str, value: Value) -> Value {
+    let mut object = base.clone();
+    object.insert(key.to_owned(), value);
+    Value::Object(object)
+}
+
+/// What of `value` can be read, as `fits` says of a value in its place: all of it, or for an object its
+/// readable entries, with those of `default` when it needs them. None when nothing of it can be used.
+/// The `path` of what is left out is added to `unread`.
+fn readable_part(value: &Value, default: Option<&Value>, path: &str, fits: &dyn Fn(Value) -> bool, unread: &mut Vec<String>) -> Option<Value> {
+    fn report(unread: &mut Vec<String>, path: &str) {
+        if unread.last().is_none_or(|last| last != path) {
+            unread.push(path.to_owned());
+        }
+    }
+    if fits(value.clone()) {
+        return Some(value.clone());
+    }
+    let reported = unread.len();
+    let default = default.filter(|default| !default.is_null());
+    if let Some(entries) = value.as_object().filter(|_| default.is_none_or(Value::is_object)) {
+        let defaults = default.and_then(Value::as_object).cloned().unwrap_or_default();
+        let (mut kept, mut waiting) = (Map::new(), Vec::new());
+        for (key, entry) in entries {
+            if fits(object_with(&defaults, key, entry.clone())) {
+                kept.insert(key.clone(), entry.clone());
+            } else {
+                waiting.push((key, entry));
+            }
+        }
+        let mut filled = defaults.clone();
+        filled.extend(kept.clone());
+        // An entry may fit only beside another one that the object needs and that has no default.
+        loop {
+            let before = waiting.len();
+            waiting.retain(|(key, entry)| {
+                let fit = fits(object_with(&filled, key, (*entry).clone()));
+                if fit {
+                    kept.insert((*key).clone(), (*entry).clone());
+                    filled.insert((*key).clone(), (*entry).clone());
+                }
+                !fit
+            });
+            if waiting.len() == before {
+                break;
+            }
+        }
+        for (key, entry) in waiting {
+            // A key the defaults lack may be one the user chose, so the report ends at the object.
+            let default = defaults.get(key);
+            let path = if default.is_some() { format!("{path}.{key}") } else { path.to_owned() };
+            let part = readable_part(entry, default, &path, &|part| fits(object_with(&filled, key, part)), unread);
+            if let Some(part) = part {
+                kept.insert(key.clone(), part.clone());
+                filled.insert(key.clone(), part);
+            }
+        }
+        // An entry left out reads as one the file does not have, or gets its default when the object needs
+        // it. Entries that fit one by one must still fit together, or the object is reset whole.
+        if let Some(part) = [kept, filled].into_iter().map(Value::Object).find(|part| fits(part.clone())) {
+            if unread.len() == reported {
+                report(unread, path);
+            }
+            return Some(part);
+        }
+    }
+    unread.truncate(reported);
+    report(unread, path);
+    None
 }
 
 /// Old files saved the current Actions set as an index; sets are identified by name now, so another
@@ -64,24 +172,62 @@ pub fn from_app(app: &VectorcraftApp) -> AppSettings {
     // TOML has no null: the engine preferences are always a table.
     let prefs = app.session.prefs.to_json();
     ui.engine_prefs = if prefs.is_null() { Value::Object(Default::default()) } else { prefs };
+    // A setting that a held key inverts is saved with its own value.
+    crate::shortcuts::switches::own_values(app, &mut ui);
     AppSettings { ui }
 }
 
 /// The UI state as the preferences file holds it. TOML has no null, so the action steps are
 /// rewritten without one ([`crate::panels::actions::prefs::without_nulls`]) and every other null is
-/// removed ([`keeps`]).
+/// removed ([`keeps`]). The Scribble angles in the steps are converted as in an action set file
+/// ([`scribble`]). The records of who chose a folder ([`CONFINED_FOLDERS`])
+/// are kept beside the UI state: a version that doesn't know them leaves them in the file when it saves, and would
+/// remove them from the engine preferences.
 impl Serialize for AppSettings {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         struct Saved {
             ui: Value,
+            #[serde(flatten)]
+            records: serde_json::Map<String, Value>,
         }
         let mut ui = serde_json::to_value(&self.ui).map_err(serde::ser::Error::custom)?;
         if let Some(sets) = ui.get_mut("action_sets") {
+            scribble::convert_saved_sets(sets);
             crate::panels::actions::prefs::without_nulls(sets);
         }
         keeps(&mut ui);
-        Saved { ui }.serialize(s)
+        let mut records = serde_json::Map::new();
+        if let Some(prefs) = ui.get_mut("engine_prefs").and_then(Value::as_object_mut) {
+            for key in CONFINED_FOLDERS {
+                records.extend(prefs.remove(key).map(|record| (key.to_string(), record)));
+            }
+        }
+        Saved { ui, records }.serialize(s)
+    }
+}
+
+/// Reads what [`AppSettings`] saves: the records of who chose a folder ([`CONFINED_FOLDERS`]) go back
+/// into the engine preferences.
+impl<'de> Deserialize<'de> for AppSettings {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Saved {
+            ui: UiState,
+            #[serde(rename = "fontsFolderConfined")]
+            fonts: Option<Value>,
+            #[serde(rename = "pluginsFolderConfined")]
+            plugins: Option<Value>,
+        }
+        let Saved { mut ui, fonts, plugins } = Saved::deserialize(d)?;
+        scribble::convert_read_list(&mut ui.actions);
+        if let Some(prefs) = ui.engine_prefs.as_object_mut() {
+            for (key, record) in CONFINED_FOLDERS.into_iter().zip([fonts, plugins]) {
+                prefs.extend(record.map(|record| (key.to_string(), record)));
+            }
+        }
+        Ok(Self { ui })
     }
 }
 
@@ -108,5 +254,113 @@ fn keeps(value: &mut Value) -> bool {
         }
         Value::Array(items) => items.iter_mut().all(keeps),
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use craft::settings::SettingsStore;
+    use serde_json::json;
+    use vectorcraft_testkit::TempDir;
+
+    use super::*;
+
+    /// The settings as a version without the records of who chose a folder reads and saves them.
+    #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    struct EarlierSettings {
+        ui: serde_json::Map<String, Value>,
+    }
+
+    impl Settings for EarlierSettings {
+        const APP_ID: &'static str = AppSettings::APP_ID;
+        const FOLDER_NAME: &'static str = AppSettings::FOLDER_NAME;
+        const SCHEMA_VERSION: u32 = AppSettings::SCHEMA_VERSION;
+    }
+
+    /// Each value of an old file that cannot be read is reported by its setting, the layout as
+    /// `docking`, and no saved value is in the report.
+    #[test]
+    fn an_old_file_reports_the_settings_that_were_reset() {
+        let old = json!({"toolbar_compact": "secret", "docking": 7, "toolbar_advanced": true});
+        let (settings, errors) = parse_legacy(&serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(settings.ui.toolbar_advanced);
+        assert_eq!(errors.iter().map(|e| e.section.as_str()).collect::<Vec<_>>(), ["toolbar_compact", "docking"]);
+        assert!(!format!("{errors:?}").contains("secret"));
+    }
+
+    /// An object that lacks a value it needs keeps the others and gets that default. A map loses its
+    /// unreadable entries only and is reported once, without their names.
+    #[test]
+    fn an_object_is_completed_from_its_defaults_and_a_map_is_reported_once() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Pair {
+            a: u8,
+            b: u8,
+        }
+        #[derive(Serialize, Deserialize)]
+        #[serde(default)]
+        struct Saved {
+            pair: Pair,
+            marks: std::collections::BTreeMap<String, u8>,
+        }
+        impl Default for Saved {
+            fn default() -> Self {
+                Self { pair: Pair { a: 1, b: 2 }, marks: Default::default() }
+            }
+        }
+        let old = json!({"pair": {"a": 5}, "marks": {"x": 1, "y": "no", "z": "no"}});
+        let (saved, unread) = read_values::<Saved>(old.as_object().unwrap()).unwrap();
+        assert_eq!(saved.pair, Pair { a: 5, b: 2 });
+        assert_eq!(saved.marks, [("x".to_string(), 1)].into());
+        assert_eq!(unread.iter().filter(|key| *key == "marks").count(), 1);
+        assert_eq!(unread.iter().filter(|key| *key == "pair").count(), 1);
+        assert_eq!(unread.len(), 2, "{unread:?}");
+    }
+
+    /// An earlier version that saves the preferences leaves the records of the folders a confined
+    /// client set in the file, though its own preferences have none.
+    #[test]
+    fn an_earlier_version_keeps_the_records_of_confined_folders() {
+        let dir = TempDir::new("settings-earlier-version");
+        let (mut store, _) = SettingsStore::<AppSettings>::open_at(&*dir);
+        let folders = json!({
+            "fontsFolder": "/work/fonts",
+            "fontsFolderConfined": {"folder": "/work/fonts", "real": "/disk/fonts"},
+            "pluginsFolder": "/work/plugins",
+            "pluginsFolderConfined": {"folder": "/work/plugins", "real": "", "lifted": true},
+        });
+        store.update(|s| s.ui.engine_prefs = folders.clone());
+        store.flush().unwrap();
+
+        let (mut earlier, _) = SettingsStore::<EarlierSettings>::open_at(&*dir);
+        earlier.update(|s| {
+            // It writes only the preferences it has.
+            let prefs = s.ui["engine_prefs"].as_object_mut().unwrap();
+            prefs.retain(|key, _| !CONFINED_FOLDERS.contains(&key.as_str()));
+            prefs.insert("showToolTips".into(), json!(false));
+        });
+        earlier.flush().unwrap();
+
+        let mut expected = folders;
+        expected["showToolTips"] = json!(false);
+        assert_eq!(SettingsStore::<AppSettings>::open_at(&*dir).0.get().ui.engine_prefs, expected);
+    }
+
+    /// Two windows that each export for screens leave the choices of one of the exports, not the folder of one with the
+    /// prefix of the other.
+    #[test]
+    fn the_last_export_for_screens_is_saved_whole() {
+        let dir = TempDir::new("settings-last-screens");
+        let last = |folder: &str, prefix: &str| json!({"lastScreenExport": {"folder": folder, "prefix": prefix}});
+        let (mut first, _) = SettingsStore::<AppSettings>::open_at(&*dir);
+        first.update(|s| s.ui.engine_prefs = last("/work/a", "a-"));
+        first.flush().unwrap();
+        let (mut second, _) = SettingsStore::<AppSettings>::open_at(&*dir);
+        first.update(|s| s.ui.engine_prefs = last("/work/b", "a-"));
+        first.flush().unwrap();
+        second.update(|s| s.ui.engine_prefs = last("/work/a", "c-"));
+        second.flush().unwrap();
+        assert_eq!(SettingsStore::<AppSettings>::open_at(&*dir).0.get().ui.engine_prefs, last("/work/a", "c-"));
     }
 }

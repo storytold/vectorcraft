@@ -541,8 +541,107 @@ fn damaged_settings_are_skipped() {
     assert_eq!(guides, vec![(true, 12.0, Some(d.artboards[0].id), Some(d.layers[0].id))]);
 }
 
+/// A guide finds its layer in a file that gives the layer no name: with Minimal object ids, where a
+/// hidden layer below that is not written changes the numbers of the others, and on an unnamed
+/// sublayer, also an empty one.
 #[test]
-fn named_hidden_locked_guides_keep_their_state_and_use_the_first_duplicate_layer() {
+fn guides_find_layers_without_a_name_in_the_file() {
+    use vectorcraft_doc::LayerColor;
+    use vectorcraft_svg::ObjectIds;
+
+    let mut d = Document::new(200.0, 100.0);
+    let bottom = d.layers[0].id;
+    std::sync::Arc::make_mut(&mut d.layers[0]).visible = false;
+    let (middle, top) = (d.add_layer(Some("Layer 3")), d.add_layer(Some("Layer 2")));
+    let sub = |d: &mut Document, name: &str| {
+        let layer = Node::layer(d.alloc_id(), name, LayerColor::Preset(0));
+        d.insert(Some(top), usize::MAX, layer).unwrap()
+    };
+    let (named, unnamed) = (sub(&mut d, "Sub"), sub(&mut d, ""));
+    d.node_mut(unnamed).unwrap().name = None;
+    for layer in [bottom, middle, top, named] {
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), Appearance::default_art());
+        d.insert(Some(layer), usize::MAX, art).unwrap();
+    }
+    for (layer, pos) in [(middle, 30.0), (top, 40.0), (named, 50.0), (unnamed, 60.0), (bottom, 70.0)] {
+        d.add_ruler_guide(&Guide { layer: Some(layer), ..Guide::new(true, pos) });
+    }
+
+    // The guide of the hidden layer goes to the default layer, the topmost one.
+    for (object_ids, marks) in [(ObjectIds::Minimal, 4), (ObjectIds::LayerNames, 1)] {
+        let svg = export(&d, &ExportOptions { object_ids, ..on() });
+        assert_eq!(svg.matches("data-vc-guide-layer=").count(), marks, "{svg}");
+        let back = import(&svg).unwrap();
+        let [middle, top] = back.layers.as_slice() else { panic!("two layers: {svg}") };
+        let subs: Vec<_> = top.children().unwrap().iter().filter(|n| n.is_layer()).map(|n| n.id).collect();
+        let [named, unnamed] = subs[..] else { panic!("two sublayers: {svg}") };
+        let guides: Vec<_> = back.ruler_guides().iter().map(|g| (g.pos.round(), g.layer)).collect();
+        let want = [(30.0, middle.id), (40.0, top.id), (50.0, named), (60.0, unnamed), (70.0, top.id)];
+        assert_eq!(guides, want.map(|(pos, layer)| (pos, Some(layer))), "{svg}");
+    }
+}
+
+/// The guide of a layer whose name has a character that XML can't hold finds the layer.
+#[test]
+fn a_guide_finds_a_layer_whose_name_xml_cannot_hold() {
+    let mut d = Document::new(100.0, 100.0);
+    std::sync::Arc::make_mut(&mut d.layers[0]).name = Some("A\u{1}B".into());
+    let bottom = d.layers[0].id;
+    let top = d.add_layer(Some("Top"));
+    for layer in [bottom, top] {
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), Appearance::default_art());
+        d.insert(Some(layer), usize::MAX, art).unwrap();
+    }
+    d.add_ruler_guide(&Guide { layer: Some(bottom), ..Guide::new(true, 30.0) });
+    let back = import(&export(&d, &on())).unwrap();
+    assert_eq!(back.ruler_guides()[0].layer, Some(back.layers[0].id));
+}
+
+/// The guide of a layer in two filters whose regions both cut it goes to the top-level layer made of them.
+#[test]
+fn a_guide_finds_a_layer_that_filter_regions_clip() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing">
+        <vc:guide orientation="vertical" position="12" layer-mark="1"/>
+    </vc:settings></metadata><defs><filter id="Blur" filterUnits="userSpaceOnUse" width="20" height="20"><feGaussianBlur stdDeviation="2"/></filter></defs>
+    <g filter="url(#Blur)"><g filter="url(#Blur)"><g data-vc-layer="layer" data-vc-guide-layer="1"><rect x="10" width="20" height="20"/></g></g></g>
+    <g id="Last"><rect x="40" width="10" height="10"/></g></svg>"##;
+    let back = import(svg).unwrap();
+    assert_eq!(back.layers.len(), 2);
+    let guides: Vec<_> = back.ruler_guides().iter().map(|g| (g.pos, g.layer)).collect();
+    assert_eq!(guides, [(12.0, Some(back.layers[0].id))]);
+}
+
+/// A number that marks an element import makes no layer of (one without a layer's mark, or one in a
+/// plain group), or no element, sends its guide to the default layer.
+#[test]
+fn a_guide_with_a_number_that_marks_no_layer_goes_to_the_default_layer() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing">
+        <vc:guide orientation="vertical" position="12" layer-mark="1"/><vc:guide orientation="vertical" position="14" layer-mark="9"/>
+        <vc:guide orientation="vertical" position="16" layer-mark="2"/>
+    </vc:settings></metadata><g id="Only"><g data-vc-guide-layer="1"><rect width="9" height="9"/><rect x="20" width="9" height="9"/></g>
+        <g id="Group"><g data-vc-layer="sublayer" data-vc-guide-layer="2"><rect y="20" width="9" height="9"/><rect y="40" width="9" height="9"/></g>
+            <rect y="60" width="9" height="9"/></g></g></svg>"#;
+    let back = import(svg).unwrap();
+    let guides: Vec<_> = back.ruler_guides().iter().map(|g| (g.pos, g.layer)).collect();
+    let only = Some(back.layers[0].id);
+    assert_eq!(guides, [(12.0, only), (14.0, only), (16.0, only)]);
+}
+
+#[test]
+fn a_guide_mark_does_not_keep_an_empty_ordinary_group() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+        <metadata><vc:settings xmlns:vc="urn:vectorcraft:editing">
+            <vc:guide orientation="vertical" position="12" layer-mark="1"/>
+        </vc:settings></metadata>
+        <g id="Only"><rect width="10" height="10"/><g data-vc-guide-layer="1"/></g>
+    </svg>"#;
+    let (doc, _) = vectorcraft_svg::import_within(svg, &Default::default(), 4).unwrap();
+    assert_eq!(doc.layers[0].children().unwrap().len(), 2);
+    assert_eq!(doc.ruler_guides()[0].layer, Some(doc.layers[0].id));
+}
+
+#[test]
+fn named_hidden_locked_guides_keep_their_state_and_their_layer_among_namesakes() {
     let mut d = doc();
     std::sync::Arc::make_mut(&mut d.layers[0]).name = Some("Duplicate".into());
     let later = d.add_layer(Some("Duplicate"));
@@ -555,7 +654,7 @@ fn named_hidden_locked_guides_keep_their_state_and_use_the_first_duplicate_layer
     let guide = guides.iter().find(|g| g.name.as_deref() == Some("Trim & \"safe\"")).expect("named guide retained");
     // Rounded as in `units_and_guides_reopen_where_the_art_is`: the root's size is written at the export's precision.
     assert_eq!((guide.vertical, (guide.pos * 1000.0).round() / 1000.0, guide.hidden, guide.locked), (true, 42.0, true, true));
-    assert_eq!(guide.layer, Some(back.layers[0].id), "duplicate names choose the first depth-first layer");
+    assert_eq!(guide.layer, Some(back.layers[1].id), "the layer that held it, not the one of the same name below");
     assert_eq!(guides.len(), 4, "only the guide on the other artboard is omitted");
 }
 
@@ -1059,14 +1158,18 @@ fn saved_guides_follow_folded_destination_wrappers() {
         (r#"<g opacity="0.5"><g id="UnusedBefore" data-vc-layer="sublayer"/>"#, "</g>", true),
         (r#"<g opacity="0.5">"#, r#"<g id="UnusedAfter" data-vc-layer="sublayer"/></g>"#, true),
         (r#"<g opacity="0.5"><g id="UnusedBranch" data-vc-layer="sublayer"><g id="UnusedNested" data-vc-layer="sublayer"/></g>"#, "</g>", true),
-        (r#"<g opacity="0.5"><g transform="translate(2 3)"><g style="mix-blend-mode:multiply">"#, "</g></g></g>", true),
+        (r#"<g transform="translate(2 3)"><g style="mix-blend-mode:multiply">"#, "</g></g>", true),
+        // The translucent group limits what the one inside blends with, so it stays.
+        (r#"<g opacity="0.5"><g transform="translate(2 3)"><g style="mix-blend-mode:multiply">"#, "</g></g></g>", false),
         (r#"<g id="Named" opacity="0.5">"#, "</g>", false),
         (r#"<g opacity="0.5" data-owner="wrapper">"#, "</g>", false),
         (r#"<g opacity="0.5" onclick="void(0)">"#, "</g>", false),
         (r#"<g opacity="0.5"><rect x="30" width="5" height="5"/>"#, "</g>", false),
         (r#"<g style="mix-blend-mode:screen"><g style="mix-blend-mode:multiply">"#, "</g></g>", false),
         (r#"<g clip-path="url(#Clip)">"#, "</g>", false),
-        (r#"<g mask="url(#Mask)">"#, "</g>", false),
+        (r#"<g mask="url(#Mask)">"#, "</g>", true),
+        // A path that paints nothing imports as nothing.
+        (r#"<g mask="url(#Mask)"><rect width="50" height="50" fill="none"/>"#, "</g>", true),
         // The default object-bounds filter rejects an empty group before reservation.
         (r#"<g filter="url(#Blur)">"#, "</g>", false),
         // A user-space region keeps the empty child, so conversion can fold its wrapper.
@@ -1087,8 +1190,96 @@ fn saved_guides_follow_folded_destination_wrappers() {
         assert_eq!(destination.name.as_deref(), Some("Destination"));
         if first {
             assert!(!found.contains_key("Second"), "the later empty namesake is discarded");
-            assert!(vectorcraft_svg::import_within(&svg, &Default::default(), 5).is_ok(), "folded wrappers do not use the guide's budget");
-            assert!(matches!(vectorcraft_svg::import_within(&svg, &Default::default(), 4), Err(vectorcraft_svg::SvgError::TooLarge(4))));
+            // The art of the mask is an object too.
+            let budget = if open.contains("mask=") { 6 } else { 5 };
+            assert_eq!(destination.extras().mask.is_some(), budget == 6, "{open}");
+            assert!(vectorcraft_svg::import_within(&svg, &Default::default(), budget).is_ok(), "folded wrappers do not use the guide's budget");
+            assert!(matches!(vectorcraft_svg::import_within(&svg, &Default::default(), budget - 1), Err(vectorcraft_svg::SvgError::TooLarge(_))));
+        }
+    }
+}
+
+#[test]
+fn saved_guides_skip_a_translucent_sublayer_inside_its_filter_wrapper() {
+    for (opacity, chosen) in [("1", "First"), ("0.5", "Second")] {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+            <defs><filter id="Blur" filterUnits="userSpaceOnUse" x="0" y="0" width="100" height="100"><feGaussianBlur stdDeviation="2"/></filter></defs>
+            <metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12" layer="Destination"/></vc:settings></metadata>
+            <g id="Parent"><g filter="url(#Blur)"><g id="First" data-name="Destination" data-vc-layer="sublayer" opacity="{opacity}">
+            <rect x="25" y="25" width="20" height="20"/></g></g>
+            <g id="Second" data-name="Destination" data-vc-layer="sublayer"/></g></svg>"##
+        );
+        let wanted = ["First", "Second"].map(str::to_string).into_iter().collect();
+        let (doc, _, found) = vectorcraft_svg::import_finding(&svg, &Default::default(), &wanted).unwrap();
+        let guides = doc.ruler_guides();
+        let [guide] = guides.as_slice() else { panic!("one guide for opacity {opacity}") };
+        let destination = doc.node(guide.layer.unwrap()).unwrap();
+        assert!(destination.is_layer());
+        assert_eq!(found.get(chosen), Some(&destination.id), "opacity {opacity}: {found:?}");
+    }
+}
+
+#[test]
+fn saved_guides_skip_an_empty_translucent_sublayer_only_when_its_filter_imports() {
+    for (filter, wrapper_opacity, layer_opacity, chosen) in
+        [("Blur", "1", "0.5", "Second"), ("Blur", "0.5", "1", "Second"), ("Blur", "1", "1", "First"), ("Styled", "0.5", "1", "First")]
+    {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+            <style>.red{{flood-color:#f00}}</style>
+            <defs>
+              <filter id="Blur" filterUnits="userSpaceOnUse" x="0" y="0" width="100" height="100"><feGaussianBlur stdDeviation="2"/></filter>
+              <filter id="Styled" filterUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
+                <feFlood class="red"/><feComposite in2="SourceGraphic" operator="in"/>
+              </filter>
+            </defs>
+            <metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12" layer="Destination"/></vc:settings></metadata>
+            <g id="Parent"><rect width="10" height="10"/>
+              <g filter="url(#{filter})"><g opacity="{wrapper_opacity}">
+                <g id="First" data-name="Destination" data-vc-layer="sublayer" opacity="{layer_opacity}"/>
+              </g></g>
+              <g id="Second" data-name="Destination" data-vc-layer="sublayer"/>
+            </g></svg>"##
+        );
+        let wanted = ["First", "Second"].map(str::to_string).into_iter().collect();
+        let (doc, _, found) = vectorcraft_svg::import_finding(&svg, &Default::default(), &wanted).unwrap();
+        let guides = doc.ruler_guides();
+        let [guide] = guides.as_slice() else { panic!("expected one guide") };
+        let destination = doc.node(guide.layer.unwrap()).unwrap();
+        assert!(destination.is_layer());
+        assert_eq!(found.get(chosen), Some(&destination.id), "{filter}, {wrapper_opacity}, {layer_opacity}: {found:?}");
+        assert_eq!(found.len(), 1, "only the chosen empty sublayer is retained: {found:?}");
+    }
+}
+
+/// A hidden layer alone in a hidden unnamed group stays in that group, so the guide of that name goes to the
+/// next layer that has it, also when that one is empty.
+#[test]
+fn saved_guides_skip_a_hidden_layer_in_a_hidden_group() {
+    let (hidden, translucent) = (r#"<g display="none">"#, r#"<g opacity="0.5" display="none">"#);
+    for (open, close, own, first) in [
+        (hidden.to_string(), "</g>", "", true),
+        (hidden.to_string(), "</g>", r#"display="none""#, false),
+        (r#"<g opacity="0.5">"#.to_string(), "</g>", r#"display="none""#, true),
+        // The inner group folds into the layer, which it hides.
+        (format!("{hidden}{translucent}"), "</g></g>", "", false),
+        (format!(r#"{hidden}<g opacity="0.5">"#), "</g></g>", r#"display="none""#, false),
+    ] {
+        for art in ["", r#"<rect width="20" height="20"/>"#] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12" layer="Destination"/></vc:settings></metadata><g id="Parent"><rect width="10" height="10"/>{open}<g id="First" data-name="Destination" data-vc-layer="sublayer" {own}>{art}</g>{close}<g id="Second" data-name="Destination" data-vc-layer="sublayer"/></g></svg>"#
+            );
+            let wanted = ["First", "Second"].map(str::to_string).into_iter().collect();
+            let (doc, _, found) = vectorcraft_svg::import_finding(&svg, &Default::default(), &wanted).unwrap();
+            let guides = doc.ruler_guides();
+            assert_eq!(guides.len(), 1, "{open} {own} {art}");
+            let destination = doc.node(guides[0].layer.unwrap()).unwrap();
+            assert!(destination.is_layer());
+            let chosen = if first { "First" } else { "Second" };
+            assert_eq!(found.get(chosen), Some(&destination.id), "{open} {own} {art}: {found:?}");
+            assert_eq!(destination.visible, !first, "{open} {own} {art}");
+            assert_eq!(found.contains_key("Second"), !first, "{open} {own} {art}");
         }
     }
 }

@@ -4,12 +4,12 @@
 //! `livePaint.strokeEdge`, `select.*`); the planar arrangement comes from `craft_pathops::shape_builder` (Shape
 //! Builder) and `craft_pathops::live_paint` (Live Paint).
 //!
-//! **Live Paint groups** are ordinary groups (no special node kind): the group's name starts with
-//! [`LIVE_PAINT_PREFIX`]; its first child is a hidden group named [`SOURCES_NAME`] holding the
-//! original paths (the planar map's inputs, kept for Release / Merge / re-computation), followed
-//! by the face paths (named [`FACE_NAME`], fill only) and the edge paths (named [`EDGE_NAME`],
-//! stroke only, open). Everything else in the document sees a plain group of paths, so rendering,
-//! export, transforms and undo need no special cases.
+//! **Live Paint groups** are ordinary groups (no special node kind): the group stores Gap Options or
+//! its name starts with [`LIVE_PAINT_PREFIX`]; its first child is a hidden group named
+//! [`SOURCES_NAME`] holding the original paths (the planar map's inputs, kept for Release / Merge /
+//! re-computation), followed by the face paths (named [`FACE_NAME`], fill only) and the edge paths
+//! (named [`EDGE_NAME`], stroke only, open). Everything else in the document sees a plain group of
+//! paths, so rendering, export, transforms and undo need no special cases.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -28,15 +28,23 @@ use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, Tool
 pub use po::SHAPE_BUILDER_MAX_GAP;
 
 mod cache;
+mod clipped;
 mod fill_area;
 mod live_paint;
+mod live_paint_masks;
 mod lookup;
 mod map;
+mod mask;
+mod merge;
+mod source;
 
 #[cfg(all(feature = "testing", not(target_arch = "wasm32")))]
 pub mod testing;
 
-use cache::{BACKGROUND_SEGMENTS, CacheKey, RegionCache};
+use cache::{CacheKey, RegionCache};
+pub use clipped::{
+    ShownPath, builder_takes, clip_area, clip_inputs, clips_by_own_outline, first_showing, is_clip_input, retain_shown_contours, shown_paths,
+};
 pub use fill_area::{AreaFinder, EnclosedArea, FillAreaTool, every_layer, fill_area_roots};
 #[cfg(test)]
 use live_paint::LpHover;
@@ -44,17 +52,25 @@ pub use live_paint::{
     LP_BUCKET_EDGE_FRACTION, LP_BUCKET_WIDTH, LP_BUCKET_WIDTH_RANGE, LP_FILL_CHUNK_POINTS, LP_SELECT_WIDTH, LP_SELECT_WIDTH_RANGE,
     LivePaintBucketTool, LivePaintSelectionTool,
 };
-use live_paint::{check_live_paint_options, lp_color, lp_rgb_color};
+use live_paint::{check_live_paint_options, lp_color};
+pub use live_paint_masks::{
+    MasksKey, live_paint_masks, made_face_shows, masks_around, masks_key, shown_edge_near, shown_edges_along, shown_face_at, shown_stretches,
+};
 pub use lookup::{
     EDGE_NAME, FACE_NAME, Face, LIVE_PAINT_NAME, LIVE_PAINT_PREFIX, LP_JOIN_TOL, SOURCES_NAME, builder_members, connected_edges,
-    connected_edges_through, drawn_outlines, edge_near, edges, face_at, faces, flood_faces, has_live_paint_outline, is_live_paint, leaf_shapes,
-    live_paint_at, live_paint_takes, lp_stroke_paint, node_outline, outline_snap, path_contains, shape_builder_shapes, shapes_for, sources,
-    visible_edge_near, visible_edge_near_where, visible_edges_along, visible_face_at,
+    connected_edges_through, drawn_outlines, edge_near, edges, face_at, faces, fill_closes, flood_faces, has_live_paint_outline, is_live_group,
+    is_live_paint, live_paint_at, live_paint_takes, lp_stroke_paint, node_outline, outline_snap, path_contains, same_lp_paint, shape_builder_shapes,
+    shapes_for, sources, visible_edge_near, visible_edges_along, visible_face_at,
 };
+use map::builder_roots;
 pub use map::{
-    BuilderMap, HATCH, HIGHLIGHT_RED, Hit, MergeGeometry, MergeInput, PreparedMerge, Rest, Touched, gap_search_limited, gap_searches, hatch,
-    maps_built, merge_geometry, merge_inputs, merges_computed, sample_polyline, sorted_roots,
+    BuilderMap, HATCH, HIGHLIGHT_RED, Hit, MergeGeometry, MergeInput, Rest, Touched, gap_search_limited, gap_searches, hatch, maps_built,
+    merge_geometry, merge_inputs, merges_computed, sample_polyline, sorted_roots, tolerance_steps,
 };
+pub use merge::{MergeHow, MergeParts, PreparedMerge, merge_parts};
+use merge::{MergeJob, PendingMerge};
+pub use source::ReadArt;
+use source::{ArtSource, BACKGROUND_SEGMENTS};
 /// Small, Medium and Large gap lengths in points.
 pub const GAP_LENGTHS: [f64; 3] = [3.0, 6.0, 12.0];
 
@@ -89,10 +105,12 @@ pub struct ShapeBuilderOptions {
     pub gap_length: f64,
     /// In Merge Mode, Clicking Stroke Splits the Path (`clickStrokeSplitsPath`, off): in merge mode,
     /// a click on a stroke splits its path into the run under the pointer
-    /// ([`BuilderMap::stroke_at`]) and the rest, and the pointer shows scissors over such a stroke.
+    /// ([`BuilderMap::stroke_at`]) and the rest, and the pointer shows scissors over such a stroke,
+    /// unless the command refuses it ([`GAPS_LIMITED`]).
     pub click_stroke_splits: bool,
     /// Highlight Stroke When Editable (`highlightStroke`, on): with `click_stroke_splits`, the run
-    /// of stroke a click would split is drawn in `stroke_color` while the pointer is over it.
+    /// of stroke a click would split is drawn in `stroke_color` while the pointer is over it. A
+    /// refused one is not.
     pub highlight_stroke: bool,
     /// The color of that highlight (`highlightColor`: `#rrggbb` or a layer color's name; the layer
     /// color Red by default).
@@ -138,11 +156,10 @@ fn swatch_index(list: &[&Swatch], fill: &Paint, last: Option<usize>) -> Option<u
     last.filter(|&i| list.get(i).is_some_and(|s| is_swatch(s, fill))).or_else(|| list.iter().position(|s| is_swatch(s, fill)))
 }
 
-/// The index of the swatch of `list` after (`forward`) or before the one `fill` is (see
-/// [`swatch_index`]), wrapping around; the first or the last one when `fill` is none of them.
-fn step_swatch(list: &[&Swatch], fill: &Paint, last: Option<usize>, forward: bool) -> Option<usize> {
-    let n = list.len();
-    match (swatch_index(list, fill, last), forward) {
+/// The index after (`forward`) or before the current swatch (see [`swatch_index`]), wrapping
+/// around a list of `n` swatches; the first or last one when there is no current match.
+fn step_swatch(n: usize, current: Option<usize>, forward: bool) -> Option<usize> {
+    match (current, forward) {
         (Some(i), true) => Some((i + 1) % n),
         (Some(i), false) => Some((i + n - 1) % n),
         (None, true) => (n > 0).then_some(0),
@@ -150,8 +167,9 @@ fn step_swatch(list: &[&Swatch], fill: &Paint, last: Option<usize>, forward: boo
     }
 }
 
-/// Is no Shift, Alt, Cmd or Ctrl held? The arrows step swatches only then.
-fn plain(mods: Mods) -> bool {
+/// Is no Shift, Alt, Cmd or Ctrl held? The arrows step swatches, and the number keys set a Bristle
+/// brush's paint opacity, only then.
+pub(crate) fn plain(mods: Mods) -> bool {
     !(mods.shift || mods.alt || mods.cmd || mods.ctrl)
 }
 
@@ -159,7 +177,7 @@ fn plain(mods: Mods) -> bool {
 /// index in [`color_swatches`] (see [`step_swatch`]); None when the document has no color swatch.
 fn pick_swatch(doc: &Document, paint: &Paint, last: Option<usize>, forward: bool) -> Option<(usize, String)> {
     let list = color_swatches(doc);
-    step_swatch(&list, paint, last, forward).and_then(|i| Some((i, list.get(i)?.name.clone())))
+    step_swatch(list.len(), swatch_index(&list, paint, last), forward).and_then(|i| Some((i, list.get(i)?.name.clone())))
 }
 
 /// The cursor swatch preview for the current `paint` with the pointer at `at`: the swatch before
@@ -172,8 +190,9 @@ fn swatch_chips(cx: &ToolContext, at: Point, paint: &Paint, last: Option<usize>,
         Paint::Solid { color, .. } => Some(color.to_rgba8(1.0)),
         _ => None,
     };
-    let beside = !matched_only || swatch_index(&list, paint, last).is_some();
-    let chip = |forward| beside.then(|| step_swatch(&list, paint, last, forward)).flatten().and_then(|i| rgba(&list.get(i)?.paint));
+    let current = swatch_index(&list, paint, last);
+    let beside = !matched_only || current.is_some();
+    let chip = |forward| beside.then(|| step_swatch(list.len(), current, forward)).flatten().and_then(|i| rgba(&list.get(i)?.paint));
     let (before, after) = (chip(false), chip(true));
     let y = at.y - cx.tol(22.0);
     [(before, -16.0, false), (rgba(paint), 0.0, true), (after, 16.0, false)]
@@ -188,7 +207,10 @@ fn swatch_chips(cx: &ToolContext, at: Point, paint: &Paint, last: Option<usize>,
 /// (outline pieces between the points where paths meet) it passes over. With Shift held at the
 /// press, the drag draws a rectangular marquee and touches the regions it reaches (see
 /// [`BuilderMap::regions_in_marquee`]): they merge, or with Alt they are deleted. Escape during a
-/// drag cancels it. Its options are [`ShapeBuilderOptions`].
+/// drag cancels it. When the gap search passes its work limit, the command refuses every gesture:
+/// nothing highlights, a tooltip over what a click would touch gives the reason ([`GAPS_LIMITED`]),
+/// and so does the status bar after a gesture that touched something. Its options are
+/// [`ShapeBuilderOptions`].
 #[derive(Default)]
 pub struct ShapeBuilderTool {
     cache: RegionCache,
@@ -234,58 +256,27 @@ pub const SELECT_ALL_PATHS: &str = "Shape Builder: select all paths you want to 
 /// The status a Shape Builder gesture that touched nothing gives anywhere else.
 pub const NO_REGION: &str = "Shape Builder: no region under the pointer";
 
+/// Why the Shape Builder and Fill Area refuse a region or an area when the gap search passes its
+/// work limit ([`BuilderMap::gaps_limited`]): the tools' tooltip and status, and their commands'
+/// error.
+pub const GAPS_LIMITED: &str = "Shape Builder: the paths have too many segments or pieces to close every gap";
+
 /// The status messages the Shape Builder tool gives.
-pub const SHAPE_BUILDER_STATUS: [&str; 3] = [SELECT_PATHS, SELECT_ALL_PATHS, NO_REGION];
+pub const SHAPE_BUILDER_STATUS: [&str; 4] = [SELECT_PATHS, SELECT_ALL_PATHS, NO_REGION, GAPS_LIMITED];
+
+/// The [`GAPS_LIMITED`] tooltip for the pointer at `at`.
+fn gaps_limited_tip(cx: &ToolContext, at: Point) -> Overlay {
+    Overlay::HoverText { center: at, radius: cx.tol(10.0), text: GAPS_LIMITED }
+}
 
 /// A Shape Builder gesture made while the map of the selection was being built on another
-/// thread: the map key and the inputs it was made over, its pointer events, which [`Tool::poll`]
+/// thread: the map key and the art it was made over, its pointer events, which [`Tool::poll`]
 /// replays once the map is there, and whether the release has come.
 struct Deferred {
     key: CacheKey,
-    shapes: Vec<po::Shape>,
+    source: Arc<ArtSource>,
     events: Vec<PointerEvent>,
     released: bool,
-}
-
-/// A Shape Builder merge being computed on another thread: the map key it is for (the document,
-/// its revision and the selection), the `shapeBuilder.merge` params that apply it, what it was
-/// computed from, and the channel the result arrives on.
-struct PendingMerge {
-    key: CacheKey,
-    params: Value,
-    map: Arc<BuilderMap>,
-    touched: Touched,
-    gap: f64,
-    inputs: Vec<MergeInput>,
-    done: Receiver<MergeGeometry>,
-}
-
-/// Computes [`merge_geometry`] on a new thread; None when no thread starts.
-#[cfg(not(target_arch = "wasm32"))]
-fn spawn_merge(map: Arc<BuilderMap>, touched: Touched, gap: f64, inputs: Vec<MergeInput>) -> Option<Receiver<MergeGeometry>> {
-    let (tx, done) = std::sync::mpsc::channel();
-    #[cfg(feature = "testing")]
-    let gate = testing::take();
-    #[cfg(test)]
-    let tell = background_finished().tell();
-    let spawned = std::thread::Builder::new().name("vectorcraft-shape-builder-merge".into()).spawn(move || {
-        // The sender goes first, so the count comes after the result or the merge's failure.
-        #[cfg(test)]
-        let (_tell, tx) = (tell, tx);
-        #[cfg(feature = "testing")]
-        if let Some(gate) = gate {
-            gate.wait();
-        }
-        // The tool may have dropped the receiver meanwhile (another tool, another document).
-        let _ = tx.send(merge_geometry(&map, &touched, gap, &inputs));
-    });
-    spawned.is_ok().then_some(done)
-}
-
-/// The web build has no threads: the merge runs in the command.
-#[cfg(target_arch = "wasm32")]
-fn spawn_merge(_map: Arc<BuilderMap>, _touched: Touched, _gap: f64, _inputs: Vec<MergeInput>) -> Option<Receiver<MergeGeometry>> {
-    None
 }
 
 /// How many of the map builds and merges a thread started on other threads have finished: sent
@@ -343,6 +334,12 @@ fn background_finished() -> Finished {
 /// How close (screen px) the pointer must come to a line piece or an edge to delete it.
 const LINE_TOL_PX: f64 = 4.0;
 
+/// [`LINE_TOL_PX`] in points, as a command's `tolerance`: at most the 1000 pt the commands accept,
+/// which the view reaches below 0.4% zoom.
+fn line_tolerance(cx: &ToolContext) -> f64 {
+    cx.tol(LINE_TOL_PX).min(1000.0)
+}
+
 /// How far (screen px) the pointer may move between press and release for the gesture to be a
 /// click, which with In Merge Mode, Clicking Stroke Splits the Path splits the stroke at the press.
 const CLICK_TOL_PX: f64 = 3.0;
@@ -358,8 +355,8 @@ impl ShapeBuilderTool {
         if alt || !self.opts.click_stroke_splits {
             return None;
         }
-        self.cache.get(cx, self.opts.open_filled_as_closed);
-        self.cache.map.stroke_at(&self.cache.outlines, p, cx.tol(LINE_TOL_PX)).map(|(_, run)| run)
+        self.cache.for_gesture(cx, self.opts.open_filled_as_closed);
+        self.cache.built.map.stroke_at(&self.cache.built.inputs.outlines, p, line_tolerance(cx)).map(|(_, run)| run)
     }
 
     /// What the pointer at `p` is over: a stroke a click would split, else what a gesture there
@@ -378,8 +375,35 @@ impl ShapeBuilderTool {
         };
     }
 
+    /// Hovers where the pointer is now ([`Self::hover_at`]); nothing when it hovers nothing.
+    fn rehover(&mut self, cx: &ToolContext) {
+        (self.hover, self.stroke) = (None, None);
+        if let Some(at) = self.at {
+            self.hover_at(cx, at);
+        }
+    }
+
+    /// Is the map, and with it what the pointer is over, still for the document and the selection of
+    /// `cx`? Not after a command changed one of them, or an option put the map away, until the
+    /// pointer moves.
+    fn map_current(&self, cx: &ToolContext) -> bool {
+        self.cache.is_current(cx, self.opts.open_filled_as_closed)
+    }
+
+    /// Would the command refuse what the pointer is over, or what the drag has touched (or, still a
+    /// click, the stroke it would split), because the map's gap search passed its work limit? The
+    /// hover only counts over a map that is current ([`Self::map_current`]); a drag keeps the map it
+    /// started on, unless an option put it away.
+    fn refused(&self, cx: &ToolContext) -> bool {
+        let dragged = self.dragging && (self.far || self.marquee.is_some_and(|(a, b)| a != b));
+        let split = self.stroke.is_some() && !dragged;
+        let over = split || if self.dragging { !self.touched.is_empty() } else { self.hover.is_some() };
+        let kept = if self.dragging { self.cache.key.is_some() } else { self.map_current(cx) };
+        over && kept && self.cache.built.map.gaps_limited()
+    }
+
     fn line_tol(cx: &ToolContext, alt: bool) -> Option<f64> {
-        alt.then(|| cx.tol(LINE_TOL_PX))
+        alt.then(|| line_tolerance(cx))
     }
 
     /// Starts computing the merge `params` describe on another thread when the map of the
@@ -387,14 +411,11 @@ impl ShapeBuilderTool {
     /// did not (small selections, the web build), and the command computes it.
     fn start_merge(&mut self, cx: &ToolContext, params: &Value) -> bool {
         let key = RegionCache::key_for(cx, self.opts.open_filled_as_closed);
-        if cfg!(target_arch = "wasm32") || params.get("splitStroke").is_some() || self.cache.key.as_ref() != Some(&key) {
+        if cfg!(target_arch = "wasm32") || params.get("splitStroke").is_some() || !self.map_current(cx) {
             return false;
         }
-        let map = Arc::clone(&self.cache.map);
-        let segments: usize = map.shapes.iter().map(|s| s.path.subpaths.iter().map(|sp| sp.segment_count()).sum::<usize>()).sum();
-        if segments <= BACKGROUND_SEGMENTS {
-            return false;
-        }
+        let map = Arc::clone(&self.cache.built.map);
+        let Some(art) = self.cache.read_art().filter(|art| art.source.heavy || art.inputs.segments() > BACKGROUND_SEGMENTS) else { return false };
         // What the command reads from its params, read the same way.
         let num = |v: &Value| v.as_f64().unwrap_or(f64::NAN);
         let pts: Vec<Point> = params["points"].as_array().map(|a| a.iter().map(|q| Point::new(num(&q[0]), num(&q[1]))).collect()).unwrap_or_default();
@@ -402,26 +423,32 @@ impl ShapeBuilderTool {
             let (x, y) = (num(&r[0]), num(&r[1]));
             (Point::new(x, y), Point::new(x + num(&r[2]), y + num(&r[3])))
         });
-        let piece_tol = (params["erase"] == json!(true)).then(|| params["tolerance"].as_f64().unwrap_or(2.0).clamp(0.0, 1000.0));
+        let erase = params["erase"] == json!(true);
+        let piece_tol = erase.then(|| params["tolerance"].as_f64().unwrap_or(2.0).clamp(0.0, 1000.0));
         let touched = map.merge_touched(&pts, marquee, piece_tol);
         if touched.is_empty() {
             return false;
         }
-        let roots = sorted_roots(cx.doc, &cx.selection.objects);
-        let (_, leaves) = shape_builder_shapes(cx.doc, &roots, self.opts.open_filled_as_closed);
-        let inputs = merge_inputs(&leaves, self.opts.open_filled_as_closed);
-        let gap = self.gap();
-        let Some(done) = spawn_merge(Arc::clone(&map), touched.clone(), gap, inputs.clone()) else { return false };
-        self.merging = Some(PendingMerge { key, params: params.clone(), map, touched, gap, inputs, done });
-        true
+        let swatches = params["pickColorFrom"] == json!("swatches");
+        let how = MergeHow {
+            gap: self.gap(),
+            open_filled_as_closed: self.opts.open_filled_as_closed,
+            erase,
+            swatches,
+            // The current fill paints it.
+            painted: swatches,
+            ends: marquee.map_or_else(|| [pts.first().copied(), pts.last().copied()], |(a, b)| [Some(a), Some(b)]),
+        };
+        self.merging = MergeJob { map, touched, how, art }.spawn(key, params.clone());
+        self.merging.is_some()
     }
 
     /// Takes the merge being computed on another thread once it has arrived, or with `wait` once
-    /// it arrives: the action that applies it, while the document, the selection and its inputs are
+    /// it arrives: the action that applies it, while the document, the selection and its art are
     /// those it was computed for. When one of them changed (an edit or a selection made other than
     /// by a command, which applies the merge first), the merge is dropped at once, without waiting
     /// for the thread. A copy of the document (a save stamping its dates) and a new revision that leaves
-    /// the inputs as they were keep the merge. When the thread failed, the command computes the
+    /// the selected art as it was keep the merge. When the thread failed, the command computes the
     /// merge and reports what went wrong.
     fn poll_merge(&mut self, cx: &ToolContext, wait: bool) -> Vec<Action> {
         let Some(mut m) = self.merging.take() else { return vec![] };
@@ -429,45 +456,36 @@ impl ShapeBuilderTool {
         if (now.1.0, &now.2) != (m.key.1.0, &m.key.2) {
             return vec![];
         }
-        // A new revision that leaves the selection's inputs as they were (a view setting or a
+        // A new revision that leaves the selected art as it was (a view setting or a
         // preference that redraws the document) keeps the merge.
         if now.1 != m.key.1 {
-            if !self.inputs_are(cx, m.key.3, &m.map.shapes) {
+            if !m.is_of(&self.cache.source_for(cx, m.key.3)) {
                 return vec![];
             }
             m.key = now;
         }
         let got = if wait { m.done.recv().map_err(|_| TryRecvError::Disconnected) } else { m.done.try_recv() };
-        let geometry = match got {
-            Ok(g) => Some(g),
+        let params = match got {
+            Ok(parts) => {
+                let (prepared, params) = m.with(parts);
+                self.prepared = Some(prepared);
+                params
+            }
             Err(TryRecvError::Empty) => {
                 self.merging = Some(m);
                 return vec![];
             }
-            Err(TryRecvError::Disconnected) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.prepared = None;
+                m.params
+            }
         };
-        self.prepared = geometry.map(|geometry| Arc::new(PreparedMerge { map: m.map, touched: m.touched, gap: m.gap, inputs: m.inputs, geometry }));
-        vec![Action::Exec("shapeBuilder.merge".into(), m.params)]
+        vec![Action::Exec("shapeBuilder.merge".into(), params)]
     }
 
     /// Is the map of the selection being built on another thread (it is not current yet)?
     fn map_building(&mut self, cx: &ToolContext) -> bool {
         self.cache.ready(cx, self.opts.open_filled_as_closed).is_none() && self.cache.pending.is_some()
-    }
-
-    /// Are the inputs of the selection in `cx` `shapes`? The map, or the map being built, is filed
-    /// under the key of `cx` first when they are its inputs ([`RegionCache::rekey`]).
-    fn inputs_are(&mut self, cx: &ToolContext, open_filled_as_closed: bool, shapes: &[po::Shape]) -> bool {
-        let _ = self.cache.rekey(cx, open_filled_as_closed);
-        let key = RegionCache::key_for(cx, open_filled_as_closed);
-        if self.cache.key.as_ref() == Some(&key) {
-            return self.cache.shapes == shapes;
-        }
-        if let Some(p) = self.cache.pending.as_ref().filter(|p| p.key == key) {
-            return p.shapes == shapes;
-        }
-        let roots = sorted_roots(cx.doc, &cx.selection.objects);
-        shape_builder_shapes(cx.doc, &roots, open_filled_as_closed).0 == shapes
     }
 
     /// Is a gesture made while the map was being built released and waiting for the map?
@@ -477,7 +495,7 @@ impl ShapeBuilderTool {
 
     /// Replays the released gesture made while the map was being built once the map is there, or
     /// with `wait` once it is built, and with `wait` also waits for the merge it starts: the
-    /// actions the gesture gives. When the document, the selection or its inputs changed since the
+    /// actions the gesture gives. When the document, the selection or its art changed since the
     /// gesture, it is dropped; a new revision that leaves them as they were keeps it.
     fn replay_deferred(&mut self, cx: &ToolContext, wait: bool) -> Vec<Action> {
         if !self.deferred_released() {
@@ -486,7 +504,7 @@ impl ShapeBuilderTool {
         let ofac = self.opts.open_filled_as_closed;
         let now = RegionCache::key_for(cx, ofac);
         if let Some(mut d) = self.deferred.take() {
-            if (d.key.1.0, &d.key.2) != (now.1.0, &now.2) || (d.key.1 != now.1 && !self.inputs_are(cx, ofac, &d.shapes)) {
+            if (d.key.1.0, &d.key.2) != (now.1.0, &now.2) || (d.key.1 != now.1 && !d.source.same_art(&self.cache.source_for(cx, ofac))) {
                 return vec![];
             }
             d.key = now;
@@ -499,8 +517,15 @@ impl ShapeBuilderTool {
         }
         let Some(d) = self.deferred.take() else { return vec![] };
         let mut acts = vec![];
+        let (at, alt) = (self.at, self.alt);
         for ev in &d.events {
             acts.extend(self.pointer(cx, ev));
+        }
+        // The pointer may have moved on since the gesture, with Alt pressed or released.
+        (self.at, self.alt) = (at, alt);
+        // After a gesture that built nothing, the hover is for where the pointer is now.
+        if self.merging.is_none() && !acts.iter().any(|a| matches!(a, Action::Exec(..))) {
+            self.rehover(cx);
         }
         if wait {
             acts.extend(self.poll_merge(cx, true));
@@ -512,7 +537,7 @@ impl ShapeBuilderTool {
     fn touch(&mut self, cx: &ToolContext, from: Option<Point>, to: Point) {
         let pts: Vec<Point> = from.into_iter().chain([to]).collect();
         let tol = Self::line_tol(cx, self.alt);
-        let touched = self.cache.get(cx, self.opts.open_filled_as_closed).builder_hits_along(&pts, tol);
+        let touched = self.cache.for_gesture(cx, self.opts.open_filled_as_closed).builder_hits_along(&pts, tol);
         self.touched.extend(&touched);
     }
 
@@ -538,7 +563,7 @@ impl ShapeBuilderTool {
         if start == p {
             self.touch(cx, None, start);
         } else {
-            self.touched.regions = self.cache.get(cx, self.opts.open_filled_as_closed).regions_in_marquee(start, p);
+            self.touched.regions = self.cache.for_gesture(cx, self.opts.open_filled_as_closed).regions_in_marquee(start, p);
         }
     }
 
@@ -548,7 +573,8 @@ impl ShapeBuilderTool {
     /// neither ([`NO_REGION`]).
     fn nothing_built(&mut self, cx: &ToolContext, p: Point) -> Action {
         self.diagnosed = true;
-        if self.cache.get(cx, self.opts.open_filled_as_closed).shapes.is_empty() {
+        self.cache.for_gesture(cx, self.opts.open_filled_as_closed);
+        if self.cache.built.inputs.shapes.is_empty() {
             return Action::Status(SELECT_PATHS.into());
         }
         let unselected = vectorcraft_doc::hit::hit_test(cx.doc, p, cx.hit_options()).is_some_and(|h| {
@@ -598,18 +624,18 @@ impl Tool for ShapeBuilderTool {
                 self.points = vec![p];
                 self.far = false;
                 self.touched = Touched::default();
+                self.stroke = None;
                 // While the map is being built on another thread, the gesture is recorded and
                 // replayed once the map is there.
                 if self.map_building(cx) {
                     let key = RegionCache::key_for(cx, self.opts.open_filled_as_closed);
-                    let shapes = match self.cache.pending.as_ref().filter(|p| p.key == key) {
-                        Some(p) => p.shapes.clone(),
-                        None => self.cache.inputs(cx, self.opts.open_filled_as_closed).0,
-                    };
-                    self.deferred = Some(Deferred { key, shapes, events: vec![*ev], released: false });
+                    let source = self.cache.source_for(cx, self.opts.open_filled_as_closed);
+                    self.deferred = Some(Deferred { key, source, events: vec![*ev], released: false });
                     return vec![];
                 }
                 self.touch(cx, None, p);
+                // The press may be off the last hover, or in the other mode.
+                self.stroke = self.stroke_at(cx, p, self.alt);
                 vec![]
             }
             PointerKind::Drag if self.dragging => {
@@ -647,11 +673,15 @@ impl Tool for ShapeBuilderTool {
             }
             PointerKind::Up if self.dragging => {
                 self.dragging = false;
+                // The release may be past the last drag event.
+                self.at = self.at.map(|_| p);
                 if let Some(d) = &mut self.deferred {
                     d.events.push(*ev);
                     d.released = true;
                     self.points.clear();
                     self.marquee = None;
+                    // The replay takes the press's mode from its events; the hover follows the key.
+                    self.alt = ev.mods.alt;
                     return vec![];
                 }
                 if self.marquee.is_some() {
@@ -672,26 +702,38 @@ impl Tool for ShapeBuilderTool {
                 // where the press was; a marquee splits nothing.
                 let press = points.first().copied().filter(|s| marquee.is_none() && !self.far && s.distance(p) <= cx.tol(CLICK_TOL_PX));
                 let split = press.filter(|q| self.stroke_at(cx, *q, erase).is_some());
-                if std::mem::take(&mut self.touched).is_empty() && split.is_none() {
+                let limited = self.cache.for_gesture(cx, self.opts.open_filled_as_closed).gaps_limited();
+                let nothing = std::mem::take(&mut self.touched).is_empty() && split.is_none();
+                if limited || nothing {
+                    // Nothing is built, so the hover is for where the drag ended, in the mode of the
+                    // key as it is at the release.
+                    self.alt = ev.mods.alt;
+                    self.rehover(cx);
+                }
+                if nothing {
                     return vec![self.nothing_built(cx, p)];
                 }
+                if limited {
+                    self.diagnosed = true;
+                    return vec![Action::Status(GAPS_LIMITED.into())];
+                }
                 self.stroke = None;
-                let roots = sorted_roots(cx.doc, &cx.selection.objects);
-                let points = split.map_or(points, |q| vec![q]);
-                let pts: Vec<Value> = points.iter().map(|q| json!([q.x, q.y])).collect();
-                let mut params = json!({ "ids": json_ids(&roots), "points": pts, "erase": erase, "gap": self.gap() });
+                let roots = builder_roots(cx.doc, &cx.selection.objects);
+                let mut params = json!({ "ids": json_ids(&roots), "points": null, "erase": erase, "gap": self.gap() });
                 if let Some((a, b)) = marquee
                     && let Some(o) = params.as_object_mut()
                 {
                     o.remove("points");
                     o.insert("rect".into(), json!([a.x, a.y, b.x - a.x, b.y - a.y]));
+                } else {
+                    let points = split.map_or(points, |q| vec![q]);
+                    params["points"] = Value::Array(points.iter().map(|q| json!([q.x, q.y])).collect());
                 }
-                if let Some(t) = Self::line_tol(cx, erase) {
-                    params["tolerance"] = json!(t);
+                if erase || split.is_some() {
+                    params["tolerance"] = json!(line_tolerance(cx));
                 }
                 if split.is_some() {
                     params["splitStroke"] = json!(true);
-                    params["tolerance"] = json!(cx.tol(LINE_TOL_PX));
                 }
                 if !self.opts.open_filled_as_closed {
                     params["openFilledAsClosed"] = json!(false);
@@ -718,16 +760,19 @@ impl Tool for ShapeBuilderTool {
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut out = vec![];
         // While a merge is being computed, what its gesture touched stays highlighted.
-        let map = self.merging.as_ref().map_or(&self.cache.map, |m| &m.map);
+        let map = self.merging.as_ref().map_or(&self.cache.built.map, |m| &m.map);
         // The mode of the gesture being merged, else the drag's or the hover's.
         let alt = self.merging.as_ref().filter(|_| !self.dragging).map_or(self.alt, |m| m.params["erase"] == json!(true));
         let color = if alt { HIGHLIGHT_RED } else { HATCH };
         let touched = if self.dragging { Some(&self.touched) } else { self.merging.as_ref().map(|m| &m.touched) };
-        let show: Vec<Hit> = if let Some(t) = touched {
+        let limited = map.gaps_limited();
+        let show: Vec<Hit> = if limited {
+            vec![]
+        } else if let Some(t) = touched {
             let regions = t.regions.iter().map(|&i| Hit::Region(i));
             regions.chain(t.lines.iter().map(|&i| Hit::Line(i))).chain(map.erased_edges(t).into_iter().map(Hit::Edge)).collect()
         } else {
-            self.hover.into_iter().collect()
+            self.hover.into_iter().filter(|_| self.map_current(cx)).collect()
         };
         for hit in show {
             match hit {
@@ -764,23 +809,28 @@ impl Tool for ShapeBuilderTool {
             out.extend(self.swatch_chips(cx));
         }
         // Highlight Stroke When Editable draws the stroke a click would split.
-        if let Some(run) = self.stroke.as_ref().filter(|_| self.opts.highlight_stroke && !self.dragging) {
+        if let Some(run) = self.stroke.as_ref().filter(|_| self.opts.highlight_stroke && !self.dragging && !limited && self.map_current(cx)) {
             let mut path = BezPath::new();
             run.to_bezpath_into(&mut path);
             out.push(Overlay::Path { path, color: self.opts.stroke_color, width: 3.0, dashed: false });
         }
+        if !self.dragging && !self.editing() && self.refused(cx) {
+            out.extend(self.at.map(|at| gaps_limited_tip(cx, at)));
+        }
         out
     }
 
-    fn cursor(&self, _cx: &ToolContext, _p: Point, m: Mods) -> Cursor {
+    fn cursor(&self, cx: &ToolContext, _p: Point, m: Mods) -> Cursor {
         // A drag keeps the mode it started in; hovering follows the key.
         let erase = if self.dragging { self.alt } else { m.alt };
         if self.editing() {
             // The merge of the last gesture, or the map it waits for, is being computed.
             Cursor::Busy
+        } else if self.refused(cx) {
+            Cursor::NotAllowed
         } else if erase {
             Cursor::ShapeBuilderErase
-        } else if self.stroke.is_some() && !self.dragging {
+        } else if self.stroke.is_some() && !self.dragging && self.map_current(cx) {
             // Over a stroke a click splits.
             Cursor::Scissors
         } else {
@@ -804,6 +854,18 @@ impl Tool for ShapeBuilderTool {
         let mut acts = self.replay_deferred(cx, true);
         acts.extend(self.poll_merge(cx, true));
         acts
+    }
+
+    /// Escape drops the merge being computed, or the released gesture that waits for the art to be
+    /// read and its map built. The map itself goes on being built for the next gesture.
+    fn cancel_edit(&mut self) -> bool {
+        let canceled = self.editing();
+        if canceled {
+            self.merging = None;
+            self.deferred = None;
+            (self.hover, self.stroke) = (None, None);
+        }
+        canceled
     }
 
     /// Choosing another tool or another document applies the merge being computed first.
@@ -842,7 +904,11 @@ impl Tool for ShapeBuilderTool {
     }
 
     fn shape_builder_map(&self) -> Option<(Arc<BuilderMap>, f64)> {
-        self.cache.key.is_some().then(|| (Arc::clone(&self.cache.map), self.cache.gap))
+        self.cache.key.is_some().then(|| (Arc::clone(&self.cache.built.map), self.cache.gap))
+    }
+
+    fn shape_builder_art(&self) -> Option<ReadArt> {
+        self.cache.read_art()
     }
 
     fn shape_builder_merge(&self) -> Option<Arc<PreparedMerge>> {
@@ -852,10 +918,11 @@ impl Tool for ShapeBuilderTool {
     /// With Pick Color From Color Swatches, the Left and Right arrow keys pick the color swatch
     /// before or after the current fill. Escape during a drag cancels it: the release after it
     /// merges and deletes nothing, and Escape while a press with nothing selected is held keeps its
-    /// release from showing a status.
+    /// release from showing a status. Escape while a merge is being computed cancels the merge
+    /// ([`Tool::cancel_edit`]).
     fn claims_key(&self, _cx: &ToolContext, key: ToolKey) -> bool {
         (self.opts.swatches && !self.dragging && matches!(key, ToolKey::Left | ToolKey::Right))
-            || ((self.dragging || self.empty_press) && key == ToolKey::Escape)
+            || ((self.dragging || self.empty_press || self.editing()) && key == ToolKey::Escape)
     }
 
     /// The arrows pick swatches only without modifiers; Shift, Alt and Cmd/Ctrl arrows keep their
@@ -876,7 +943,7 @@ impl Tool for ShapeBuilderTool {
             self.touched = Touched::default();
             // A gesture recorded while the map is being built is canceled with it.
             self.deferred = None;
-            (self.marquee, self.hover, self.far) = (None, None, false);
+            (self.marquee, self.hover, self.stroke, self.far) = (None, None, None, false);
             return vec![];
         }
         let Some((i, name)) = pick_swatch(cx.doc, &cx.paint.fill, self.picked, key == ToolKey::Right) else {
@@ -960,7 +1027,7 @@ pub fn check_builder_options(tool: &str, values: &serde_json::Map<String, Value>
             "pickColorFrom" => one_of(key, v, &["artwork", "swatches"]),
             "selection" => one_of(key, v, &["freeform", "straightLine"]),
             "gapLength" => (!v.as_f64().is_some_and(f64::is_finite)).then(|| format!("`{key}` must be a number")),
-            "highlightColor" => (!lp_rgb_color(v)).then(|| format!("`{key}` must be a #rrggbb color or a layer color name")),
+            "highlightColor" => lp_color(v).is_none().then(|| format!("`{key}` must be a #rrggbb color or a layer color name")),
             _ => Some(format!("unknown Shape Builder option `{key}`")),
         };
         if let Some(e) = error {

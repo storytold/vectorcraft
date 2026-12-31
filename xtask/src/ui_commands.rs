@@ -12,6 +12,8 @@ use std::process::Command;
 pub const SOURCE: &str = "crates/ui-egui/src/menus/ui_commands.rs";
 pub const MIRROR: &str = "crates/mcp/src/ui_catalog.rs";
 const UI_EGUI_SRC: &str = "crates/ui-egui/src";
+/// The crate whose modules `crates/ui-egui` re-exports, and its name in a path.
+const UI_DIALOGS: (&str, &str) = ("vectorcraft_ui_dialogs", "crates/ui-dialogs/src");
 
 pub fn run(root: &Path, check_only: bool) -> Result<(), String> {
     let expected = generate(root)?;
@@ -290,39 +292,40 @@ fn resolve_const_path(root: &Path, path: &str) -> Result<String, String> {
     let trimmed = path.strip_prefix("crate::").ok_or_else(|| format!("{SOURCE}: path `{path}` does not start with crate::"))?;
     let mut parts: Vec<&str> = trimmed.split("::").collect();
     let const_name = parts.pop().ok_or_else(|| format!("{SOURCE}: empty path `{path}`"))?;
-    resolve_in_module(root, &parts, const_name, path)
+    resolve_in_module(root, UI_EGUI_SRC, &parts, const_name, path)
 }
 
-fn resolve_in_module(root: &Path, module_parts: &[&str], const_name: &str, original: &str) -> Result<String, String> {
-    let file = module_file(root, module_parts).ok_or_else(|| format!("{SOURCE}: no file for `{original}`"))?;
+/// The source folder and the module that the re-export `target` in module `parts` of `src` names.
+fn reexported<'a>(src: &'a str, parts: &[&'a str], target: &[&'a str]) -> (&'a str, Vec<&'a str>) {
+    match target {
+        ["super", rest @ ..] => (src, [&parts[..parts.len().saturating_sub(1)], rest].concat()),
+        ["crate", rest @ ..] => (src, rest.to_vec()),
+        [name, rest @ ..] if *name == UI_DIALOGS.0 => (UI_DIALOGS.1, rest.to_vec()),
+        _ => (src, [parts, target].concat()),
+    }
+}
+
+fn resolve_in_module(root: &Path, in_src: &str, module_parts: &[&str], const_name: &str, original: &str) -> Result<String, String> {
+    let file = module_file(&root.join(in_src), module_parts).ok_or_else(|| format!("{SOURCE}: no file for `{original}`"))?;
     let src = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     if let Some(v) = find_str_const(&src, const_name) {
         return Ok(v);
     }
     // Follow `pub use path::{..., CONST, ...}` / `pub use path::CONST`.
     for target in reexport_targets(&src, const_name) {
-        let mut next = module_parts.to_vec();
-        if target.first() == Some(&"super") {
-            next.pop();
-            next.extend(target.iter().skip(1).copied());
-        } else if target.first() == Some(&"crate") {
-            next = target.iter().skip(1).copied().collect();
-        } else {
-            next.extend(target);
-        }
-        if let Ok(v) = resolve_in_module(root, &next, const_name, original) {
+        let (next_src, next) = reexported(in_src, module_parts, &target);
+        if let Ok(v) = resolve_in_module(root, next_src, &next, const_name, original) {
             return Ok(v);
         }
     }
     Err(format!("{SOURCE}: could not resolve `{original}` (`pub const {const_name}: &str` missing under {})", file.display()))
 }
 
-fn module_file(root: &Path, parts: &[&str]) -> Option<PathBuf> {
-    let base = root.join(UI_EGUI_SRC);
+fn module_file(base: &Path, parts: &[&str]) -> Option<PathBuf> {
     if parts.is_empty() {
         return Some(base.join("lib.rs"));
     }
-    let mut dir = base.clone();
+    let mut dir = base.to_path_buf();
     for (i, p) in parts.iter().enumerate() {
         let last = i + 1 == parts.len();
         if last {
@@ -469,5 +472,15 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     fn follows_a_wrapped_reexport() {
         let src = "pub use edits::{\n    CLEAR, RENAME_ACTION,\n    reset,\n};\n// pub use other::RENAME_ACTION;\n";
         assert_eq!(reexport_targets(src, "RENAME_ACTION"), vec![vec!["edits"]]);
+    }
+
+    #[test]
+    fn follows_a_reexport_to_the_module_it_names() {
+        let ui = "crates/ui-egui/src";
+        let from = |target: &'static str| reexported(ui, &["panels", "actions"], &target.split("::").collect::<Vec<_>>());
+        assert_eq!(from("edits"), (ui, vec!["panels", "actions", "edits"]));
+        assert_eq!(from("super::form"), (ui, vec!["panels", "form"]));
+        assert_eq!(from("crate::menus"), (ui, vec!["menus"]));
+        assert_eq!(from("vectorcraft_ui_dialogs::panels::keys"), ("crates/ui-dialogs/src", vec!["panels", "keys"]));
     }
 }

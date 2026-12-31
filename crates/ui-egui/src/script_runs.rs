@@ -39,6 +39,8 @@ pub fn poll(app: &mut VectorcraftApp) {
     if waiting_for_print(app) {
         return;
     }
+    // A script reads and measures type in the installed fonts.
+    let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
     let name = app.session.script_name().unwrap_or_default();
     let startup = app.session.startup_script_running();
     let shared = share_views(app);
@@ -46,15 +48,19 @@ pub fn poll(app: &mut VectorcraftApp) {
     let guard = crate::addons::dialogs::artboard_deletion_guard(app);
     let previous_guard = std::mem::replace(&mut app.session.artboard_deletion_guard, guard);
     // Between two queued runs, this pump starts the next one: it lists the printers listed when the
-    // runs were queued.
+    // runs were queued, and gets the workspaces and the Swatches panel's selection as they are now.
     if app.session.script_name().is_none() {
+        crate::panels::swatches::remember_selection(app);
         app.session.script_printers = app.queued_script_printers.clone();
+        app.session.script_workspaces = Some(crate::workspaces::for_script(&app.ui));
     }
     // A slice that changes the document the Home screen covers shows the document again.
     let covered = crate::menus::covered_document(app);
-    let pumped = app.session.script_pump();
+    // A name that an open dialog holds stays noted as free when the script writes that file.
+    let pumped = vectorcraft_engine::cmd::fileio::NewNames::apart(|| app.session.script_pump());
     crate::menus::reveal_changed(app, covered);
     app.session.script_printers = None;
+    app.session.script_workspaces = None;
     app.session.artboard_deletion_guard = previous_guard;
     if !app.session.script_running() {
         app.queued_script_printers = None;
@@ -71,6 +77,8 @@ pub fn poll(app: &mut VectorcraftApp) {
     script_run::forget::<GrowthQuestion>(app);
     script_run::settle_close(app);
     script_window::sync(app);
+    // The Swatches panel's selection and the open color dialogs follow the swatches it renamed or deleted.
+    color_picker::follow_swatch_renames(app);
     let boards = result.as_ref().ok().and_then(|r| r["activeArtboards"].as_array().cloned()).unwrap_or_default();
     match result {
         // The commands it ran are journaled now: a recording they no longer fit in names its limit.
@@ -97,12 +105,20 @@ pub fn poll(app: &mut VectorcraftApp) {
                     app.ui.status_startup_note_text.clear();
                 }
             }
+            // In a startup round, the message of a later run does not hide a workspace change left out.
+            if let Some(error) = crate::workspaces::apply_script_changes(app)
+                && startup
+            {
+                startup_failure_note(app, &name, &error);
+                app.status(format!("{name}: {error}"));
+            }
             // The jobs it prepared for a printer wait for the person's answer.
             script_run::ask_print(app);
         }
         Err(e) => ended_with_error(app, startup, e.to_string()),
     }
     startup_failures(app);
+    app.note_clipboard_import();
     app.sync_views();
     show_artboards(app, &boards);
 }
@@ -138,7 +154,8 @@ pub(crate) fn share_views(app: &mut VectorcraftApp) -> Vec<((u64, u64), WindowVi
     let shared: Vec<((u64, u64), WindowView)> = crate::doc_windows::windows(app)
         .into_iter()
         .filter_map(|window| {
-            let uid = app.session.documents().get(window.0)?.uid;
+            let st = app.session.documents().get(window.0)?;
+            let (uid, canvas) = (st.uid, st.doc.canvas);
             let v = crate::doc_windows::view(app, window)?;
             if !v.fitted || v.rect.width() <= 0.0 || v.rect.height() <= 0.0 {
                 return None;
@@ -147,7 +164,10 @@ pub(crate) fn share_views(app: &mut VectorcraftApp) -> Vec<((u64, u64), WindowVi
             let baseline = crate::state::zoom_baseline(print);
             let size = [f64::from(v.rect.width()) * scaling / baseline, f64::from(v.rect.height()) * scaling / baseline];
             let zoom = crate::state::zoom_display_percent(v.zoom, print) / 100.0;
-            Some(((uid, v.runtime_id), WindowView { center: v.center, zoom, zoom_baseline: baseline, rotation: v.rotation, size, screen_mode: mode }))
+            Some((
+                (uid, v.runtime_id),
+                WindowView { center: v.center, zoom, zoom_baseline: baseline, rotation: v.rotation, size, screen_mode: mode, canvas },
+            ))
         })
         .collect();
     app.session.window_views.clone_from(&shared);
@@ -156,14 +176,21 @@ pub(crate) fn share_views(app: &mut VectorcraftApp) -> Vec<((u64, u64), WindowVi
 
 /// Applies the zoom, center and screen mode a script assigned to the views from [`share_views`].
 pub(crate) fn take_views(app: &mut VectorcraftApp, shared: &[((u64, u64), WindowView)]) {
-    let (min, max) = WindowView::ZOOM_RANGE;
     for (key, before) in shared {
         let Some(now) = app.session.window_views.iter().find(|(k, _)| k == key).map(|(_, v)| *v) else { continue };
         if now == *before {
             continue;
         }
+        // The document's canvas after the run, which the script may have changed.
+        let (canvas, is_large) = app
+            .session
+            .documents()
+            .iter()
+            .find(|st| st.uid == key.0)
+            .map_or((before.canvas, false), |st| (st.doc.canvas, !st.doc.canvas.is_infinite() && st.doc.is_large_canvas()));
         if let Some(v) = crate::doc_windows::view_by_id_mut(app, *key) {
             if now.zoom != before.zoom {
+                let (min, max) = canvas.zoom_range_for(is_large);
                 v.zoom = (now.zoom * now.zoom_baseline).clamp(min, max);
             }
             v.center = now.center;
@@ -285,10 +312,10 @@ fn ask(app: &mut VectorcraftApp) -> bool {
         if dialog.kind == DialogKind::ColorPicker {
             // A picker that closed this frame answers the run in its own pump.
             if color_picker::script_picker(app).is_none()
-                && !script_run::busy(app)
+                && script_run::can_ask(app)
                 && let Some(color) = dialog.color
             {
-                color_picker::open_for_script(app, color, dialog.cmyk_document, dialog.profiles.clone());
+                color_picker::open_for_script(app, color, dialog.cmyk_document, dialog.profiles, dialog.picker_document.as_deref());
             }
         } else if script_run::can_ask(app) {
             script_run::open_notice(app, &dialog);
