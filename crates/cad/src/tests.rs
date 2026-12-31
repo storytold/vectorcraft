@@ -3171,8 +3171,9 @@ fn symbols_nested_too_deep_are_left_out_with_a_warning() {
     }
 }
 
-/// A brushed line inside 8 nested symbols is written as a plain line, with the warning when its brush art
-/// would write a symbol. Maximize Editability writes no brush art, so it gives no warning. `large` art
+/// A brushed line inside 8 nested symbols is written as the outline of its stroke, with the warning when
+/// its brush art would write a symbol. Maximize Editability writes a line and no brush art, so it gives no
+/// warning. `large` art
 /// spends the work limit of the check in a few copies: the warning then says that symbols may have been
 /// left out, unless one was found before that or the art shows none.
 #[test]
@@ -3256,7 +3257,8 @@ fn symbols_in_brush_art_nested_too_deep_give_a_warning() {
         store(&mut d, &[Brush { name: "Dots".into(), kind: BrushKind::Scatter(brush) }]);
         let out = export(&d, &DxfOptions { preserve, crop, ..opts(&d) }).unwrap();
         let what = format!("{art}, {preserve:?}, crop: {crop}, large: {large}");
-        assert_eq!(kinds(&out), ["LINE"], "{what}");
+        let stroke: &[&str] = if preserve == appearance { &["LWPOLYLINE", "HATCH"] } else { &["LINE"] };
+        assert_eq!(kinds(&out), stroke, "{what}");
         let nested: Vec<&str> = out.warnings.iter().map(String::as_str).filter(|w| [NESTED, NESTED_UNCHECKED].contains(w)).collect();
         assert_eq!(nested, Vec::from_iter(warning), "{what}: {:?}", out.warnings);
     }
