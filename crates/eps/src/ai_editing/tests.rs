@@ -26363,7 +26363,6 @@ fn paths_with_zig_zag_share_one_budget_for_their_effects() {
     let mut doc = Document::new(200.0, 100.0);
     let zigzag = fx("distort.zigZag", serde_json::json!({"size": 3.0, "relative": false, "ridges": 6, "points": "corner"}));
     let jagged = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(solid(SKY)))], effects: vec![zigzag], contents_index: None };
-    // An object's own style holds no Zig Zag; a style of the Graphic Styles panel does.
     let mut style = vectorcraft_doc::GraphicStyle::new("Jagged", jagged.clone());
     style.id = 7;
     doc.graphic_styles.push(style);
@@ -35207,21 +35206,182 @@ fn a_free_distort_on_a_fill_that_paints_nothing_warns_of_nothing() {
     }
 }
 
-/// Twist and Transform on an object that isn't linked to a graphic style are not written as a style
-/// of its own: the object reads back without live effects.
+/// Are `a` and `b` the same effect setting, their numbers within a thousandth of each other?
+fn same_value(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    match (a, b) {
+        (serde_json::Value::Array(a), serde_json::Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_value(a, b)),
+        _ => match (a.as_f64(), b.as_f64()) {
+            (Some(a), Some(b)) => (a - b).abs() < 1e-3,
+            _ => a == b,
+        },
+    }
+}
+
+/// A Zig Zag stays live within the reader's outline comparison limits. An outline with too many
+/// lines or too much length is written as its drawn look with a warning.
 #[test]
-fn distort_effects_on_an_unlinked_object_write_no_style() {
-    let cases = [fx("distort.twist", serde_json::json!({"angle": 30.0})), fx("distort.transform", serde_json::json!({"copies": 0, "moveH": 5.0}))];
-    for e in cases {
-        let what = e.id.clone();
-        let mut doc = Document::new(200.0, 100.0);
-        let n = plain_rect(&mut doc, "D", vec![e]);
-        put(&mut doc, n);
-        let p = shown(&export_ai_editing(&doc, &opts()).unwrap().program);
-        assert!(!p.contains("%AI9_BeginArtStyles") && !p.contains("(Anon 1) XW"), "{what}:\n{p}");
-        let back = read_back(&doc);
-        let n = &back.layers[0].children().unwrap()[0];
-        assert!(n.appearance.effects.is_empty(), "{what}: {n:?}");
+fn a_zig_zag_with_too_many_lines_is_its_drawn_look() {
+    // The five rectangles give 1,920 or 2,020 lines. The 100 large rectangles give 1,600 lines
+    // and about 300,000 points of outline length.
+    for (ridges, count, width, height, live) in [(95, 5, 30.0, 80.0, 1), (100, 5, 30.0, 80.0, 0), (3, 100, 700.0, 800.0, 0)] {
+        let (n, warnings, _) = read_one(|doc| {
+            let zig_zag = fx("distort.zigZag", serde_json::json!({"size": 2.0, "relative": false, "ridges": ridges, "points": "corner"}));
+            let subpaths: Vec<_> = (0..count)
+                .flat_map(|i| {
+                    let x = 10.0 + (width + 6.0) * f64::from(i % 10);
+                    let y = 10.0 + (height + 6.0) * f64::from(i / 10);
+                    shapes::rectangle(Rect::new(x, y, x + width, y + height)).subpaths.into_iter()
+                })
+                .collect();
+            let ap = Appearance { effects: vec![zig_zag], ..Appearance::basic(black_fill(), Paint::None, 0.0) };
+            Node::path(doc.alloc_id(), PathData::new(subpaths), ap)
+        });
+        assert_eq!(warnings.iter().any(|w| w == writer::OUTLINE_WORK), live == 0, "{ridges}: {warnings:?}");
+        assert_eq!(live_effects(&n), live, "{ridges}: {n:?}");
+    }
+}
+
+/// A zero-amount Pucker & Bloat stays live on a path with more than 2,000 lines.
+#[test]
+fn a_zero_amount_pucker_and_bloat_stays_live_on_a_path_with_many_lines() {
+    let (n, warnings, _) = read_one(|doc| {
+        let points: Vec<_> = (0..=2_001).map(|i| (10.0 + 0.05 * f64::from(i), 10.0 + f64::from(i % 2)).into()).collect();
+        let path = PathData::single(craft_geom::SubPath::polyline(&points, false));
+        let pucker = fx("distort.puckerBloat", serde_json::json!({"amount": 0.0}));
+        let ap = Appearance { effects: vec![pucker], ..Appearance::basic(Paint::None, black_fill(), 1.0) };
+        Node::path(doc.alloc_id(), path, ap)
+    });
+    assert!(!warnings.iter().any(|w| w == writer::OUTLINE_WORK), "{warnings:?}");
+    let [effect] = n.appearance.effects.as_slice() else { panic!("{:?}", n.appearance) };
+    assert_eq!((effect.id.as_str(), effect.visible, effect.params["amount"].as_f64()), ("distort.puckerBloat", true, Some(0.0)));
+}
+
+/// A Distort & Transform effect on a path or compound path that isn't linked to a graphic style is
+/// written as an art style of its own, and the object reads back at its size with the effect live.
+#[test]
+fn distort_effects_on_an_unlinked_path_stay_live() {
+    let cases = [
+        ("distort.twist", serde_json::json!({"angle": 30.0})),
+        ("distort.transform", serde_json::json!({"copies": 0, "moveH": 5.0})),
+        ("distort.transform", serde_json::json!({"copies": 2, "moveH": 42.0})),
+        ("distort.freeDistort", serde_json::json!({"corners": [[0.2, 0.0], [1.2, 0.0], [1.0, 1.0], [0.0, 1.0]]})),
+        ("distort.zigZag", serde_json::json!({"size": 4.0, "relative": false, "ridges": 3, "points": "corner"})),
+        ("distort.puckerBloat", serde_json::json!({"amount": 40.0})),
+    ];
+    for (id, params) in cases {
+        for compound in [false, true] {
+            let what = format!("{id} {params}, compound: {compound}");
+            let (n, warnings, p) = read_one(|doc| {
+                if !compound {
+                    return plain_rect(doc, "D", vec![fx(id, params.clone())]);
+                }
+                ring(doc, Appearance { effects: vec![fx(id, params.clone())], ..Appearance::basic(black_fill(), Paint::None, 0.0) })
+            });
+            assert!(!warnings.iter().any(|w| w == writer::DISTORTED_PATHS), "{what}: {warnings:?}");
+            assert!(p.contains("(Anon 1) XW"), "{what}:\n{p}");
+            assert_eq!(matches!(n.kind, NodeKind::Compound { .. }), compound, "{what}: {n:?}");
+            let [e] = n.appearance.effects.as_slice() else { panic!("{what}: {:?}", n.appearance) };
+            assert_eq!((e.id.as_str(), e.visible), (id, true), "{what}");
+            for (key, want) in params.as_object().unwrap() {
+                let got = &e.params[key];
+                assert!(same_value(got, want), "{what}, {key}: {got}");
+            }
+            let want = if compound { Rect::new(70.0, 10.0, 110.0, 50.0) } else { Rect::new(10.0, 10.0, 50.0, 40.0) };
+            let b = n.geometric_bounds().unwrap();
+            let near = |a: f64, b: f64| (a - b).abs() < 1e-2;
+            assert!(near(b.x0, want.x0) && near(b.y0, want.y0) && near(b.x1, want.x1) && near(b.y1, want.y1), "{what}: {b:?}");
+        }
+    }
+}
+
+/// A path whose geometry effect no art style holds is written as its drawn look, without the effect
+/// and with a warning.
+#[test]
+fn a_path_whose_distort_effect_no_style_holds_is_its_drawn_look() {
+    use serde_json::json;
+    let ramp = || Paint::Gradient(Box::new(GradientPaint::new(sunset())));
+    let turned = || fx("distort.transform", json!({"copies": 0, "rotate": 30.0}));
+    let cases = [
+        ("Roughen", black_fill(), Paint::None, vec![fx("distort.roughen", json!({"size": 10.0}))]),
+        ("Tweak", black_fill(), Paint::None, vec![fx("distort.tweak", json!({"h": 20.0, "v": 20.0}))]),
+        ("a random Transform", black_fill(), Paint::None, vec![fx("distort.transform", json!({"moveH": 9.0, "random": true}))]),
+        ("a turned gradient", ramp(), Paint::None, vec![turned()]),
+        ("a turned stroke", black_fill(), solid(SKY), vec![turned()]),
+        ("a Transform beside a Round Corners", black_fill(), Paint::None, vec![turned(), fx("stylize.roundCorners", json!({"radius": 5.0}))]),
+    ];
+    for (what, fill, stroke, effects) in cases {
+        let (n, warnings, _) = read_one(|doc| styled_rect(doc, "D", Rect::new(10.0, 10.0, 50.0, 40.0), fill, stroke, effects));
+        assert_eq!(warnings.iter().filter(|w| *w == writer::DISTORTED_PATHS).count(), 1, "{what}: {warnings:?}");
+        assert_eq!(live_effects(&n), 0, "{what}: {n:?}");
+    }
+}
+
+/// A path with an opacity mask under Pucker & Bloat, which the reader keeps as its drawn look, and a
+/// symbol whose opacity mask holds a path with Zig Zag, written as its art because its instance has an
+/// effect, lose these effects with the warning.
+#[test]
+fn distorted_paths_with_a_mask_and_in_a_copied_mask_give_the_warning() {
+    let bloat = || vec![fx("distort.puckerBloat", serde_json::json!({"amount": 40.0}))];
+    let zig_zag = || vec![fx("distort.zigZag", serde_json::json!({"size": 4.0, "relative": false}))];
+    let (n, warnings, _) = read_one(|doc| {
+        let art = square(doc, Rect::new(10.0, 10.0, 30.0, 40.0), SKY);
+        with_mask(plain_rect(doc, "D", bloat()), art)
+    });
+    assert!(warnings.iter().any(|w| w == writer::DISTORTED_PATHS), "{warnings:?}");
+    assert_eq!(live_effects(&n), 0, "{n:?}");
+    for (turned, warns) in [(false, false), (true, true)] {
+        let (_, warnings, _) = read_one(|doc| {
+            let art = plain_rect(doc, "D", zig_zag());
+            let masked = masked_square(doc, art);
+            doc.symbols.push(Symbol { dynamic: false, name: "Edge".into(), art: Arc::new(masked) });
+            let mut placed = instance(doc, "Edge", Affine::IDENTITY);
+            if turned {
+                placed.appearance.effects.push(fx("distort.twist", serde_json::json!({"angle": 30.0})));
+            }
+            placed
+        });
+        assert_eq!(warnings.iter().any(|w| w == writer::DISTORTED_PATHS), warns, "turned: {turned}, {warnings:?}");
+    }
+}
+
+/// How many effects `n` and the objects in it have.
+fn live_effects(n: &Node) -> usize {
+    let mut count = 0;
+    n.walk(&mut |m| count += m.appearance.effects.len());
+    count
+}
+
+/// A path that no art style is looked for has the warning too: one in a symbol's own art and a
+/// clipping path. A guide, which draws nothing, and a path that keeps its effect have none.
+#[test]
+fn a_distorted_path_outside_the_styled_objects_gives_the_warning() {
+    let jagged = |doc: &mut Document| plain_rect(doc, "D", vec![fx("distort.zigZag", serde_json::json!({"size": 4.0, "relative": false}))]);
+    let cases: [(&str, bool, fn(&mut Document, Node) -> Node); 4] = [
+        ("symbol", true, |doc, n| {
+            doc.symbols.push(Symbol { dynamic: false, name: "Edge".into(), art: Arc::new(n) });
+            instance(doc, "Edge", Affine::IDENTITY)
+        }),
+        ("clipping path", true, |doc, mut n| {
+            if let NodeKind::Path { clipping, .. } = &mut n.kind {
+                *clipping = true;
+            }
+            let art = square(doc, Rect::new(10.0, 10.0, 90.0, 60.0), SKY);
+            group(doc, vec![n, art], true)
+        }),
+        ("guide", false, |_, mut n| {
+            if let NodeKind::Path { guide, .. } = &mut n.kind {
+                *guide = true;
+            }
+            n
+        }),
+        ("path", false, |_, n| n),
+    ];
+    for (what, warns, make) in cases {
+        let (_, warnings, _) = read_one(|doc| {
+            let n = jagged(doc);
+            make(doc, n)
+        });
+        assert_eq!(warnings.iter().any(|w| w == writer::DISTORTED_PATHS), warns, "{what}: {warnings:?}");
     }
 }
 

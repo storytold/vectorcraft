@@ -303,7 +303,10 @@ private editing data. VectorCraft:
   one whose pixels don't fit within the 512 MB limit in its drawn look and once more; where other images, or their
   copies for these effects, don't fit within that limit, or other art, a symbol, a pattern or a brush doesn't fit within the
   object limit, the images with Transforms, or with a Warp and these effects, are all written as their drawn look, and only
-  where that doesn't make enough room are the other images written without these effects too. Other objects with
+  where that doesn't make enough room are the other images written without these effects too. A path or compound path
+  painted with solid colors and no brush, not linked to a graphic style, keeps one Transform, Twist, Free Distort, Zig Zag or Pucker & Bloat effect the
+  same way, where VectorCraft's reader reads it as it is on such a path linked to a style. A path or compound path whose geometry effect the data can't hold, such as
+  Roughen, Tweak or a Transform with Random, is written as its drawn look with a warning. Other objects with
   live effects are written as their vector art with their geometry effects applied, and their other effects, such as
   Drop Shadow, the glows and Feather, are left out with a warning. A path, compound path, group, symbol instance, gradient mesh, blend, envelope or type object linked to a graphic style names it when it has the style's
   appearance and the style is written; other links to graphic styles, those on a styled group's members and those of
