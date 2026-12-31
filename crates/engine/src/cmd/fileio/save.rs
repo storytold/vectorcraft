@@ -988,11 +988,12 @@ const LINKS_LEFT_OUT: &[&str] = &["placed document", " files that the saved file
 const LINKS_NOT_LOOKED_FOR: &[&str] = &["placed document", " may link to files that the saved file does not include"];
 
 /// Parts of the notes that count or list what they are about: RGB colors and images in a CMYK
-/// document, placed documents and linked images written as their previews, placed documents whose linked
-/// files are not included or may not be, and missing fonts.
-const COUNTING: [&[&str]; 6] = [
+/// document, placed documents and linked images written as their previews, placed documents that show
+/// nothing, placed documents whose linked files are not included or may not be, and missing fonts.
+const COUNTING: [&[&str]; 7] = [
     &[vectorcraft_pdf::CMYK_DOCUMENT],
     &["placed document", " output as "],
+    &["placed document", " nothing: neither "],
     &["linked image", " output as "],
     LINKS_LEFT_OUT,
     LINKS_NOT_LOOKED_FOR,

@@ -1016,7 +1016,9 @@ pub use layer::{can_collect_in_new, can_collect_selection, can_toggle_layer_clip
 pub use layerpanel::{RowsTaken, can_build_layers, can_release_to_layers, rows_taken};
 /// How far `object.nudge` moves with its params.
 pub use object::nudge_distance;
-pub(crate) use object::{add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
+pub(crate) use object::{
+    KEY_OBJECT_EACH, add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning,
+};
 pub(crate) use object::{
     aligned_symbols, fit_released_clips, keep_aligned_in, refresh_clips, refresh_pixel_aligned, released_clips, snaps_after_edit,
 };
@@ -1179,8 +1181,9 @@ pub use brushsym::symbol_in_use;
 /// and the Control bar read them).
 pub use brushsym::{instance_changed, picked_nested_symbol};
 
-/// The variants of dynamic symbols worked out again after an edit, and those nothing draws deleted.
-pub(crate) use brushsym::{drop_unused_variants, refresh_symbol_variants};
+/// The variants of dynamic symbols worked out again after an edit, those nothing draws deleted, and whether
+/// two documents have the same symbols.
+pub(crate) use brushsym::{drop_unused_variants, refresh_symbol_variants, same_symbols};
 
 /// The byte order of UTF-16 text without a byte-order mark, by Import Data Sets' rule (the Graph
 /// Data window reads files by it too).
