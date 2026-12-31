@@ -190,7 +190,7 @@ pub use screens::{
     builtin_presets as screen_export_builtin_presets, file_names as screen_file_names, first_file as screen_first_file,
     first_file_at as screen_first_file_at, layers_with_art as screen_layers_with_art, naming_time as screen_naming_time,
     preset_list as screen_export_preset_list, preset_rows as screen_preset_rows, readable_settings as readable_screen_settings,
-    validate_naming as validate_screen_naming,
+    validate_naming as validate_screen_naming, written_stem,
 };
 pub(crate) use screens::{
     PARAM_KEYS as SCREEN_PARAM_KEYS, REMEMBER_ONLY as SCREEN_EXPORT_REMEMBER_ONLY, ROW_KEYS as SCREEN_ROW_KEYS,
@@ -291,7 +291,8 @@ pub use formats::{
     UNASSOCIATED_EXTS, builtin_open_filters, export_extensions, extension, file_stem, format, format_for_name, has_own_title, importer_formats,
     label_sort_key, library_open_filters, open_extensions, open_exts, open_filters, open_filters_with, opens_as_other, opens_with_importer,
     place_dialog_filters, place_exts, place_filters, places_with_importer, plugin_formats, read_extensions, read_formats, readable_format,
-    readable_format_for_name, reads_as_dwg, title_stem, titled_for_export, unwritten_in_this_build, writable_format, written_formats,
+    readable_format_for_name, reads_as_dwg, title_file_stem, title_stem, titled_for_export, unwritten_in_this_build, writable_format,
+    written_formats,
 };
 pub(crate) use formats::{DOC_FILE, DOCX_FILE, RTF_FILE, TEXT_FILE, described, is_own_title, reads, writes};
 

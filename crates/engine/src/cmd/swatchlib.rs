@@ -978,7 +978,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let names = names_param(p, C)?;
     let st = s.doc()?;
-    let name = text_param(p, "name", C)?.map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| stem(&st.title()).to_string(), str::to_string);
+    let name = text_param(p, "name", C)?.map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| st.save_stem(), str::to_string);
     let mut lib = document_library(&st.doc, &names, name, false, C)?;
     // The colors on screen are those of the document's own profiles.
     let (bytes, limited) = with_active(doc_cms(&st.doc), || {
