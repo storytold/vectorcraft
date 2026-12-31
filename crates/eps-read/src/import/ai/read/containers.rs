@@ -4195,6 +4195,9 @@ impl<'a> Reader<'a> {
             let look = self.copy_of(&look);
             if fits {
                 self.masked_looks.insert(to, look);
+                if self.shadows_in_look.contains(&from) {
+                    self.shadows_in_look.insert(to);
+                }
             } else {
                 drawn.insert(to, look);
             }
@@ -5360,6 +5363,7 @@ impl<'a> Reader<'a> {
             self.keep_envelope_type(p.siblings);
         }
         let scale = self.space_scale();
+        let symbols_scaled = self.symbol_scale().is_some();
         let pages = self.pages_in_doc();
         let drawn = self.frames.last_mut().and_then(|f| {
             let at = only_kept(&f.children, p.siblings, &self.legacy_left_out)?;
@@ -5424,16 +5428,30 @@ impl<'a> Reader<'a> {
         if drawn.extras().mask.as_ref().is_some_and(|m| holds_text_slot(&m.art, 0) || masks_with_text_slot(&m.art, 0)) {
             (shown.extras_mut().mask, plain.extras_mut().mask) = (None, None);
         }
+        // The type of symbols isn't made yet either: an instance of one with type draws nothing here.
+        let unmade = |art: &Node| holds_text_slot(art, 0) || masks_with_text_slot(art, 0);
+        let both = [&shown, &plain];
+        let symbols = crate::import::ai::envelope_symbols::Shown::of(both, &self.doc, &self.symbol_guides, symbols_scaled, &unmade);
+        // An instance that cannot be drawn prevents comparison of the two looks.
+        if symbols.is_none() && both.into_iter().any(crate::import::ai::envelope_symbols::holds_instance) {
+            self.warn(crate::import::ai::envelope::DRAWN);
+            return;
+        }
         // Each way to draw it takes a check, until one draws alike or its effects need more than is left
-        // for them: as its data gives it, with the strokes of its paths at their own weight, then both on
-        // the grid the file saves for a warp, which a warp that was scaled may need, since its data keeps
-        // its contents at another size.
+        // for them: as its data gives it, mapped from the box of the symbols' art where it holds instances
+        // and then from the box the document measures them by, each with the strokes of its paths at their
+        // own weight too, then all on the grid the file saves for a warp, which a warp that was scaled may
+        // need, since its data keeps its contents at another size.
         let mut ways = std::collections::VecDeque::new();
         for kind in std::iter::once(kind).chain(on_grid) {
-            let unbent = crate::import::ai::envelope::unbent_strokes(&kind);
-            ways.push_back((kind, true));
-            ways.extend(unbent.map(|kind| (kind, true)));
+            let from_art = symbols.as_ref().and_then(|symbols| symbols.from_art(&p.obj, &kind, scale));
+            for kind in from_art.into_iter().chain([kind]) {
+                let unbent = crate::import::ai::envelope::unbent_strokes(&kind);
+                ways.push_back((kind, true));
+                ways.extend(unbent.map(|kind| (kind, true)));
+            }
         }
+        let on_layer = (layer, symbols.as_ref());
         let (mut alike, mut nearest) = (false, crate::import::ai::envelope::Nearest::default());
         while !alike
             && self.envelope_checks > 0
@@ -5442,7 +5460,7 @@ impl<'a> Reader<'a> {
             self.envelope_checks -= 1;
             (envelope.kind, shown.kind) = (kind.clone(), kind);
             let most = crate::import::ai::envelope::MAX_ANY;
-            match crate::import::ai::envelope::drawn_alike(&shown, &plain, layer, &shared, pages, &mut self.envelope_spent, most) {
+            match crate::import::ai::envelope::drawn_alike_with(&shown, &plain, on_layer, &shared, pages, &mut self.envelope_spent, most) {
                 Ok(()) => alike = true,
                 Err(_) if self.envelope_spent.refused => {
                     nearest = Default::default();
@@ -5465,7 +5483,7 @@ impl<'a> Reader<'a> {
         {
             self.envelope_checks -= 1;
             (envelope.kind, shown.kind) = (kind.clone(), kind);
-            alike = crate::import::ai::envelope::drawn_alike(&shown, &plain, layer, &shared, pages, &mut self.envelope_spent, any).is_ok();
+            alike = crate::import::ai::envelope::drawn_alike_with(&shown, &plain, on_layer, &shared, pages, &mut self.envelope_spent, any).is_ok();
         }
         if !alike {
             self.warn(crate::import::ai::envelope::DRAWN);
@@ -7888,6 +7906,7 @@ mod tests {
         let look = group_of(51, vec![leaf(52), leaf(53)], false);
         let mut reader = Reader::new(&[]);
         reader.masked_looks.insert(NodeId(50), look.clone());
+        reader.shadows_in_look.insert(NodeId(50));
         reader.open(Kind::Group, false).unwrap();
         reader.frames.last_mut().unwrap().children = vec![leaf(2), leaf(1)];
         reader.after_object = true;
@@ -7899,6 +7918,9 @@ mod tests {
         assert_eq!(reader.nodes - before, 4);
         let masked: Vec<bool> = reader.frames.last().unwrap().children.iter().map(|n| n.extras().mask.is_some()).collect();
         assert_eq!(masked, [true, true]);
+        // The copied look holds the shadows that the first one does.
+        let looks: std::collections::HashSet<NodeId> = reader.masked_looks.keys().copied().collect();
+        assert_eq!((looks.len(), &reader.shadows_in_look), (2, &looks));
 
         // Groups that make the frames too deep for the document once the file is read.
         for warped in [false, true] {

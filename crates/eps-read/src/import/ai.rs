@@ -22,6 +22,7 @@ mod blend;
 mod brush;
 mod brushed_type;
 mod envelope;
+mod envelope_symbols;
 mod frames;
 mod image_look;
 mod lex;

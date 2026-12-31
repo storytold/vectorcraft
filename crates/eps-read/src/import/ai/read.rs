@@ -1123,6 +1123,9 @@ struct Reader<'a> {
     mask_tail: bool,
     /// The images whose alpha channel became their opacity mask.
     alpha_masked: HashSet<NodeId>,
+    /// The images with a Warp or Transforms whose drawn look holds their shadows, glows, feathers and
+    /// blurs too.
+    shadows_in_look: HashSet<NodeId>,
     nodes: usize,
     /// How many `nodes` there may be.
     node_room: types::NodeRoom,
@@ -1855,6 +1858,7 @@ impl<'a> Reader<'a> {
             image_tail: false,
             mask_tail: false,
             alpha_masked: HashSet::new(),
+            shadows_in_look: HashSet::new(),
             nodes: 0,
             node_room,
             unsupported: BTreeSet::new(),

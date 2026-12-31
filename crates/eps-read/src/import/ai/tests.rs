@@ -24445,6 +24445,87 @@ fn a_warp_envelope_opens_live() {
     }
 }
 
+/// The warp envelope with bend 50 of the symbol instance `placed`, whose drawn art is `drawn`, in a file
+/// with the symbol definitions `defs`.
+fn bent_instance(defs: &str, placed: &str, drawn: &str) -> Structure {
+    let body = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), &warp_keys(1, 0.5, 0.0, 0.0, 0), placed, 1, drawn);
+    read_ok(&format!("{}{}", symbols(defs), layer(&body)))
+}
+
+/// The warp of [`bent_instance`], with the bend `bend`.
+fn arc_bent(bend: f64) -> vectorcraft_doc::live::EnvelopeKind {
+    vectorcraft_doc::live::EnvelopeKind::Warp { style: "arc".into(), bend, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET }
+}
+
+/// An envelope around a symbol instance opens live where its drawn art is the symbol's art bent from
+/// the box of that art, and maps from that box, in a group too. It also opens where the art is bent from
+/// the 20 pt square that a document measures an instance by. Drawn art bent another way stays, and so
+/// does that of a symbol with type, which isn't made yet.
+#[test]
+fn an_envelope_around_a_symbol_instance_opens_live() {
+    // The dot is 4 pt wide, so its instance fills 40 20 160 80, and the square fills -200 -100 400 200.
+    let placed = instance("Dot", [30.0, 0.0, 0.0, -15.0, 100.0, 50.0]);
+    let grouped = format!("u\n{placed}U\n9 () XW\n{RED}{}f\n", rect_path(90.0, 40.0, 110.0, 60.0));
+    let (art_box, square) = (Rect::new(40.0, 20.0, 160.0, 80.0), Rect::new(-200.0, -100.0, 400.0, 200.0));
+    let defs = symbol("Dot", &dot(), 5);
+    for (what, content, source) in [("the art", &placed, art_box), ("a group", &grouped, art_box), ("the square", &placed, square)] {
+        let r = bent_instance(&defs, content, &drawn_box(&arc_bent(50.0), source, art_box));
+        let a = art(&r.doc);
+        let (members, ..) = live_envelope(&a[0]);
+        let mut shown = vec![];
+        for n in members {
+            n.walk(&mut |n| shown.extend(if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { Some(symbol.clone()) } else { None }));
+        }
+        assert_eq!(shown, ["Dot"], "{what}");
+        let got = vectorcraft_doc::live::envelope_source(&a[0]).expect("a source").bounds;
+        let off = [got.x0 - source.x0, got.y0 - source.y0, got.x1 - source.x1, got.y1 - source.y1];
+        assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}: {got:?}");
+        assert!(r.warnings.is_empty(), "{what}: {:?}", r.warnings);
+    }
+    let typed = symbol("Dot", &(dot() + &slot_object(0)), 5);
+    // Another dot 400 pt above the drawn one, which that drawn art doesn't have.
+    let two = symbol("Dot", &format!("{}{RED}{}f\n", dot(), rect_path(-2.0, -31.0, 2.0, -27.0)), 5);
+    let square_art = drawn_box(&arc_bent(50.0), square, art_box);
+    let bent = |bend: f64| drawn_box(&arc_bent(bend), art_box, art_box);
+    for (what, defs, drawn) in [("another bend", &defs, bent(-50.0)), ("type", &typed, bent(50.0)), ("a dot left out", &two, square_art)] {
+        let r = bent_instance(defs, &placed, &drawn);
+        assert!(matches!(art(&r.doc)[0].kind, NodeKind::Group { .. }), "{what}");
+        assert!(r.warnings.iter().any(|w| w == super::envelope::DRAWN), "{what}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn an_envelope_keeps_its_drawn_look_when_only_that_look_has_an_undrawable_instance() {
+    let defs = symbol("Dot", &(dot() + &slot_object(0)), 5);
+    let placed = instance("Dot", [0.1, 0.0, 0.0, -0.1, 100.0, 50.0]);
+    let drawn = drawn_content(&arc_bent(50.0)) + &placed;
+    let r = bent_instance(&defs, &envelope_content(), &drawn);
+    let a = art(&r.doc);
+    assert!(matches!(a[0].kind, NodeKind::Group { .. }));
+    assert!(a[0].children().unwrap().iter().any(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })));
+    assert!(r.warnings.iter().any(|w| w == super::envelope::DRAWN), "{:?}", r.warnings);
+}
+
+/// An envelope around an instance of a symbol with 9-slice guides opens live where the corners of the
+/// symbol's art keep their size in its drawn art, and keeps drawn art with the corners scaled.
+#[test]
+fn an_envelope_around_a_sliced_symbol_instance_opens_live() {
+    // The blue corner, 5 pt wide, is the part above and to the left of the guides.
+    let tile = format!("{RED}{}f\n{BLUE}{}f\n", rect_path(-10.0, -10.0, 10.0, 10.0), rect_path(-10.0, -10.0, -5.0, -5.0));
+    let guides = "%_1 /Bool (AI13PatternEnableGuides) ,\n%_5 15 15 5 0 0 /RealMatrix\n%_ (AI13Pattern9SliceScalingGridKey) ,\n";
+    let defs = symbol("Tile", &tile, 5).replacen("%_;\n", &format!("{guides}%_;\n"), 1);
+    assert!(defs.contains(guides), "{defs}");
+    let placed = instance("Tile", [6.0, 0.0, 0.0, -3.0, 100.0, 50.0]);
+    let whole = Rect::new(40.0, 20.0, 160.0, 80.0);
+    for (corner, live) in [((5.0, 5.0), true), ((30.0, 15.0), false)] {
+        let blue = drawn_box(&arc_bent(50.0), whole, Rect::new(40.0, 20.0, 40.0 + corner.0, 20.0 + corner.1)).replacen(RED, BLUE, 1);
+        let r = bent_instance(&defs, &placed, &(drawn_box(&arc_bent(50.0), whole, whole) + &blue));
+        assert_eq!(matches!(art(&r.doc)[0].kind, NodeKind::Envelope { .. }), live, "{corner:?}: {:?}", r.warnings);
+        assert!(r.doc.symbol_nine_slice("Tile").is_none(), "{corner:?}: the document gets its guides after its type is made");
+        assert_eq!(r.symbol_guides, [("Tile".to_string(), Some([5.0, 15.0, 15.0, 5.0]))], "{corner:?}");
+    }
+}
+
 /// The contents of a live envelope painted before any color operator, and the drawn art kept to
 /// check the envelope with, are both in the document's black. So are the contents of an envelope
 /// that waits for its type.
@@ -32321,6 +32402,41 @@ fn an_art_brushed_path_whose_look_has_an_image_of_its_shadow_opens_where_they_ma
     for (what, def, style, image, ribbon, want) in cases {
         let look = format!("{image}{ribbon}");
         assert_eq!(ribbon_line_effects(def, &with_effects(style, SHARP_SHADOW), &look), want, "{what}");
+    }
+}
+
+/// An image with a Transform and a shadow opens with both whether its drawn look holds the shadow as an
+/// image or leaves it out, and keeps a look whose shadow is elsewhere.
+#[test]
+fn an_image_whose_look_has_an_image_of_its_shadow_opens_where_they_match() {
+    let image = |x: f64| raster7("", &format!("[ 40 0 0 40 {x} 60 ]"), (1, 1), "XI", "%FF0000\n") + "N\n";
+    // The image moves to 40 to 80 across and 20 to 60 up the page, so its shadow fills 43 to 83 across
+    // and 8 to 48 up, drawn here in pixels of half a point.
+    let shadow_at = |x: f64, top: f64| {
+        let row = |sample: &str| format!("%{}\n", sample.repeat(80));
+        let (color, alpha) = (row("000000").repeat(80), row("BF").repeat(80));
+        format!("%AI5_File:\n%AI5_BeginRaster\n[ 0.5 0 0 0.5 {x} {top} ] 0 0 80 80 80 80 8 3 1 0 0 0 XI\n{color}{alpha}%AI5_EndRaster\nF\n")
+    };
+    // Blend modes: 0 Normal, 1 Multiply, 2 Screen. The drawn shadow is in Normal, which draws black as
+    // Multiply does and not as Screen does.
+    let cases = [
+        ("the shadow where it falls", shadow_at(43.0, 48.0), 0, true),
+        ("a shadow in Multiply", shadow_at(43.0, 48.0), 1, true),
+        ("a shadow in Screen", shadow_at(43.0, 48.0), 2, false),
+        ("no shadow", String::new(), 1, true),
+        ("the shadow above the image", shadow_at(43.0, 90.0), 0, false),
+        ("the shadow of the image that isn't moved", shadow_at(23.0, 48.0), 0, false),
+    ];
+    for (what, shadow, blend, live) in cases {
+        let effect = SHARP_SHADOW.replace("2 /Int (blnd)", &format!("{blend} /Int (blnd)"));
+        let styles = with_effects(&distort_styles("Adobe Transform", MOVE_20, None), &effect);
+        let r = read_ok(&format!("{styles}{}", layer(&bent(&format!("{shadow}{}", image(40.0)), &image(20.0)))));
+        let a = art(&r.doc);
+        let [object] = a.as_slice() else { panic!("{what}: {a:#?}") };
+        let ids: Vec<_> = object.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+        let want: &[&str] = if live { &["stylize.dropShadow", "distort.transform"] } else { &[] };
+        assert_eq!((matches!(object.kind, NodeKind::Image(_)), ids.as_slice()), (live, want), "{what}: {:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), !live, "{what}: {:?}", r.warnings);
     }
 }
 
