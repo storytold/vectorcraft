@@ -91,6 +91,7 @@ pub mod pattern;
 pub mod perspective;
 mod pixels;
 pub use pixels::{DarknessAndAlpha, GraySource, ImageObjectSample, NotCmyk, PixelPick, bilevel_coverage, header_size};
+mod painted_styles;
 pub mod placed_document;
 pub mod plugin_data;
 pub mod png_rows;
