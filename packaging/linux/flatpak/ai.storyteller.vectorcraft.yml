@@ -105,8 +105,8 @@ modules:
       - install -Dm755 target/release/vectorcraft /app/bin/vectorcraft
       # The fonts the program reads from ../share/vectorcraft/fonts beside /app/bin.
       - cargo --offline run --locked -p xtask -- font-folder --packaged /app/share/vectorcraft/fonts /app/bin/vectorcraft
-      - install -Dm644 NOTICE /app/share/doc/vectorcraft/NOTICE
-      - bash -euc '. packaging/env.sh; copy_bundled_font_licences /app/share/doc/vectorcraft/assets/fonts/OFL-'
+      - install -Dm644 -t /app/share/doc/vectorcraft NOTICE ASSETS.md LICENSE-MIT LICENSE-APACHE
+      - bash -euc '. packaging/env.sh; copy_bundled_font_licences /app/share/doc/vectorcraft/assets/fonts/OFL-; copy_notice_licenses /app/share/doc/vectorcraft'
       - install -Dm644 packaging/linux/ai.storyteller.vectorcraft.desktop /app/share/applications/ai.storyteller.vectorcraft.desktop
       - install -Dm644 packaging/linux/ai.storyteller.vectorcraft.mime.xml /app/share/mime/packages/ai.storyteller.vectorcraft.xml
       - mkdir -p /app/share/icons && cp -R assets/app-icon/hicolor /app/share/icons/
