@@ -9586,6 +9586,7 @@ dependencies = [
  "image",
  "kurbo",
  "memchr",
+ "read-fonts 0.46.0",
  "ruzstd",
  "serde_json",
  "skrifa 0.47.0",

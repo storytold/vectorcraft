@@ -41,6 +41,7 @@ mod cid;
 mod data;
 mod file_fonts;
 mod font_info;
+mod glyph_list;
 mod graphics;
 mod interp;
 mod lex;

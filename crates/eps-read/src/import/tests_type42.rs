@@ -78,6 +78,22 @@ fn a_glyph_name_says_its_character_whatever_its_code() {
     assert_eq!(texts(&r).iter().map(|t| t.plain_text()).collect::<String>(), "€-");
 }
 
+/// A name of the Adobe Glyph List that `CharStrings` doesn't have finds its letter's glyph in the
+/// font's character map: the string is as wide as that glyph, not as `.notdef`.
+#[test]
+fn a_listed_name_without_a_char_string_finds_its_glyph_by_its_letter() {
+    let (h, _) = glyph('H');
+    let (_, caron) = glyph('č');
+    let program = font(&[h]).replace("Encoding 1 /g1 put", "Encoding 1 /ccaron put");
+    let r = read(&format!("{program}/Plain42 findfont 40 scalefont setfont 10 20 moveto (\\001) show 0 0 (\\001) stringwidth pop 10 rectfill"));
+    assert_eq!(texts(&r).iter().map(|t| t.plain_text()).collect::<String>(), "č");
+    let o = objects(&r.document);
+    let bar = o.iter().find(|n| matches!(n.kind, NodeKind::Path { .. })).unwrap();
+    let notdef = super::type42::advance(FONT, 0);
+    assert!((notdef - caron).abs() > 0.01, "the font's .notdef is as wide as the letter");
+    assert!((bounds(bar).width() - 40.0 * caron).abs() < 0.05, "{o:#?}");
+}
+
 /// A glyph of the bundled font with an outline that the character map doesn't reach (an
 /// alternate form) and whose name says no character.
 fn alternate_glyph() -> u32 {
