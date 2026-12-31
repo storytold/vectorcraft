@@ -6,8 +6,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::absolute_path;
 use super::load::{KnownFiles, ResolvedFile};
+use super::{absolute_path, format, format_for_name};
 use crate::DocState;
 use crate::cmd::{Result, bad, is_reading_saved_step};
 
@@ -98,28 +98,120 @@ fn real_path(file: &str) -> String {
     ResolvedFile::new(file).real().and_then(Path::to_str).unwrap_or(file).to_string()
 }
 
-/// The files a document was read from that hold something it lacks, for a write checked after the
-/// document may have changed or closed ([`super::lossy_source`]).
+/// The file of an open document, which a write under another name (a link to it) must not replace
+/// with a file of another format.
+#[derive(Clone, Debug)]
+struct OpenDrawing {
+    file: String,
+    /// The format used to save or import the file, when known.
+    format: Option<&'static str>,
+}
+
+impl OpenDrawing {
+    /// The own file of `st`, else the one it was read from. None when reading that file left things
+    /// out: `acknowledgeLoss` decides about it.
+    fn of(st: &DocState) -> Option<Self> {
+        let own = st.path.as_deref().map(|path| (path, Some(st.format)));
+        let converted =
+            || st.converted_from().map(|from| (from.path.as_str(), format(&from.format).or_else(|| format_for_name(&from.path)).map(|f| f.id)));
+        let imported = || st.imported_from.as_deref().map(|path| (path, format_for_name(path).map(|f| f.id)));
+        // An import with options of its own leaves only the file its links are named from.
+        let links = || st.links_from.as_deref().map(|path| (path, None));
+        let (file, format) = own.or_else(converted).or_else(imported).or_else(links)?;
+        let resolved = ResolvedFile::new(file);
+        if lossy_files(st).any(|(lossy, _)| resolved.is(lossy)) {
+            return None;
+        }
+        Some(Self { file: file.to_string(), format })
+    }
+
+    /// Whether writing `target` would replace the drawing with another format: `target` leads to the
+    /// drawing, and its name or `written`, the id of the format the write has when that is known,
+    /// gives another format than the drawing's. The drawing's own path is never refused.
+    fn is_replaced_by(&self, target: &str, written: Option<&str>) -> bool {
+        let named = format_for_name(target).map(|f| f.id);
+        if named.or(written).is_some() && [named, written].into_iter().flatten().all(|format| Some(format) == self.format) {
+            return false;
+        }
+        let resolved = ResolvedFile::new(target);
+        resolved.real().is_some() && resolved.is(&self.file) && !self.is_own_path(target)
+    }
+
+    /// Whether `target` is the path of the drawing itself: the same name in the same folder.
+    fn is_own_path(&self, target: &str) -> bool {
+        let (own, target) = (absolute_path(&self.file), absolute_path(target));
+        let (own, target) = (Path::new(&own), Path::new(&target));
+        let folder = |path: &Path| path.parent().map(|folder| real_path(&folder.to_string_lossy()));
+        own.file_name() == target.file_name() && folder(own) == folder(target)
+    }
+}
+
+/// The files a document was read from that hold something it lacks, and its own file, for a write
+/// checked after the document may have changed or closed ([`super::lossy_source`]).
 #[derive(Clone, Debug)]
 pub struct LossySource {
     files: Vec<FileLosses>,
     unlisted: Vec<String>,
     replaced: Vec<String>,
     acknowledged: Vec<String>,
+    drawing: Option<OpenDrawing>,
+    /// The id of the format the write has, when its name may give another one or none.
+    written: Option<&'static str>,
 }
 
 impl LossySource {
-    /// Those of `st`, for a write with params `p` ([`acknowledged_files`]); none when it lacks
-    /// nothing of any file it was read from.
-    pub(super) fn of(st: &DocState, p: &Value) -> Option<Self> {
-        let files: Vec<FileLosses> = lossy_files(st).map(|(file, losses)| FileLosses { file: file.to_string(), losses: losses.to_vec() }).collect();
+    /// The protected files of `st`, with any file-specific acknowledgments from `p`. When
+    /// `acknowledge_loss` is true, only an independently protected drawing is kept.
+    pub(super) fn of(st: &DocState, p: &Value, acknowledge_loss: bool) -> Option<Self> {
+        let asks = !acknowledge_loss;
+        let files: Vec<FileLosses> =
+            lossy_files(st).filter(|_| asks).map(|(file, losses)| FileLosses { file: file.to_string(), losses: losses.to_vec() }).collect();
         let OtherLosses { unlisted, replaced, .. } = &st.other_losses;
-        (!files.is_empty() || !unlisted.is_empty()).then(|| Self {
+        let source = Self {
             files,
-            unlisted: unlisted.clone(),
+            unlisted: if asks { unlisted.clone() } else { Vec::new() },
             replaced: replaced.clone(),
             acknowledged: acknowledged_files(p),
-        })
+            drawing: OpenDrawing::of(st),
+            written: None,
+        };
+        (source.has_losses() || source.drawing.is_some()).then_some(source)
+    }
+
+    /// These, for a write in the format with the id `format`. With None, the target's name gives the
+    /// format.
+    pub fn writing(mut self, format: Option<&'static str>) -> Self {
+        self.written = format;
+        self
+    }
+
+    /// The document's own file alone, for a caller that asks about the losses itself.
+    pub(super) fn without_losses(mut self) -> Option<Self> {
+        self.files.clear();
+        self.unlisted.clear();
+        self.drawing.is_some().then_some(self)
+    }
+
+    /// Whether a write over some file would lose something for good ([`Self::lost`]).
+    pub fn has_losses(&self) -> bool {
+        !self.files.is_empty() || !self.unlisted.is_empty()
+    }
+
+    /// Refuses to write `target` when it is another name of the document's file, such as a link to
+    /// it, and the write has another format: it would replace the drawing.
+    pub fn check_drawing(&self, target: &str) -> std::result::Result<(), String> {
+        self.check_drawing_as(target, self.written)
+    }
+
+    /// Refuses another name of the drawing if either the written format or a format given by
+    /// the target's name differs from the drawing's format.
+    pub fn check_drawing_as(&self, target: &str, written: Option<&str>) -> std::result::Result<(), String> {
+        if self.drawing.as_ref().is_some_and(|drawing| drawing.is_replaced_by(target, written)) {
+            return Err(format!(
+                "{target} leads to the file this document was opened from or saved to, and writing it would replace the drawing with another format. Write another file instead"
+            ));
+        }
+        Ok(())
     }
 
     pub fn files(&self) -> &[FileLosses] {
@@ -285,7 +377,7 @@ mod tests {
         assert_eq!(st.other_losses.files.len(), MAX_OTHER_FILES);
         assert_eq!(document_losses(st, &path("own.svg"), &none), Some(&[UNLISTED.to_string()][..]));
         st.other_losses.forget(&[path("own.svg")]);
-        let source = LossySource::of(st, &none).unwrap();
+        let source = crate::cmd::fileio::lossy_source(st, &none).unwrap();
         for (name, lost) in [
             ("0.svg", Some(UNLISTED)),
             ("unrelated.svg", Some(UNLISTED)),
@@ -325,9 +417,9 @@ mod tests {
         st.other_losses.read(&path("b.svg"), vec!["hidden layers".into()]);
 
         let real = |name: &str| std::fs::canonicalize(path(name)).unwrap();
-        let lost = LossySource::of(st, &json!({})).unwrap().lost(&path("link.svg")).unwrap();
+        let lost = crate::cmd::fileio::lossy_source(st, &json!({})).unwrap().lost(&path("link.svg")).unwrap();
         assert_eq!((Path::new(&lost.file), lost.losses.as_slice()), (real("a.svg").as_path(), &["hidden layers".to_string()][..]));
-        let source = LossySource::of(st, &json!({"acknowledgeLoss": [lost.file]})).unwrap();
+        let source = crate::cmd::fileio::lossy_source(st, &json!({"acknowledgeLoss": [lost.file]})).unwrap();
         assert_eq!(source.lost(&path("link.svg")), None);
         assert_eq!(source.lost(&path("a.svg")), None);
         assert_eq!(source.lost(&path("b.svg")).map(|lost| lost.file.into()), Some(real("b.svg")));
@@ -348,7 +440,7 @@ mod tests {
         let st = s.doc_mut().unwrap();
         st.imported_from = Some(gone.into());
         st.import_losses = vec!["hidden layers".into()];
-        let lost = LossySource::of(st, &json!({})).unwrap().lost(gone).unwrap();
+        let lost = crate::cmd::fileio::lossy_source(st, &json!({})).unwrap().lost(gone).unwrap();
         assert!(Path::new(&lost.file).is_absolute() && Path::new(&lost.file).ends_with(gone), "{}", lost.file);
         let answer = json!({"acknowledgeLoss": [lost.file]});
         assert_eq!(check_acknowledge_loss(&answer, "document.save", true).map_err(|e| e.to_string()), Ok(()));
@@ -386,13 +478,13 @@ mod tests {
         st.import_losses = vec!["hidden layers".into()];
         st.other_losses.read(second.to_str().unwrap(), vec!["hidden text".into()]);
 
-        let lost = LossySource::of(st, &json!({})).unwrap().lost(path).unwrap();
+        let lost = crate::cmd::fileio::lossy_source(st, &json!({})).unwrap().lost(path).unwrap();
         let answer = json!({"acknowledgeLoss": [lost.file]});
         assert_eq!(document_losses(st, path, &answer), None);
         std::fs::remove_file(&first).unwrap();
         std::os::unix::fs::symlink(&second, &first).unwrap();
 
-        let source = LossySource::of(st, &answer).unwrap();
+        let source = crate::cmd::fileio::lossy_source(st, &answer).unwrap();
         let fresh = source.lost(path).unwrap();
         assert_eq!(Path::new(&fresh.file), std::fs::canonicalize(&second).unwrap().as_path());
         assert_eq!(fresh.losses, ["hidden text"]);

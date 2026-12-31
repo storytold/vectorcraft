@@ -4684,8 +4684,7 @@ pub(super) fn is_loss_of(format: &str, note: &str) -> bool {
 /// it left something out (hidden text, art or layers), unless `p` has `acknowledgeLoss: true`.
 /// Another name keeps the original file, with all it has.
 pub(crate) fn check_not_lossy_overwrite(st: &crate::DocState, target: &str, p: &Value, cmd: &str) -> Result<()> {
-    let Some(losses) = overwrite_losses(st, target, p) else { return Ok(()) };
-    Err(lossy_overwrite(target, losses, cmd))
+    lossy_source(st, p).map_or(Ok(()), |source| check_losses_kept(&source, [target], cmd))
 }
 
 /// The refusal to write `target`, a file the document was read from, when reading it left out `losses`.
@@ -4706,10 +4705,10 @@ fn lossy_overwrite(target: &str, losses: &[String], cmd: &str) -> EngineError {
     }
 }
 
-/// The files the document was read from and what reading each left out, when a write to one of them
-/// needs `acknowledgeLoss` and `p` does not have it as `true` ([`overwrite_losses`]).
+/// The document's own file ([`LossySource::check_drawing`]) and any source losses that still need
+/// acknowledgment under `p` ([`overwrite_losses`]).
 pub fn lossy_source(st: &crate::DocState, p: &Value) -> Option<LossySource> {
-    if bool_or(p, "acknowledgeLoss", false) { None } else { LossySource::of(st, p) }
+    LossySource::of(st, p, bool_or(p, "acknowledgeLoss", false))
 }
 
 /// What writing the file `target` would lose for good, for a [`lossy_source`] taken earlier: the
@@ -4719,13 +4718,35 @@ pub fn source_overwrite_losses<'a>(source: &'a LossySource, target: &str) -> Opt
     source.losses(target)
 }
 
-/// None of the files `targets` (every file a save writes, before any is written) is one of the
-/// `source` files that reading left something out of ([`lossy_source`]).
+/// None of the files `targets` (every file an export writes, before any is written) is one of the
+/// `source` files that reading left something out of ([`lossy_source`]), or replaces the document's
+/// own file with another format ([`check_drawing_kept`]).
 pub(crate) fn check_files_not_lossy_overwrite<'a>(source: &LossySource, targets: impl IntoIterator<Item = &'a str>, cmd: &str) -> Result<()> {
+    targets.into_iter().try_for_each(|target| {
+        check_losses_kept(source, [target], cmd)?;
+        check_drawing_kept(source, [target], cmd)
+    })
+}
+
+/// The part of [`check_files_not_lossy_overwrite`] about the files that reading left something out of.
+pub(super) fn check_losses_kept<'a>(source: &LossySource, targets: impl IntoIterator<Item = &'a str>, cmd: &str) -> Result<()> {
     match targets.into_iter().find_map(|t| Some((t, source.losses(t)?))) {
         Some((target, losses)) => Err(lossy_overwrite(target, losses, cmd)),
         None => Ok(()),
     }
+}
+
+/// None of the files `targets` is a link to the document's own file under a name of another format
+/// ([`LossySource::check_drawing`]). A target the file access in force does not let the command write
+/// gets that refusal.
+pub(super) fn check_drawing_kept<'a>(source: &LossySource, targets: impl IntoIterator<Item = &'a str>, cmd: &str) -> Result<()> {
+    targets.into_iter().try_for_each(|target| {
+        source.check_drawing(target).or_else(|refusal| {
+            #[cfg(not(target_arch = "wasm32"))]
+            super::may_write(target)?;
+            Err(bad(cmd, refusal))
+        })
+    })
 }
 
 /// What writing the file `target` for document `st` would lose for good: the notes of what reading

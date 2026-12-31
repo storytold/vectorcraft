@@ -888,6 +888,32 @@ fn send_does_not_write_a_file_outside_the_folders_automation_may_write() {
     assert!(!target.exists());
 }
 
+/// The Send worker refuses a link created after planning, even when the destination is named PDF.
+#[test]
+fn send_refuses_a_late_link_to_the_drawing() {
+    use vectorcraft_cut::device::Connection;
+    use vectorcraft_cut::send::{Control, SendError, send};
+
+    const REPLACES_DRAWING: &str = "would replace the drawing with another format";
+    const ORIGINAL: &[u8] = b"the open drawing";
+
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-send-drawing");
+    let (drawing, target) = (dir.join("drawing.pdf"), dir.join("job.pdf"));
+    std::fs::write(&drawing, ORIGINAL).unwrap();
+    let st = app.session.doc_mut().unwrap();
+    st.path = Some(drawing.to_string_lossy().into_owned());
+    st.format = "pdf";
+    let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &json!({}), Some(&target.to_string_lossy())).unwrap();
+    let source = fileio::lossy_source(app.session.doc().unwrap(), &json!({}));
+    std::fs::hard_link(&drawing, &target).unwrap();
+
+    let connection = Connection::File { path: target };
+    let sent = send(|| open_send_connection(&connection, source, plan.language), plan.language, &program, &Control::default());
+    assert!(matches!(sent, Err(SendError::Open(ref e)) if e.to_string().contains(REPLACES_DRAWING)), "{sent:?}");
+    assert_eq!(std::fs::read(&drawing).unwrap(), ORIGINAL);
+}
+
 #[test]
 fn send_pressed_by_automation_starts_nothing_and_the_person_s_press_writes_the_file() {
     let mut app = opened();

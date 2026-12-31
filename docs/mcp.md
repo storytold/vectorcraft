@@ -5689,6 +5689,15 @@ link, say) while the export writes is refused when its turn comes, and the files
 `acknowledgeLoss`. In the desktop app, the question about that file says what replacing it loses, and Save for Web and
 CSS export ask it for a file confirmed by the save panel too. With `acknowledgeLoss: true`, that file is asked about only
 as any other output file is. `file.package` never writes over that file.
+The document saves, `document.export` and the other `document.export…` commands, `assets.export`, `assets.export3D`,
+`css.export`, `cut.export` and `file.print` do not replace the open document's own file with another format through
+another name: when a file they would write is a link to the file the document was opened from or saved to, and the
+written format or the link's name differs from that file's format, it is refused before anything is written. This covers
+the files an export names itself, such as `out-<artboard>.svg`. A file that comes to lead to the document's file while
+the export writes is refused when its turn comes, and the files written before it stay. `acknowledgeLoss: true` allows
+such a write only when reading the document's file left things out. A link that gets the format of the document's file
+may be written, and so may the file's own path. For an image opened with import options, a link is refused in every
+format.
 Screen exports and the Asset Export panel reject outputs that resolve to the same file before writing them.
 Export for Screens remembers settings after a successful write, including a background write; cancellation and write errors keep the last successful settings.
 Replacement confirmation retains prepared artwork and collected package files. OK resumes only unwritten outputs.
