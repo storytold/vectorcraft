@@ -528,11 +528,10 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
         if let NodeKind::Text(t) = &leaf.kind
             && out.combined
         {
-            let letters = draws_letters(t);
             let graphics = t.runs.iter().filter_map(|r| r.inline.as_ref()).take(MAX_COUNTED_GRAPHICS);
             // Two shapes are enough for every operation. A graphic without a symbol draws nothing.
             let shown = graphics.filter(|g| out.d.symbol(&g.symbol).is_some()).take(2).count();
-            out.total += if shown == 0 { 1 } else { shown + usize::from(letters) };
+            out.total += if shown == 0 { 1 } else { shown + usize::from(draws_letters(t)) };
             out.copied = out.total == 1 && is_copied(leaf, around);
             return;
         }

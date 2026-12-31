@@ -323,7 +323,8 @@ fn an_export_warns_of_a_shared_effect_limit_only_when_other_art_takes_it_first()
             let clip = below.execute("shape.rectangle", &json!({"x": 390, "y": 0, "width": 100, "height": 100})).unwrap()["id"].clone();
             below.execute("object.clippingMask.make", &json!({"ids": [file, clip]})).unwrap();
         }
-        assert_eq!(warned(&mut below, limit), 1, "a placed file beside the artboard takes the limit, clipped: {clipped}");
+        // At `limit` the art of the file is as large as the limit, so the export leaves it out and it takes nothing.
+        assert_eq!(warned(&mut below, 2 * limit - 1), 1, "a placed file beside the artboard takes the limit, clipped: {clipped}");
         assert_eq!(warned(&mut below, 2 * limit), 0, "room for both, clipped: {clipped}");
     }
     // Of a group above the Repeater only its files are distorted first. This file has nothing to distort.
