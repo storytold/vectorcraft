@@ -2,7 +2,7 @@
 //! circles, or three or more each joined the same way to the others within reach and united where
 //! the bridges connect, replacing the circles or added above them.
 
-use craft_geom::PathData;
+use craft_geom::{PathData, Shape};
 use craft_pathops::addons::pathtools as pt;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
@@ -35,6 +35,10 @@ pub(super) fn specs() -> Vec<CommandSpec> {
 }
 
 pub(super) fn bridge(s: &mut Session, p: &Value) -> Result<Value> {
+    join(s, p, false)
+}
+
+pub(super) fn join(s: &mut Session, p: &Value, allow_curves: bool) -> Result<Value> {
     let percent = given(p, "radius", Some(RADII), C)?;
     let gap = given(p, "gap", Some(GAPS), C)?;
     let reach = given(p, "reach", Some(REACHES), C)?.unwrap_or(REACH);
@@ -77,6 +81,10 @@ pub(super) fn bridge(s: &mut Session, p: &Value) -> Result<Value> {
         (circles, why)
     };
     if let Some(why) = why {
+        if allow_curves && roots.len() == 2 {
+            let pair = curved_pair(&s.doc()?.doc, &roots, arc)?;
+            return apply(s, vec![pair], vec![], keep, true);
+        }
         return Err(bad(C, format!("select two or more circles to bridge: {why}")));
     }
     if circles.len() != roots.len() || circles.len() < 2 {
@@ -104,10 +112,44 @@ pub(super) fn bridge(s: &mut Session, p: &Value) -> Result<Value> {
             (shapes, roots_of(&circles, &made.alone))
         }
     };
+    apply(s, shapes, alone, keep, only.len() == 2)
+}
+
+/// Common Tangents can join two noncircular outlines. Smooth Bridge and larger sets
+/// retain the circle rules. Keep the document's paint order for the replacement.
+fn curved_pair(d: &Document, roots: &[NodeId], arc: pt::ArcRadius) -> Result<(Vec<NodeId>, PathData)> {
+    use vectorcraft_addons::pathtools::tangents::COMMON_TANGENTS;
+
+    let order = d.paint_order(roots.iter().copied());
+    let editable = d.editable();
+    let invalid = || bad(COMMON_TANGENTS, "select two editable, smooth, closed convex paths");
+    let [first, second] = order.as_slice() else { return Err(invalid()) };
+    let outline = |id: NodeId| match d.node(id).map(|n| &n.kind) {
+        _ if !editable(id) => Err(bad(COMMON_TANGENTS, "a selected object is hidden or locked")),
+        Some(NodeKind::Path { path, guide: false, clipping: false, .. }) => Ok(path),
+        _ => Err(invalid()),
+    };
+    let (a, b) = (outline(*first)?, outline(*second)?);
+    // The radius of a circle with the same area is independent of rotation.
+    let size = |p: &PathData| pt::circle_of(p).map_or_else(|| (p.to_bezpath().area().abs() / std::f64::consts::PI).sqrt(), |c| c.radius);
+    let smaller = size(a).min(size(b));
+    let radius = match arc {
+        pt::ArcRadius::Share(share) => smaller * share,
+        pt::ArcRadius::Gap(gap) => smaller + gap,
+    };
+    let sp = pt::smooth_bridge_paths(a, b, radius).map_err(|e| match e {
+        pt::BridgeError::Inside => bad(COMMON_TANGENTS, "one outline is inside the other or they coincide"),
+        pt::BridgeError::TooFar => bad(COMMON_TANGENTS, "the arcs cannot join these paths without crossing at this radius"),
+        pt::BridgeError::Bad => invalid(),
+    })?;
+    Ok((order, PathData::single(sp)))
+}
+
+fn apply(s: &mut Session, shapes: Vec<(Vec<NodeId>, PathData)>, alone: Vec<NodeId>, keep: bool, pair: bool) -> Result<Value> {
     let made = s.edit(LABEL, |d, sel| {
         let mut made = Vec::with_capacity(shapes.len());
         if keep {
-            // A copy of each shape's topmost circle (its appearance) with the outline as its path,
+            // A copy of each shape's topmost path (its appearance) with the outline as its path,
             // right above it; the circles stay as they are, live shapes included. Fresh ids
             // throughout, an opacity mask's art included.
             let tops: Vec<NodeId> = shapes.iter().filter_map(|(members, _)| members.last().copied()).collect();
@@ -124,7 +166,7 @@ pub(super) fn bridge(s: &mut Session, p: &Value) -> Result<Value> {
             }
             beside.finish(d)?;
         } else {
-            // Each shape's topmost circle becomes its outline (a plain path now) and the others go,
+            // Each shape's topmost path becomes its outline (a plain path now) and the others go,
             // with each group they leave empty.
             let mut gone = vec![];
             for (members, outline) in shapes {
@@ -144,7 +186,7 @@ pub(super) fn bridge(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(made)
     })?;
     let mut out = json!({ "ids": made.iter().map(|id| id.0).collect::<Vec<_>>(), "alone": alone.iter().map(|id| id.0).collect::<Vec<_>>() });
-    if let ([id], 2) = (made.as_slice(), only.len()) {
+    if let ([id], true) = (made.as_slice(), pair) {
         out["id"] = json!(id.0);
     }
     Ok(out)

@@ -159,3 +159,68 @@ fn constant_gap_bridges_many_circles_within_reach() {
     let top: Vec<u64> = app.session.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id.0).collect();
     assert_eq!(top, [ids[2], ids[3]], "one shape in the topmost joined circle's place, and the far circle");
 }
+
+#[test]
+fn external_curved_previews_and_commits_one_outline_for_two_ellipses() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let ids = [70, 142].map(|x| app.run("shape.ellipse", json!({"x": x, "y": 80, "width": 60, "height": 40})).unwrap()["id"].clone());
+    app.run("select.set", json!({"ids": ids})).unwrap();
+    let original = geometry(&app);
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    let before = steps(&panel.app());
+    menus::invoke(&mut panel.app(), COMMON_TANGENTS, Value::Null);
+    panel.frame();
+    let id = dialog_id(&panel.app());
+    set(&panel.app(), id, "tangents", json!("external"));
+    panel.frame();
+    panel.click("Curved");
+    panel.frame();
+    let preview = geometry(&panel.app());
+    assert_eq!(preview.len(), 1);
+    panel.click("OK");
+    panel.frame();
+    assert_eq!(geometry(&panel.app()), preview);
+    assert_eq!(steps(&panel.app()), before + 1);
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(geometry(&panel.app()), original);
+}
+
+#[test]
+fn the_status_line_says_why_a_selection_is_refused() {
+    // A bridge among three or more objects still needs circles.
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let a = circle(&mut app, 100.0, 10.0);
+    let oval = app.run("shape.ellipse", json!({"x": 130, "y": 90, "width": 20, "height": 21})).unwrap()["id"].as_u64().unwrap();
+    let b = circle(&mut app, 124.0, 10.0);
+    app.run("select.set", json!({"ids": [a, b, oval]})).unwrap();
+    let original = geometry(&app);
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    let before = steps(&panel.app());
+    menus::invoke(&mut panel.app(), BRIDGE, Value::Null);
+    panel.frame();
+    let why = "an ellipse whose width and height differ is not a circle";
+    assert!(panel.app().ui.status.contains(why), "the preview's refusal: {}", panel.app().ui.status);
+    panel.click("OK");
+    panel.frame();
+    assert!(panel.app().ui.status.contains(why), "OK's refusal: {}", panel.app().ui.status);
+    assert_eq!(geometry(&panel.app()), original);
+    assert_eq!(steps(&panel.app()), before, "no undo step");
+
+    // The lines: a circle inside another has none, and the warning says so.
+    let mut app = circles_app(&[150.0]);
+    let outer = app.run("shape.ellipse", json!({"x": 100, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    let inner = app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].id.0;
+    app.run("select.set", json!({"ids": [inner, outer]})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    let before = steps(&panel.app());
+    let count = geometry(&panel.app()).len();
+    menus::invoke(&mut panel.app(), COMMON_TANGENTS, Value::Null);
+    panel.frame();
+    panel.click("OK");
+    panel.frame();
+    assert_eq!(steps(&panel.app()), before);
+    assert_eq!(geometry(&panel.app()).len(), count);
+    assert!(panel.app().ui.status.contains("inside the other"), "{}", panel.app().ui.status);
+}

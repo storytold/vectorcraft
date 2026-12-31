@@ -441,6 +441,38 @@ fn connect_with_all_makes_one_shape_of_each_kind_and_a_point_makes_a_triangle() 
 }
 
 #[test]
+fn curved_bridges_ellipses_in_paint_order_and_can_keep_the_originals() {
+    for keep in [false, true] {
+        let mut s = session();
+        let mut oval = |x: i32| id_of(&s.execute("shape.ellipse", &json!({"x": x, "y": 80, "width": 60, "height": 40})).unwrap());
+        let (a, b) = (oval(70), oval(142));
+        select(&mut s, &[b, a]);
+        let before = steps(&s);
+        let original = |s: &Session| s.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.kind.clone()).collect::<Vec<_>>();
+        let pair = original(&s);
+        // A smaller radius cannot span this gap. A refusal must leave both live paths untouched.
+        assert!(s.execute(C, &json!({"curved": true, "radius": 10})).is_err());
+        assert_eq!(original(&s), pair);
+        assert_eq!(steps(&s), before);
+        let out = s.execute(C, &json!({"curved": true, "gap": 2, "keepOriginals": keep})).unwrap();
+        let id = id_of(&out);
+        assert_eq!(out["ids"], json!([id.0]));
+        assert_eq!(steps(&s), before + 1);
+        let d = &s.doc().unwrap().doc;
+        assert!(matches!(&d.node(id).unwrap().kind, NodeKind::Path { path, live: None, .. } if path.subpaths.len() == 1 && path.subpaths[0].closed));
+        if keep {
+            assert_ne!(id, b);
+            assert_eq!(original(&s)[..2], pair);
+        } else {
+            assert_eq!(id, b);
+            assert!(d.node(a).is_none());
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(original(&s), pair);
+    }
+}
+
+#[test]
 fn curved_makes_the_bridge_the_smooth_bridge_command_makes() {
     let build = || {
         let mut s = session();
