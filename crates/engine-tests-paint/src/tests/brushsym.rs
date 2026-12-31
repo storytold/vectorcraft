@@ -3510,39 +3510,61 @@ fn editing_a_symbol_routes_the_connectors_in_stored_art_again() {
     assert!(after.x > before.x + 1.0, "the wider art moves the port: {after:?}");
 }
 
-/// In the art of a symbol, a connector attached to a compound path follows when the connector in that path
-/// follows a redefined symbol.
-#[test]
-fn a_connector_to_a_compound_path_follows_the_connector_in_it() {
-    use craft_geom::{Affine, Point, Vec2};
-    use std::sync::Arc;
-    use vectorcraft_doc::connector::{Binding, Connector, Port, Route};
+/// A session with symbol Dot, a 40 × 40 square, and symbol Hub, which holds an instance of Dot with its right
+/// port at (120, 100) and the objects that `parts` makes for the id of that instance.
+fn session_with_hub(parts: impl FnOnce(&mut Document, NodeId) -> Vec<std::sync::Arc<Node>>) -> Session {
+    use craft_geom::Affine;
     let mut s = session();
     let dot = rect(&mut s, 20.0, 20.0, 40.0, 40.0);
     s.execute("symbol.new", &json!({"name": "Dot", "ids": [dot.0]})).unwrap();
     s.edit("Store Connectors", |d, _| {
-        let wire = |id: NodeId, from: f64, to: f64, start: Option<Binding>, end: Option<Binding>| {
-            let route = Route::Straight.path(Point::new(from, 100.0), Point::new(to, 100.0), Vec2::ZERO, Vec2::ZERO);
-            let mut wire = Node::path(id, route, vectorcraft_doc::Appearance::default_art());
-            wire.extras_mut().connector = Some(Connector { route: Route::Straight, start, end, keep_copied_route: false });
-            Arc::new(wire)
-        };
         let xf = Affine::translate((100.0, 100.0)) * Affine::scale_non_uniform(0.4, 0.4);
         let dot = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf });
-        let to_dot = wire(d.alloc_id(), 20.0, 120.0, None, Some(Binding { object: dot.id, port: Port::Right }));
-        let kind = NodeKind::Compound { children: vec![to_dot], rule: craft_geom::FillRule::NonZero };
-        let compound = Node::new(d.alloc_id(), kind);
-        let to_compound = wire(d.alloc_id(), 120.0, 300.0, Some(Binding { object: compound.id, port: Port::Right }), None);
-        let hub = Node::group(d.alloc_id(), vec![Arc::new(dot), Arc::new(compound), to_compound]);
-        d.symbols.push(vectorcraft_doc::Symbol { name: "Hub".into(), art: Arc::new(hub), dynamic: false });
+        let mut children = parts(d, dot.id);
+        children.insert(0, std::sync::Arc::new(dot));
+        let hub = Node::group(d.alloc_id(), children);
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Hub".into(), art: std::sync::Arc::new(hub), dynamic: false });
         Ok(())
     })
     .unwrap();
+    s
+}
+
+/// A straight connector between two x positions at y 100, with the objects and ports its ends are attached to.
+fn level_wire(d: &mut Document, [from, to]: [f64; 2], ends: [Option<(NodeId, vectorcraft_doc::connector::Port)>; 2]) -> std::sync::Arc<Node> {
+    use craft_geom::{Point, Vec2};
+    use vectorcraft_doc::connector::{Binding, Connector, Route};
+    let route = Route::Straight.path(Point::new(from, 100.0), Point::new(to, 100.0), Vec2::ZERO, Vec2::ZERO);
+    let mut wire = Node::path(d.alloc_id(), route, vectorcraft_doc::Appearance::default_art());
+    let [start, end] = ends.map(|end| end.map(|(object, port)| Binding { object, port }));
+    wire.extras_mut().connector = Some(Connector { route: Route::Straight, start, end, keep_copied_route: false });
+    std::sync::Arc::new(wire)
+}
+
+/// The compound path `id` of the one path `child`.
+fn compound_of(id: NodeId, child: std::sync::Arc<Node>) -> std::sync::Arc<Node> {
+    let kind = NodeKind::Compound { children: vec![child], rule: craft_geom::FillRule::NonZero };
+    std::sync::Arc::new(Node::new(id, kind))
+}
+
+/// In the art of a symbol, a connector attached to a compound path follows when the connector in that path
+/// follows a redefined symbol. When it is in a compound path itself, a connector attached to that one follows
+/// too.
+#[test]
+fn a_connector_to_a_compound_path_follows_the_connector_in_it() {
+    use vectorcraft_doc::connector::Port;
+    let mut s = session_with_hub(|d, dot| {
+        let (first, second) = (d.alloc_id(), d.alloc_id());
+        let to_dot = level_wire(d, [20.0, 120.0], [None, Some((dot, Port::Right))]);
+        let to_first = level_wire(d, [120.0, 300.0], [Some((first, Port::Right)), None]);
+        let to_second = level_wire(d, [120.0, 400.0], [Some((second, Port::Left)), None]);
+        vec![compound_of(first, to_dot), compound_of(second, to_first), to_second]
+    });
     let ends = |s: &Session| {
         let wires = wire_ends(s);
-        let [first, second] = wires[..] else { panic!("two connectors: {wires:?}") };
-        assert_eq!([first[0].x, second[1].x], [20.0, 300.0], "the free ends stay");
-        assert!(first[1].distance(second[0]) < 1e-6, "{wires:?}");
+        let [first, second, third] = wires[..] else { panic!("three connectors: {wires:?}") };
+        assert_eq!([first[0].x, second[1].x, third[1].x], [20.0, 300.0, 400.0], "the free ends stay");
+        assert!(first[1].distance(second[0]) < 1e-6 && first[1].distance(third[0]) < 1e-6, "{wires:?}");
         first[1].x
     };
     let was = ends(&s);
@@ -3550,6 +3572,61 @@ fn a_connector_to_a_compound_path_follows_the_connector_in_it() {
     s.execute("symbol.update", &json!({"name": "Dot", "ids": [big.0], "keepArt": true})).unwrap();
     let now = ends(&s);
     assert!(now > was + 1.0, "the wider art moves the port: {was} to {now}");
+}
+
+/// Connectors in two compound paths of a symbol, each attached to the other compound path, do not follow one
+/// another. The end on an instance still follows the redefined symbol.
+#[test]
+fn connectors_attached_in_a_circle_follow_only_the_instance() {
+    use vectorcraft_doc::connector::Port;
+    let mut s = session_with_hub(|d, dot| {
+        let (first, second) = (d.alloc_id(), d.alloc_id());
+        let to_second = level_wire(d, [120.0, 40.0], [Some((dot, Port::Right)), Some((second, Port::Left))]);
+        let to_first = level_wire(d, [120.0, 40.0], [Some((first, Port::Right)), None]);
+        vec![compound_of(first, to_second), compound_of(second, to_first)]
+    });
+    let was = wire_ends(&s);
+    let big = rect(&mut s, 300.0, 200.0, 90.0, 60.0);
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [big.0], "keepArt": true})).unwrap();
+    let now = wire_ends(&s);
+    assert_eq!((was.len(), now.len()), (2, 2));
+    assert!(now[0][0].x > was[0][0].x + 1.0, "the wider art moves the port: {was:?} to {now:?}");
+    assert!(now[0][1].distance(was[0][1]) < 1e-6, "{was:?} to {now:?}");
+    assert_eq!(now[1], was[1], "the connector on the other compound path stays");
+}
+
+/// A connector on the outside of a symbol's art follows a redefined symbol, and that changes the size of the
+/// symbol it is in. A connector on the layer that is attached to an instance of it follows, and an inline
+/// graphic of it takes the new size.
+#[test]
+fn a_new_route_in_a_symbol_moves_what_depends_on_the_size_of_the_symbol() {
+    use vectorcraft_doc::connector::{Binding, Port};
+    let mut s = session();
+    let square = rect(&mut s, 80.0, 20.0, 40.0, 40.0);
+    let dot = s.execute("symbol.new", &json!({"name": "Dot", "ids": [square.0]})).unwrap()["id"].clone();
+    let inner = s.execute("connector.create", &json!({"start": [20, 40], "end": {"object": dot, "port": "right"}})).unwrap()["id"].clone();
+    let badge = s.execute("symbol.new", &json!({"name": "Badge", "ids": [dot, inner]})).unwrap()["id"].clone();
+    let badge = NodeId(badge.as_u64().unwrap());
+    let wire = s.execute("connector.create", &json!({"start": [300, 40], "end": {"object": badge.0, "port": "right"}})).unwrap()["id"].clone();
+    let wire = NodeId(wire.as_u64().unwrap());
+    let text = s.execute("text.create", &json!({"x": 20, "y": 250, "text": "ab", "size": 20})).unwrap()["id"].clone();
+    let text = NodeId(text.as_u64().unwrap());
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 1, "symbol": "Badge", "scale": 1})).unwrap();
+    // The right port of the instance of Badge, where the connector ends, and the width of the inline graphic.
+    let measured = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let (port, _) = Binding { object: badge, port: Port::Right }.resolve(d, &d.symbol_boxes()).unwrap();
+        let end = node(s, wire).path_data().unwrap().subpaths[0].anchors.last().unwrap().p;
+        assert!(end.distance(port) < 1e-6, "the connector ends at {end:?}, not at the port {port:?}");
+        let NodeKind::Text(t) = node(s, text).kind else { panic!("not text") };
+        (port.x, t.runs.iter().find_map(|r| r.inline.as_ref()).unwrap().bounds.unwrap().width())
+    };
+    let was = measured(&s);
+    // The connector in Badge reaches to the right port of Dot, which moves to the left.
+    let narrow = rect(&mut s, 300.0, 200.0, 20.0, 40.0);
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [narrow.0], "keepArt": true})).unwrap();
+    let now = measured(&s);
+    assert!(now.0 < was.0 - 1.0 && now.1 < was.1 - 1.0, "{was:?} to {now:?}");
 }
 
 /// Symbol Options with the type that the symbol already has adds no undo step and leaves a stored brush that

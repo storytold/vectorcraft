@@ -304,6 +304,7 @@ fn with_stored_routes(doc: &Document, wrap: &mut WrapRefreshBudget) -> Result<Op
         // Symbols of other sizes route the connectors of a mask in other ways, so they share no masks.
         let space = Space { boxes: &boxes, actual: actual_size(doc, &symbol.name) };
         if let Some(routed) = rerouted_tree(&symbol.art, space, &mut ChangedMasks::default()) {
+            // test-lint: allow lost-symbol-size type that shows the symbol follows its new size in the same edit
             symbol.art = routed;
             changed = true;
         }
@@ -406,7 +407,8 @@ fn rerouted(roots: &[Arc<Node>], space: Space, masks: &mut ChangedMasks) -> Opti
     if !wires.is_empty() {
         roots.iter().for_each(|root| add_targets(root, &mut targets));
     }
-    let routes = wires.into_iter().filter_map(|(node, connector)| Some((node.id, moved_route(node, connector, &targets, space)?))).collect();
+    let moving = moving_targets(&targets);
+    let routes = wires.into_iter().filter_map(|(node, connector)| Some((node.id, moved_route(node, connector, &targets, &moving, space)?))).collect();
     with_routes(roots, &routes, space, masks)
 }
 
@@ -421,36 +423,66 @@ fn add_targets<'a>(node: &'a Node, targets: &mut HashMap<NodeId, &'a Node>) {
     }
 }
 
-/// Can the ports of `target`, one of `targets`, move when a symbol changes: is it an instance, or a compound
-/// path with a connector in it? Not one whose own connector is attached to a compound path: those can attach
-/// to one another in a circle, and their routes would never settle.
-fn moves_with_symbols(target: &Node, targets: &HashMap<NodeId, &Node>) -> bool {
-    match target.kind {
-        NodeKind::SymbolInstance { .. } => true,
-        NodeKind::Compound { .. } => {
-            let on_compound = |binding: Binding| targets.get(&binding.object).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }));
-            let (mut moves, mut circle) = (false, false);
-            target.walk(&mut |n| {
-                if let Some(connector) = n.extras().connector {
-                    moves = true;
-                    circle |= [connector.start, connector.end].into_iter().flatten().any(on_compound);
+/// The objects of `targets` whose ports can move when a symbol changes: the instances, and the compound paths
+/// with a connector in them. Compound paths whose connectors are attached to one another in a circle are left
+/// out, because their routes would never settle, and so are those with a connector to such a circle.
+fn moving_targets(targets: &HashMap<NodeId, &Node>) -> HashSet<NodeId> {
+    let mut moving = HashSet::new();
+    // How many connector ends in a compound path are on compound paths that are not settled yet, and the
+    // paths whose connectors are on one, once for each end.
+    let mut waits: HashMap<NodeId, usize> = HashMap::new();
+    let mut waiting: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    // The settled compound paths, each with whether a connector is in it.
+    let mut settled = vec![];
+    for (&id, target) in targets {
+        match target.kind {
+            NodeKind::SymbolInstance { .. } => {
+                moving.insert(id);
+            }
+            NodeKind::Compound { .. } => {
+                let (mut wired, mut on_compounds) = (false, 0);
+                target.walk(&mut |n| {
+                    let Some(connector) = n.extras().connector else { return };
+                    wired = true;
+                    for binding in [connector.start, connector.end].into_iter().flatten() {
+                        if targets.get(&binding.object).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })) {
+                            on_compounds += 1;
+                            waiting.entry(binding.object).or_default().push(id);
+                        }
+                    }
+                });
+                if on_compounds == 0 {
+                    settled.push((id, wired));
+                } else {
+                    waits.insert(id, on_compounds);
                 }
-            });
-            moves && !circle
+            }
+            _ => {}
         }
-        _ => false,
     }
+    while let Some((id, wired)) = settled.pop() {
+        if wired {
+            moving.insert(id);
+        }
+        for next in waiting.remove(&id).into_iter().flatten() {
+            let Some(left) = waits.get_mut(&next) else { continue };
+            *left -= 1;
+            if *left == 0 {
+                settled.push((next, true));
+            }
+        }
+    }
+    moving
 }
 
-/// The route of the connector `node` when a port that it is attached to on an object of `targets` that
-/// moves with symbols ([`moves_with_symbols`]) is not at its end. An end without a target there stays where
-/// it is.
-fn moved_route(node: &Node, connector: Connector, targets: &HashMap<NodeId, &Node>, space: Space) -> Option<PathData> {
+/// The route of the connector `node` when a port that it is attached to on one of the `moving` objects of
+/// `targets` ([`moving_targets`]) is not at its end. An end without a target there stays where it is.
+fn moved_route(node: &Node, connector: Connector, targets: &HashMap<NodeId, &Node>, moving: &HashSet<NodeId>, space: Space) -> Option<PathData> {
     let [a, b] = ends(node.path_data()?)?.map(|end| space.actual * end);
     let port = |binding: Option<Binding>| {
         let binding = binding?;
         let mut target = Cow::Borrowed(*targets.get(&binding.object)?);
-        let moves = moves_with_symbols(&target, targets);
+        let moves = moving.contains(&binding.object);
         if space.actual != Affine::IDENTITY {
             target.to_mut().transform(space.actual, false);
         }
@@ -985,5 +1017,41 @@ mod tests {
             assert_eq!(connector["end"], json!(binding));
             assert_eq!(connector["points"], json!(original.map(|point| [point.x, point.y])));
         }
+    }
+
+    /// The symbol being edited takes its art from the editing layer, where its connectors are routed, so
+    /// the routes in its stored art are left alone. Without the editing layer they follow.
+    #[test]
+    fn the_symbol_being_edited_keeps_the_routes_in_its_stored_art() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 80, "y": 20, "width": 40, "height": 40})).unwrap();
+        let dot = s.execute("symbol.new", &json!({"name": "Dot"})).unwrap()["id"].clone();
+        let wire = s.execute("connector.create", &json!({"start": [20, 40], "end": {"object": dot, "port": "right"}})).unwrap()["id"].clone();
+        s.execute("symbol.new", &json!({"name": "Badge", "ids": [dot, wire]})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let mut plain = before.clone();
+        let narrow = Arc::make_mut(&mut plain).symbols.iter_mut().find(|symbol| symbol.name == "Dot").unwrap();
+        Arc::make_mut(&mut narrow.art).transform(Affine::scale_non_uniform(0.5, 1.0), false);
+        let mut edited = plain.clone();
+        let layer = edited.layers[0].id;
+        Arc::make_mut(&mut edited).symbol_edit = Some(vectorcraft_doc::SymbolEdit {
+            symbol: "Badge".into(),
+            layer,
+            instance: None,
+            xf: Affine::IDENTITY,
+            group: true,
+            changed: false,
+            back_isolation: None,
+            back_layer: None,
+        });
+        // Whether the stored routes changed, and whether Badge still has the art it had.
+        let refreshed = |mut doc: Arc<Document>| {
+            let changed = refresh_stored(&before, &mut doc, &mut WrapRefreshBudget::new()).unwrap();
+            let badge = |d: &Document| d.symbols.iter().find(|symbol| symbol.name == "Badge").unwrap().art.clone();
+            (changed, Arc::ptr_eq(&badge(&doc), &badge(&before)))
+        };
+        assert_eq!(refreshed(edited), (false, true));
+        assert_eq!(refreshed(plain), (true, false));
     }
 }
