@@ -9,7 +9,6 @@ use super::{
     Anchor, AnchorKind, Beside, BezPath, BoolOp, Cap, Document, EngineError, FillRule, Join, NodeId, NodeKind, Paint, ParamCurve, PathData, Point,
     Rect, Result, Session, SubPath, Value, Vec2, bad, eraser_area, eraser_tip, f64_or, fill_contains, json, number_or, object_param, po, switch_or,
 };
-use crate::cmd::pathops::is_blend_key;
 use kurbo::{CubicBez, Line, ParamCurveExtrema, PathSeg};
 use vectorcraft_brush::{Brush, BrushKind, Calligraphic, Variation};
 use vectorcraft_doc::StrokeLayer;
@@ -351,7 +350,7 @@ pub(super) fn split(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let cut_vsw = switch_or(p, "cutWidthProfile", false, C)?;
     let edit_fn = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| {
-        let blend_key = is_blend_key(d, id);
+        let one_path = keeps_pieces_in_one_path(d, id);
         let single_owner = owns_stroke(d, id);
         let path = path_mut(d, id)?;
         let mut sp = path.subpaths.get(si).cloned().ok_or_else(|| EngineError::Other("no such subpath".into()))?;
@@ -394,7 +393,7 @@ pub(super) fn split(s: &mut Session, p: &Value) -> Result<Value> {
             return Ok(vec![id]);
         }
         let [left, right] = <[SubPath; 2]>::try_from(pieces).map_err(|_| EngineError::Other("cannot split an open path at its end point".into()))?;
-        if single_subpath && !blend_key {
+        if single_subpath && !one_path {
             path.subpaths[0] = left;
             center_strokes(d, id);
             let node = sibling_with(d, id, PathData::single(right))?;
@@ -1132,37 +1131,54 @@ fn on_chord(point: Point, chord: &Line, tolerance: f64, clamp_to_ends: bool) -> 
     (point - chord.p0.lerp(chord.p1, t)).hypot() <= tolerance
 }
 
-/// The straight edges that close the fill of `pd`'s open subpaths, leaving out any edge that an
-/// explicit segment of `pd` overlaps by more than the chord tolerance (that segment is stroked).
+/// The straight edges that close the fill of `pd`'s open subpaths, less the parts that explicit
+/// segments of `pd` overlap by more than the chord tolerance (those segments are stroked).
 fn closing_chords(pd: &PathData) -> Vec<Line> {
     pd.subpaths
         .iter()
         .filter(|sp| !sp.closed)
         .filter_map(|sp| Some(Line::new(sp.anchors.last()?.p, sp.anchors.first()?.p)))
         .filter(|chord| chord.p0 != chord.p1)
-        .filter(|chord| {
-            let tolerance = chord_tolerance(chord);
-            let along = chord.p1 - chord.p0;
-            let length = along.hypot();
-            let project = |point: Point| Point::new((point - chord.p0).dot(along) / length, 0.0);
-            !pd.subpaths.iter().any(|sp| {
-                (0..sp.segment_count()).any(|i| {
-                    let segment = sp.segment(i);
-                    let points = [segment.p0, segment.p1, segment.p2, segment.p3];
-                    if !points.into_iter().all(|q| on_chord(q, chord, tolerance, false)) {
-                        return false;
-                    }
-                    let [a, b, c, d] = points.map(project);
-                    let bounds = CubicBez::new(a, b, c, d).bounding_box();
-                    bounds.x1.min(length) - bounds.x0.max(0.0) > tolerance
-                })
-            })
-        })
+        .flat_map(|chord| uncovered_parts(pd, chord))
         .collect()
 }
 
+/// The parts of `chord` that no explicit segment of `pd` overlaps, each longer than the chord tolerance.
+fn uncovered_parts(pd: &PathData, chord: Line) -> Vec<Line> {
+    let tolerance = chord_tolerance(&chord);
+    let along = chord.p1 - chord.p0;
+    let length = along.hypot();
+    let project = |point: Point| Point::new((point - chord.p0).dot(along) / length, 0.0);
+    let mut covered: Vec<(f64, f64)> = vec![];
+    for segment in pd.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(|i| sp.segment(i))) {
+        let points = [segment.p0, segment.p1, segment.p2, segment.p3];
+        if points.into_iter().all(|q| on_chord(q, &chord, tolerance, false)) {
+            let [a, b, c, d] = points.map(project);
+            let bounds = CubicBez::new(a, b, c, d).bounding_box();
+            let (from, to) = (bounds.x0.max(0.0), bounds.x1.min(length));
+            if to - from > tolerance {
+                covered.push((from, to));
+            }
+        }
+    }
+    if covered.is_empty() {
+        return vec![chord];
+    }
+    covered.sort_by(|a, b| a.0.total_cmp(&b.0));
+    covered.push((length, length));
+    let mut parts = vec![];
+    let mut end = 0.0_f64;
+    for (from, to) in covered {
+        if from - end > tolerance {
+            parts.push(Line::new(chord.p0.lerp(chord.p1, end / length), chord.p0.lerp(chord.p1, from / length)));
+        }
+        end = end.max(to);
+    }
+    parts
+}
+
 /// Open `sp` along its longest run of segments on a single implicit closing chord in `chords`.
-/// The fill closes along that run. `closing_chords` excludes chords that overlap explicit segments.
+/// The fill closes along that run. `closing_chords` leaves out what explicit segments overlap.
 fn open_along_chords(sp: &mut SubPath, chords: &[Line]) {
     let n = sp.anchors.len();
     if !sp.closed || n < 2 {
@@ -1452,6 +1468,30 @@ mod eraser_area_tests {
         ));
         let nothing_left = erase_filled_area(&pd, FillRule::NonZero, &all, po::DEFAULT_PRECISION, Vec::new).unwrap().unwrap();
         assert!(nothing_left.is_empty(), "full coverage removes every piece");
+    }
+
+    /// An explicit segment over part of the closing edge keeps its stroke. The rest of the edge takes none, so the piece
+    /// opens there.
+    #[test]
+    fn a_partly_covered_closing_edge_opens_along_the_rest() {
+        // Along the closing edge from (0, 0) to (40, 0), then down and round to (100, 0).
+        let points = [(0.0, 0.0), (40.0, 0.0), (40.0, 50.0), (100.0, 50.0), (100.0, 0.0)].map(|(x, y)| Point::new(x, y));
+        let pd = PathData::single(SubPath::polyline(&points, false));
+        let chords = closing_chords(&pd);
+        assert_eq!(chords.len(), 1, "{chords:?}");
+        for (at, want) in [(chords[0].p0, Point::new(100.0, 0.0)), (chords[0].p1, Point::new(40.0, 0.0))] {
+            assert!((at - want).hypot() < 1e-9, "{chords:?}");
+        }
+        let cutter = rectangle(Rect::new(30.0, 40.0, 110.0, 60.0));
+        let pieces = erase_filled_area(&pd, FillRule::NonZero, &cutter, po::DEFAULT_PRECISION, || chords).unwrap().unwrap();
+        let [piece] = &pieces[..] else { panic!("{pieces:?}") };
+        let [left] = &piece.subpaths[..] else { panic!("{piece:?}") };
+        assert!(!left.closed, "the piece opens along the closing edge: {left:?}");
+        let mut ends = [left.anchors.first().unwrap().p, left.anchors.last().unwrap().p];
+        ends.sort_by(|a, b| a.x.total_cmp(&b.x));
+        for (end, x) in ends.into_iter().zip([40.0, 100.0]) {
+            assert!((end - Point::new(x, 0.0)).hypot() < 1e-3, "an end of the closing edge: {ends:?}");
+        }
     }
 
     #[test]

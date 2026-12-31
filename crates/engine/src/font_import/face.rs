@@ -124,6 +124,8 @@ pub(super) struct FacePart {
     /// The ascender at 1,000 units per em.
     pub ascender: f64,
     pub true_type: bool,
+    /// The embedding that the font allows. A font without the table for it sets no restriction.
+    pub fs_type: u16,
     scale: f64,
     /// The gap between two vertical lines and the advance of the space in them, at 1,000 units per em.
     pub vertical_lines: Option<(f64, Option<f64>)>,
@@ -266,8 +268,10 @@ impl<'a> Face<'a> {
             let (advance, left) = if inherits_metrics {
                 (adjusted.advance_width.map_or_else(|| f64::from(raw_advance), f64::from), path.control_box().x0)
             } else {
-                // Keep the retained ink at its original position if a removed point set the left edge.
-                let bearing_shift = if self.true_type && removed_contour { path.control_box().x0 - outline.path.control_box().x0 } else { 0. };
+                // Keep the retained ink at its original position if a removed contour set the left edge.
+                // A TrueType bearing is to the leftmost point, a CFF bearing to the edge of the curve.
+                let left_edge = |path: &BezPath| if self.true_type { path.control_box().x0 } else { path.bounding_box().x0 };
+                let bearing_shift = if removed_contour { left_edge(&path) - left_edge(&outline.path) } else { 0. };
                 (f64::from(raw_advance), f64::from(raw_bearing) + bearing_shift)
             };
             let vertical = self.vertical(id, &outline.path);
@@ -290,6 +294,7 @@ impl<'a> Face<'a> {
             family: family_name(&self.name(ttf_parser::name_id::FAMILY).unwrap_or_default()),
             ascender: f64::from(self.face.ascender()) * self.scale,
             true_type: self.true_type,
+            fs_type: vectorcraft_text::embed::fs_type_of(&self.font).unwrap_or(0),
             scale: self.scale,
             vertical_lines,
             glyphs: glyphs.into_iter(),

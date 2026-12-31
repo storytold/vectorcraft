@@ -488,6 +488,25 @@ fn ink_rows(t: &TextObject) -> (f64, f64) {
     (y + b.y0, y + b.y1)
 }
 
+/// The stroke that [Normal Character Style] gives new type counts as ink: it stays inside the
+/// margin, off the entry below and off the sample's own label.
+#[test]
+fn rows_leave_room_for_the_stroke_of_the_normal_character_style() {
+    let mut s = session();
+    let attrs = json!({"stroke": {"type": "solid", "color": {"model": "gray", "k": 1.0}}, "stroke_width": 40.0});
+    s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": attrs})).unwrap();
+    let p = json!({"families": ["Inter", "Source Serif 4"], "columns": 1, "size": 12, "gap": 10, "margin": 20, "text": "Hamburg"});
+    let r = s.execute(COMMAND, &p).unwrap();
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    let e = entries(&group(&s, &r));
+    let sample = &e[0].1.runs[1].style;
+    assert!((sample.stroke_outset() - 20.0).abs() < 1e-9, "the sample has the stroke: {}", sample.stroke_outset());
+    let label = e[0].1.runs[0].style.stroke_outset();
+    let ((top0, bottom0), (top1, _)) = (ink_rows(&e[0].1), ink_rows(&e[1].1));
+    assert!(top0 - label >= board.y0 + 20.0 - 1e-6, "the first entry reaches into the margin: {top0}");
+    assert!(top1 - label >= bottom0 + 20.0 - 1e-6, "the second entry overlaps the first: {top1} < {bottom0}");
+}
+
 /// A composite font whose Roman part sets the sample at four times its size gets rows as tall as
 /// its laid-out ink: the first entry stays inside the margin, the second starts below the first,
 /// and each sample starts below its own label.

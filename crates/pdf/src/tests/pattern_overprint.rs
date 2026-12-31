@@ -188,6 +188,57 @@ fn a_cell_with_a_blending_paint_for_a_pattern_nested_too_deep_knocks_out() {
     }
 }
 
+/// `d` with the patterns "Level 2" to "Level 5", each in the tile of the one before it, and `last` in the
+/// tile of the fifth, which is written as one paint.
+fn nested(mut d: Document, last: Node) -> Document {
+    let painted = |name: &str| {
+        let mut n = square(0.0, 8.0, CYAN);
+        n.appearance.fill_mut().unwrap().paint = pattern_paint(name);
+        n
+    };
+    for (level, art) in [(2, painted("Level 3")), (3, painted("Level 4")), (4, painted("Level 5")), (5, last)] {
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        d.patterns.push(PatternDef { tile, ..PatternDef::new(&format!("Level {level}"), vec![Arc::new(art)]) });
+    }
+    d
+}
+
+/// An object in the tile of a pattern nested too deep keeps its Isolate Blending in the one paint written
+/// for the tiles: a Screen fill in it does not blend with the art below, so the cell that holds the paint
+/// overprints like the others.
+#[test]
+fn the_paint_for_an_isolated_object_nested_too_deep_does_not_blend() {
+    let mut holder = square(0.0, 8.0, CYAN);
+    holder.appearance.fill_mut().unwrap().paint = pattern_paint("Level 2");
+    let mut last = square(0.0, 5.0, CYAN);
+    last.isolate = true;
+    last.appearance.fill_mut().unwrap().blend = BlendMode::Screen;
+    let d = nested(overprinting(vec![holder]), last);
+    let r = export_with_report(&d, &options()).unwrap();
+    assert!(r.warnings.iter().any(|w| w == vectorcraft_doc::pattern::NESTED_WARNING), "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w == TILES_KNOCK_OUT), "{:?}", r.warnings);
+    assert_eq!(cell_states(&d, &options()), [Some(SET); 4]);
+    assert!(!text(&r).contains("/BM/Screen"));
+}
+
+/// The one paint written for a pattern nested too deep overprints as the fill in its tile does, unless
+/// that object isolates its blending: its overprint then stays inside it.
+#[test]
+fn the_paint_for_an_isolated_object_nested_too_deep_does_not_overprint() {
+    for isolate in [false, true] {
+        let mut holder = square(0.0, 8.0, CYAN);
+        holder.appearance.fill_mut().unwrap().paint = pattern_paint("Level 2");
+        let mut d = tiled(vec![holder]);
+        add_painted(&mut d, false, false);
+        let mut last = square(0.0, 5.0, MAGENTA);
+        last.isolate = isolate;
+        last.appearance.fill_mut().unwrap().overprint = true;
+        let r = export_with_report(&nested(d, last), &options()).unwrap();
+        assert!(r.warnings.iter().any(|w| w == vectorcraft_doc::pattern::NESTED_WARNING), "{:?}", r.warnings);
+        assert_eq!(text(&r).contains("/VCopgs"), !isolate, "isolated: {isolate}");
+    }
+}
+
 /// A pattern whose art crosses many of its tiles may be written as one paint in the cell that holds it. In
 /// a blend mode, that paint would reach the art below the fill, so the cell knocks out.
 #[test]

@@ -69,12 +69,16 @@ fn optical_center_uses_alignment_bounds_for_text_with_inline_graphics() {
     let art = Node::path(doc.alloc_id(), rect, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
     doc.symbols.push(Symbol { name: "Inline block".into(), art: Arc::new(art), dynamic: false });
     let align = json!({"horizontal": "center", "vertical": "center", "to": "artboard"});
-    for inline_only in [true, false] {
+    for (inline_only, painted) in [(true, true), (false, true), (true, false), (false, false)] {
         let text = id(run(&mut s, "text.create", json!({"x": 100, "y": 300, "size": 120, "text": "A", "color": "#000000"})));
         let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let NodeKind::Text(t) = &doc.node(text).unwrap().kind else { panic!("expected text") };
         let mut t = t.as_ref().clone();
-        let inline = TextRun::inline(InlineArt::new("Inline block"), t.runs[0].style.clone());
+        let mut inline = TextRun::inline(InlineArt::new("Inline block"), t.runs[0].style.clone());
+        if !painted {
+            // The inline graphic draws with its own paint.
+            (inline.style.fill, inline.style.stroke) = (Paint::None, Paint::None);
+        }
         if inline_only {
             t.runs.clear();
         }
@@ -90,6 +94,6 @@ fn optical_center_uses_alignment_bounds_for_text_with_inline_graphics() {
         s.prefs.align_optical_centers = true;
         run(&mut s, "object.align", align.clone());
         let center = em(&s, text).center();
-        assert!(center.distance(expected) < 1e-6, "inline_only={inline_only}: {center:?} vs {expected:?}");
+        assert!(center.distance(expected) < 1e-6, "inline_only={inline_only} painted={painted}: {center:?} vs {expected:?}");
     }
 }

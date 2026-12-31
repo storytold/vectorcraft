@@ -564,17 +564,26 @@ impl BrushedStrokes<'_> {
         if self.three_d(n, place, source, paints) {
             return;
         }
-        match n.kind {
-            NodeKind::Group { .. } | NodeKind::Layer { .. } => return self.container(n, place, paints),
-            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_) => {}
-            _ => return,
+        let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        if !container && !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_)) {
+            return;
         }
         // The image of a Rasterize effect is made of the art before the Transform effects that place it.
         if let Some(group) = effects::placed_image_group(n) {
+            if container {
+                // The strokes are those of the group or layer that the image is made of.
+                if let Some([image]) = group.children().map(|c| &c[..]) {
+                    self.node(image, place, budgeted, source, paints);
+                }
+                return;
+            }
             return each_brushed_piece(&group, paints, &mut |piece, paints| self.node(piece, place, budgeted, source, paints));
         }
         if let Some((stage, _)) = rasterize_stage(self.doc, n) {
             return self.node(&stage, place, budgeted, source, paints);
+        }
+        if container {
+            return self.container(n, place, paints);
         }
         if matches!(n.kind, NodeKind::Text(_) | NodeKind::Image(_)) {
             return self.type_or_image(n, place, budgeted, source, paints);
@@ -1001,13 +1010,21 @@ impl Measure<'_, '_> {
             // This measures that art, the brush art of its strokes included.
             return painted_reach(self.symbols, n);
         }
-        if matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_)) {
-            return self.live(n);
-        }
-        // A group of reshaped art whose image its Transform effects place is measured in those places.
-        let places_art = stages_art(n) && (effects::placed_image_group(n).is_some() || effects::rasterize_stage(n).is_some());
-        if effects::has_container_appearance(n) && !places_art {
-            return self.container(n);
+        let live = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_));
+        if live || effects::has_container_appearance(n) {
+            // A group, layer or live object whose image its Transform effects place is measured in those
+            // places, which are found from its evaluated art.
+            if stages_art(n) {
+                if let Some(group) = effects::placed_image_group(n) {
+                    return self.art(&group);
+                }
+                if effects::rasterize_stage(n).is_some()
+                    && let Some((stage, maps)) = self.made_counting(|| rasterize_stage(doc, n), |(stage, _)| stage.count_with_masks())?
+                {
+                    return self.staged(&stage, &maps);
+                }
+            }
+            return if live { self.live(n) } else { self.container(n) };
         }
         self.painted_object(n)
     }
@@ -2838,19 +2855,22 @@ mod tests {
     #[test]
     fn copies_past_the_budget_hold_brush_art_in_an_enlarged_image() {
         let d = scatter_doc();
-        let (mut line, _) = least_scattered(&d);
-        for (id, params) in [("rasterize", serde_json::json!({})), ("distort.transform", serde_json::json!({"scaleH": 500, "scaleV": 500}))] {
-            line.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+        let (line, _) = least_scattered(&d);
+        let group = Node::group(NodeId(4), vec![Arc::new(line.clone())]);
+        for (what, mut source) in [("a line", line), ("a group", group)] {
+            for (id, params) in [("rasterize", serde_json::json!({})), ("distort.transform", serde_json::json!({"scaleH": 500, "scaleV": 500}))] {
+                source.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+            }
+            assert!(rasterize_stage(&d, &source).is_some(), "{what}: the Transform effect places an image");
+            let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(source)], 100.0, 100.0);
+            let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid repeat") };
+            (*rows, *cols) = (1, 64);
+            let (exact, estimate) = exact_and_estimate(&d, &Node::new(NodeId(3), NodeKind::Repeat(spec)));
+            // A copy lies up to 100 pt off its line, five times as far in the enlarged image.
+            let far = off_path(exact.unwrap());
+            assert!(far > 400.0, "{what}: a copy draws {far} pt away");
+            assert_holds(estimate.unwrap(), exact.unwrap(), what);
         }
-        assert!(rasterize_stage(&d, &line).is_some(), "the Transform effect places an image");
-        let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(line)], 100.0, 100.0);
-        let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid repeat") };
-        (*rows, *cols) = (1, 64);
-        let (exact, estimate) = exact_and_estimate(&d, &Node::new(NodeId(3), NodeKind::Repeat(spec)));
-        // A copy lies up to 100 pt off its line, five times as far in the enlarged image.
-        let far = off_path(exact.unwrap());
-        assert!(far > 400.0, "a copy draws {far} pt away");
-        assert_holds(estimate.unwrap(), exact.unwrap(), "the repeat");
     }
 
     /// The effects of a brush's art are measured once for all the strokes the brush paints.

@@ -109,6 +109,17 @@ fn a_2018_dwg_drawing_comes_in_as_its_dxf_does() {
     assert_comes_in_as(&dxf, &craft_dwg::dxf_to_dwg_as(&dxf, "AC1032").unwrap(), DxfVersion::R2018);
 }
 
+/// The outline and hatch of each fill come in as one path from a DWG as from its DXF.
+#[test]
+fn fills_in_a_dwg_drawing_come_in_without_outlines() {
+    crate::dwg::allow_in_process();
+    let d = tests::filled_shapes();
+    let o = DxfOptions { version: DxfVersion::R2000, region: d.artboards[0].rect, unit: Unit::Points, ..DxfOptions::default() };
+    let dwg = craft_dwg::dxf_to_dwg_as(&crate::export(&d, &o).unwrap().bytes, "AC1018").unwrap();
+    let back = import(&dwg, &ImportOptions { unit: Some(Unit::Points), scale: Some(1.0), ..ImportOptions::default() }).unwrap();
+    assert_eq!(tests::paths_strokes_and_curves(&back.document), [10, 2, 5]);
+}
+
 #[test]
 fn a_leader_of_a_2018_dwg_runs_along_its_text() {
     use acadrust::entities::Leader;
