@@ -64,7 +64,9 @@ Once the draft is published, the workflow refuses to touch that version again: b
 
 **Test runs:** *Actions › Release › Run workflow* runs the whole pipeline by hand. The optional
 `version` input (such as `0.4.0-rc.1`) overrides `Cargo.toml` for that run only; each build job
-applies it with `cargo xtask version set` before building. It cannot be a `-dev` version.
+applies it with `cargo xtask version set` before building. It cannot be a `-dev` version. Where `Cargo.toml` has a `-dev`
+version, as on `main`, a run by hand needs this input, with the version that What's New lists. Without it the run stops
+before anything is built.
 The signing jobs (macOS, Windows) and the draft-release job run in the `release` environment, which only the `release` branch can use, so
 pick that branch for a full run. Run on any other branch, it is a dry run: the Linux, Flatpak,
 FreeBSD and web jobs build and upload their artifacts, the environment refuses the signing jobs,
