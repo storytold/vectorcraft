@@ -56,7 +56,10 @@ authenticate before anything else is answered, with the token in `agent-control.
 the user only): `auth.challenge {clientNonce}` and then `auth {proof}`, which `vectorcraft-cli mcp` uses so the
 token never crosses the wire, or `auth {token}`. Every request on it runs inside the agent folders of
 Preferences › AI Integrations, as with `--automation-read-root` and `--automation-write-root`, and
-`prefs.agents` refuses to change them from there. See [Agents in the open window](mcp.md#agents-in-the-open-window).
+`prefs.agents` refuses to change them from there. While *Let agents use files outside their folders* is on, a request sent
+as `agent.anyFile {method, params}` runs `method` with any file instead; while it is off, the answer is an error and
+nothing runs, except `engine.execute` with `edit.undoGroup.end`, which still closes an open undo group. An app started with
+`--control` runs it in its own folders, or with any file when it has none. See [Agents in the open window](mcp.md#agents-in-the-open-window).
 
 ## AppleScript
 
@@ -177,6 +180,9 @@ Each root flag may be given more than once, a path inside any of its folders bei
 command line's folders of a kind replace its environment default. Missing or empty values and another
 option used as a value stop the desktop before it starts any services, even without `--control`. For a folder name starting with `-`, use `--flag=-folder`
 or the relative path `./-folder`.
+
+An app reached through `vectorcraft-cli mcp --connect` needs both root flags, except as
+[Files outside the agent folders](mcp.md#files-outside-the-agent-folders) says. Every folder the app has must lie inside a folder of the same kind given to `mcp`.
 
 What is confined: the requests themselves, the frames that carry input they inject (`ui.click`, `ui.key`,
 `ui.text`…, so a menu item an agent clicks is confined too), the background saves and exports they start,
@@ -1447,13 +1453,16 @@ prints without the dialog (with `printerOptions?` for the driver options); `prin
 where Setup… shows the driver's own dialog) and `print.printerSetup {printer?}` opens their system settings (Setup…). On
 Windows it shows the printer driver's own dialog (print quality, media type and the driver's other options), and the jobs
 printed through the driver on that printer for the rest of the session use the settings chosen there (a `directPdf` job
-does not). It answers with the paper and orientation changed there (`{width?, height?, landscape?}`, in points, else
-null; a paper the driver gives no size for is left out), and Setup… in the Print dialog sets Size and Orientation to them
-(Size stays while a PPD supplies the paper sizes); a driver without such a dialog opens the printer's preferences instead, and a printer's
+does not). It answers with the paper and orientation changed there (`{width?, height?, custom?, landscape?}`, in points, with
+`custom: true` for a custom size and no `custom` for another paper), or null when neither changed (a paper the driver gives no size for is left out), and Setup… in the Print dialog sets Size and Orientation to them
+(Size stays while a PPD supplies the paper sizes, and for a size with a side under 3 or over 14,400 pt); a driver without such a dialog opens the printer's preferences instead, and a printer's
 driver still being asked for its paper sizes after 3 seconds makes it an error. Desktop submission returns `{background: true, printed: false, printer, status}`
 while the spooler runs on a worker. `ui.inspect` lists it under `background`; completion or refusal
-appears in `ui.status`. Quit waits for submissions. PDF/PostScript export and the browser's print
-dialog retain their existing command results.
+appears in `ui.status`. Quit waits for submissions. PDF/PostScript export keeps its existing command
+result. For a job sent to the browser's print dialog, the web build returns `{printed: false, dialogPending: true, pages, bytes, format, printer,
+warnings}`: it asks the browser for its print dialog once the job has loaded, and the browser does not
+tell it whether the person prints or cancels there. A job that another one replaces before then fails. `ui.status` shows an error when the browser reports one. A browser that
+blocks dialogs, as in a sandboxed frame without `allow-modals`, opens none and may report no error.
 
 Agents still get `{printers: [{name, default}], service, setup}` from `print.printers`;
 discovery failure yields an empty list. Print replies preserve `pages`, `bytes`, `format` and
@@ -1738,7 +1747,17 @@ app:
 | `vectorcraft.screenshot(params)` | `ui.screenshot` (no `path`: the PNG comes back inline, as `data` and as `pngBase64`) |
 | `vectorcraft.openFile(name, bytes)` | opens the bytes the way a dropped file opens, as automation: a plug-in install it asks for has to be started by the person (returns `true` once queued) |
 | `vectorcraft.captureDownloads(on)` | while on, a save or export is kept in the page instead of downloaded |
-| `vectorcraft.files()` / `vectorcraft.readFile(name)` | the kept files (`{path, size}`) / one of them as a `Uint8Array` |
+| `vectorcraft.files()` / `vectorcraft.readFile(name)` | the kept files (`{path, size, read}`) / one of them as a `Uint8Array`, which marks it as read |
+
+A captured file is kept under its file name without its folder. One that the page has not read is never
+dropped: when a later save of the same name holds other bytes, the later file gets the name and the unread one is
+renamed, so `poster.png` becomes `poster (1).png` in `files()`. A save fails when 256 files are unread, or when
+the unread files would pass 512 MiB together. A save that replaces a file with the same name and bytes skips that
+file when counting unread files and bytes. The page keeps a file larger than 512 MiB when no other file is unread.
+Read the kept files, then save again. A save replaces a read file of the same name. The oldest read files go when
+more than 16 files are kept. If an export fails, the page keeps the files it saved before the error. A retry
+starts from the first file, so split an export that exceeds the limits. When the browser has no memory for the
+`Uint8Array`, `readFile` throws its error and the file stays unread.
 
 Errors reject with an `Error` carrying the method's message. Requests run on the UI's next frame, so a
 hidden tab (whose frames the browser pauses) answers when it is shown again.

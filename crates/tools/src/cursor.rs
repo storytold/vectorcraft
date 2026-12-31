@@ -204,8 +204,10 @@ pub enum Cursor {
     /// The Pencil tool with Alt pressed after the drag starts and Alt key toggles to Smooth Tool off:
     /// releasing the mouse button with Alt still held closes the path. A drag started with Shift or
     /// Alt held draws an open straight line instead. Also while a freehand stroke is drawn back near
-    /// its start, or a stroke continuing a selected path near that path's other end, where
-    /// releasing the mouse button closes the path. The pencil with a ring.
+    /// its start, or a stroke continuing a selected path near that path's other end, after first
+    /// going farther away, where releasing the mouse button closes the path. With Join to Open Path
+    /// Ends on, also while a stroke that continues a path ends on that path's other end. The pencil
+    /// with a ring.
     PencilClose,
     /// The Pencil tool before a press that draws a straight line (Shift or Alt held). The pencil with a
     /// short level line.
@@ -219,8 +221,10 @@ pub enum Cursor {
     /// The Paintbrush tool.
     Paintbrush,
     /// The Paintbrush tool with Alt held: releasing the mouse button with Alt still held closes
-    /// the path. Also while a stroke is drawn back near its start, where releasing the mouse button
-    /// closes the path. The paintbrush with a ring.
+    /// the path. Also while a stroke is drawn back near its start, or a stroke continuing a selected
+    /// path near that path's other end, after first going farther away, where releasing the mouse
+    /// button closes the path. With Join to Open Path Ends on, also while a stroke that continues a
+    /// path ends on that path's other end. The paintbrush with a ring.
     PaintbrushClose,
     /// The Blob Brush tool: a dot at the pointer while the tool gives no [`TipRing`], else the
     /// ring with its center marked.
