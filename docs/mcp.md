@@ -17269,7 +17269,9 @@ linked file that wasn't found, a script, a filter, editing or variable data…),
 settings of a Mockup, the distortion of an image or matched points of a blend, and for an `.ai` or EPS file whose brushes
 are left out of the Brushes panel or come in without some of their settings, or that
 holds a copy of a placed file and opens with only a link to that file, as for a DCS file or an EPS file that can't be
-read. A warning that a text came in as several objects needs no `acknowledgeLoss`. These are VectorCraft's own rules. For every format, `document.save`, `file.saveAs` and `file.saveCopy`
+read. It also holds for an `.ai` or EPS file that opens with a warning that something was left out: tab stops, fonts and
+other type settings past VectorCraft's limits, Kinsoku and Mojikumi sets, images, shadings and patterns that can't be read,
+or the rest of a file that was read up to an error. A warning that a text came in as several objects needs no `acknowledgeLoss`. These are VectorCraft's own rules. For every format, `document.save`, `file.saveAs` and `file.saveCopy`
 stop needing it once they have replaced the file, and `file.revert` decides it again from what it reads. After Save As,
 the file the document was opened from and the file a revert reads each need it, until a save has replaced that one. A
 document keeps 100 such files besides the first. With more, every other file that is there needs it until a save replaces it.

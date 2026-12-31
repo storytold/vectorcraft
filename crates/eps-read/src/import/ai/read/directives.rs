@@ -2062,15 +2062,19 @@ mod tests {
             assert_eq!(reader.warnings, [DEFINITIONS_LEFT_OUT], "{what}");
         }
         let mut full = Reader::new(b"");
-        full.brush_art_sections = brush::MAX_BRUSH_ART;
+        full.brush_art_sections = brush::MAX_BRUSH_ART - 1;
         full.define_brush_art(art.as_bytes());
-        assert_eq!((full.brush_art.len(), full.definitions_note()), (0, Some(DEFINITIONS_LEFT_OUT)));
+        assert_eq!((full.brush_art.len(), full.definitions_note()), (1, None), "the last brush art that fits");
+        full.define_brush_art(art.replace("(B)", "(C)").as_bytes());
+        assert_eq!((full.brush_art.len(), full.definitions_note()), (1, Some(DEFINITIONS_LEFT_OUT)));
         let mut full = Reader::new(b"");
         full.define_pattern(pattern.as_bytes());
         let tile = *full.pattern_tiles.get("P").expect("the pattern's tile");
-        full.pattern_tiles.extend((1..MAX_PATTERNS).map(|i| (format!("P{i}"), tile)));
+        full.pattern_tiles.extend((2..MAX_PATTERNS).map(|i| (format!("P{i}"), tile)));
         full.define_pattern(pattern.replace("(P)", "(Q)").as_bytes());
-        assert_eq!((full.doc.patterns.len(), full.definitions_note()), (1, Some(DEFINITIONS_LEFT_OUT)));
+        assert_eq!((full.doc.patterns.len(), full.definitions_note()), (2, None), "the last pattern that fits");
+        full.define_pattern(pattern.replace("(P)", "(R)").as_bytes());
+        assert_eq!((full.doc.patterns.len(), full.definitions_note()), (2, Some(DEFINITIONS_LEFT_OUT)));
     }
 
     /// The page's art within the box of a symbol left out stands for its instances. Type can be out of

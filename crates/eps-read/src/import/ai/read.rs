@@ -221,7 +221,9 @@ use graph::Graph;
 pub(crate) use graph::{GraphLabels, settle_label_styles};
 #[cfg(test)]
 pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, kept_looks, legacy_data_lines};
-pub(crate) use legacy_text::{FONT_NAMES_CUT, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_CUT, TYPE_MASK_LEFT_OUT, font_name};
+#[cfg(test)]
+pub(crate) use legacy_text::TYPE_CUT;
+pub(crate) use legacy_text::{FONT_NAMES_CUT, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT, font_name};
 #[cfg(test)]
 pub(crate) use masks::PER_LAYER;
 #[cfg(test)]
@@ -242,10 +244,12 @@ pub(crate) use ops::{mask_for_look, put_mask, show_look_members, take_attributes
 pub(crate) use perspective::{scale_perspective, take_plane};
 #[cfg(test)]
 pub(crate) use raster::with_image_limits;
+#[cfg(test)]
+pub(crate) use types::DEFINITIONS_LEFT_OUT;
 pub(crate) use types::MAX_PLACED_ELSEWHERE;
 pub use types::MAX_SIDE as MAX_AI_ART_COORD;
 pub(crate) use types::default_black;
-pub(crate) use types::{APPEARANCE_LEFT_OUT, DEFINITIONS_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
+pub(crate) use types::{APPEARANCE_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 pub use types::{BLEND_BUDGET, MAX_NODES, MAX_PATTERNS};
 use types::{
     BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, LayerMark, LockOrigins, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope,
@@ -262,6 +266,26 @@ pub(super) use types::{blend_mode, blend_name};
 
 #[path = "legacy_text.rs"]
 mod legacy_text;
+
+/// The notes of this reader that say something of the file is left out, besides those that
+/// [`crate::is_loss`] names on their own.
+pub(crate) const READ_LOSSES: [&str; 14] = [
+    art::IMAGE_CUT_SHORT,
+    art::MESH_LINKS_LIMIT,
+    assets::CUT,
+    containers::GROUPED_TYPE_TAGS,
+    containers::SYMBOL_FRAME_PATTERN,
+    document::TYPED_TILES_LEFT_OUT,
+    legacy_object::LEGACY_MASK_LEFT_OUT,
+    legacy_object::LEGACY_TEXT_LEFT_OUT,
+    legacy_text::JAPANESE_LAYOUT_LEFT_OUT,
+    legacy_text::LINE_BREAKING_LEFT_OUT,
+    legacy_text::TYPE_PATH_PATTERN_LEFT_OUT,
+    types::IMAGE_TOO_LARGE,
+    types::IMAGE_UNREAD,
+    types::NON_NATIVE_ART_UNREAD,
+];
+
 #[cfg(test)]
 pub(crate) use legacy_text::UNREAD_MASK_NOT_CLIPPED;
 

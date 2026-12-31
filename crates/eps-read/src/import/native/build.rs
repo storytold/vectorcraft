@@ -5535,7 +5535,8 @@ pub(super) const MADE: &str = "\u{1}made";
 const MAX_WEIGHED: usize = 12;
 
 /// The text objects the file keeps that the page doesn't draw.
-const UNSEEN_TEXT: &str = "text objects that the file keeps but its page doesn't draw (what is left of type turned to outlines) are left out";
+pub(super) const UNSEEN_TEXT: &str =
+    "text objects that the file keeps but its page doesn't draw (what is left of type turned to outlines) are left out";
 
 /// The text objects that hold the page's type next to glyphs the page kept as outlines, which are
 /// left out.
@@ -5596,10 +5597,10 @@ pub(super) fn clip_by_type(
 }
 
 /// The note for type that clips its group and whose frame's paint has no place.
-const CLIPPING_FRAME_UNPAINTED: &str = "the fill and the stroke of a text frame whose type clips its group are left out";
+pub(super) const CLIPPING_FRAME_UNPAINTED: &str = "the fill and the stroke of a text frame whose type clips its group are left out";
 
 /// The note for type of the page that a group round it and its frame would take past the depth limit.
-const DEEP_FRAME_UNPAINTED: &str = "the fill and the stroke of a text frame nested too deep to go behind its type are left out";
+pub(super) const DEEP_FRAME_UNPAINTED: &str = "the fill and the stroke of a text frame nested too deep to go behind its type are left out";
 
 /// Where [`place_frame_paint`] put a frame it made a path of: in a group that takes the slot's place,
 /// or beside what takes it, where the depth limit merges that group away.

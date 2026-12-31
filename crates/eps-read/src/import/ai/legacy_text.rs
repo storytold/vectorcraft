@@ -63,10 +63,10 @@ pub const HYPHENATION_LANGUAGES: [&str; 11] = ["en-GB", "fr", "de", "es", "nl", 
 /// run and into the frames of its linked areas after the first. The runs, paragraphs and frames past
 /// it take the default stops, with a warning.
 pub const MAX_STORY_TABS: usize = 1 << 20;
-/// The warning when [`MAX_STORY_TABS`] leaves tab stops out.
+/// The warning when [`MAX_TABS`] or [`MAX_STORY_TABS`] leaves tab stops out.
 const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
 /// A pattern on the frame or path of type that isn't read: that fill or stroke is left out.
-const TYPE_PATH_PATTERN_LEFT_OUT: &str = "pattern fills on the frame or path of type were left out";
+pub(super) const TYPE_PATH_PATTERN_LEFT_OUT: &str = "pattern fills on the frame or path of type were left out";
 /// Characters are filled or stroked with a pattern that isn't read: that fill or stroke is black.
 const TYPE_PATTERN_BLACK: &str = "type painted with a pattern that couldn't be read opens in black";
 /// Most values read before one operator in a re-encoding section.
@@ -125,9 +125,9 @@ const DIRECTION_CHANGE_LEFT_OUT: &str = "type that changes writing direction ins
 /// The notes for text that a definition keeps with reduced attributes or without its last characters.
 pub(super) const DEFINITION_TEXT_NOTES: [&str; 4] = [FONT_NAMES_CUT, TABS_LEFT_OUT, STYLES_LEFT_OUT, TYPE_CUT];
 /// The warning when visible East Asian type is read while a line breaking value (`TG`) is set.
-const LINE_BREAKING_LEFT_OUT: &str = "the Line Breaking setting of legacy type was left out";
+pub(super) const LINE_BREAKING_LEFT_OUT: &str = "the Line Breaking setting of legacy type was left out";
 /// The warning when a visible text object has characters set with Japanese layout rules (`Xu`, `Tu`) on.
-const JAPANESE_LAYOUT_LEFT_OUT: &str = "the Japanese layout rules of legacy type were left out";
+pub(super) const JAPANESE_LAYOUT_LEFT_OUT: &str = "the Japanese layout rules of legacy type were left out";
 /// The warning when the transparency (`Xy`) changes between the painted characters of a visible text object.
 const TRANSPARENCY_CHANGE_LEFT_OUT: &str = "type whose transparency changes inside a text object opens with that of its first characters";
 /// The manual kerning range `text.setRangeStyle` takes, in 1/1000 em.
@@ -207,7 +207,7 @@ pub(super) struct LegacyText {
     paras: Vec<ParaRun>,
     /// The tab stops that the runs in `paras` hold.
     tab_stops: usize,
-    /// [`MAX_STORY_TABS`] left tab stops out.
+    /// [`MAX_TABS`] or [`MAX_STORY_TABS`] left tab stops out.
     tabs_left_out: bool,
     /// The current paragraph's attributes are in `paras`.
     para_taken: bool,
@@ -846,6 +846,8 @@ pub(super) struct TypeState {
     /// How many tab definitions set `para`'s tab stops: paragraphs that start at the same count
     /// start with the same stops.
     tabs_version: u64,
+    /// The tab definition that set `para`'s tab stops has more than [`MAX_TABS`].
+    tabs_cut: bool,
     /// The active font's name is cut short.
     font_name_cut: bool,
     /// `Tr`.
@@ -890,6 +892,8 @@ pub(super) struct TypeState {
     cmaps: Vec<(String, Option<Arc<CMapCodes>>)>,
     /// Between `Xb` and `XB`: the tab stops of the tab definition read so far.
     tabs: Option<Vec<TabStop>>,
+    /// That definition has more than [`MAX_TABS`] stops.
+    tabs_past_limit: bool,
     chars: usize,
     /// The horizontal blocks marked and the bytes of the styles in the text objects read so far,
     /// those of the definitions the file holds included ([`Reader::lend_budgets`]).
@@ -902,6 +906,7 @@ impl Default for TypeState {
             style: CharStyle::default(),
             para: ParaStyle::default(),
             tabs_version: 0,
+            tabs_cut: false,
             render: 0,
             vertical: false,
             upright_roman: None,
@@ -921,6 +926,7 @@ impl Default for TypeState {
             multibyte: None,
             cmaps: vec![],
             tabs: None,
+            tabs_past_limit: false,
             chars: 0,
             totals: TypeTotals::default(),
         }
@@ -1570,11 +1576,12 @@ impl Reader<'_> {
             // the default stops. The dot-leader distance, the count and the two reserved operands are
             // not read. A description whose type is not 1 to 4 (left, center, right, decimal) or
             // whose position is not a number from 0 to [`MAX_TAB_POSITION`] is skipped, and so is one
-            // outside a tab definition or past the first [`MAX_TABS`] of one. A text object's `To`
-            // ends a definition that an earlier object left open.
-            "Xb" => st.tabs = Some(vec![]),
+            // outside a tab definition or past the first [`MAX_TABS`] of one, which type set with that
+            // definition has a warning for. A text object's `To` ends a definition that an earlier
+            // object left open.
+            "Xb" => (st.tabs, st.tabs_past_limit) = (Some(vec![]), false),
             "Xe" => {
-                let Some(tabs) = st.tabs.as_mut().filter(|t| t.len() < MAX_TABS) else { return };
+                let Some(tabs) = st.tabs.as_mut() else { return };
                 let Some([kind, position]) = nums::<2>(vals) else { return };
                 let align = match kind {
                     1.0 => TabAlign::Left,
@@ -1583,7 +1590,12 @@ impl Reader<'_> {
                     4.0 => TabAlign::Decimal,
                     _ => return,
                 };
-                if (0.0..=MAX_TAB_POSITION).contains(&position) {
+                if !(0.0..=MAX_TAB_POSITION).contains(&position) {
+                    return;
+                }
+                if tabs.len() >= MAX_TABS {
+                    st.tabs_past_limit = true;
+                } else {
                     tabs.push(TabStop { position, align, leader: String::new(), align_on: '.' });
                 }
             }
@@ -1592,6 +1604,7 @@ impl Reader<'_> {
                     tabs.sort_by(|a, b| a.position.total_cmp(&b.position));
                     tabs.dedup_by(|a, b| (a.position - b.position).abs() < 1e-6);
                     st.para.tabs = tabs;
+                    st.tabs_cut = st.tabs_past_limit;
                     st.tabs_version = st.tabs_version.wrapping_add(1);
                 }
             }
@@ -1701,6 +1714,7 @@ impl Reader<'_> {
         let decoded: String = decoded.chars().take(room).collect();
         st.chars += breaks + decoded.chars().count();
         t.uses_cut_font_name |= st.font_name_cut;
+        t.tabs_left_out |= st.tabs_cut;
         // A break read before these characters keeps the direction, layout rules and paragraph
         // attributes it was read with, and is the story's first character when nothing came before it.
         let brk = t.pending_break.take();

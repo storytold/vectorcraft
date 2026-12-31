@@ -10566,6 +10566,21 @@ fn legacy_tab_definitions_skipped_capped_and_left_open() {
     let texts = legacy_texts(&point_type(&format!("36 1100 Xb\n{many}XB"), "C"));
     assert_eq!(positions(&texts[0]).len(), 1024);
     assert_eq!(positions(&texts[0]).last(), Some(&1023.0));
+    // Type set with that definition has a warning, also type in a later object, until another
+    // definition follows. A description that is skipped doesn't count.
+    let full: String = (0..1024).map(|i| format!("0 0 1 {i} Xe\n")).collect();
+    let over = format!("36 1100 Xb\n{many}XB");
+    for (art, warned) in [
+        (point_type(&over, "C"), true),
+        (format!("{}{}", point_type(&over, ""), point_type("", "C")), true),
+        (point_type(&format!("{over}\n36 1 Xb\n0 0 1 72 Xe\nXB"), "C"), false),
+        (point_type(&format!("36 1024 Xb\n{full}XB"), "C"), false),
+        (point_type(&format!("36 1025 Xb\n{full}0 0 9 90 Xe\nXB"), "C"), false),
+    ] {
+        let warnings = legacy_read(&art).warnings;
+        assert_eq!(warnings, vec!["tab stops past VectorCraft's limits were left out"; usize::from(warned)]);
+        assert!(warnings.iter().all(|w| crate::is_loss(w)), "writing over the file would lose them");
+    }
     let open = format!("{}{}", point_type("36 1 Xb\n0 0 1 72 Xe", "D"), point_type("0 0 1 90 Xe\nXB", "E"));
     let texts = legacy_texts(&open);
     assert!(texts[0].para_at(0).tabs.is_empty(), "an unended definition sets no stops");
@@ -17318,6 +17333,19 @@ fn symbols_read_beside_a_page_say_when_a_font_name_was_cut_short() {
         let data = stream(&symbols(&symbol("Sign", &art, 5)));
         let read = super::symbols(data.as_bytes(), &Document::new(100.0, 100.0), &mut Names::default(), |_| None).expect("the symbol");
         assert_eq!((read.symbols.len(), read.text_notes), (1, notes), "{length} bytes");
+    }
+}
+
+/// The symbols read for a file that opens from its page come with a note when a tab definition in them has more
+/// stops than are read.
+#[test]
+fn symbols_read_beside_a_page_say_when_tab_stops_are_past_the_limit() {
+    for (stops, notes) in [(1024, vec![]), (1025, vec!["tab stops past VectorCraft's limits were left out"])] {
+        let list: String = (0..stops).map(|i| format!("0 0 1 {i} Xe\n")).collect();
+        let art = point_type(&format!("36 {stops} Xb\n{list}XB"), "A");
+        let data = stream(&symbols(&symbol("Sign", &art, 5)));
+        let read = super::symbols(data.as_bytes(), &Document::new(100.0, 100.0), &mut Names::default(), |_| None).expect("the symbol");
+        assert_eq!((read.symbols.len(), read.text_notes), (1, notes), "{stops} stops");
     }
 }
 

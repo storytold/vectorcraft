@@ -83,7 +83,7 @@ pub(super) const FRAME_TRANSPARENCY: &str =
     "the frame of some type has a transparency of its own that its fill and stroke can't keep beside the type's: it shows differently";
 
 /// The note for a text frame in a symbol painted with a pattern whose place in the symbol isn't known.
-const SYMBOL_FRAME_PATTERN: &str = "the pattern on the frame of some type in a symbol is left out";
+pub(super) const SYMBOL_FRAME_PATTERN: &str = "the pattern on the frame of some type in a symbol is left out";
 
 /// The note for type that ends a clipping group in groups whose place it can't take ([`Reader::ungrouped_type`]).
 const TYPE_UNCLIPPED: &str =

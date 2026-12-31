@@ -6,7 +6,7 @@ use super::placed_pdf::Brought;
 use super::profile::{Foreign, ForeignColors};
 use super::raster::{self, Limits, Shape};
 use super::types::{
-    EPS_MIME, FLIP, Frame, GState, IMAGE_TOO_LARGE, Kind, LARGE_IMAGES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, MAX_PATTERNS, MAX_PIXELS,
+    EPS_MIME, FLIP, Frame, GState, IMAGE_TOO_LARGE, IMAGE_UNREAD, Kind, LARGE_IMAGES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, MAX_PATTERNS, MAX_PIXELS,
     MAX_PLACED_ELSEWHERE, MAX_POINTS, MAX_SIDE, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, PLACED_COPIES_LEFT_OUT, PLACED_CROP, PLACED_PAGE, Place,
     PlacedEps, PlacedPage, PlacedTail, UNSET_BLACK,
 };
@@ -37,6 +37,9 @@ enum Samples {
 /// What ends the key of an image of [`Samples::ReadAsRgb`]: the same pixels from RGB samples are
 /// other colors in a file with a profile, so the two are never one image.
 const READ_AS_RGB: &str = "-read-as-rgb";
+
+/// The note for an image with fewer samples than its size takes.
+pub(super) const IMAGE_CUT_SHORT: &str = "an image whose data is cut short was left out";
 
 /// Warning when the swatch name limit or conflicting swatch links leave mesh points unlinked.
 pub(super) const MESH_LINKS_LIMIT: &str = "some gradient meshes keep the colors of their points, but not their links to swatches, and the colors between them can change: \
@@ -982,18 +985,18 @@ impl<'a> Reader<'a> {
         self.image_link = None;
         let space = self.raster.as_ref().and_then(|r| r.space.clone()).unwrap_or_default();
         let Some((m, n)) = Self::image_operands(&vals) else {
-            self.image_left_out("an image VectorCraft can't read was left out");
+            self.image_left_out(IMAGE_UNREAD);
             return Ok(());
         };
         let [_, _, _, _, w, h, bits, kind, alpha, _, binary, rest @ ..] = n.as_slice() else {
-            self.image_left_out("an image VectorCraft can't read was left out");
+            self.image_left_out(IMAGE_UNREAD);
             return Ok(());
         };
         // ImageMask 1: the image is transparent and takes a color (version 7 specification §8.1).
         let image_mask = rest.first() == Some(&1.0);
         let (w, h) = (*w as u64, *h as u64);
         if w == 0 || h == 0 || ![1.0, 8.0].contains(bits) {
-            self.image_left_out("an image VectorCraft can't read was left out");
+            self.image_left_out(IMAGE_UNREAD);
             return Ok(());
         }
         let channels = channels(&space, *kind);
@@ -1018,7 +1021,7 @@ impl<'a> Reader<'a> {
         let row = shape.row().unwrap_or(0) as usize;
         // An alpha channel follows the colour samples, one byte a pixel.
         let (Some(samples), opacity) = (data.get(..need), data.get(need..need.saturating_add(alpha_len))) else {
-            self.image_left_out("an image whose data is cut short was left out");
+            self.image_left_out(IMAGE_CUT_SHORT);
             return Ok(());
         };
         if alpha_len > 0 && opacity.is_none() {
@@ -1114,11 +1117,11 @@ impl<'a> Reader<'a> {
             craft_image_codecs::SampleType::U8,
             rgba,
         ) else {
-            self.image_left_out("an image VectorCraft can't read was left out");
+            self.image_left_out(IMAGE_UNREAD);
             return Ok(());
         };
         let Some(png) = crate::import::png(&img) else {
-            self.image_left_out("an image VectorCraft can't read was left out");
+            self.image_left_out(IMAGE_UNREAD);
             return Ok(());
         };
         let samples = if channels == 3 { Samples::Rgb } else { Samples::ReadAsRgb };
@@ -1150,7 +1153,7 @@ impl<'a> Reader<'a> {
             .ok()
             .and_then(|img| crate::import::png(&img));
         let Some(png) = written else {
-            self.image_left_out("an image VectorCraft can't read was left out");
+            self.image_left_out(IMAGE_UNREAD);
             return Ok(());
         };
         self.add_raster(ImageBlob::new("image/png", png), Samples::Own, alpha, m, (w, h), Some(paint))
@@ -1194,25 +1197,25 @@ impl<'a> Reader<'a> {
         let path = self.image_link.take();
         let operands = Self::image_operands(&vals);
         let (Some(path), Some((m, n))) = (path, operands) else {
-            self.image_left_out("an image VectorCraft can't read was left out");
+            self.image_left_out(IMAGE_UNREAD);
             return Ok(());
         };
         let (&[a, b, c, d, tx, ty], &[_, _, _, _, w, h, bits, ..]) = (m.as_slice(), n.as_slice()) else {
-            self.image_left_out("an image VectorCraft can't read was left out");
+            self.image_left_out(IMAGE_UNREAD);
             return Ok(());
         };
         if !(1.0..=MAX_SIDE).contains(&w) || !(1.0..=MAX_SIDE).contains(&h) || ![1.0, 8.0].contains(&bits) {
-            self.image_left_out("an image VectorCraft can't read was left out");
+            self.image_left_out(IMAGE_UNREAD);
             return Ok(());
         }
         let (w, h) = (w as u32, h as u32);
         let Some(to_doc) = self.image_space() else {
-            self.image_left_out("an image VectorCraft can't read was left out");
+            self.image_left_out(IMAGE_UNREAD);
             return Ok(());
         };
         let xf = to_doc * Affine::new([a, b, c, d, tx, ty]) * FLIP;
         if !xf.as_coeffs().iter().all(|v| v.is_finite()) || xf.determinant().abs() < 1e-12 {
-            self.image_left_out("an image VectorCraft can't read was left out");
+            self.image_left_out(IMAGE_UNREAD);
             return Ok(());
         }
         // A 1-bit image mask (ImageMask 1) keeps the color that colorizes it once its file is relinked.
@@ -1221,7 +1224,7 @@ impl<'a> Reader<'a> {
         if self.add_placeholder(LinkInfo::new(path), (w, h), xf, colorize, hidden)? {
             self.mask_tail = image_mask;
         } else {
-            self.image_left_out("an image VectorCraft can't read was left out");
+            self.image_left_out(IMAGE_UNREAD);
         }
         Ok(())
     }
@@ -1340,7 +1343,7 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         let [a, b, c, d, tx, ty] = m else {
-            self.image_left_out("an image VectorCraft can't read was left out");
+            self.image_left_out(IMAGE_UNREAD);
             return Ok(());
         };
         let xf = self.space() * Affine::new([*a, *b, *c, *d, *tx, *ty]) * FLIP;
@@ -1365,16 +1368,16 @@ impl<'a> Reader<'a> {
         // downwards, (u, -v): pixels → (u, -v) → art space. Flipping the matrix's result instead
         // gives the same place only when the image isn't rotated (b = c = 0).
         let [a, b, c, d, tx, ty] = m else {
-            self.image_left_out("an image VectorCraft can't read was left out");
+            self.image_left_out(IMAGE_UNREAD);
             return Ok(());
         };
         let Some(to_doc) = self.image_space() else {
-            self.image_left_out("an image VectorCraft can't read was left out");
+            self.image_left_out(IMAGE_UNREAD);
             return Ok(());
         };
         let xf = to_doc * Affine::new([*a, *b, *c, *d, *tx, *ty]) * FLIP;
         if !xf.as_coeffs().iter().all(|v| v.is_finite()) || xf.determinant().abs() < 1e-12 {
-            self.image_left_out("an image VectorCraft can't read was left out");
+            self.image_left_out(IMAGE_UNREAD);
             return Ok(());
         }
         let mask = alpha.and_then(|a| self.alpha_mask(a, w, h, xf));
