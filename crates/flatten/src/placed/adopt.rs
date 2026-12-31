@@ -1012,6 +1012,16 @@ fn reuse_image_copies(src: &Definitions<'_, ImageBlob>, dst: &Definitions<'_, Im
     }
 }
 
+/// Gives each image of `images` that `src` lacks the image of `dst` under its key. A key made from an
+/// image's bytes names the same image in every document.
+fn name_lacking_images(src: &Definitions<'_, ImageBlob>, dst: &Definitions<'_, ImageBlob>, images: &mut Renames) {
+    for (key, (new, _)) in images.iter_mut().filter(|(key, _)| src.get(key).is_none()) {
+        if dst.get(key).is_some_and(|blob| blob.content_key() == *key) {
+            *new = Some(key.clone());
+        }
+    }
+}
+
 /// The names of all resources: those of images, swatches and rewritten embedded rasters in `fixed`, and
 /// `plans` by [`ResourceKind`].
 fn resource_names<'a>(fixed: [&'a Renames; 3], plans: &'a [&mut Renames; 4]) -> ResourceNames<'a> {
@@ -1954,13 +1964,7 @@ pub(super) fn adopt_beside(
     let RasterInks { swatches, images: renamed_images } = placed_raster_inks(dst, src, &used, cmd)?;
     let [src_images, dst_images] = [src, &*dst].map(|d| Definitions::new(d.images.iter().map(|(key, blob)| (key.as_str(), blob))));
     let mut images = names(listed(&used.images), &src_images, &dst_images, |a, b| a == b);
-    // A key made from an image's bytes names the same image in every document, so an image that the source
-    // lacks is the document's image of that key.
-    for (key, (new, _)) in images.iter_mut().filter(|(key, _)| src_images.get(key).is_none()) {
-        if dst_images.get(key).is_some_and(|blob| blob.content_key() == *key) {
-            *new = Some(key.clone());
-        }
-    }
+    name_lacking_images(&src_images, &dst_images, &mut images);
     reuse_image_copies(&src_images, &dst_images, &used.images, &mut images);
     images.retain(|key, _| used.original_images.contains(key) || !renamed_images.contains_key(key.as_str()));
     let rasters = map_renamed_raster_keys(dst, src, &renamed_images, &images, cmd)?;
