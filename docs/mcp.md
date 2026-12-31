@@ -29196,7 +29196,7 @@ nothing changes, no undo step is recorded. An empty `find` is an error in all th
 For multi-condition searches across text and vector art (backing the Advanced Search & Replace panel), use
 `edit.search {query}`, `edit.searchSelect {query, index?}` (no undo step; it selects all matches, or the one at
 `index % matched`, and returns `ids` for the matches and `selectedIds` for those it selected, which leaves out locked and
-hidden art; new art takes the paints of the objects it selects, as after `select.set`), or the structured form `edit.findReplace {query, replace?}` (returning `{matched, updated, skipped}`; no undo step is
+hidden art; when the selection changes, new art takes the paints of the objects it selects, as after `select.set`), or the structured form `edit.findReplace {query, replace?}` (returning `{matched, updated, skipped}`; no undo step is
 recorded when `replace` is omitted, set to `{"kind": "none"}`, or when nothing changes; otherwise all changes commit in
 one undo step; `query` cannot be combined with the legacy parameters above). `query` is
 `{scope?: {kind: "document"|"selection"} | {kind: "artboard", index}, conditions: [{field, op, value}], joiners?: ["and"|"or"], includeLockedHidden?: bool, roots?: [id]}`
