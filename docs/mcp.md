@@ -11282,10 +11282,12 @@ already walks Image Trace. Short agent entry points:
     (1.15 − 0.1·`to`) / (1.15 − 0.1·`from`) of its distance from it (each factor at least 0.1), as one undo step, and
     adds none when no instance moves and every set already has density `to`. `from` is the density each set was
     created at or last given (a set duplicated has its source's, a pasted set the one its source had at Copy, a set
-    from a placed file the one its file records, and a set in a symbol, or that `symbol.breakLink` makes of one, the one
-    of the set the symbol was made from), and the `from` passed applies only to a set without one (a group named
-    "Symbol Set" by hand); every set then has density `to`, also one whose instances do not move (one instance, or each locked). A
-    locked or hidden instance stays where it is. It returns `{ids, count}`: the sets changed and the
+    from a placed file the one its file records, a set in a symbol, or that `symbol.breakLink` makes of one, the one
+    of the set the symbol was made from, also in another document, a set in a brush, or that `brush.placeArt` places, the
+    one of the set the brush was made from, and a set in an ungrouped graph the one in its design), and the `from`
+    passed applies only to a set without one (a group named "Symbol Set" by hand); every set then has density `to`,
+    also one whose instances do not move (one instance, or each locked). A locked or hidden instance stays where it
+    is. It returns `{ids, count}`: the sets changed and the
     instances moved.
   - A `method` or an attribute outside these values, a point's third number that isn't a number (in `symbol.spray`
     too, which does not use it), a `from` or `to` of `symbol.setDensity` or a `density` of `symbol.spray` outside

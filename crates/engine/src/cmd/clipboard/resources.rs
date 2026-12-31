@@ -32,7 +32,7 @@ use vectorcraft_doc::text::{KINSOKU_NAME_MAX, KINSOKU_SETS_MAX};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ArtTrees, ChangedMasks, ColorMode, CompositeFont, Document, Effect, GraphDesign, GraphicStyle, ImageBlob, Kinsoku,
     KinsokuSet, Node, NodeKind, PatternDef, Symbol, TextObject, TextStyleDef, VariantLookup, name_template_sources_in, name_template_sources_in_with,
-    name_template_sources_with, same_art_exactly,
+    name_template_sources_with, same_art_exactly, with_settled_symbol_sets,
 };
 use vectorcraft_flatten::loops::components;
 pub use vectorcraft_flatten::names::SymbolOptions;
@@ -1621,7 +1621,14 @@ pub(in crate::cmd) fn same_wrapped_now(a: &[Arc<Node>], b: &[Arc<Node>], same: i
 /// [`same_but_ids`] for the art of definitions: art with wrap objects is also the same once both are
 /// wrapped in the fonts now ([`same_wrapped_now`]).
 pub(in crate::cmd) fn same_definition(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool {
-    same_but_ids(a, b) || same_wrapped_now(a, b, same_but_ids)
+    same_but_ids(a, b) || same_wrapped_now(a, b, same_but_ids) || same_with_own_sets(a, b)
+}
+
+/// Is `a` or `b` the art of the other with new ids for its symbol sets ([`Document::with_own_symbol_sets`])?
+/// Random in a Transform effect of such a set became fixed values, so both are compared with those values.
+fn same_with_own_sets(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool {
+    let (settled_a, settled_b) = (with_settled_symbol_sets(a), with_settled_symbol_sets(b));
+    (settled_a != a || settled_b != b) && same_but_ids(&settled_a, &settled_b)
 }
 
 /// Is `ours` (a document brush) brush `theirs` (a pasted one) once the art of that is relinked by
@@ -1635,7 +1642,10 @@ fn same_brush(r: &Relink, ours: &Brush, theirs: &Brush) -> bool {
         b.apart()
     };
     let ((ours, our_art), (theirs, their_art)) = (relinked(&Relink::default(), ours), relinked(r, theirs));
-    ours == theirs && (same_art_exactly(&our_art, &their_art) || ArtTrees::comparable(&our_art).same(&ArtTrees::comparable(&their_art)))
+    ours == theirs
+        && (same_art_exactly(&our_art, &their_art)
+            || ArtTrees::comparable(&our_art).same(&ArtTrees::comparable(&their_art))
+            || same_with_own_sets(&our_art, &their_art))
 }
 
 /// A character or paragraph style, symbol (with the Symbol Options copied with it), pattern or
@@ -2278,7 +2288,7 @@ impl Clipboard {
     fn with_used(src: &Document, used: &Used, library: &OnceCell<Vec<Brush>>, nodes: Vec<Node>) -> Self {
         let pick = |r: Res, list: &[TextStyleDef]| list.iter().filter(|s| used.has(r, &s.name)).cloned().collect::<Vec<_>>();
         // Read when a brush was used.
-        let brushes = match (used.names.get(&Res::Brush), library.get()) {
+        let brushes: Vec<Brush> = match (used.names.get(&Res::Brush), library.get()) {
             (Some(names), Some(library)) => library.iter().filter(|b| names.contains(&b.name)).cloned().collect(),
             _ => vec![],
         };
@@ -2307,6 +2317,8 @@ impl Clipboard {
         let symbols: Vec<Symbol> = src.symbols.iter().filter(|s| used.has(Res::Symbol, &s.name)).cloned().collect();
         let patterns: Vec<PatternDef> = src.patterns.iter().filter(|p| used.has(Res::Pattern, &p.name)).cloned().collect();
         let graph_designs: Vec<GraphDesign> = src.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)).cloned().collect();
+        let stored = symbols.iter().map(|s| &s.art).chain(patterns.iter().flat_map(|p| &p.art)).chain(graph_designs.iter().map(|g| &g.art));
+        let stored_set_densities = src.set_densities_in(stored.map(|art| &**art).chain(brushes.iter().flat_map(Brush::art)));
         Self {
             shared_definition_masks: shared_definition_masks(&nodes, &symbols, &patterns, &graph_designs),
             composite_fonts: used.composite_fonts_from(src),
@@ -2329,6 +2341,7 @@ impl Clipboard {
             brushes,
             graph_designs,
             set_densities: src.set_densities_of(&nodes),
+            stored_set_densities,
             units: src.units,
             dont_fill_open_paths: src.setup.dont_fill_open_paths,
             source_settings: super::SourceSettings::of(src),
@@ -2487,6 +2500,24 @@ impl Clipboard {
         Ok(out)
     }
 
+    /// Gives the symbol sets in `art`, art of a definition that `d` takes from the clipboard, ids of their own
+    /// in `d` and the Symbol Set Densities they had where they were copied. Another set of `d` can have their
+    /// ids.
+    fn own_symbol_sets(&self, d: &mut Document, art: &mut Arc<Node>) {
+        if let Some(own) = d.with_own_symbol_sets(art, &self.stored_set_densities) {
+            *art = Arc::new(own);
+        }
+    }
+
+    /// [`Self::own_symbol_sets`] for the last symbol of `d`.
+    fn own_last_symbol(&self, d: &mut Document) {
+        let Some(mut art) = d.symbols.last().map(|s| s.art.clone()) else { return };
+        self.own_symbol_sets(d, &mut art);
+        if let Some(s) = d.symbols.last_mut() {
+            s.art = art;
+        }
+    }
+
     /// [`Self::import_used`], with the image blobs matched as those of the document they came
     /// from when `same_doc_images`.
     fn import_used_with_images(
@@ -2618,6 +2649,7 @@ impl Clipboard {
                             v
                         });
                         // `place` put the symbol at the end of the document's.
+                        self.own_last_symbol(d);
                         variants.added(d);
                         if let Some(v) = linked.filter(|v| variants.holds(d, &def.art, v)) {
                             variants.set(d, &name, Some(&v));
@@ -2648,7 +2680,13 @@ impl Clipboard {
                         });
                         out.reserved_named |= skipped.get();
                         names.push(&name);
-                        add_pattern(d, PatternDef { name: name.clone(), ..def.clone() });
+                        let mut own = PatternDef { name: name.clone(), ..def.clone() };
+                        // The objects of the tile get their ids together: a connector can be attached to a set
+                        // beside it.
+                        let mut tile = Arc::new(Node::group(vectorcraft_doc::NodeId(0), own.art));
+                        self.own_symbol_sets(d, &mut tile);
+                        own.art = tile.children().map(|art| art.to_vec()).unwrap_or_default();
+                        add_pattern(d, own);
                         // The name is left to a swatch it is reserved for that places the pattern
                         // otherwise; the swatch the pattern comes with gets another.
                         let placed = choices.reserved.get(&name).is_some_and(|w| ours(w) && w.paint != pattern_paint(&def.name));
@@ -2684,6 +2722,9 @@ impl Clipboard {
                     let p = place(lib, names, b, same_doc, |ours, theirs| !fresh && same_brush(r, &brush_as_copied(d, ours), theirs));
                     if let Some(name) = p.new_name(&b.name) {
                         // `place` put the brush at the end of `lib`.
+                        if let Some(b) = lib.last_mut() {
+                            b.own_symbol_sets(d, &self.stored_set_densities);
+                        }
                         vectorcraft_brush::append(d, lib.last().map_or(&[], std::slice::from_ref));
                         added_brushes.insert(name);
                     }
@@ -3398,8 +3439,9 @@ impl Clipboard {
             }
             let mut art = (*g.art).clone();
             out.relink.node(&mut art, &mut RelinkedMasks::default());
-            let art = d.reid_with_connectors(&art);
-            d.graph_designs.push(GraphDesign { name: g.name.clone(), art: Arc::new(art) });
+            let own = d.reid_with_connectors(&art);
+            d.carry_set_densities(&art, &own, &self.stored_set_densities);
+            d.graph_designs.push(GraphDesign { name: g.name.clone(), art: Arc::new(own) });
             out.placed(Res::GraphDesign, &g.name, &Placed::Added);
             out.added_designs.insert(g.name.clone());
             if self.rewrapped_designs.contains(&g.name) {

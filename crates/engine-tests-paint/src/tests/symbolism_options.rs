@@ -954,6 +954,243 @@ fn the_sets_of_an_ungrouped_graph_have_the_density_of_their_design() {
     }
 }
 
+/// Makes the scatter brush Row of `set` and a rectangle around it, which gives the art of the brush a size.
+fn row_brush(s: &mut Session, set: NodeId) {
+    let back = s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 240, "height": 40})).unwrap()["id"].clone();
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Row", "ids": [back, set.0]})).unwrap();
+}
+
+/// Draws a line that brush Row has room for once.
+fn line_with_row_brush(s: &mut Session) -> Value {
+    let line = s.execute("shape.line", &json!({"x1": 50, "y1": 200, "x2": 350, "y2": 200})).unwrap()["id"].clone();
+    s.execute("brush.apply", &json!({"name": "Row", "ids": [line]})).unwrap();
+    line
+}
+
+/// A set in the art of a brush keeps the density of the set the brush was made of, whatever becomes of that
+/// one, and the art placed or expanded from the brush has it.
+#[test]
+fn a_set_in_a_brush_keeps_its_density() {
+    for (case, source) in [
+        ("place", "changed"),
+        ("place", "deleted"),
+        ("expand", "changed"),
+        ("expand", "deleted"),
+        ("outline", "changed"),
+        ("outline", "deleted"),
+        ("duplicate", "changed"),
+    ] {
+        let mut s = session();
+        let set = sparse_set(&mut s);
+        row_brush(&mut s, set);
+        if source == "deleted" {
+            s.select(|_, sel| sel.set([set])).unwrap();
+            s.execute("edit.clear", &json!({})).unwrap();
+        } else {
+            s.execute("symbol.setDensity", &json!({"from": 5, "to": 9, "ids": [set.0]})).unwrap();
+        }
+        // Recording the density of another set drops the records of sets that are gone.
+        s.select(|_, sel| sel.clear()).unwrap();
+        s.execute("symbol.spray", &json!({"name": "Dot", "points": [[60, 250], [200, 250]], "radius": 4, "density": 5})).unwrap();
+        s.select(|_, sel| sel.clear()).unwrap();
+        let had = layer_sets(&s);
+        match case {
+            "expand" => {
+                let line = line_with_row_brush(&mut s);
+                s.execute("object.expandBrush", &json!({"ids": [line]})).unwrap();
+            }
+            "outline" => {
+                let line = line_with_row_brush(&mut s);
+                s.select(|_, sel| sel.set([NodeId(line.as_u64().unwrap())])).unwrap();
+                s.execute("object.path.outlineStroke", &json!({})).unwrap();
+            }
+            "duplicate" => {
+                let copy = s.execute("brush.duplicate", &json!({"name": "Row"})).unwrap()["name"].clone();
+                s.execute("brush.delete", &json!({"name": "Row"})).unwrap();
+                s.execute("brush.placeArt", &json!({"name": copy})).unwrap();
+            }
+            _ => {
+                s.execute("brush.placeArt", &json!({"name": "Row"})).unwrap();
+            }
+        }
+        let made: Vec<NodeId> = layer_sets(&s).into_iter().filter(|id| !had.contains(id)).collect();
+        assert_eq!(made.len(), 1, "{case} {source}");
+        assert_packs_from_density_2(&mut s, made[0], &format!("{case} {source}"));
+    }
+}
+
+/// Choosing the pattern with a set that a brush already has as its tile changes nothing and adds no undo step.
+#[test]
+fn a_brush_given_the_tile_it_has_stays_as_it_is() {
+    let mut s = session();
+    let set = sparse_set(&mut s);
+    row_brush(&mut s, set);
+    s.execute("object.pattern.make", &json!({"name": "Tile", "ids": [set.0], "edit": false})).unwrap();
+    s.execute("brush.new", &json!({"type": "pattern", "name": "Tiled", "ids": [set.0]})).unwrap();
+    let choose = json!({"name": "Tiled", "params": {"side_tile": "Tile"}});
+    s.execute("brush.options", &choose).unwrap();
+    let densities = |s: &Session| s.doc().unwrap().doc.unknown[Document::SYMBOL_SET_DENSITY_KEY].clone();
+    let (was, undo) = (densities(&s), undo_len(&s));
+    s.execute("brush.options", &choose).unwrap();
+    assert_eq!(undo_len(&s), undo);
+    assert_eq!(densities(&s), was);
+}
+
+/// The set in a pattern that comes with a pasted object has the density it had where it was copied, and an id
+/// of its own.
+#[test]
+fn the_set_of_a_pasted_pattern_keeps_its_density() {
+    let mut s = session();
+    let set = sparse_set(&mut s);
+    s.execute("object.pattern.make", &json!({"name": "Tile", "ids": [set.0], "edit": false})).unwrap();
+    let object = s.execute("shape.rectangle", &json!({"x": 40, "y": 100, "width": 200, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Fill", |d, _| {
+        if let Some(n) = d.node_mut(NodeId(object)) {
+            n.appearance.items =
+                vec![vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(vectorcraft_doc::pattern::pattern_paint("Tile")))];
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.select(|_, sel| sel.set([NodeId(object)])).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("edit.paste", &json!({})).unwrap();
+
+    let d = &s.doc().unwrap().doc;
+    let mut sets = vec![];
+    for art in &d.pattern("Tile").unwrap().art {
+        art.walk(&mut |n| {
+            if vectorcraft_engine::cmd::is_symbol_set(n) {
+                sets.push(n.id);
+            }
+        });
+    }
+    assert_eq!(sets.len(), 1);
+    assert!(d.node(sets[0]).is_none());
+    assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY][sets[0].0.to_string()].as_f64(), Some(2.0));
+}
+
+/// Pasting again uses the symbol or brush that the first paste brought, also when Random is on in a Transform
+/// effect of a symbol set in it.
+#[test]
+fn pasting_again_uses_the_definition_with_a_random_set() {
+    for case in ["symbol", "brush"] {
+        let mut s = session();
+        let set = sparse_set(&mut s);
+        let params = json!({"moveH": 40, "random": true});
+        s.execute("effect.apply", &json!({"ids": [set.0], "item": null, "effect": "distort.transform", "params": params})).unwrap();
+        let object = if case == "symbol" {
+            s.execute("symbol.new", &json!({"name": "Row", "ids": [set.0]})).unwrap();
+            s.execute("symbol.place", &json!({"name": "Row", "x": 200, "y": 150})).unwrap()["id"].clone()
+        } else {
+            row_brush(&mut s, set);
+            line_with_row_brush(&mut s)
+        };
+        s.select(|_, sel| sel.set([NodeId(object.as_u64().unwrap())])).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let held = |s: &Session| {
+            let d = &s.doc().unwrap().doc;
+            (d.symbols.len(), vectorcraft_brush::library(d).len())
+        };
+        s.execute("edit.paste", &json!({})).unwrap();
+        let first = held(&s);
+        s.execute("edit.paste", &json!({})).unwrap();
+        assert_eq!(held(&s), first, "{case}");
+    }
+}
+
+/// A set in a brush that comes with a placed file has the density the file records for it.
+#[test]
+fn a_set_in_the_brush_of_a_placed_file_keeps_its_density() {
+    let dir = vectorcraft_testkit::TempDir::new("placed-brush-density");
+    let path = dir.join("brush.vectorcraft").to_string_lossy().into_owned();
+    let mut source = session();
+    let set = sparse_set(&mut source);
+    row_brush(&mut source, set);
+    line_with_row_brush(&mut source);
+    source.execute("document.save", &json!({"path": path})).unwrap();
+
+    let mut s = session();
+    s.execute("file.place", &json!({"path": path, "link": false})).unwrap();
+    let had = layer_sets(&s);
+    s.execute("brush.placeArt", &json!({"name": "Row"})).unwrap();
+    let made: Vec<NodeId> = layer_sets(&s).into_iter().filter(|id| !had.contains(id)).collect();
+    assert_eq!(made.len(), 1);
+    assert_packs_from_density_2(&mut s, made[0], "placed file");
+}
+
+/// The sets in the symbols, graph designs and brushes that come with pasted objects have the densities they had
+/// where they were copied. A set of the document that has the id of the copied one keeps its own density.
+#[test]
+fn the_sets_of_pasted_definitions_keep_their_densities() {
+    for (case, through_the_system) in [("symbol", false), ("symbol", true), ("graph", false), ("graph", true), ("brush", false), ("brush", true)] {
+        let what = format!("{case} {through_the_system}");
+        let mut s = session();
+        let set = sparse_set(&mut s);
+        let object = match case {
+            "symbol" => {
+                s.execute("symbol.new", &json!({"name": "Row", "ids": [set.0]})).unwrap();
+                s.execute("symbol.place", &json!({"name": "Row", "x": 200, "y": 150})).unwrap()["id"].clone()
+            }
+            "graph" => {
+                s.execute("graph.design", &json!({"new": "Row", "ids": [set.0]})).unwrap();
+                let data = json!({"type": "column", "x": 20, "y": 100, "width": 300, "height": 150, "rows": [[3], [5], [2]]});
+                let graph = s.execute("graph.create", &data).unwrap()["id"].clone();
+                s.execute("graph.column", &json!({"id": graph, "design": "Row"})).unwrap();
+                graph
+            }
+            _ => {
+                row_brush(&mut s, set);
+                line_with_row_brush(&mut s)
+            }
+        };
+        let recorded = s.doc().unwrap().doc.unknown[Document::SYMBOL_SET_DENSITY_KEY].clone();
+        s.select(|_, sel| sel.set([NodeId(object.as_u64().unwrap())])).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
+        if through_the_system {
+            s.clipboard = Clipboard::from_private(&s.clipboard.to_private()).unwrap();
+        }
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+
+        // The other document has a set of its own under each id that the first one records a density for.
+        let taken: Vec<u64> = recorded.as_object().unwrap().keys().map(|id| id.parse().unwrap()).collect();
+        s.edit("Take the Ids", |d, _| {
+            let layer = d.layers[0].id;
+            let mut record = serde_json::Map::new();
+            for id in &taken {
+                let mut own = Node::group(NodeId(*id), vec![]);
+                own.name = Some("Symbol Set".into());
+                d.insert(Some(layer), usize::MAX, own)?;
+                d.raise_next_id(id + 1);
+                record.insert(id.to_string(), json!(8.0));
+            }
+            d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), record.into());
+            Ok(())
+        })
+        .unwrap();
+        s.execute("edit.paste", &json!({})).unwrap();
+        let pasted = s.doc().unwrap().selection.objects.clone();
+        let command = match case {
+            "symbol" => "symbol.breakLink",
+            "graph" => "object.ungroup",
+            _ => "object.expandBrush",
+        };
+        s.execute(command, &json!({"ids": pasted.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+
+        let made: Vec<NodeId> = layer_sets(&s).into_iter().filter(|id| !taken.contains(&id.0)).collect();
+        assert!(!made.is_empty(), "{what}");
+        for id in made {
+            assert_packs_from_density_2(&mut s, id, &what);
+        }
+        let record = &s.doc().unwrap().doc.unknown[Document::SYMBOL_SET_DENSITY_KEY];
+        for id in &taken {
+            assert_eq!(record.get(id.to_string()), Some(&json!(8.0)), "{what}");
+        }
+    }
+}
+
 /// A set of one instance takes the new density without moving, as one undo step, so a later change
 /// packs it from that density; setting the density it already has adds no undo step.
 #[test]
