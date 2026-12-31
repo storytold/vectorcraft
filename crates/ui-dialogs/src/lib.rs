@@ -119,7 +119,7 @@ pub mod raster_effects;
 pub mod rearrange_artboards;
 pub mod recolor;
 pub mod rename_artboards;
-pub mod repeater_style;
+pub mod repeater_options;
 pub mod revolve;
 pub mod revolve_gizmo;
 pub mod revolve_lights;

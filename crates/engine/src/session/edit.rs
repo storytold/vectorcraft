@@ -143,7 +143,9 @@ pub(super) fn refresh_repeater_dependents(
         let mask_changed = editing && cmd::maskedit::sync(doc);
         // Opening the editor can resample the placed copy. Only edits within that session write back.
         let symbol_changed = same_symbol_editor && cmd::symboledit::sync_text_layout(&before_inline, &laid_out, doc, wrap)?;
-        if !mask_changed && !symbol_changed && !stored_inline_changed && !route_changed {
+        // The next pass samples art painted with the tiles that show a changed symbol.
+        let tile_changed = cmd::tile_fit::follow_edit_in(&laid_out, doc);
+        if !mask_changed && !symbol_changed && !stored_inline_changed && !route_changed && !tile_changed {
             return Ok(());
         }
         previous = Some(before_inline);
@@ -587,12 +589,23 @@ fn refresh_after_edit(
     synced_art?;
     // The steps above can change the art of any symbol.
     cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
-    let before_samples = doc.clone();
-    refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, None)?;
-    // A connector that follows a new sample can be in a blend key.
-    if !Arc::ptr_eq(&before_samples, doc) {
+    // Before the Repeaters sample art painted with the patterns.
+    cmd::tile_fit::follow_edit(before, doc);
+    // A tile that fits a variant made again here can be in the art that a Repeater samples.
+    for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+        let before_samples = doc.clone();
+        refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, None)?;
+        if Arc::ptr_eq(&before_samples, doc) {
+            break;
+        }
+        // The tiles fit the symbols of `sampled`, not those of `before`.
+        let sampled = doc.clone();
+        // A connector that follows a new sample can be in a blend key.
         snapped |= save_blend_matches(&before_samples, doc, &mut wrap)?;
         cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
+        if !cmd::tile_fit::follow_edit(&sampled, doc) {
+            break;
+        }
     }
     let warnings = wrap_dropped.then_some(vectorcraft_flatten::wraps::WRAPS_DROPPED).into_iter().chain(wrap.warning()).collect();
     Ok((resolved, snapped, warnings))
