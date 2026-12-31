@@ -229,6 +229,9 @@ thread_local! {
     /// still generate ([`charged_to_repeaters`],
     /// [`with_repeaters_charged`]), out of [`vectorcraft_doc::live::MAX_GENERATED`].
     static REPEATER_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// What the same objects may still generate in the art of the opacity masks that an export leaves out,
+    /// all of them together. `None` outside a bake and while such art is baked ([`UnwrittenMask`]).
+    static UNWRITTEN_MASKS_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// The steps group's id and how many more baked member objects it can hold. Cleared on overflow.
     static STEP_ROOM: std::cell::Cell<Option<(NodeId, usize)>> = const { std::cell::Cell::new(None) };
     /// How many objects the hidden Repeaters that [`charged_to_repeaters`] does not take from
@@ -489,6 +492,7 @@ impl RepeaterBudget {
         if outermost {
             let limit = vectorcraft_doc::live::max_generated();
             REPEATER_LEFT.with(|c| c.set(Some(limit)));
+            UNWRITTEN_MASKS_LEFT.set(Some(limit));
             DISCARDED_STEPS_LEFT.set(limit);
         }
         Self(outermost)
@@ -499,6 +503,7 @@ impl Drop for RepeaterBudget {
     fn drop(&mut self) {
         if self.0 {
             REPEATER_LEFT.with(|c| c.set(None));
+            UNWRITTEN_MASKS_LEFT.set(None);
             HIDDEN_REPEATERS.with(|c| c.set(0));
             DISCARDED_STEPS_LEFT.set(vectorcraft_doc::live::MAX_GENERATED);
             made::Counts::default().put_back();
@@ -1863,7 +1868,7 @@ pub struct WrittenLayers {
     /// The art of opacity masks, whose live effects are baked then. An export that leaves masks out
     /// does not spend what distorted Repeaters may generate on them, and those in the placed files that
     /// only masks show take what the other art leaves. The symbol instances in masks are placed either
-    /// way.
+    /// way. Without masks, what they generate counts apart from the other art ([`UnwrittenMask`]).
     pub masks: bool,
     /// The art of pattern tiles, baked then for the patterns that the written art uses.
     pub tiles: bool,
@@ -2531,9 +2536,38 @@ impl Placing {
 /// is art that the limit on the instance or object around it refused ([`made::instance_refused`]) or whose copies
 /// count for each object that has the mask ([`copies::counts_alone`]). A hidden root is baked as the
 /// shown one that a mask draws, and stays hidden. An effect left incomplete in the art is reported
-/// only by an export that writes masks.
+/// only by an export that writes masks. In one that leaves them out, the art takes nothing from what the
+/// other art may generate ([`UnwrittenMask`]).
 fn baked_mask_art(d: &mut Document, art: &Arc<Node>) -> Option<Arc<Node>> {
     let placing = PLACING.with(|p| p.borrow().clone())?;
+    let apart = if placing.layers.get().masks { None } else { UnwrittenMask::enter() };
+    if apart.is_some() { discarding_losses(|| bake_mask_art(d, art, &placing)) } else { bake_mask_art(d, art, &placing) }
+}
+
+/// While held, the live objects in the art of an opacity mask that the export leaves out are charged to
+/// [`UNWRITTEN_MASKS_LEFT`] and not to [`REPEATER_LEFT`]. Holds what is left of the latter.
+struct UnwrittenMask(Option<usize>);
+
+impl UnwrittenMask {
+    /// `None` in a mask that has entered it already, and in the copies or steps of an object that is charged
+    /// whole ([`IN_REPEATER`]).
+    fn enter() -> Option<Self> {
+        if IN_REPEATER.get() {
+            return None;
+        }
+        let room = UNWRITTEN_MASKS_LEFT.take()?;
+        Some(Self(REPEATER_LEFT.replace(Some(room))))
+    }
+}
+
+impl Drop for UnwrittenMask {
+    fn drop(&mut self) {
+        UNWRITTEN_MASKS_LEFT.set(REPEATER_LEFT.replace(self.0));
+    }
+}
+
+/// [`baked_mask_art`] in the export that `placing` tells of.
+fn bake_mask_art(d: &mut Document, art: &Arc<Node>, placing: &Placing) -> Option<Arc<Node>> {
     let alone = copies::counts_alone(art);
     let key = MaskKey::here(art);
     if !alone && let Some(baked) = placing.mask_again(key) {

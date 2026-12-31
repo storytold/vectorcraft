@@ -6973,6 +6973,32 @@ fn a_repeater_in_a_mask_leaves_the_allowance_to_the_group() {
     }
 }
 
+/// A distorted Repeater in a symbol that only an opacity mask shows takes from the allowance when the export
+/// writes masks: with room for one Repeater, that of the object after it stays live. An export that leaves
+/// masks out bakes both, also for a mask in the art of the mask.
+#[test]
+fn a_symbols_repeater_in_a_mask_that_is_left_out_takes_nothing_from_the_allowance() {
+    let shown = distorted_repeater(960);
+    let cost = repeater_cost(&Document::new(400.0, 400.0), &shown);
+    assert!(cost > 0);
+    for nested in [false, true] {
+        let mask = instance(970, "Copies", craft_geom::Affine::IDENTITY);
+        let mask = if nested { masked_square(980, mask, false) } else { mask };
+        let mut d = doc_with(masked_square(950, mask, false));
+        add_symbol(&mut d, "Copies", distorted_repeater(800));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 1, shown.clone()).unwrap();
+        for (masks, live) in [(true, true), (false, false)] {
+            let layers = WrittenLayers { masks, ..WrittenLayers::default() };
+            let out = with_repeater_allowance(cost, || bake(&d, Some((true, u64::MAX, layers)))).unwrap();
+            assert_eq!(holds_live(out.node(NodeId(960)).unwrap()), live, "masks: {masks}, nested: {nested}");
+            let art = &out.node(NodeId(950)).unwrap().extras().mask.as_ref().unwrap().art;
+            let art = if nested { &art.extras().mask.as_ref().unwrap().art } else { art };
+            assert!(!matches!(art.kind, NodeKind::SymbolInstance { .. }) && !holds_live(art), "masks: {masks}, nested: {nested}, {art:?}");
+        }
+    }
+}
+
 /// A Repeater without a distortion takes its boundary only from a path or compound path, so what is
 /// in a group there leaves the allowance to the distorted Repeater after it.
 #[test]
