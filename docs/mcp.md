@@ -5816,6 +5816,19 @@ link, say) while the export writes is refused when its turn comes, and the files
 `acknowledgeLoss`. In the desktop app, the question about that file says what replacing it loses, and Save for Web and
 CSS export ask it for a file confirmed by the save panel too. With `acknowledgeLoss: true`, that file is asked about only
 as any other output file is. `file.package` never writes over that file.
+The document saves, `document.export`, `document.exportSelection`, `document.exportPdf`, `document.exportEps`,
+`document.exportDxf`, `document.exportForOffice`, `document.exportForScreens`, `document.exportForWeb`, `assets.export`,
+`assets.export3D`, `css.export`, `cut.export` and `file.print` do not replace the open document's own file with another
+format through another name: when a file they would write is a link to the file the document was opened from or saved to,
+and the written format or the link's name differs from that file's format, it is refused before anything is written. This
+covers the files an export names itself, such as `out-<artboard>.svg`. A file that comes to lead to the document's file
+while the export writes is refused when its turn comes, and the files written before it stay. The images that a DXF or
+DWG file of Export for Screens links to are checked when their turn comes too. `acknowledgeLoss: true` allows
+such a write only when reading the document's file left things out. A link that gets the format of the document's file
+may be written, and so may the file's own path. PNG-8 and PNG-24 count as PNG. For a file opened with import options
+that Save does not write back to, such as an image, a link is refused in every format. The file the document was opened
+from is covered only until a save gives the document a file of its own; after that, this check covers only the saved
+file.
 Screen exports and the Asset Export panel reject outputs that resolve to the same file before writing them.
 Export for Screens remembers settings after a successful write, including a background write; cancellation and write errors keep the last successful settings.
 Replacement confirmation retains prepared artwork and collected package files. OK resumes only unwritten outputs.

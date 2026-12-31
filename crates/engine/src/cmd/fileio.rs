@@ -148,6 +148,7 @@ pub use load::{
 pub(crate) use load::{InkColors, kept_bytes, lost_images, with_ink_colors};
 pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite};
 pub(crate) use load::{PSD_KEEP_SPOTS, PSD_MERGED_AFTER_SPOT_DAMAGE, psd_comp_spot_note, psd_composite, psd_composite_before_layers, psd_spot_image};
+use load::{check_drawing_kept, check_losses_kept};
 pub(crate) use load::{image_to_place, listed_losses, page_to_place, psd_image, recognized};
 pub use load::{losses_summary, lossy_source, overwrite_losses, same_file, source_overwrite_losses};
 pub use losses::{FileLosses, LossySource, MAX_ACKNOWLEDGED, MAX_OTHER_FILES, OtherLosses, check_acknowledge_loss};
@@ -282,7 +283,7 @@ pub use export_names::{
     ReplaceCheck, artboard_file_names, export_destination_key, in_document_portal, portal_grants_only, replaced, with_black_output,
 };
 pub(crate) use export_names::{
-    artboard_file_names_keeping_dots, default_name, merge, replaces_reply, unique_file_names_keeping_dots, write_or_return,
+    artboard_file_names_keeping_dots, default_name, merge, replaces_reply, unique_file_names_keeping_dots, write_kept_or_return, write_or_return,
 };
 use export_names::{distinct_names_by, write_encoded};
 use formats::{ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, import_name, writable};

@@ -686,12 +686,21 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     match path {
         Some(path) => {
+            // The path may have come to lead to that file since, and the cutter's language is known now.
+            check_kept(s, path, p, &plan)?;
             super::fileio::write_file_with(path, &mut |w| w.write_all(&bytes))?;
             out["path"] = json!(path);
         }
         None => out["dataBase64"] = json!(vectorcraft_format::base64_encode(&bytes)),
     }
     Ok(out)
+}
+
+/// Refuses to write the program of `plan` to `path` when that would replace a file of the document
+/// that `cut.export` with the params `p` may not replace ([`super::fileio::lossy_source`]).
+fn check_kept(s: &Session, path: &str, p: &Value, plan: &Plan) -> Result<()> {
+    let Some(source) = super::fileio::lossy_source(s.doc()?, p) else { return Ok(()) };
+    super::fileio::check_files_not_lossy_overwrite(&source.writing(Some(plan.language.id())), [path], "cut.export")
 }
 
 /// The extension of the file that a `cut.export` of `doc` with the params `p` writes: its machine's
@@ -712,7 +721,8 @@ pub(crate) fn file_extension(doc: &Document, p: &Value) -> &'static str {
 /// The program `cut.export` writes for `p` (the keys of cut.preview), and its plan with the
 /// encoding's warnings added: what the Cut dialog's Send sends. Not a command, so automation can
 /// preview and export a cut job but not send one to a machine. When the job goes to `file`, an
-/// error if that is the file the document was read from and reading it left things out.
+/// error if that is the file the document was read from and reading it left things out, or a link to
+/// the document's own file, which is in another format.
 pub fn program(s: &Session, p: &Value, file: Option<&str>) -> Result<(Plan, Program)> {
     const C: &str = "cut.export";
     if let Some(losses) = file.and_then(|file| super::fileio::overwrite_losses(s.doc().ok()?, file, &json!({}))) {
@@ -732,6 +742,9 @@ pub fn program(s: &Session, p: &Value, file: Option<&str>) -> Result<(Plan, Prog
         });
     }
     let (mut plan, _) = planned(s, p, C)?;
+    if let Some(file) = file {
+        check_kept(s, file, &json!({}), &plan)?;
+    }
     let (program, warnings) = vectorcraft_cut::program(&plan).map_err(|e| bad(C, e.to_string()))?;
     add_warnings(&mut plan, warnings);
     Ok((plan, program))

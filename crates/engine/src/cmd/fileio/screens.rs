@@ -2273,9 +2273,10 @@ impl ScreenExport {
     }
     /// Let [`ScreenExport::write`] make the file the document was read from too, although reading it
     /// left things out: its writer keeps the files, and the caller asks about that one before it
-    /// writes them ([`source_overwrite_losses`](super::source_overwrite_losses)).
+    /// writes them ([`source_overwrite_losses`](super::source_overwrite_losses)). A link to the
+    /// document's own file under a name of another format is still refused.
     pub fn keep_for_caller(&mut self) {
-        self.lossy = None;
+        self.lossy = self.lossy.take().and_then(LossySource::without_losses);
     }
 
     /// The files [`ScreenExport::write`] writes into the export folder that `check` says to ask

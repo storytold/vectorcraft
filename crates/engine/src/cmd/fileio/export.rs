@@ -23,7 +23,7 @@ use super::encode::{encode_native_to, with_single_artboard, writes_native};
 use super::export_names::{check_encoded_reply, check_reply};
 use super::{
     ARTBOARD_PARAMS, Encoded, Format, check_images_in, check_linked_scripts, default_name, encode_with_warnings_and_base, merge, with_black_output,
-    writable, write_encoded, write_or_return,
+    writable, write_encoded, write_kept_or_return,
 };
 
 /// The keys the export commands take for every format, beside the path, the format and the
@@ -124,13 +124,16 @@ pub(super) fn own_format(cmd: &str, p: &Value, default: &'static str, others: &[
 pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let path = text_param(p, "path", "document.export")?;
-    if let Some(path) = path {
-        super::check_not_lossy_overwrite(s.doc()?, path, p, "document.export")?;
-    }
-    // The file the document was read from, when reading it left things out: the files named
-    // after the artboards, the linked images and the image maps written beside `path` may be it too.
+    // The document's own file, and the files that reading left things out of: the files named after
+    // the artboards, the linked images and the image maps written beside `path` may be one too.
     let lossy = if path.is_some() { super::lossy_source(s.doc()?, p) } else { None };
+    if let (Some(path), Some(source)) = (path, &lossy) {
+        // A link to the document's own file is checked with the files that are written: an export
+        // with a file per artboard doesn't write `path` itself.
+        super::check_losses_kept(source, [path], "document.export")?;
+    }
     let f = writable("document.export", text_param(p, "format", "document.export")?, path)?;
+    let lossy = lossy.map(|source| source.writing(Some(f.id)));
     let unused = unused_option_notes("document.export", f, p);
     let expanded = expand_export_presets(s, "document.export", f, p)?;
     let p = with_black_output(s, "document.export", &expanded)?;
@@ -2503,6 +2506,7 @@ pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let lossy = if path.is_some() { super::lossy_source(s.doc()?, p) } else { None };
     let selected = selected(s, p, path)?;
     let Selected { f, params, doc, links, .. } = &selected;
+    let lossy = lossy.map(|source| source.writing(Some(f.id)));
     // A native file goes into the file at `path` as it is encoded.
     if let Some(path) = path.filter(|_| writes_native(f)) {
         let (enc, size) = write_native(path, doc, f, params, links.base(), lossy.as_ref().map(|source| (source, C)))?;
@@ -2514,7 +2518,7 @@ pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
     if path.is_none() && f.raster {
         check_reply(bytes.len() as u64, 0)?;
     }
-    write_or_return(path, &bytes, selected.reply(warnings))
+    write_kept_or_return(path, &bytes, selected.reply(warnings), lossy.as_ref(), C)
 }
 
 /// The command that writes the selection alone ([`export_selection`]).
@@ -2688,7 +2692,9 @@ pub(super) fn export_for_office(s: &mut Session, p: &Value) -> Result<Value> {
     let opts = json!({ "ppi": ppi, "background": background, "artboard": artboard, "richBlack": rich_black });
     let (bytes, warnings) = encode_with_warnings_and_base(doc, "png", &opts, crate::cmd::links::LinkBase::of(s.doc()?))?;
     let (width, height) = png_dimensions(&bytes);
-    write_or_return(path, &bytes, json!({ "width": width, "height": height, "warnings": warnings }))
+    let reply = json!({ "width": width, "height": height, "warnings": warnings });
+    let lossy = super::lossy_source(s.doc()?, p).map(|source| source.writing(Some("png")));
+    write_kept_or_return(path, &bytes, reply, lossy.as_ref(), C)
 }
 
 /// The pixel dimensions from the header of an encoded PNG.
