@@ -915,7 +915,7 @@ impl FontDb {
     /// covers `c` and shapes the script, plus the family's other styles. Misses are kept by script
     /// when the search confirms no installed font lists it, or by character otherwise.
     #[cfg(not(target_arch = "wasm32"))]
-    fn search_installed(&self, c: char, accepts: &dyn Fn(&FontFace) -> bool, script: Option<Script>) -> bool {
+    pub(super) fn search_installed(&self, c: char, accepts: &dyn Fn(&FontFace) -> bool, script: Option<Script>) -> bool {
         // Without the installed fonts, nothing is found and no miss is remembered.
         if c.is_control() || c.is_whitespace() || self.answers_without_installed() {
             return false;
