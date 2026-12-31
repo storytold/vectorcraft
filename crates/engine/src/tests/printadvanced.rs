@@ -2610,15 +2610,18 @@ fn simulated_character_outlines_keep_the_copies_of_a_repeat_in_place() {
 }
 
 /// The source of a Repeater for a test of its layout: overprinting type, an instance of a symbol of it and a
-/// square, or a Grid Repeat of it.
+/// square, which can be at 0% opacity, or a Grid Repeat of it.
 fn repeater_source(doc: &mut Document, source: &str) -> Node {
     use vectorcraft_doc::RepeatSpec;
 
     let glyph = text(doc, true, &[]);
     match source {
         "type" => glyph,
-        "symbol" => {
-            let chip = patch(doc, "Repeated chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+        "symbol" | "symbol with clear art" => {
+            let mut chip = patch(doc, "Repeated chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+            if source == "symbol with clear art" {
+                chip.opacity = 0.0;
+            }
             let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(chip)]);
             define(doc, "Chip", art);
             instance(doc, "Chip instance", "Chip", Affine::IDENTITY)
@@ -2628,23 +2631,27 @@ fn repeater_source(doc: &mut Document, source: &str) -> Node {
     }
 }
 
-/// Asserts that the Repeater `spec` of `doc` places the same copies of the same sources in print as on the canvas.
+/// Asserts that the Repeater `spec` of `doc` places the same copies of the same sources in print as on the canvas,
+/// also in the document that flattening makes, without the art at 0% opacity.
 fn assert_repeater_prints_in_place(mut doc: Document, spec: vectorcraft_doc::RepeatSpec, case: &str) {
     let shown = spec.transforms_by_source(Some(&doc));
     assert!(shown.len() > 1, "{case}: the Repeater draws copies: {shown:?}");
     let repeater = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
     insert(&mut doc, repeater);
     outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
-    let NodeKind::Repeat(printed) = &doc.layers[0].children().unwrap()[0].kind else { panic!("{case}: the Repeater stays live") };
-    let mut left = 0;
-    printed.repeated()[0].walk(&mut |n| left += usize::from(matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })));
-    assert_eq!(left, 0, "{case}: the source is outlined");
-    let copies = printed.transforms_by_source(Some(&doc));
-    assert_eq!(copies.len(), shown.len(), "{case}");
-    for ((copy, source), (canvas, canvas_source)) in copies.iter().zip(&shown) {
-        assert_eq!(source, canvas_source, "{case}");
-        let off = copy.as_coeffs().iter().zip(canvas.as_coeffs()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-        assert!(off < 1e-6, "{case}: {copy:?} in print, {canvas:?} on the canvas");
+    let flattened = crate::cmd::flatten::without_clear_art(&doc);
+    for (printed_doc, step) in [(&doc, "outlined"), (&*flattened, "without clear art")] {
+        let NodeKind::Repeat(printed) = &printed_doc.layers[0].children().unwrap()[0].kind else { panic!("{case}: the Repeater stays live") };
+        let mut left = 0;
+        printed.repeated()[0].walk(&mut |n| left += usize::from(matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })));
+        assert_eq!(left, 0, "{case}, {step}: the source is outlined");
+        let copies = printed.transforms_by_source(Some(printed_doc));
+        assert_eq!(copies.len(), shown.len(), "{case}, {step}");
+        for ((copy, source), (canvas, canvas_source)) in copies.iter().zip(&shown) {
+            assert_eq!(source, canvas_source, "{case}, {step}");
+            let off = copy.as_coeffs().iter().zip(canvas.as_coeffs()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+            assert!(off < 1e-6, "{case}, {step}: {copy:?} in print, {canvas:?} on the canvas");
+        }
     }
 }
 
@@ -2658,7 +2665,7 @@ fn simulated_character_outlines_keep_the_copies_of_every_repeater_in_place() {
     use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
     use vectorcraft_doc::{RepeatKind, RepeatSpec};
 
-    for source in ["type", "symbol", "Repeat"] {
+    for source in ["type", "symbol", "symbol with clear art", "Repeat"] {
         for layout in ["upright", "symbol art", "in turn", "Template"] {
             for angle in [0.0, 30.0] {
                 let mut doc = Document::new(300.0, 100.0);
