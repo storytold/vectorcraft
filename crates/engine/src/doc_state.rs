@@ -1298,8 +1298,8 @@ impl DocState {
     /// Whether the interaction replaced the document without changing anything its undo step keeps.
     fn interaction_is_unchanged(&self, it: &Interaction) -> bool {
         !Arc::ptr_eq(&it.doc, &self.doc)
-            && !it.color_mode_paints.as_ref().is_some_and(|(before, after)| before != after)
-            && !it.new_art_weight.is_some_and(|(before, after)| before != after)
+            && it.color_mode_paints.as_ref().is_none_or(|(before, after)| before == after)
+            && it.new_art_weight.is_none_or(|(before, after)| before == after)
             && it.swatch_edits.is_empty()
             && self.unchanged_for_history(&it.doc)
     }

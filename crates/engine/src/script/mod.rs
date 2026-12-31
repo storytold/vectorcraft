@@ -820,10 +820,28 @@ fn note_ids(s: &mut Session) {
     }
 }
 
-/// Settle a run whose document matches the starting state, with any dates stamped by a save.
-fn script_changed_document(st: &mut crate::DocState, start: &crate::DocState, recorded: bool, save_dates: Option<(i64, i64)>) -> bool {
+/// Whether the retained steps changed the fill, stroke, or stroke weight of new art.
+fn script_changed_new_art(history: &crate::History) -> bool {
+    fn changed<T: PartialEq>(steps: impl Iterator<Item = (T, T)>) -> bool {
+        steps.reduce(|(before, _), (_, after)| (before, after)).is_some_and(|(before, after)| before != after)
+    }
+    let paints = history.undo.iter().filter_map(|e| e.color_mode_paints.as_ref());
+    let weight = history.undo.iter().filter_map(|e| e.new_art_weight.as_ref());
+    changed(paints.map(|(before, after)| (before, after))) || changed(weight.copied())
+}
+
+/// Whether a run gets an undo step in `st`, which was `start` when it began. When the run left the document as
+/// it was, apart from the dates a save stamped, `st` goes back to the document it began with, with those dates.
+fn script_changed_document(st: &mut crate::DocState, start: &mut crate::DocState, swatches_renamed: bool, save_dates: Option<(i64, i64)>) -> bool {
+    // The perspective grid's view state changes without an undo step, as it does outside a run, when no
+    // command in the run recorded a step. The working copy starts with no undo steps (`World::working`),
+    // so any step it holds now was recorded in the run.
+    let recorded = !st.history.undo.is_empty();
     if st.same_content(&start.doc) || (!recorded && cmd::distortcmds::only_grid_view_changed(&st.doc, &start.doc)) {
         return false;
+    }
+    if swatches_renamed || script_changed_new_art(&st.history) {
+        return true;
     }
     let mut baseline = st.saved_from(&start.doc);
     if let Some((created, modified)) = save_dates
@@ -2217,31 +2235,9 @@ impl Session {
                 changed_names.push(st.title());
                 continue;
             };
-            // The perspective grid's view state changes without an undo step, as it does outside a
-            // run, when no command in the run recorded an undo step of its own on the working copy.
-            // The working copy starts with no undo steps (`World::working`), so any step it holds now
-            // was recorded in the run.
-            let recorded = !st.history.undo.is_empty();
             let mut swatch_edits = st.history.take_swatch_prefix();
             swatch_edits.extend(st.history.undo.iter_mut().flat_map(|e| std::mem::take(&mut e.swatch_edits)));
-            let paints = st
-                .history
-                .undo
-                .iter()
-                .filter_map(|e| e.color_mode_paints.as_ref())
-                .map(|(before, after)| (before, after))
-                .reduce(|(before, _), (_, after)| (before, after))
-                .filter(|(before, after)| before != after)
-                .map(|(before, after)| (before.clone(), after.clone()));
-            let weight = st
-                .history
-                .undo
-                .iter()
-                .filter_map(|e| e.new_art_weight)
-                .reduce(|(before, _), (_, after)| (before, after))
-                .filter(|(before, after)| before != after);
-            let keeps_more = paints.is_some() || weight.is_some() || !swatch_edits.is_empty();
-            let changed = keeps_more || script_changed_document(st, b, recorded, save_dates);
+            let changed = script_changed_document(st, b, !swatch_edits.is_empty(), save_dates);
             // Only retained edits count: a row edit the script undid must not restore a row.
             let row_remaps = st.history.undo.iter().fold(0u64, |n, e| n.saturating_add(e.appearance_item_remaps));
             let symbol_edit_return = std::mem::take(&mut st.history.symbol_edit_return);
@@ -2261,15 +2257,10 @@ impl Session {
                 // A step of the run's own goes back to what Transform Again repeated before the run.
                 let repeat = crate::history::TransformAgain::at(b);
                 let after = st.history_transform_again.replace(repeat);
-                if Arc::ptr_eq(&before, &st.doc) {
-                    st.change_unsaved(|doc| *doc = Arc::new(crate::Document::clone(doc)));
-                }
                 st.push_undo(STEP_LABEL.to_string(), before, Arc::new(b.selection.clone()), Some(gradient_marks), false);
                 st.history_transform_again = after;
                 if let Some(e) = st.history.undo.last_mut() {
                     e.swatch_edits.extend(swatch_edits);
-                    e.color_mode_paints = paints;
-                    e.new_art_weight = weight;
                     e.recost_paints();
                     if row_remaps > 0 {
                         e.appearance_item = Some(c.active_appearance_item.clone());

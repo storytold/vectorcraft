@@ -157,6 +157,32 @@ fn a_batch_records_its_step_for_the_command_that_changes_the_document() {
     assert!(s.doc().unwrap().same_content(&before));
 }
 
+/// Renaming a recalled selection back to its original name keeps redo and the recall.
+#[test]
+fn a_batch_that_renames_a_recalled_selection_back_keeps_redo() {
+    let mut s = session();
+    let square = rect(&mut s, 10.0);
+    select(&mut s, &[square]);
+    run(&mut s, "select.save", json!({"name": "Saved"}));
+    run(&mut s, "object.move", json!({"dx": 3, "dy": 0}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "select.recall", json!({"name": "Saved"}));
+    let count = steps(&s);
+    assert_eq!(count.1, 1);
+    run(
+        &mut s,
+        "command.batch",
+        json!({"commands": [
+            {"command": "select.editSaved", "params": {"name": "Saved", "newName": "Temporary"}},
+            {"command": "select.editSaved", "params": {"name": "Temporary", "newName": "Saved"}},
+        ]}),
+    );
+    assert_eq!(steps(&s), count);
+    assert_eq!(run(&mut s, "select.update", json!({})), json!({"name": "Saved"}));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(steps(&s), (count.0 + 1, 0));
+}
+
 /// Replacing a saved selection with the same objects records its new identity. Update Selection finds it until
 /// Undo restores the earlier saved selection.
 #[test]

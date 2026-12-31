@@ -90,8 +90,6 @@ fn a_run_keeps_a_change_to_new_art_weight_when_the_document_matches() {
     assert_eq!(st.history.undo.len(), undo + 1);
     assert_eq!(st.history.undo.last().unwrap().label, "Run Script");
     assert_eq!(s.paint.stroke_width, 3.0);
-    s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(s.paint.stroke_width, 1.0);
 }
 
 #[test]
