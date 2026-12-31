@@ -1915,6 +1915,7 @@ mod tests {
     #[test]
     fn the_options_are_in_the_order_of_repeat_options() {
         let mut panel = panel();
+        panel.app().run("object.repeater.options", json!({ "hexGrid": "auto" })).unwrap();
         panel.exact_window(egui::vec2(300.0, 1600.0));
         panel.frame();
         panel.frame();
@@ -1922,6 +1923,7 @@ mod tests {
             "Extent W",
             "Extent H",
             "Hex Grid",
+            "Gap",
             "Space X",
             "Space Y",
             "Shift X",

@@ -72,6 +72,7 @@ fn the_rows_are_in_the_order_of_the_panel() {
         "flipColumnsHorizontal",
         "flipColumnsVertical",
     ];
+    let spacing = ["spaceX", "spaceY", "shiftX", "shiftY", "fixedTileCount"];
     let shared = ["copyRotation", "colorizer", "scaling", "scaleMin", "scaleMax", "rotateByTone", "toneRotation"];
     let mut values = json!({
         "extentW": 20.0, "extentH": 10.0, "hexGrid": "none", "hexGap": 0.0, "spaceX": 5.0, "spaceY": 2.5, "shiftX": 0.0, "shiftY": 0.0,
@@ -80,11 +81,21 @@ fn the_rows_are_in_the_order_of_the_panel() {
         "copyRotation": 0.0, "colorizer": "none", "scaling": "none", "scaleMin": 20.0, "scaleMax": 100.0, "rotateByTone": false,
         "toneRotation": 45.0,
     });
-    for (geometry, own) in [("grid", &grid[..]), ("alongPath", &["angle"][..])] {
+    for (geometry, hex, own, hidden) in [
+        ("grid", "none", &grid[..], &["hexGap"][..]),
+        ("grid", "auto", &grid[..], &spacing[..]),
+        ("grid", "matchShape", &grid[..], &[&spacing[..], &["angle"]].concat()[..]),
+        ("alongPath", "none", &["angle"][..], &[][..]),
+    ] {
         values["geometry"] = json!(geometry);
+        values["hexGrid"] = json!(hex);
         let values = values.as_object().unwrap();
-        let keys: Vec<String> = fields(values, points).into_iter().map(|row| row.key).filter(|key| values.contains_key(key)).collect();
-        assert_eq!(keys, [own, &shared[..]].concat(), "{geometry}");
+        let rows = fields(values, points);
+        let opened = opening(&rows, values);
+        let shown: Vec<&str> =
+            rows.iter().filter(|row| row.visible(&opened)).map(|row| row.key.as_str()).filter(|key| values.contains_key(*key)).collect();
+        let expected: Vec<&str> = own.iter().chain(&shared).copied().filter(|key| !hidden.contains(key)).collect();
+        assert_eq!(shown, expected, "{geometry} {hex}");
     }
 }
 

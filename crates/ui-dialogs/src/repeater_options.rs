@@ -102,7 +102,7 @@ pub fn open_on(app: &mut VectorcraftApp, node: NodeId) -> Result<(), String> {
 }
 
 /// The dialog's rows for the Repeater options `values`, with distances in `lengths`, in the order of the Repeater panel.
-/// The options only the Grid layout reads come first, and only for a Grid.
+/// For a Grid, a section with the options only that layout reads comes first, with Rotation inside it.
 fn fields(values: &Map<String, Value>, lengths: LengthUnits) -> Vec<Param> {
     let layout = values.get("geometry").and_then(Value::as_str).unwrap_or_default();
     let mut fields = if layout == "grid" {
