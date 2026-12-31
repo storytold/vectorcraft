@@ -452,7 +452,8 @@ std::thread_local! {
 }
 
 /// Supplies a document with a small linked preview for output tests.
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn with_linked_preview<T>(test: impl FnOnce(&mut crate::Session) -> T) -> T {
     use crate::tests_links::{Folder, RED, png, write};
 
@@ -484,7 +485,8 @@ pub(crate) fn with_linked_preview<T>(test: impl FnOnce(&mut crate::Session) -> T
 }
 
 /// Records a brush cut during the encoder's next linked read.
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn count_brush_cut_on_link_read<T>(encode: impl FnOnce() -> T) -> T {
     use vectorcraft_brush::{restore_strokes_cut, strokes_cut};
 
