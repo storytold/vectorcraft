@@ -269,8 +269,9 @@ mod legacy_text;
 
 /// The notes of this reader that say something of the file is left out or opens changed, besides those
 /// that [`crate::is_loss`] names on their own.
-pub(crate) const READ_LOSSES: [&str; 22] = [
+pub(crate) const READ_LOSSES: [&str; 23] = [
     art::IMAGE_CUT_SHORT,
+    art::IMAGE_REDUCED,
     art::MESH_LINKS_LIMIT,
     assets::CUT,
     containers::GROUPED_TYPE_TAGS,

@@ -41,6 +41,9 @@ const READ_AS_RGB: &str = "-read-as-rgb";
 /// The note for an image with fewer samples than its size takes.
 pub(super) const IMAGE_CUT_SHORT: &str = "an image whose data is cut short was left out";
 
+/// The end of the note for an embedded image that opens with fewer pixels than the file holds.
+pub(super) const IMAGE_REDUCED: &str = "pixels to keep the layers";
+
 /// Warning when the swatch name limit or conflicting swatch links leave mesh points unlinked.
 pub(super) const MESH_LINKS_LIMIT: &str = "some gradient meshes keep the colors of their points, but not their links to swatches, and the colors between them can change: \
      the swatch names of a file's meshes are read up to 16 MiB, and a large mesh whose patches name different swatches at one point is read \

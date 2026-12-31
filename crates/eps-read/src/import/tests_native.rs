@@ -1865,7 +1865,8 @@ fn an_ai_image_past_the_target_size_is_reduced_and_keeps_the_layers() {
     });
     assert!(read, "{warnings:?}");
     assert_eq!(names(&d), ["Live", "Texture"]);
-    assert!(warnings.contains(&"an embedded image of 17 × 13 pixels was reduced to 5 × 4 pixels to keep the layers".to_string()), "{warnings:?}");
+    let reduced = "an embedded image of 17 × 13 pixels was reduced to 5 × 4 pixels to keep the layers";
+    assert!(warnings.iter().any(|w| w == reduced) && crate::is_loss(reduced), "{warnings:?}");
     let [image] = d.layers[1].children().unwrap().as_slice() else { panic!("{:?}", d.layers[1]) };
     let NodeKind::Image(im) = &image.kind else { panic!("{image:?}") };
     assert_eq!((im.width, im.height), (5, 4));
