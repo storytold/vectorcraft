@@ -216,6 +216,8 @@ pub struct CanvasCache {
     pub(crate) selection_document_uid: Option<u64>,
     /// The selection's outlines, anchors and dots the canvas drew last ([`canvas::selection::SelectionMarks`]).
     pub(crate) selection_marks: Option<canvas::selection::SelectionMarks>,
+    /// The object center marks of the current window.
+    pub(crate) object_centers: Option<canvas::selection::ObjectCenters>,
     /// By document uid: what the panes of the documents other than the current one draw their marks from
     /// ([`canvas::marks::PaneMemos`]).
     pub(crate) pane_memos: HashMap<u64, canvas::marks::PaneMemos>,
@@ -447,6 +449,9 @@ pub struct CanvasCache {
     /// The revision of the menus' states that `palette` has the panels' options from; none while the palette is closed,
     /// so each opening reads the options again.
     pub(crate) palette_options: Option<craft::tracked::Revision>,
+    /// The preferences that `palette` has the states of its Preferences check boxes from; none while the palette is
+    /// closed or lists no settings.
+    pub(crate) palette_prefs: Option<Box<vectorcraft_engine::Prefs>>,
 }
 
 #[derive(Default)]
