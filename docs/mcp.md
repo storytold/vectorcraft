@@ -1270,8 +1270,8 @@ command, with the arguments below. Nothing else needs to run first. There are tw
    names the old folder. Run `claude mcp remove --scope user vectorcraft` before the new command, since
    `claude mcp add` refuses a name it already has; in a client's JSON file, replace the `vectorcraft` entry.
    In a Flatpak the command lets the tool see those folders (`--filesystem=…`), with links and `..` followed. It
-   can't name `/`, a file, or a path with `..` to a folder that isn't there. The window can't reach them until you
-   grant them: run the `flatpak override` command in
+   can't name `/`, a file, or a path with `..` to a folder that isn't there or that the window can't see. For such a
+   path, set the folder without `..`. The window can't reach the folders until you grant them: run the `flatpak override` command in
    [From an installed release](#from-an-installed-release) for each one, then close VectorCraft and open it again.
    If the AI app is already running the server, start a new session in it too.
    After VectorCraft moves, or an update gives the AppImage file a new name, close VectorCraft and open it from its
