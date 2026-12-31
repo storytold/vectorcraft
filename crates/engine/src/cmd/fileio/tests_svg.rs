@@ -321,11 +321,14 @@ fn an_svg_names_no_missing_font_of_warped_type_outside_its_clipping_path() {
 
 /// An effect moves a linked opacity mask with its object, so warped type in the mask of an object that a
 /// Transform moves into the clipping path around it names its missing font. Without the effect the object
-/// is outside the clipping path and names none.
+/// is outside the clipping path and names none, and so it is with a Transform by zero, stored whole or left
+/// out.
 #[test]
 fn an_svg_names_the_missing_font_of_a_mask_that_an_effect_moves_into_its_clipping_path() {
     const FONT: &str = "No Such Svg Moved Mask Family";
-    for (moved, in_symbol) in [(true, false), (true, true), (false, false), (false, true)] {
+    let transforms = [Some(json!({"moveV": -150})), None, Some(json!({"moveH": 0, "moveV": 0})), Some(json!({}))];
+    for (transform, in_symbol) in transforms.iter().flat_map(|t| [(t, false), (t, true)]) {
+        let moved = transform.as_ref().is_some_and(|t| t["moveV"] == -150);
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
         let live = json!({"x": 40, "y": 60, "text": "Ab", "size": 40, "font": FONT});
@@ -337,9 +340,12 @@ fn an_svg_names_the_missing_font_of_a_mask_that_an_effect_moves_into_its_clippin
         let mask = s.execute("text.create", &mask).unwrap()["id"].as_u64().unwrap();
         s.execute("effect.apply", &json!({"id": mask, "effect": "warp.arc", "item": null})).unwrap();
         s.execute("transparency.makeOpacityMask", &json!({"ids": [square, mask], "clip": false})).unwrap();
-        if moved {
-            let up = json!({"moveV": -150});
-            s.execute("effect.apply", &json!({"id": square, "effect": "distort.transform", "params": up, "item": null})).unwrap();
+        if let Some(params) = transform {
+            s.execute("effect.apply", &json!({"id": square, "effect": "distort.transform", "params": params, "item": null})).unwrap();
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let stored = &mut doc.node_mut(vectorcraft_doc::NodeId(square)).unwrap().appearance.effects;
+            assert_eq!(stored.len(), 1);
+            stored[0].params = params.clone();
         }
         let clip = json!({"x": 30, "y": 140, "width": 200, "height": 80});
         let clip = s.execute("shape.rectangle", &clip).unwrap()["id"].as_u64().unwrap();
@@ -350,7 +356,7 @@ fn an_svg_names_the_missing_font_of_a_mask_that_an_effect_moves_into_its_clippin
         let (svg, warnings) = super::encode::encode_with_warnings(&s.doc().unwrap().doc, "svg", &json!({})).unwrap();
         assert!(String::from_utf8(svg).unwrap().contains("<text"), "CONTROL: the plain type stays live");
         let named = warnings.iter().filter(|w| w.contains(FONT)).count();
-        assert_eq!(named, usize::from(moved), "moved {moved}, in a symbol {in_symbol}: {warnings:?}");
+        assert_eq!(named, usize::from(moved), "{transform:?}, in a symbol {in_symbol}: {warnings:?}");
     }
 }
 

@@ -101,11 +101,13 @@ fn mask_areas<'b>(n: &Node, areas: Option<&'b PrintAreas<'b>>) -> Option<&'b Pri
 /// instance scales the art but not the lengths in its effects, such as how far a Transform moves it.
 /// Art with an instance in it counts too, whose symbol can have such effects.
 fn moves_with_scale(n: &Node) -> bool {
-    let has_length = |e: &Effect| {
-        let mut scaled = e.clone();
-        vectorcraft_render::effects::scale_effect(&mut scaled, 2.0);
-        e.visible && scaled.params != e.params
+    // Scaling writes a length as a fraction, also one the effect stores whole or leaves out.
+    let scaled = |e: &Effect, by: f64| {
+        let mut e = e.clone();
+        vectorcraft_render::effects::scale_effect(&mut e, by);
+        e.params
     };
+    let has_length = |e: &Effect| e.visible && scaled(e, 1.0) != scaled(e, 2.0);
     let moves = |c: &Node| {
         let mut own = c.appearance.effects.iter().chain(c.appearance.items.iter().flat_map(|i| i.effects()));
         matches!(c.kind, NodeKind::SymbolInstance { .. }) || own.any(has_length)
