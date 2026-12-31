@@ -25,14 +25,26 @@ pub(crate) struct PresetFile {
     pub(crate) presets: Vec<PdfPreset>,
 }
 
-/// The presets of a presets file or of saved preferences, without `tagged`, which no preset keeps,
-/// whatever its value.
-pub(crate) fn untagged_presets<'de, D: serde::Deserializer<'de>>(file: D) -> std::result::Result<Vec<PdfPreset>, D::Error> {
-    let presets = Vec::<Value>::deserialize(file)?.into_iter().map(|mut preset| {
+/// The presets of a presets file, without `tagged` ([`untagged`]).
+fn untagged_presets<'de, D: serde::Deserializer<'de>>(file: D) -> std::result::Result<Vec<PdfPreset>, D::Error> {
+    untagged(Vec::deserialize(file)?)
+}
+
+/// The presets of saved preferences, without `tagged` ([`untagged`]) and with their names trimmed
+/// ([`crate::prefs::trim_preset_names`]).
+pub(crate) fn saved_presets<'de, D: serde::Deserializer<'de>>(saved: D) -> std::result::Result<Vec<PdfPreset>, D::Error> {
+    let mut presets = Vec::deserialize(saved)?;
+    crate::prefs::trim_preset_names(&mut presets);
+    untagged(presets)
+}
+
+/// `presets` without `tagged`, which no preset keeps, whatever its value.
+fn untagged<E: serde::de::Error>(presets: Vec<Value>) -> std::result::Result<Vec<PdfPreset>, E> {
+    let presets = presets.into_iter().map(|mut preset| {
         if let Some(settings) = preset.get_mut("settings").and_then(Value::as_object_mut) {
             settings.remove("tagged");
         }
-        serde_json::from_value(preset).map_err(serde::de::Error::custom)
+        serde_json::from_value(preset).map_err(E::custom)
     });
     presets.collect()
 }

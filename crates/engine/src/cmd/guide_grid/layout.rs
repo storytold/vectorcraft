@@ -141,12 +141,13 @@ impl GuideGrid {
         Ok(())
     }
 
-    /// The guides in `area`: those at the margins, and those at both sides of each gutter.
+    /// The guides in `area`: those at the margins, and those at both sides of each column and row.
     pub(super) fn lines(&self, area: Rect) -> Result<Lines, String> {
         self.check()?;
         let (x0, x1) = (area.x0 + self.margin_left, area.x1 - self.margin_right);
         let (y0, y1) = (area.y0 + self.margin_top, area.y1 - self.margin_bottom);
-        if !(x1 - x0 >= MIN_CELL && y1 - y0 >= MIN_CELL) {
+        let has_room = |extent: f64| extent + SAME_PLACE >= MIN_CELL;
+        if !(has_room(x1 - x0) && has_room(y1 - y0)) {
             return Err("the margins leave no room in the area".into());
         }
         let by_units = |extent: f64| self.grid_units.map(|n| extent * self.gutter_units.unwrap_or(0) as f64 / n as f64);
@@ -182,7 +183,9 @@ fn sides(lo: f64, hi: f64, cells: Cells, named: &str) -> Result<(usize, Vec<f64>
     if count > MAX_CELLS {
         return Err(format!("more than {MAX_CELLS} {named} fit"));
     }
-    if count == 0 || !valid_cell_size(size) || !fits(count, size) {
+    // A calculated size is large enough where cells of the minimum size fit: the area's rounding can
+    // leave it just below the minimum. [`GuideGrid::check`] has checked a size that is given.
+    if count == 0 || !fits(count, cells.size.unwrap_or(MIN_CELL)) {
         return Err(format!("the {named} do not fit between the margins"));
     }
     let start = lo + (extent - length(count, size, gutter)).max(0.0) * align.before();

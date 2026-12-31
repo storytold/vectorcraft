@@ -11053,11 +11053,12 @@ desktop app starts. Changing the preference, with `prefs.set` or `prefs.reset`, 
 `view.guides.lock` changes the lock for the session and does not change the preference. A headless session starts
 with guides unlocked, as the preference is off until `prefs.set` turns it on.
 
-`guide.grid` (View › Guides › Guide Grid…) adds guides at the margins of an area and at both sides of each gutter
-between its columns and rows, as one undo step → `{added, removed, columns, rows}`. `area` is `artboard` (the default:
+`guide.grid` (View › Guides › Guide Grid…) adds guides at the margins of an area and at both sides of each of its
+columns and rows, as one undo step → `{added, removed, columns, rows}`. `area` is `artboard` (the default:
 the active artboard, or `artboard`, an index) or `selection` (the bounds of the selected art). `scope` says whether the
 guides belong to the artboard (`artboard`) or cross the canvas (`canvas`); by default those of an artboard belong to it
 and those of the selection cross the canvas. A selection grid on the canvas ignores `artboard`.
+`columns` and `rows` are whole numbers from 0 to 500; a larger number is an error, even where that many would fit.
 `columns` alone makes that many equal columns between the margins,
 `columnWidth` alone makes as many whole columns of that width as fit, and is an error when more than 500 do, and both
 make exactly that many of that width. `alignColumns` (`left`, `center` or `right`) places columns that have a width.
@@ -11082,8 +11083,9 @@ dialog keep their edits when the preview is canceled. A replacement preview upda
 parameters that `guide.grid` takes. `guide.gridPresets.save {name, newName?, …settings}` saves the
 settings given as a preset → `{name, created}`; they replace all the settings of a saved preset of that name, and
 without any, `newName` renames it. `guide.gridPresets.delete {name}` deletes a saved preset. Built-in presets cannot be
-changed, and their names cannot be used for others. The saved presets are kept with the preferences, and resetting the
-preferences keeps them.
+changed, and their names cannot be used for others. Spaces around a preset's name are left out, also around one read
+from the saved preferences, which gets a number when another saved preset has the name already. The saved presets are
+kept with the preferences, and resetting the preferences keeps them.
 
 `view.guides.release {index?, ids?}` (View › Guides › Release Guides) turns guides into paths → `{count, skipped}`. With
 `index` it releases that ruler guide, and with `ids` it releases those guide paths (and the guide paths inside them).

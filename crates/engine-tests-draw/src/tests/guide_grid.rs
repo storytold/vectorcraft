@@ -88,6 +88,32 @@ fn a_width_alone_makes_as_many_whole_columns_as_fit() {
     assert!(refused(&mut s, "guide.grid", json!({"columnWidth": 1})).contains("more than"), "580 columns are too many");
 }
 
+/// The margins leave 9.01 pt, which is 9.009999999999991 in floating point: ten columns of the minimum
+/// width and nine gutters of 1 pt.
+#[test]
+fn calculated_cells_of_the_minimum_size_fit_in_a_rounded_area() {
+    for (count, size, gutter, far, room) in
+        [("columns", "columnWidth", "columnGutter", "marginRight", 580.0), ("rows", "rowHeight", "rowGutter", "marginBottom", 290.0)]
+    {
+        let mut s = session();
+        let p = json!({count: 10, gutter: 1, far: room - 9.01});
+        assert_eq!(grid(&mut s, p.clone())[count], 10);
+        let vertical = count == "columns";
+        let at = places(&s, vertical);
+        assert_eq!(at.len(), 20, "{at:?}");
+        let mut given = p.clone();
+        given[size] = json!(0.001);
+        assert_eq!(grid(&mut s, given.clone())["added"], 0, "the minimum given makes the same grid");
+        given[size] = json!(0.000_999_999_9);
+        assert!(refused(&mut s, "guide.grid", given).contains(size), "a size that is given has no tolerance");
+        let mut less = p;
+        less[far] = json!(room - 9.009);
+        assert!(refused(&mut s, "guide.grid", less).contains(count), "cells of 0.0009 pt are too small");
+        // One cell of the minimum size between the margins.
+        assert_eq!(grid(&mut s, json!({count: 1, far: room - 0.001}))[count], 1);
+    }
+}
+
 #[test]
 fn a_number_of_columns_of_a_width_stands_where_it_is_aligned() {
     for (align, first) in [("left", 0.0), ("center", 180.0), ("right", 360.0)] {
@@ -330,6 +356,66 @@ fn a_saved_preset_with_a_name_that_cannot_be_saved_is_not_listed() {
     assert_eq!(names(&mut s), built_in);
 }
 
+/// Preferences written elsewhere can hold a name with spaces around it, which the commands take off the
+/// names they are given.
+#[test]
+fn a_saved_preset_with_spaces_around_its_name_is_found() {
+    let mut s = session();
+    let built_in = names(&mut s);
+    let saved = json!({"guideGridPresets": [{"name": " Magazine\t", "columns": {"count": 2}}]});
+    let read = |s: &mut Session| {
+        let (prefs, unread) = Prefs::from_saved(saved.as_object().unwrap());
+        assert_eq!(unread, []);
+        s.prefs = prefs;
+    };
+    read(&mut s);
+    assert_eq!(names(&mut s).last().unwrap(), &("Magazine".to_string(), false));
+    assert!(s.has_guide_grid_preset("magazine"));
+    let renamed = run(&mut s, "guide.gridPresets.save", json!({"name": "Magazine", "newName": "Book"}));
+    assert_eq!(renamed, json!({"name": "Book", "created": false}));
+    assert_eq!(preset(&mut s, "Book")["columns"], 2);
+    read(&mut s);
+    assert_eq!(run(&mut s, "guide.gridPresets.delete", json!({"name": " Magazine\t"})), json!({"deleted": "Magazine"}));
+    assert_eq!(names(&mut s), built_in);
+}
+
+/// Each preset stays reachable when a name with spaces around it is another preset's without them.
+#[test]
+fn a_saved_name_with_spaces_that_another_preset_has_gets_a_number() {
+    let preset = |name: &str, columns: usize| json!({"name": name, "columns": {"count": columns}});
+    let saved = json!({"guideGridPresets": [preset(" Magazine ", 2), preset("magazine", 3), preset("Magazine ", 4), preset("  ", 5)]});
+    let (prefs, unread) = Prefs::from_saved(saved.as_object().unwrap());
+    assert_eq!(unread, []);
+    let read: Vec<_> = prefs.guide_grid_presets.iter().map(|p| (p.name.as_str(), p.grid.columns.count)).collect();
+    assert_eq!(read, [("Magazine 2", Some(2)), ("magazine", Some(3)), ("Magazine 3", Some(4)), ("", Some(5))]);
+}
+
+/// The preset libraries whose built-in names come first read their saved names without spaces around them.
+#[test]
+fn preset_libraries_read_their_names_without_spaces_around_them() {
+    let gradient = json!(Session::new().gradient_presets()[0].gradient);
+    let libraries = [
+        "flattenerPresets",
+        "tracePresets",
+        "gradientPresets",
+        "pdfPresets",
+        "webExportPresets",
+        "printPresets",
+        "perspectivePresets",
+        "guideGridPresets",
+    ];
+    let mut saved = json!({});
+    for library in libraries {
+        saved[library] = json!([{"name": " My Own ", "gradient": gradient}]);
+    }
+    let (prefs, unread) = Prefs::from_saved(saved.as_object().unwrap());
+    assert_eq!(unread, []);
+    let read = prefs.to_json();
+    for library in libraries {
+        assert_eq!(read[library][0]["name"], "My Own", "{library}");
+    }
+}
+
 /// A batch's artboard is that of the grids that name none.
 #[test]
 fn a_batch_passes_its_artboard_on() {
@@ -352,11 +438,13 @@ fn a_batch_passes_its_artboard_on() {
 fn the_selection_can_give_the_area_of_artboard_guides() {
     let mut s = session();
     run(&mut s, "shape.rectangle", json!({"x": 100, "y": 60, "width": 80, "height": 40}));
+    run(&mut s, "stroke.set", json!({"weight": 4}));
     let board = s.doc().unwrap().doc.artboards[0].id;
     grid(&mut s, json!({"area": "selection", "scope": "artboard", "artboard": 0}));
     let boards: Vec<_> = s.doc().unwrap().doc.ruler_guides().iter().map(|g| g.artboard).collect();
     assert_eq!(boards, [Some(board); 4]);
-    assert_eq!((places(&s, true), places(&s, false)), (vec![100.0, 180.0], vec![60.0, 100.0]));
+    let (vertical, horizontal) = (places(&s, true), places(&s, false));
+    assert!(near(&vertical, &[98.0, 182.0]) && near(&horizontal, &[58.0, 102.0]), "the art with its stroke: {vertical:?} {horizontal:?}");
 }
 
 #[test]
