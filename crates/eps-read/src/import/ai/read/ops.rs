@@ -2996,7 +2996,7 @@ fn compared_art(object: &Node, appearance: &Appearance, look: &Node, alpha_maske
     if !matches!(object.kind, NodeKind::Image(_)) {
         return Some((without_mask(object, appearance), 1));
     }
-    let whole = !alpha_masked && image_look::can_compare(appearance, look) && image_look::blurs_follow(object, appearance);
+    let whole = !alpha_masked && image_look::can_compare(appearance, look) && image_look::blurs_follow(appearance);
     whole.then(|| (image_look::without_raster_effects(object, appearance), image_look::checks_needed(appearance)))
 }
 
