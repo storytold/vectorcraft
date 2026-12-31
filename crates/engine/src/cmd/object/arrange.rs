@@ -206,8 +206,36 @@ fn ungroup_takes(d: &Document, id: NodeId, clips: bool) -> bool {
 /// Whether Ungroup can take apart an outermost selected object, with General › Ungroup Keeps Clipping Masks
 /// as it is set.
 pub fn selection_has_ungroup_target(s: &Session) -> bool {
+    can_ungroup_selection(s).is_ok()
+}
+
+/// [`selection_has_ungroup_target`], with the reason when there is none: the message of an Ungroup that keeps the
+/// selected clipping masks whole, else that no group is selected.
+pub(crate) fn can_ungroup_selection(s: &Session) -> std::result::Result<(), String> {
+    let ids = selected_roots(s).map_err(|error| error.to_string())?;
+    let d = &s.doc().map_err(|error| error.to_string())?.doc;
     let clips = !s.prefs.ungroup_keeps_clipping_masks;
-    s.active().is_some_and(|st| selected_roots(s).is_ok_and(|ids| ids.into_iter().any(|id| ungroup_takes(&st.doc, id, clips))))
+    if ids.iter().any(|id| ungroup_takes(d, *id, clips)) {
+        return Ok(());
+    }
+    Err(kept_masks_message(d, &ids).unwrap_or("select a group").into())
+}
+
+/// The status message of an Ungroup that finds only clip groups and groups used as clipping paths among `ids` and
+/// keeps them whole. `None` when `ids` holds neither.
+fn kept_masks_message(d: &Document, ids: &[NodeId]) -> Option<&'static str> {
+    let masks: Vec<NodeId> = ids.iter().copied().filter(|id| is_mask_group(d, *id)).collect();
+    if masks.is_empty() {
+        return None;
+    }
+    // A clip group that is also the clipping path of a clipping layer holds both masks.
+    let layer = masks.iter().any(|id| is_layer_clipping_path(d, *id));
+    let group = masks.iter().any(|id| !is_layer_clipping_path(d, *id) || d.node(*id).is_some_and(Node::clips));
+    Some(match (layer, group) {
+        (true, true) => UNGROUP_KEEPS_BOTH_CLIPS,
+        (true, false) => UNGROUP_KEEPS_LAYER_CLIPS,
+        _ => UNGROUP_KEEPS_CLIP_GROUPS,
+    })
 }
 
 pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
@@ -216,19 +244,7 @@ pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
     // With no group to take apart, the document, the selection and the undo history stay as they are.
     let d = &s.doc()?.doc;
     if !ids.iter().any(|id| ungroup_takes(d, *id, clips)) {
-        let masks: Vec<NodeId> = ids.iter().copied().filter(|id| is_mask_group(d, *id)).collect();
-        if !masks.is_empty() {
-            // A clip group that is also the clipping path of a clipping layer holds both masks.
-            let layer = masks.iter().any(|id| is_layer_clipping_path(d, *id));
-            let group = masks.iter().any(|id| !is_layer_clipping_path(d, *id) || d.node(*id).is_some_and(Node::clips));
-            let warning = match (layer, group) {
-                (true, true) => UNGROUP_KEEPS_BOTH_CLIPS,
-                (true, false) => UNGROUP_KEEPS_LAYER_CLIPS,
-                _ => UNGROUP_KEEPS_CLIP_GROUPS,
-            };
-            return Ok(json!({ "warning": warning }));
-        }
-        return ok();
+        return kept_masks_message(d, &ids).map_or_else(ok, |warning| Ok(json!({ "warning": warning })));
     }
     s.edit_keeping_template_sources("Ungroup", &ids, |d, sel| {
         let mut new_sel = vec![];
