@@ -239,6 +239,15 @@ impl<'a> Drawing<'a> {
         self.layer_index.get(&name.to_uppercase()).and_then(|i| self.layers.get(*i))
     }
 
+    /// Whether the lines that take their looks from layer `name` are drawn at the default lineweight
+    /// of the drawing that owns the layer, without dashes.
+    pub fn has_plain_lines(&self, name: &str) -> bool {
+        self.layer(name).is_none_or(|l| {
+            let default = l.lineweight < 0 || self.layer_lwdefault.get(&name.to_uppercase()) == Some(&l.lineweight);
+            default && l.linetype == "CONTINUOUS"
+        })
+    }
+
     /// The upper-case names of the layers that are off or frozen, as [`Self::layer`] finds them.
     pub fn hidden_layers(&self) -> HashSet<String> {
         self.layer_index.keys().filter(|name| self.layer(name).is_some_and(|l| l.hidden)).cloned().collect()

@@ -3213,6 +3213,182 @@ fn drawings_the_export_writes_read_back() {
     }
 }
 
+/// Red fills: a rectangle with a blue stroke, a circle, a turned ellipse, a freeform, a shape with a
+/// round corner, a circle of 0.4 pt, and a square with a hole and a subpath without an area.
+pub(super) fn filled_shapes() -> Document {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let mut turned = shapes::ellipse(Rect::new(-20.0, -8.0, 20.0, 8.0)).to_bezpath();
+    turned.apply_affine(Affine::new([0.8, 0.6, -0.6, 0.8, 90.0, 25.0]));
+    let svg = |d: &str| kurbo::BezPath::from_svg(d).unwrap();
+    let fills = [
+        shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 40.0)).to_bezpath(),
+        shapes::ellipse(Rect::new(40.0, 10.0, 60.0, 30.0)).to_bezpath(),
+        turned,
+        svg("M20 60 C40 40 60 90 80 60 C90 45 50 30 20 60 Z"),
+        svg("M100 60 L120 60 C131.0457 60 140 68.9543 140 80 L100 80 Z"),
+        shapes::ellipse(Rect::new(150.0, 40.0, 150.4, 40.4)).to_bezpath(),
+        svg("M150 60 L170 60 L170 80 L150 80 Z M155 65 L160 65 Z M156 70 L164 70 L164 76 L156 76 Z"),
+    ];
+    for (i, bp) in fills.iter().enumerate() {
+        let stroke = if i == 0 { Paint::solid(Color::rgb8(0, 0, 255)) } else { Paint::None };
+        let look = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), stroke, 2.0);
+        let mut n = Node::path(doc.alloc_id(), craft_geom::PathData::from_bezpath(bp), look);
+        let NodeKind::Path { rule, .. } = &mut n.kind else { panic!("a path") };
+        *rule = FillRule::EvenOdd;
+        doc.insert(Some(layer), i, n).unwrap();
+    }
+    doc
+}
+
+/// How many paths `doc` has, how many of them have a stroke, and how many have curves.
+pub(super) fn paths_strokes_and_curves(doc: &Document) -> [usize; 3] {
+    let all = leaves(doc);
+    let stroked = all.iter().filter(|n| n.appearance.stroke().is_some_and(|s| !s.paint.is_none())).count();
+    let is_curved = |n: &&Node| n.path_data().unwrap().to_bezpath().segments().any(|s| matches!(s, kurbo::PathSeg::Cubic(_)));
+    [all.len(), stroked, all.iter().filter(is_curved).count()]
+}
+
+/// Each fill the export writes, an outline and a hatch, reads back as one path with the curves of the
+/// outline, however often the drawing is saved.
+#[test]
+fn saving_again_adds_no_outlines_to_fills() {
+    let o = ImportOptions { center: true, ..points() };
+    for version in [crate::DxfVersion::R13, crate::DxfVersion::R2000, crate::DxfVersion::R2018] {
+        let mut doc = filled_shapes();
+        for save in 1..=3 {
+            let opts = crate::DxfOptions { version, unit: Unit::Points, region: doc.artboards[0].rect, ..crate::DxfOptions::default() };
+            doc = open(&crate::export(&doc, &opts).unwrap().bytes, &o).document;
+            // The rectangle's stroke and the subpath without an area are paths of their own, and the last
+            // fill has two subpaths.
+            assert_eq!(paths_strokes_and_curves(&doc), [10, 2, 5], "{version:?}, save {save}");
+        }
+    }
+}
+
+/// The fills of a drawing at 1:10 in millimeters, and those in a block, read back as one path too.
+#[test]
+fn fills_in_scaled_drawings_and_blocks_read_back_without_outlines() {
+    let mut doc = filled_shapes();
+    let opts = crate::DxfOptions { unit: Unit::Millimeters, scale: 10.0, region: doc.artboards[0].rect, ..crate::DxfOptions::default() };
+    let o = ImportOptions { unit: Some(Unit::Millimeters), scale: Some(10.0), ..ImportOptions::default() };
+    assert_eq!(paths_strokes_and_curves(&open(&crate::export(&doc, &opts).unwrap().bytes, &o).document), [10, 2, 5]);
+
+    let art = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+    let mut group = Node::group(vectorcraft_doc::NodeId(1000), std::mem::take(art));
+    group.name = Some("Part".into());
+    art.push(Arc::new(group));
+    let opts = crate::DxfOptions { group_blocks: true, unit: Unit::Points, region: doc.artboards[0].rect, ..crate::DxfOptions::default() };
+    let back = open(&crate::export(&doc, &opts).unwrap().bytes, &points()).document;
+    let [part] = &back.symbols[..] else { panic!("one block") };
+    let mut drawn = Document::new(200.0, 100.0);
+    Arc::make_mut(&mut drawn.layers[0]).children_mut().unwrap().push(part.art.clone());
+    assert_eq!(paths_strokes_and_curves(&drawn), [10, 2, 5]);
+}
+
+/// An open segment in a fill, which the export writes as a line between the outlines and the hatch,
+/// stays a line after the fill.
+#[test]
+fn a_line_between_a_fills_outlines_and_its_hatch_stays_a_line() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let fill = kurbo::BezPath::from_svg("M10 10 L60 10 L60 60 L10 60 Z M20 20 L40 20 M80 10 L90 10 L90 20 L80 20 Z").unwrap();
+    let red = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0);
+    let id = doc.alloc_id();
+    doc.insert(Some(layer), 0, Node::path(id, craft_geom::PathData::from_bezpath(&fill), red)).unwrap();
+    let NodeKind::Path { rule, .. } = &mut Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]).kind else {
+        panic!("a path")
+    };
+    *rule = FillRule::EvenOdd;
+    let o = ImportOptions { center: true, ..points() };
+    for save in 1..=2 {
+        let opts = crate::DxfOptions { unit: Unit::Points, region: doc.artboards[0].rect, ..crate::DxfOptions::default() };
+        doc = open(&crate::export(&doc, &opts).unwrap().bytes, &o).document;
+        let art = doc.layers[0].children().unwrap();
+        let [fill, line] = &art[..] else { panic!("save {save}: {} objects", art.len()) };
+        assert!(matches!(&fill.kind, NodeKind::Compound { children, .. } if children.len() == 2), "save {save}: {:?}", fill.kind);
+        assert_eq!(fill_rgb(fill), [255, 0, 0, 255], "save {save}");
+        assert_eq!(stroke_rgb(line), [255, 0, 0, 255], "save {save}");
+    }
+}
+
+/// A line drawn around a hatch stays when it is not the outline that the export writes for a fill: in
+/// another color, with a lineweight of its own, its layer's or its block's layer's, around another
+/// area, or one that the hatch follows.
+#[test]
+fn a_line_around_a_hatch_that_is_not_its_fills_outline_stays() {
+    let table = [(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Heavy"), (62, "7"), (370, "100"), (0, "ENDTAB")];
+    let square = |layer: &'static str, color: &'static str, weight: &'static str, right: &'static str| {
+        let mut e = vec![(0, "LWPOLYLINE"), (8, layer), (62, color), (370, weight), (90, "4"), (70, "1")];
+        e.extend([(10, "0"), (20, "0"), (10, right), (20, "0"), (10, right), (20, "100"), (10, "0"), (20, "100")]);
+        e
+    };
+    let hatch = |layer: &'static str, associative: &'static str| {
+        let mut e = vec![(0, "HATCH"), (8, layer), (62, "1"), (10, "0"), (20, "0"), (30, "0"), (2, "SOLID"), (70, "1"), (71, associative)];
+        e.extend([(91, "1"), (92, "3"), (72, "0"), (73, "1"), (93, "4")]);
+        e.extend([(10, "0"), (20, "0"), (10, "100"), (20, "0"), (10, "100"), (20, "100"), (10, "0"), (20, "100")]);
+        e.extend([(97, "0"), (75, "0"), (76, "1"), (98, "0")]);
+        e
+    };
+    // The square's hatch with its last corner, (0, 100), cut off.
+    let mut cut = hatch("0", "0");
+    let corners = cut.iter().position(|p| *p == (93, "4")).unwrap();
+    cut[corners] = (93, "5");
+    cut.splice(corners + 7..corners + 9, [(10, "2"), (20, "100"), (10, "0"), (20, "98")]);
+    // A block's art on layer 0 takes the lineweight of the layer that its insert is on.
+    let mut block = vec![(0, "BLOCK"), (2, "B"), (10, "0"), (20, "0")];
+    block.extend(square("0", "1", "-1", "100"));
+    block.extend(hatch("0", "0"));
+    block.push((0, "ENDBLK"));
+    for (tables, layer, paths) in [(&table[..], "Heavy", 2), (&table[..0], "0", 1)] {
+        let doc = open(&drawing(&[], tables, &block, &[(0, "INSERT"), (8, layer), (2, "B"), (10, "0"), (20, "0")]), &points()).document;
+        let [symbol] = &doc.symbols[..] else { panic!("one block") };
+        let mut found = 0;
+        symbol.art.walk(&mut |n| found += usize::from(n.children().is_none()));
+        assert_eq!(found, paths, "a block on layer {layer}");
+    }
+    let cases = [
+        ("an area with a corner cut off", square("0", "1", "-1", "100"), cut, 2),
+        ("the outline of a fill", square("0", "1", "-1", "100"), hatch("0", "0"), 1),
+        ("another color", square("0", "3", "-1", "100"), hatch("0", "0"), 2),
+        ("a lineweight of its own", square("0", "1", "50", "100"), hatch("0", "0"), 2),
+        ("its layer's lineweight", square("Heavy", "1", "-1", "100"), hatch("Heavy", "0"), 2),
+        ("another area", square("0", "1", "-1", "101"), hatch("0", "0"), 2),
+        ("an associative hatch", square("0", "1", "-1", "100"), hatch("0", "1"), 2),
+    ];
+    for (what, line, area, paths) in cases {
+        let doc = open(&drawing(&[], &table, &[], &[line, area].concat()), &points()).document;
+        assert_eq!(leaves(&doc).len(), paths, "{what}");
+    }
+}
+
+/// A circle and its inscribed octagonal hatch stay separate with or without a drawing unit.
+#[test]
+fn a_circle_around_an_inscribed_octagonal_hatch_stays() {
+    let circle = [(0, "CIRCLE"), (8, "0"), (62, "1"), (370, "-1"), (10, "50"), (20, "50"), (40, "50")];
+    let mut hatch = vec![(0, "HATCH"), (8, "0"), (62, "1"), (370, "-1"), (10, "0"), (20, "0"), (30, "0")];
+    hatch.extend([(2, "SOLID"), (70, "1"), (71, "0"), (91, "1"), (92, "3"), (72, "0"), (73, "1"), (93, "8")]);
+    for (x, y) in [
+        ("100", "50"),
+        ("85.355339", "85.355339"),
+        ("50", "100"),
+        ("14.644661", "85.355339"),
+        ("0", "50"),
+        ("14.644661", "14.644661"),
+        ("50", "0"),
+        ("85.355339", "14.644661"),
+    ] {
+        hatch.extend([(10, x), (20, y)]);
+    }
+    hatch.extend([(97, "0"), (75, "0"), (76, "1"), (98, "0")]);
+    let art = [&circle[..], &hatch].concat();
+    let mm = [(9, "$INSUNITS"), (70, "4")];
+    for (what, header) in [("unitless", &[][..]), ("millimeters", &mm[..])] {
+        let doc = open(&drawing(header, &[], &[], &art), &ImportOptions::default()).document;
+        assert_eq!(leaves(&doc).len(), 2, "{what}");
+    }
+}
+
 /// A binary DXF holds the groups of the ASCII one, with 1-byte (R12, R13) and 2-byte group codes and
 /// with escaped (before 2007) and UTF-8 text, and opens as the same drawing.
 #[test]

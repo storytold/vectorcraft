@@ -24377,7 +24377,8 @@ insert's attribute on such a layer unless its insert names that same layer itsel
 not, whatever layer it takes from its placement). Without `mergeLayers`, each DXF layer holding art becomes a layer
 (off and frozen layers hidden, locked ones locked, non-plotting ones non-printing). Lines, polylines (arc segments from
 bulges), circles, arcs, ellipses, splines (NURBS, within a millionth of their size), solids and hatches become paths (solid
-hatches filled; hatches follow their island style (normal, outer, ignore), except that a hatch with too many boundary
+hatches filled; a non-associative solid hatch right after outlines that match its loops, in its color and at the default
+lineweight, as DXF export writes a fill, becomes one filled path with them; hatches follow their island style (normal, outer, ignore), except that a hatch with too many boundary
 points to sort into islands is filled as if every loop were a boundary, with a warning, so an ignore-style hatch can
 keep its holes; gradient hatches filled with a linear or
 radial gradient at their angle, in their two colors or one color shaded or tinted; pattern hatches as their pattern's lines clipped to the boundary, each cut into its dashes
