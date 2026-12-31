@@ -2484,6 +2484,12 @@ fn a_box_unit_filter_copy_is_found_by_its_lengths_on_the_object() {
     let (d, warnings) = open(&format!("<defs>{}{user}</defs>{squares}", filter("f", &moved("0.25"))));
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(kept_names(&d), ["f", "f", "g"]);
+    // The canvas measures the box with the strokes, so on stroked objects only the one in user units moves by 10.
+    let line = r#"fill="red" stroke="black" stroke-width="8" filter="url(#g)""#;
+    let stroked = format!(r#"<rect x="20" y="40" width="40" height="40" {line}/><rect x="110" y="30" width="40" height="60" {line}/>"#);
+    let (d, warnings) = open(&format!("<defs>{}{user}</defs>{stroked}", filter("f", &moved("0.25"))));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(kept_names(&d), ["g", "g"]);
     // The primitives of these two are cut to different subregions, in units of the box as the region is.
     let cut = |width: &str| format!(r#"<feOffset in="SourceGraphic" dx="0.1" width="{width}"/>"#);
     let cut_filters = format!("{}{}", filter("f", &cut("0.5")), filter("g", &cut("0.25")));

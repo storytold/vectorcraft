@@ -393,11 +393,14 @@ fn element_name(look: &str) -> String {
     format!("fe{}", look.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default())
 }
 
-/// The source of `filter`, which is on an object with the box `object` ([`object_box`]): the one with its id, or
-/// the one that reads as it on that object. Of several that draw the same there, it is the first in document
-/// order. `None` when several can differ.
-fn source_of<'a>(filter: &Filter, sources: &'a HashMap<String, Source>, object: Rect) -> Option<&'a Source> {
+/// The source of `filter`, which is on `group`: the one with its id, or the one that reads as it on that object.
+/// Of several that draw the same there, it is the first in document order. The canvas measures the box with the
+/// strokes, so for a stroked object one with its lengths in user units comes before one with lengths in units of
+/// the box. `None` when several can differ.
+fn source_of<'a>(filter: &Filter, sources: &'a HashMap<String, Source>, group: &usvg::Group) -> Option<&'a Source> {
     use vectorcraft_effects::svg_filter::with_id;
+    let object = object_box(group);
+    let stroked = group.stroke_bounding_box() != group.bounding_box();
     if let Some(s) = sources.get(filter.id()) {
         return Some(s);
     }
@@ -409,7 +412,7 @@ fn source_of<'a>(filter: &Filter, sources: &'a HashMap<String, Source>, object: 
         return Some(one);
     }
     let alike = read_alike(same.iter().map(|s| ((), *s)), &drawn, object);
-    let Some(first) = alike.iter().map(|(_, s)| *s).min_by_key(|s| s.order) else {
+    let Some(first) = alike.iter().map(|(_, s)| *s).min_by_key(|s| (stroked && s.box_units, stroked && s.box_region, s.order)) else {
         // An `<feImage>` is placed on the object, and the document's styles can change a filter: neither reads
         // as its source does by itself.
         let mut named = same.into_iter().filter(|s| match s.form() {
@@ -555,7 +558,7 @@ fn step_kept<'a>(
         // of the list paint, so the function is read by itself.
         return exact_effects(std::slice::from_ref(filter), ts, metadata, art)?.pop().map(KeptStep::Function);
     }
-    let source = source_of(filter, sources, object).filter(|s| !s.styled)?;
+    let source = source_of(filter, sources, art.group).filter(|s| !s.styled)?;
     Some(KeptStep::Source { source, name: source.name()?, region: None, subregions: vec![] })
 }
 
