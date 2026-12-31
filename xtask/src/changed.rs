@@ -230,13 +230,16 @@ fn result_text(tests: &Report, tests_ok: bool, doctests_ok: bool, crates: usize,
         parts.push("A documentation test failed".to_owned());
     }
     parts.push(passed);
-    if !tests.early.is_empty() {
-        parts.push(format!("{} of them ended early", grouped(tests.early_tests())));
-    }
+    parts.extend(early_text(tests.early_tests()));
     if left > 0 {
         parts.push(format!("the full CI tests {} more", grouped(left)));
     }
     parts.join("; ")
+}
+
+/// The words for the `count` tests that ended early, when there is one.
+fn early_text(count: usize) -> Option<String> {
+    (count > 0).then(|| format!("{} ended early", counted(count, "test")))
 }
 
 /// Prints the result `text`, and writes it to the file that [`RESULT_ENV`] names.
@@ -272,23 +275,33 @@ pub fn run(args: &[&str]) -> Result<(), String> {
 
 /// Tells the result of a build or a test run that reached `limit`, `seen` in its output. It fails
 /// only when something failed before, or when `early`, the result of [`early_of_stopped`], did.
-fn stopped(seen: &Seen, limit: Limit, early: Result<(), String>) -> Result<(), String> {
-    let result = seen.result(limit.minutes).and_then(|text| early.map(|()| text));
+fn stopped(seen: &Seen, limit: Limit, early: Result<usize, String>) -> Result<(), String> {
+    let result = stopped_result(seen.result(limit.minutes), early);
     let (Ok(text) | Err(text)) = &result;
     tell(text)?;
     result.map(|_| ())
 }
 
+/// The `result` of [`Seen::result`] with the number of tests that ended early behind it.
+fn stopped_result(result: Result<String, String>, early: Result<usize, String>) -> Result<String, String> {
+    let mut text = result?;
+    if let Some(early) = early_text(early?) {
+        text.push_str("; ");
+        text.push_str(&early);
+    }
+    Ok(text)
+}
+
 /// Lists the tests that ended early in `report`, the report of a test run that reached the limit.
 /// nextest writes it when it ends within the time it has left then.
-fn early_of_stopped(report: Result<Option<Report>, String>) -> Result<(), String> {
+fn early_of_stopped(report: Result<Option<Report>, String>) -> Result<usize, String> {
     let why = match report {
-        Ok(Some(tests)) => return tests.tell_early(),
+        Ok(Some(tests)) => return tests.tell_early().map(|()| tests.early_tests()),
         Ok(None) => "nextest wrote no report".to_owned(),
         Err(e) => e,
     };
     eprintln!("ci changed: the tests that skip something are not known, because the run was stopped: {why}");
-    Ok(())
+    Ok(0)
 }
 
 /// Builds and runs the tests and the doctests of `crates`, as the groups of the full CI do. The
@@ -306,7 +319,7 @@ fn test(crates: Vec<Member>, left: usize, meta: &Value, limit: Option<Limit>) ->
     let built = crate::group_build(&selection, lock.path()).and_then(|(c, what)| time_limit::run(c, &what, limit, Stop::Group));
     drop(lock);
     if let (Some(seen), Some(limit)) = (built?, limit) {
-        return stopped(&seen, limit, Ok(()));
+        return stopped(&seen, limit, Ok(0));
     }
     tell(&format!("The tests in {} did not finish; their log says why", counted(count, "crate")))?;
     let report = test_report::File::new()?;
@@ -495,7 +508,7 @@ mod tests {
         // A test that skips two things is one test.
         let early = ["a", "a", "b"].map(|test| Early { test: test.into(), why: "SKIPPED: x".into() });
         let some = Report { early: early.into(), ..passed };
-        assert_eq!(result_text(&some, true, true, 1, 2), "7 passed in 1 crate; 2 of them ended early; the full CI tests 2 more");
+        assert_eq!(result_text(&some, true, true, 1, 2), "7 passed in 1 crate; 2 tests ended early; the full CI tests 2 more");
     }
 
     #[test]
@@ -549,10 +562,16 @@ mod tests {
 
     #[test]
     fn a_stopped_run_does_not_fail_because_its_report_is_missing() {
+        let text = "Not finished in 45 minutes: 3 of 4 tests passed, none failed; the full CI tests it";
         let tests = Report { ran: 3, ..Report::default() };
         for report in [Ok(Some(tests)), Ok(None), Err("the report is cut".to_owned())] {
-            assert_eq!(early_of_stopped(report), Ok(()));
+            assert_eq!(stopped_result(Ok(text.to_owned()), early_of_stopped(report)), Ok(text.to_owned()));
         }
+        let early = ["a", "a", "b"].map(|test| Early { test: test.into(), why: "SKIPPED: x".into() });
+        let tests = Report { ran: 3, early: early.into(), ..Report::default() };
+        assert_eq!(stopped_result(Ok(text.to_owned()), early_of_stopped(Ok(Some(tests)))), Ok(format!("{text}; 2 tests ended early")));
+        let error = "The build misses a font".to_owned();
+        assert_eq!(stopped_result(Ok(text.to_owned()), Err(error.clone())), Err(error));
     }
 
     #[test]

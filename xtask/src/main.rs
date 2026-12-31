@@ -290,12 +290,14 @@ fn run_lint(mut cmd: Command, what: &str) -> Result<(), String> {
     }
     let failed = |e: std::io::Error| format!("{what}: {e}");
     let mut child = cmd.stderr(Stdio::piped()).spawn().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
+    let workspace = root();
+    let workspace = workspace.to_string_lossy();
     let mut warnings = Vec::new();
     let copied = child.stderr.take().map_or(Ok(()), |from| {
         BufReader::new(from).split(b'\n').try_for_each(|line| {
             let line = String::from_utf8_lossy(&line?).into_owned();
             eprintln!("{line}");
-            warnings.extend(cargo_warning(&line));
+            warnings.extend(cargo_warning(&line, &workspace));
             Ok(())
         })
     });
@@ -308,13 +310,17 @@ fn run_lint(mut cmd: Command, what: &str) -> Result<(), String> {
 }
 
 /// The text of `line`, printed by a command that denies the warnings of rustc and Clippy, when Cargo
-/// warns in it about the workspace, such as a key in a manifest that it does not read or a `[patch]`
-/// entry that nothing uses. These are not about the workspace: a download that Cargo repeats, a file
-/// that it `failed to` write in its cache or in the target folder, code of a dependency that a later
-/// Rust will reject, and what a build script prints (`package@version: …`).
-fn cargo_warning(line: &str) -> Option<String> {
+/// warns in it about the workspace, whose folder is `workspace`: for example about a key in a manifest
+/// that it does not read, or a `[patch]` entry that nothing uses. These are not about the workspace: a
+/// configuration file in another folder, a download that Cargo repeats, a file that it `failed to` write
+/// in its cache or in the target folder, code of a dependency that a later Rust will reject, and what a
+/// build script prints (`package@version: …`).
+fn cargo_warning(line: &str, workspace: &str) -> Option<String> {
     let line = time_limit::plain(line);
     let text = line.strip_prefix("warning: ")?;
+    if let Some(file) = config_file(text) {
+        return Path::new(&file.replace('\\', "/")).starts_with(workspace.replace('\\', "/")).then(|| text.to_owned());
+    }
     let from_build_script = text.split_once(": ").and_then(|(package, _)| package.split_once('@')).is_some_and(|(name, version)| {
         name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) && version.starts_with(|c: char| c.is_ascii_digit())
     });
@@ -322,6 +328,18 @@ fn cargo_warning(line: &str) -> Option<String> {
         || ["spurious network error", "failed to "].iter().any(|start| text.starts_with(start))
         || text.contains("will be rejected by a future version of Rust");
     (!other).then(|| text.to_owned())
+}
+
+/// The configuration file (`.cargo/config.toml`) that Cargo's warning `text` names, when it is about one.
+fn config_file(text: &str) -> Option<&str> {
+    let before = if text.starts_with("unused config key ") {
+        "` in `"
+    } else if text.starts_with("both `") || text.contains("` is deprecated in favor of `config.toml`") {
+        "`"
+    } else {
+        return None;
+    };
+    Some(text.split_once(before)?.1.split_once('`')?.0)
 }
 
 /// `vectorcraft-ui-egui` and `vectorcraft-mcp` without their default features leave
@@ -1297,13 +1315,17 @@ mod tests {
             "warning: /w/Cargo.toml: unused manifest key: workspace.lint",
             r"warning: D:\work@2\Cargo.toml: unused manifest key: workspace.lint",
             "\u{1b}[1m\u{1b}[33mwarning\u{1b}[0m\u{1b}[1m:\u{1b}[0m patch `kurbo v0.13.1 (/w/kurbo)` was not used in the crate graph\r",
+            "warning: `/w/.cargo/config` is deprecated in favor of `config.toml`",
+            "warning: unused config key `build.jobz` in `/w/.cargo/config.toml`",
         ];
         let texts = [
             "/w/Cargo.toml: unused manifest key: workspace.lint",
             r"D:\work@2\Cargo.toml: unused manifest key: workspace.lint",
             "patch `kurbo v0.13.1 (/w/kurbo)` was not used in the crate graph",
+            "`/w/.cargo/config` is deprecated in favor of `config.toml`",
+            "unused config key `build.jobz` in `/w/.cargo/config.toml`",
         ];
-        assert_eq!(own.map(cargo_warning), texts.map(|text| Some(text.to_owned())));
+        assert_eq!(own.map(|line| cargo_warning(line, "/w")), texts.map(|text| Some(text.to_owned())));
         let others = [
             "warning: spurious network error (3 tries remaining): [28] Timeout was reached",
             "warning: failed to save last-use data",
@@ -1312,8 +1334,19 @@ mod tests {
             "warning: vectorcraft@0.28.0-dev: vectorcraft.exe built without icon/version resources: not found",
             "    Checking vectorcraft-doc v0.28.0-dev (/w/crates/doc)",
             "note: warning: x",
+            "warning: `/home/u/.cargo/config` is deprecated in favor of `config.toml`",
+            "warning: unused config key `build.jobz` in `/home/u/.cargo/config.toml`",
+            "warning: unused config key `build.jobz` in `/w2/.cargo/config.toml`",
+            "warning: unused config key `build.jobz` in `environment variable `CARGO_BUILD_JOBZ``",
+            "warning: both `/home/u/.cargo/config` and `/home/u/.cargo/config.toml` exist. Using `/home/u/.cargo/config`",
         ];
-        assert_eq!(others.map(cargo_warning), [const { None }; 7]);
+        for line in others {
+            assert_eq!(cargo_warning(line, "/w"), None, "{line}");
+        }
+        let text = r"unused config key `build.jobz` in `D:\w\.cargo\config.toml`";
+        let line = format!("warning: {text}");
+        assert_eq!(cargo_warning(&line, r"D:\w"), Some(text.to_owned()));
+        assert_eq!(cargo_warning(&line, r"D:\work"), None);
     }
 
     #[test]
