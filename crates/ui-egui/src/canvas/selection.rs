@@ -1969,6 +1969,41 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
                 .show_at(ui, rect);
         }
     }
+    if kind == BodyKind::Live
+        && current
+        && app.ui.search_replace_panel.highlight_active
+        && app.ui.search_replace_panel.highlighted_doc == Some(st.uid)
+        && app.ui.search_replace_panel.highlighted_revision == st.revision
+        && !app.ui.search_replace_panel.highlighted_ids.is_empty()
+    {
+        let hides = view_hides(app);
+        let symbols = st.doc.symbol_boxes();
+        let resolved: Vec<_> = app
+            .ui
+            .search_replace_panel
+            .highlighted_ids
+            .iter()
+            .take(crate::panels::find_replace_art::HIGHLIGHT_LIMIT)
+            .filter_map(|&raw| drawn_object(&st.doc, NodeId(raw)))
+            .collect();
+        let mut combined = craft_geom::BezPath::new();
+        if too_many_anchors(resolved.iter().map(|n| &**n), hides) {
+            for node in &resolved {
+                if let Some(b) = node.geometric_bounds_with(&symbols) {
+                    combined.extend(bounds_path(b));
+                }
+            }
+        } else {
+            for node in &resolved {
+                combined.extend(node_outline(node, &symbols, hides));
+            }
+        }
+        if !combined.elements().is_empty() {
+            HoverOutline::new("Find match highlight", Some(HoverShape::Path(combined)))
+                .color(DataColor::new(Color32::from_rgb(255, 140, 0)))
+                .show_at(ui, rect);
+        }
+    }
     let view = view_key(app, st, tool, tool_points);
     if st.selection.is_empty() && st.selection.key.is_none() && st.selection.key_anchor.is_none() {
         // A temporary deselection paints no marks. Keep the last selection's marks only

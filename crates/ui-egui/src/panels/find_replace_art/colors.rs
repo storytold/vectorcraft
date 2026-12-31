@@ -239,7 +239,7 @@ fn side(ui: &mut Ui, row: &mut ConditionRow, replace: bool, mirrored: bool, live
 }
 
 fn chip(ui: &mut Ui, row: &ConditionRow, field: ColorField, live: Live, actions: &mut Vec<ColorAction>) {
-    let ColorField::FindReplaceArt { replace, .. } = field;
+    let ColorField::FindReplaceArt { replace, .. } = field else { return };
     let label = if replace { tl!("Pick Replace Color") } else { tl!("Pick Find Color") };
     let paint = row.color_paint(replace);
     let value_text = row.pick(replace).map(ColorPick::text).unwrap_or_else(|| row.text(replace).trim().to_owned());
@@ -284,6 +284,9 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &Ui, actions: Vec<ColorAction>) 
             ColorAction::Sample(field, on) => color_fields::set_sampling(app, field, on),
             ColorAction::OpenPicker(ColorField::FindReplaceArt { row, replace }, color) => {
                 opened = crate::dialogs::color_picker::open_for_find_replace_art(app, row, replace, color).map(drop);
+            }
+            ColorAction::OpenPicker(ColorField::SearchReplace { row, replace }, color) => {
+                opened = crate::dialogs::color_picker::open_for_search_replace(app, row, replace, color).map(drop);
             }
             ColorAction::Dropped(field, drag) => color_fields::take_drop(app, field, &drag),
         }

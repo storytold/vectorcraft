@@ -28962,7 +28962,9 @@ recorded for undo.
   first selected type object, and with no type selected, or with `from: null`, it starts at the first match. The Find
   and Replace dialog sends `from: null` when it has no place to go on from, as when its Find text or a switch changed
   since its last match. A match on a hidden or locked layer comes back with `selected: false` and the selection stays
-  as it is. A match stays inside one style run.
+  as it is. The legacy `edit.findNext`, `edit.replaceMatch` and `{find, ...}` form of `edit.findReplace` each search
+  within individual style runs, so none can replace a match spanning runs. The structured search can match text across
+  runs; when a style condition is joined with text, both conditions must match the same run.
 
 `edit.replaceMatch {find, replace?, matchCase?, wholeWord?, id, start, end}` replaces that one match with `replace`
 as one undo step and returns `{id, start, end, replaced}`, with `start` and `end` the replacement's bytes. Bytes that
@@ -28971,6 +28973,33 @@ are no match of `find` are refused. A match that already reads as `replace` is l
 replaces every match in the type the search reaches (or in `ids`) as one undo step and returns `{count, replaced}`,
 with `count` the matches and `replaced` those that did not already read as `replace`; when
 nothing changes, no undo step is recorded. An empty `find` is an error in all three.
+
+For multi-condition searches across text and vector art (backing the Advanced Search & Replace panel), use
+`edit.search {query}`, `edit.searchSelect {query, index?}` (no undo step; selects all matches or `index % matched`, returning `ids` for matches and `selectedIds` for those actually selected after lock protection), or
+the structured form `edit.findReplace {query, replace?}` (returning `{matched, updated, skipped}`; no undo step is
+recorded when `replace` is omitted, set to `{"kind": "none"}`, or when nothing changes; otherwise all changes commit in
+one undo step; `query` cannot be combined with the legacy parameters above). `query` is
+`{scope?: {kind: "document"|"selection"} | {kind: "artboard", index}, conditions: [{field, op, value}], joiners?: ["and"|"or"], includeLockedHidden?: bool, roots?: [id]}`
+with 1 to 3 conditions and `joiners.len() == conditions.len() - 1` (`and` binds tighter than `or`). Fields and their
+accepted operators are `text` (`contains`, `equals`, `startsWith`, `regex`), `fillColor` and `strokeColor` (`is`,
+`isNot`, `near`), `strokeWeight`, `opacity` and `fontSize` (`eq`, `ne`, `gt`, `lt`), `font` and `type` (`is`, `isNot`),
+and `name` (`contains`, `equals`). `value` is
+`{kind: "text", pattern, matchCase?, wholeWord?}`, `{kind: "color", color: color|null, tolerance?}` (accepting hex
+strings, RGB arrays, untagged color objects, tagged panel colors, or `null`; the untagged objects are
+`{"c":..,"m":..,"y":..,"k":..}`, `{"gray":..}` and `{"l":..,"a":..,"b":..}` — an untagged `{"r":..,"g":..,"b":..}`
+object is not accepted, so give RGB as a hex string, an array or a tagged `{"model": "rgb", ..}` object), or
+`{kind: "number"|"font"|"name"|"objectType"|"path", value}`. Type's `objectType` values are exactly `path`,
+`pointText`, `areaText`, `group`, `image` and `compoundPath`. For path filters, use `kind: "path"` with `value` set to
+`{"mode":"all"}`, `{"mode":"openClosed","closed":bool}`, `{"mode":"compound","compound":bool}`,
+`{"mode":"pointCount","min"?:n,"max"?:n}` or `{"mode":"length","min"?:pt,"max"?:pt}`. `replace` is
+`{kind: "none"}`, a text/style/shape action `{kind: "text"|"fillColor"|"strokeColor"|"strokeWeight"|"opacity"|"font"|"fontSize"|"name"|"shape", value}`, where fillColor and strokeColor also accept `value: {swatch, tint?}` to keep a global or spot swatch link (`shape`
+takes a template node id and fits a copy into each matched object's bounds; the template itself is left
+unchanged, and matches inside or containing the template are skipped and counted. Targets that are clipping paths,
+graph-owned marks, or groups with locked or hidden descendants are skipped and counted. Children of a compound path
+are skipped when the template is not a plain path. A request whose estimated copies exceed 250,000 objects is
+rejected before editing. Copies retain internal connector, clipping, mask, trace and fitted-type references. A regex
+that can match an empty string is rejected. Empty numeric condition and replacement fields are errors; the panel shows
+the error and disables Replace All until a number is entered.
 
 ```json
 {"name":"run_command","arguments":{"command":"edit.findNext","params":{"find":"colour","wholeWord":true}}}

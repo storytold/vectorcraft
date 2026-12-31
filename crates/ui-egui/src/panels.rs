@@ -57,6 +57,7 @@ pub(crate) mod rename_key {
 pub mod repeater;
 pub mod retype;
 pub mod script_console;
+pub mod search_replace;
 pub mod separations;
 pub mod stroke;
 pub mod svg_interactivity;
@@ -805,6 +806,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "magicWand" => magic_wand::show(app, ui),
         "tabs" => tabs::show(app, ui),
         find_replace_art::ID => find_replace_art::show(app, ui),
+        search_replace::ID => search_replace::show(app, ui),
         flattener_preview::ID => flattener_preview::show(app, ui),
         "attributes" => attributes::show(app, ui),
         svg_interactivity::ID => svg_interactivity::show(app, ui),
@@ -922,6 +924,7 @@ static PANEL_MENUS: &[PanelMenuSource] = &[
     menu!("charStyles", text_styles, text_styles::Kind::Char),
     menu!("paraStyles", text_styles, text_styles::Kind::Para),
     menu!("magicWand", magic_wand),
+    menu!(search_replace::ID, search_replace),
     menu!("tabs", tabs),
     menu!("libraries", libraries),
     menu!(flattener_preview::ID, flattener_preview),

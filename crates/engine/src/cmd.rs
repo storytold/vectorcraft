@@ -169,6 +169,7 @@ mod unused;
 mod variablecmds;
 pub(crate) use variablecmds::csv_escape;
 pub mod find_replace_art;
+pub mod search_replace;
 pub(crate) mod views;
 pub mod wand;
 pub mod webexport;
@@ -424,6 +425,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(select::specs());
         v.extend(globaledit::specs());
         v.extend(find_replace_art::specs());
+        v.extend(search_replace::specs());
         v.extend(wand::specs());
         v.extend(paint::specs());
         // Split out of `paint` (M3.8); kept next to it so lists in registry order (the command
