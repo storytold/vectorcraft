@@ -784,6 +784,52 @@ fn rotate_tool_mid_drag_b_toggles_box_only_handles_repeat_and_alt_and_resets() {
     // Flush one normal frame without the temporary foreground panel so egui drops it before 3k clicks `start`.
     app_step(&mut app, vec![]);
 
+    // 3j-text. Clicking a text field on a floating panel covering the canvas and typing `b`
+    // (`[down, up, B down, Text("b")]`) in one frame must replay `Text("b")` into the field.
+    let mut field_text = String::new();
+    let edit_id = egui::Id::unique("rotate_b_cover_text_edit");
+    let text_panel_step = |app: &mut VectorcraftApp, text: &mut String, events: Vec<egui::Event>| {
+        time.set(time.get() + 0.05);
+        let raw = egui::RawInput {
+            events,
+            focused: true,
+            time: Some(time.get()),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+            ..Default::default()
+        };
+        crate::testing::part_frame(app, &ctx, raw, |app, ui| {
+            app.tick(ui.ctx());
+            app.ui(ui);
+            egui::Area::new(egui::Id::unique("rotate_b_cover_text_panel"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(start - egui::vec2(40.0, 14.0))
+                .interactable(true)
+                .show(ui.ctx(), |ui| {
+                    ui.add_sized([120.0, 28.0], egui::TextEdit::singleline(text).id(edit_id));
+                });
+        });
+    };
+    // Two warm-up frames move the egui::Area past its initial sizing pass so it is interactable.
+    text_panel_step(&mut app, &mut field_text, vec![]);
+    text_panel_step(&mut app, &mut field_text, vec![]);
+    text_panel_step(
+        &mut app,
+        &mut field_text,
+        vec![
+            egui::Event::PointerMoved(start),
+            btn(start, true, egui::Modifiers::NONE),
+            btn(start, false, egui::Modifiers::NONE),
+            key_b(true, false, egui::Key::B, egui::Modifiers::NONE),
+            egui::Event::Text("b".into()),
+        ],
+    );
+    text_panel_step(&mut app, &mut field_text, vec![]);
+    text_panel_step(&mut app, &mut field_text, vec![]);
+    assert_eq!(field_text, "b", "replayed B and Text(\"b\") must type into the text field");
+    // Restore Rotate because raw egui::TextEdit in this harness does not register OwnerClass::Text with craft focus.
+    app.select_tool("rotate");
+    app_step(&mut app, vec![key_b(false, false, egui::Key::B, egui::Modifiers::NONE)]);
+
     // 3k. PointerUp + B down in frame N, then B up in frame N+1 (replay frame): must leave b_held false
     // so the very first B press in a subsequent Rotate drag toggles box-only mode.
     app_step(&mut app, vec![egui::Event::PointerMoved(start), btn(start, true, egui::Modifiers::NONE)]);

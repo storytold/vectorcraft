@@ -1613,22 +1613,31 @@ fn pan_with_space(app: &VectorcraftApp, ui: &Ui, pass: &ToolPass, response: &mut
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct PendingRotateB {
     viewport: egui::ViewportId,
     pos: egui::Pos2,
     mods: Mods,
     modifiers: egui::Modifiers,
     physical_key: Option<egui::Key>,
+    text: Option<String>,
     released: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ReplayRotateB {
     press_pos: Option<(egui::ViewportId, egui::Pos2)>,
     modifiers: egui::Modifiers,
     physical_key: Option<egui::Key>,
+    text: Option<String>,
     released: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DropTextTarget {
+    None,
+    Pending,
+    AfterRelease,
 }
 
 struct RotateBIds {
@@ -1672,7 +1681,13 @@ fn validate_pending_rotate_b(app: &mut VectorcraftApp, ctx: &egui::Context, on_c
             }
             d.insert_temp::<Option<ReplayRotateB>>(
                 ids.replay,
-                Some(ReplayRotateB { press_pos: None, modifiers: pending.modifiers, physical_key: pending.physical_key, released: pending.released }),
+                Some(ReplayRotateB {
+                    press_pos: None,
+                    modifiers: pending.modifiers,
+                    physical_key: pending.physical_key,
+                    text: pending.text,
+                    released: pending.released,
+                }),
             );
         });
         ctx.request_repaint();
@@ -1769,14 +1784,31 @@ pub(crate) fn note_rotate_box_toggle(
     let mut toggled = false;
     let mut index = 0;
     let mut drop_next_text = false;
+    let mut drop_text_target = DropTextTarget::None;
 
     raw.events.retain(|event| {
         let this_index = index;
         index += 1;
         if std::mem::take(&mut drop_next_text) && matches!(event, egui::Event::Text(_)) {
+            if let egui::Event::Text(text) = event {
+                match std::mem::replace(&mut drop_text_target, DropTextTarget::None) {
+                    DropTextTarget::Pending => {
+                        if let Some(p) = &mut pending {
+                            p.text = Some(text.clone());
+                        }
+                    }
+                    DropTextTarget::AfterRelease => {
+                        if let Some(ar) = &mut after_release {
+                            ar.text = Some(text.clone());
+                        }
+                    }
+                    DropTextTarget::None => {}
+                }
+            }
             removed(this_index);
             return false;
         }
+        drop_text_target = DropTextTarget::None;
         if let egui::Event::WindowFocused(false) = event {
             b_held = false;
             b_from_drag = false;
@@ -1849,9 +1881,11 @@ pub(crate) fn note_rotate_box_toggle(
                         press_pos: down_pos.map(|pos| (raw.viewport_id, pos)),
                         modifiers: *modifiers,
                         physical_key: *physical_key,
+                        text: None,
                         released: false,
                     });
                     drop_next_text = true;
+                    drop_text_target = DropTextTarget::AfterRelease;
                     removed(this_index);
                     return false;
                 }
@@ -1862,11 +1896,20 @@ pub(crate) fn note_rotate_box_toggle(
             b_from_drag = true;
             let mods = held_tool_mods(*modifiers, platform, space);
             if pointer_down_this_frame && let Some(pos) = down_pos {
-                pending = if pending.is_some() {
-                    None
+                if pending.is_some() {
+                    pending = None;
                 } else {
-                    Some(PendingRotateB { viewport: raw.viewport_id, pos, mods, modifiers: *modifiers, physical_key: *physical_key, released: false })
-                };
+                    pending = Some(PendingRotateB {
+                        viewport: raw.viewport_id,
+                        pos,
+                        mods,
+                        modifiers: *modifiers,
+                        physical_key: *physical_key,
+                        text: None,
+                        released: false,
+                    });
+                    drop_text_target = DropTextTarget::Pending;
+                }
             } else {
                 let view = app.view_info();
                 if take_key(app, EngineKey::Letter('b'), mods, view) {
@@ -1978,6 +2021,7 @@ fn note_floating_rotate_box_toggle(app: &mut VectorcraftApp, ui: &Ui, view: View
                                 mods,
                                 modifiers: *modifiers,
                                 physical_key: *physical_key,
+                                text: None,
                                 released: false,
                             })
                         };
@@ -2002,19 +2046,25 @@ fn note_floating_rotate_box_toggle(app: &mut VectorcraftApp, ui: &Ui, view: View
 }
 
 fn push_replay_rotate_b(raw: &mut egui::RawInput, ar: ReplayRotateB, b_held: &mut bool, b_ended_this_frame: bool) -> usize {
+    let mut at = 0;
     raw.events
-        .insert(0, egui::Event::Key { key: egui::Key::B, physical_key: ar.physical_key, pressed: true, repeat: false, modifiers: ar.modifiers });
-    if ar.released {
-        raw.events
-            .insert(1, egui::Event::Key { key: egui::Key::B, physical_key: ar.physical_key, pressed: false, repeat: false, modifiers: ar.modifiers });
-        *b_held = false;
-        2
-    } else {
-        if !b_ended_this_frame {
-            *b_held = true;
-        }
-        1
+        .insert(at, egui::Event::Key { key: egui::Key::B, physical_key: ar.physical_key, pressed: true, repeat: false, modifiers: ar.modifiers });
+    at += 1;
+    if let Some(text) = ar.text {
+        raw.events.insert(at, egui::Event::Text(text));
+        at += 1;
     }
+    if ar.released {
+        raw.events.insert(
+            at,
+            egui::Event::Key { key: egui::Key::B, physical_key: ar.physical_key, pressed: false, repeat: false, modifiers: ar.modifiers },
+        );
+        at += 1;
+        *b_held = false;
+    } else if !b_ended_this_frame {
+        *b_held = true;
+    }
+    at
 }
 
 /// Applies a deferred Rotate `B` toggle that followed a `PointerDown` in the same raw-input frame.
