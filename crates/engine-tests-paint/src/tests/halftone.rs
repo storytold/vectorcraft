@@ -1177,16 +1177,18 @@ fn halftone_inks_refuse_bad_values_and_all_four_hidden() {
 #[test]
 fn halftone_edits_of_stored_cmyk_with_every_ink_hidden_show_the_inks_left_out() {
     use vectorcraft_render::effects::addons::halftone::Halftone;
-    let hidden = json!({"mode": "cmyk", "cyanVisible": false, "magentaVisible": false, "yellowVisible": false, "blackVisible": false});
-    for (edit, want) in [
-        (json!({"frequency": 30}), [true, true, true, true]),
-        (json!({"cyanVisible": false}), [false, true, true, true]),
-        (json!({"magentaVisible": true, "blackVisible": false}), [true, true, true, false]),
+    // A file can store the switch as a number.
+    for (off, edit, want) in [
+        (json!(false), json!({"frequency": 30}), [true, true, true, true]),
+        (json!(false), json!({"cyanVisible": false}), [false, true, true, true]),
+        (json!(false), json!({"magentaVisible": true, "blackVisible": false}), [true, true, true, false]),
+        (json!(0), json!({"cyanVisible": false}), [false, true, true, true]),
     ] {
+        let hidden = json!({"mode": "cmyk", "cyanVisible": off, "magentaVisible": off, "yellowVisible": off, "blackVisible": off});
         let mut s = session();
         let id = red_rect(&mut s);
         s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"mode": "cmyk"}})).unwrap();
-        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance.effects[0].params = hidden.clone();
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance.effects[0].params = hidden;
         s.execute("effect.setParams", &json!({"index": 0, "params": edit})).unwrap_or_else(|e| panic!("{edit}: {e}"));
         let inks = Halftone::of(&node(&s, id)).unwrap().inks;
         assert_eq!(inks.map(|i| i.visible), want, "{edit}");
