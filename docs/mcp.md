@@ -35791,8 +35791,8 @@ refusing the request while playback is running. `actionStudio.play {id}` plays t
 
 ## Save location errors
 
-A save refused by the filesystem with PermissionDenied or ReadOnlyFilesystem returns
-`READ_ONLY_LOCATION: <reason>`. The reason retains the path and system message. This is a
+A save refused by the filesystem with PermissionDenied or ReadOnlyFilesystem, and a save over a
+read-only file, return `READ_ONLY_LOCATION: <reason>`. The reason retains the path and system message. This is a
 stable prefix within the existing error string, not a new response field or JSON-RPC code.
 An automation-root denial, an encoding failure, an error retaining recovery copies, and a
 file that another program holds open (on Windows) do not use this code. Choose a writable destination and explicitly save there; automation never
@@ -35803,6 +35803,9 @@ A save or an export over the document's own file (`save_file`, `export` and the 
 `CHANGED_ON_DISK: <reason>` when another program changed that file since VectorCraft read or wrote it. The path can also
 be a hard link to that file: when another program puts its own file there before the write ends, the error is the same.
 The file is left as it is, and the document keeps its path and modified state. Write to another file to keep both versions.
+When VectorCraft may not read the file or it was larger than 64 MiB when opened, it counts as changed if its size, its
+modification time or, on macOS and Linux, the file itself differs. Export for Screens and font exports do not make
+this check.
 
 `app.save` with `wait: true` returns the write failure in its reply (`save_file` already asks
 for this on the desktop). Without waiting, an accepted background save still replies before

@@ -10,7 +10,7 @@ use vectorcraft_engine::cmd::links::LinkPaths;
 use vectorcraft_engine::cmd::rasterfx::checking_type_edges;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
-use super::own_file::{OwnTarget, before_export, for_export, wait_for_own_write};
+use super::own_file::{OwnTarget, before_export, before_write_at_once, export_may_replace, for_export, wait_for_own_write};
 use super::save::{
     FreeNames, Losing, ReplaceAsk, ReplaceRules, WriteContext, ask_before_losing_with, check_source_overwrite, checks_replaced, claim_names,
     digesting_fill, export_path, is_web, loss_allowed, made_file_path, note_picked, notes_of, remember_active_artboard, replacement_window,
@@ -215,6 +215,27 @@ struct Export {
     made_at: WriteSnapshot,
 }
 
+/// Whether an export of `doc` with `params` can write a file for each of several artboards instead of the
+/// one at its path. The options are flat or nested in `svg`.
+fn names_artboard_files(doc: &vectorcraft_doc::Document, params: &Value) -> bool {
+    let several = |p: &Value| p["useArtboards"] == true || p["range"].is_string() || p["artboards"].as_array().is_some_and(|boards| boards.len() > 1);
+    doc.artboards.len() > 1 && (several(params) || several(&params["svg"]))
+}
+
+/// The own file of document `uid` for an export to `path`. An error when `path` is that file and must not be
+/// replaced, unless the export writes `several` files: those are named once they are encoded, and
+/// checked then. Also whether the export can write that file.
+fn own_file_of(app: &mut VectorcraftApp, uid: u64, path: &str, several: bool) -> Result<(OwnTarget, bool), String> {
+    // A Background Export is written behind the saves before it.
+    if app.session.prefs.background_export && app.ui.recording.is_none() && background::has_worker(app) {
+        wait_for_own_write(app, uid);
+    } else {
+        before_write_at_once(app, uid, path, several);
+    }
+    let own_file = if several { OwnTarget::capture(app, uid, false) } else { OwnTarget::of(app, uid, path, false)? };
+    Ok((own_file, export_may_replace(app, uid, path, several)))
+}
+
 /// The rest of an [`export`] once its file is known: the questions about replacing files, then
 /// the write.
 fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Result<Value, String> {
@@ -233,8 +254,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         made_at,
         document_fonts,
     } = export;
-    wait_for_own_write(app, uid);
-    let own_file = OwnTarget::of(app, uid, &path, false)?;
+    let (own_file, over_own) = own_file_of(app, uid, &path, names_artboard_files(&doc, expanded.as_ref().unwrap_or(&params)))?;
     let params = &params;
     let mut again = params.clone();
     if let Some(o) = again.as_object_mut() {
@@ -407,6 +427,14 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             // The document portal keeps only the answered file: refused before the replace question.
             fileio::portal_grants_only(&path, named.iter().map(|(p, _)| p.as_str())).map_err(|e| e.to_string())?;
             let replaced: Vec<&String> = named.iter().map(|(p, _)| p).filter(|p| asks.asks(exists.as_ref(), &path, &allowed, p)).collect();
+            // The names are known only now. One that leads to the document's file is compared as that file until
+            // it is written.
+            let own_files: Vec<OwnTarget> = named.iter().map(|(p, _)| own_file.reaching(p)).collect();
+            // Before the first file is written, so that a refusal leaves no part of the export. The answer about
+            // a file that is asked about decides on it.
+            for ((p, _), own_file) in named.iter().zip(&own_files).filter(|((p, _), _)| !replaced.contains(&p)) {
+                own_file.check(p).map_err(|e| e.to_string())?;
+            }
             if !replaced.is_empty() {
                 return Ok(json!({ "replaces": replaced }));
             }
@@ -414,7 +442,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             let _free = FreeNames::note(exists.as_ref(), &path, &allowed, named.iter().map(|(p, _)| p.as_str()));
             let mut late = None;
             let ((), written) = crate::dialogs::export_as::record_write(export_as_scope, || {
-                for (at, (p, bytes)) in named.iter().enumerate() {
+                for (at, ((p, bytes), own_file)) in named.iter().zip(&own_files).enumerate() {
                     cancel::check().map_err(|e| e.to_string())?;
                     // Checked again right before it is written: it may have come to lead to the file
                     // the document was read from while the ones before it were written, or another
@@ -566,6 +594,9 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         };
         asking.ask_noting(app, &replaces, note, Box::new(resume))
     })?;
+    if over_own && r["background"] == true {
+        app.background.note_over_own(uid);
+    }
     if r.get("path").is_none() {
         r["path"] = json!(target);
     }
