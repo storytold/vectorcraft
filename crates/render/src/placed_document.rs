@@ -2370,9 +2370,9 @@ fn measured_past_crop(p: &PlacedDocument, read: &ReadDocument) -> Option<Option<
 }
 
 /// The [`PastBitmap`] of the files looked at last, by [`past_key`], up to [`PAST_BITMAPS_KEPT`]: it also
-/// tells of a file whose read was let go ([`ask_for_let_go_file`]).
+/// tells of a file whose read was let go ([`ask_for_let_go_file`]). A file has two, one with Layer Options.
 static PAST_BITMAPS: LazyLock<Mutex<HashMap<PastKey, PastBitmap>>> = LazyLock::new(Default::default);
-const PAST_BITMAPS_KEPT: usize = 1024;
+const PAST_BITMAPS_KEPT: usize = 2048;
 
 /// The key of a file, the folder it is in, the number of the caller that reads it and whether Layer Options
 /// count.
@@ -2411,15 +2411,30 @@ fn draws_past_bitmap(f: &Frame, n: &Node, p: &PlacedDocument) -> bool {
     read_at_hand(f, p).is_some_and(|read| past_bitmap(p, &read).shows_in(n))
 }
 
-/// The [`PastBitmap`] of `p`'s file as `read`, found once for each read and its inputs.
+/// The [`PastBitmap`] of `p`'s file as `read`, found once for each read and its inputs. What the file is found
+/// to draw with and without Layer Options is remembered together, so that it is known for a frame of either
+/// kind once the read is let go.
 fn past_bitmap(p: &PlacedDocument, read: &Arc<ReadDocument>) -> PastBitmap {
+    let (found, is_new) = past_bitmap_now(p, read);
+    let mode = LayerMode::now().unwrap_or(LayerMode::EXPORT);
+    let mut other = past_key(p);
+    other.3 = !mode.options;
+    if is_new || !lock(&PAST_BITMAPS).contains_key(&other) {
+        let _other = LayerMode { options: !mode.options, ..mode }.enter();
+        past_bitmap_now(p, read);
+    }
+    found
+}
+
+/// [`past_bitmap`] for this frame's Layer Options alone, and whether it was not known yet.
+fn past_bitmap_now(p: &PlacedDocument, read: &Arc<ReadDocument>) -> (PastBitmap, bool) {
     let revision = read.places_files().then(vectorcraft_doc::placed_document::reads_revision);
     let inputs = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), revision, p.bounding);
     let source = Arc::downgrade(read);
     let current = |known: &&PastBitmap| known.inputs == inputs && Weak::ptr_eq(&known.read, &source);
     let key = past_key(p);
     if let Some(known) = lock(&PAST_BITMAPS).get(&key).filter(current) {
-        return known.clone();
+        return (known.clone(), false);
     }
     let few = few_objects(read);
     let blends = few && read.art_blends(vectorcraft_brush::is_brush);
@@ -2429,18 +2444,20 @@ fn past_bitmap(p: &PlacedDocument, read: &Arc<ReadDocument>) -> PastBitmap {
     // Measured inside a file that it shows, which was left out, it can lack what it paints by itself.
     let lacks = LEFT_OUT.get() != left_out && MEASURED.with_borrow(|files| !files.is_empty());
     if lacks || crate::effects::render_allowance::refused() {
-        return found;
+        return (found, false);
     }
     let mut known = lock(&PAST_BITMAPS);
     if known.len() >= PAST_BITMAPS_KEPT && !known.contains_key(&key) {
-        // One goes, whichever comes first, and the others stay known.
-        let other = known.keys().next().cloned();
-        if let Some(other) = other {
+        // Another file goes, whichever comes first, and the others stay known.
+        let other = known.keys().find(|k| (&k.0, &k.1, k.2) != (&key.0, &key.1, key.2)).cloned();
+        if let Some(mut other) = other {
+            known.remove(&other);
+            other.3 = !other.3;
             known.remove(&other);
         }
     }
     known.insert(key, found.clone());
-    found
+    (found, true)
 }
 
 /// Whether drawing `read` draws at most [`MOST_EXACT_OBJECTS`] objects: its own
@@ -3228,7 +3245,7 @@ mod tests {
     }
 
     /// The stroke of a layer whose Preview is off reaches past the crop only where Layer Options do not count.
-    /// What was found for each of the two is remembered.
+    /// Measured for one of the two, both are remembered.
     #[test]
     fn what_a_layer_without_preview_draws_past_the_crop_is_remembered_for_layer_options() {
         use vectorcraft_color::{Color, Paint};
@@ -3243,7 +3260,7 @@ mod tests {
         let id = file.layers[0].id;
         file.insert(Some(id), 0, Node::path(NodeId(3), craft_geom::shapes::rectangle(frame), look)).unwrap();
         let layer = Arc::make_mut(&mut file.layers[0]);
-        layer.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0);
+        layer.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0).into();
         let NodeKind::Layer { preview, .. } = &mut layer.kind else { panic!("a layer") };
         *preview = false;
         let art = Node::group(NodeId(90), vec![file.layers[0].clone()]);
@@ -3254,9 +3271,9 @@ mod tests {
         let read = read_cached_file(&p, &blob.bytes).expect("the read");
         let mode = |options: bool| LayerMode { options, ..LayerMode::EXPORT }.enter();
         let stroked = |past: PastBitmap| past.painted.is_some_and(|b| b.x1 > 43.0);
-        for options in [false, true] {
-            let _mode = mode(options);
-            assert_eq!(stroked(past_bitmap(&p, &read)), !options, "measured with Layer Options {options}");
+        {
+            let _mode = mode(false);
+            assert!(stroked(past_bitmap(&p, &read)), "measured without Layer Options");
         }
         for options in [false, true] {
             let _mode = mode(options);
