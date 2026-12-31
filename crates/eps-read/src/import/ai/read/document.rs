@@ -3279,10 +3279,7 @@ impl<'a> Reader<'a> {
         warnings.extend(untagged);
         self.drawn_looks += self.pattern_looks.values().sum::<usize>();
         if self.drawn_looks > 0 {
-            warnings.push(format!(
-                "objects with several fills or strokes, variable-width strokes, effects or brushes came in as their drawn look ({}): their appearance isn't editable yet",
-                self.drawn_looks
-            ));
+            warnings.push(format!("{DRAWN_LOOKS} ({}): their appearance isn't editable yet", self.drawn_looks));
         }
         let variables = std::mem::take(&mut self.variables);
         warnings.extend(variables.note());

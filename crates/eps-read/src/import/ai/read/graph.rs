@@ -1528,7 +1528,7 @@ impl<'a> Reader<'a> {
         let mut room = self.node_room;
         if let Err(why) = room.check(nodes) {
             self.design_past_limit = true;
-            self.warn(&format!("a graph keeps its drawn art because {why} with its design"));
+            self.warn(&format!("{DRAWN} {why} with its design"));
             return None;
         }
         self.node_room = room;

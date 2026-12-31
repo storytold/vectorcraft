@@ -9438,16 +9438,22 @@ fn page_text_that_a_patterns_tile_draws_opens_from_the_layers() {
     }
 }
 
-/// A file whose page joins two repeats of a pattern's tile into one text opens from its layers. With a word that
-/// the tile doesn't have in place of the second repeat, it keeps its PDF part.
+/// A file whose page joins two repeats of a turned pattern's tile into one slanted text opens from its layers. With
+/// a word that the tile doesn't have in place of the second repeat, it keeps its PDF part.
 #[test]
-fn page_text_that_joins_two_repeats_of_a_tile_opens_from_the_layers() {
+fn page_text_that_joins_two_repeats_of_a_turned_tile_opens_from_the_layers() {
+    // The type is at (2, 5) in a tile of 21 × 20, about as wide as the word and a space. The pattern is turned so
+    // that its lines rise by 3 for every 4 across.
     let doc = document_of(&[point_frame(2.0, 5.0)], &[story("Point\\r", &[0], "/0 0", "/1 8.0")]);
-    let tile = typed_tile(&text_object(0)).replace("(Words) 0 0 100 100", "(Words) 0 0 26 20");
-    let art = native_with_text(&(tile + &layer("Art", true, &(square(10, 10) + "\n" + WORDS_BOX))), &doc);
+    let tile = typed_tile(&text_object(0)).replace("(Words) 0 0 100 100", "(Words) 0 0 21 20");
+    // The painted box is turned with it, from (21.5, 2) to (64, 18) in the pattern: the second and the third repeat.
+    let slanted = "(Words) 0 0 1 1 0 0 0 0 0 [0.8 0.6 -0.6 0.8 0 0] p\n16 14.5 m\n50 40 L\n40.4 52.8 L\n6.4 27.3 L\nf\n";
+    let art = native_with_text(&(tile + &layer("Art", true, &(square(10, 10) + "\n" + slanted))), &doc);
+    // The second repeat starts at (23, 5) in the pattern, which is (15.4, 17.8) in the art.
+    let on_page = craft_geom::Affine::new([0.8, -0.6, 0.6, 0.8, 15.4, 82.2]);
     for (spelled, opens) in [("Point Point", true), ("Point Other", false)] {
-        // The second repeat across and the third up.
-        let page = pdf_part_with_text(&[], spelled, (28.0, 55.0));
+        let mut page = pdf_part_with_text(&[], spelled, (0.0, 0.0));
+        page.edit_nodes_where(|n| matches!(n.kind, NodeKind::Text(_)), |n| n.transform(on_page, false));
         let (d, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
         assert_eq!(read, opens, "{spelled}: {notes:?}");
         let left = if opens { vec![] } else { vec![spelled.to_string()] };
