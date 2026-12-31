@@ -12031,7 +12031,9 @@ already walks Image Trace. Short agent entry points:
   (`ui.action.stepDialogs`). Files use version 15 when a step applies a Pucker & Bloat with an `amount` past 100 either
   way or with a `puckerBloatAmount` other than `"full"`, `"half"`, or `null`. They also use version 15 when an
   `effect.setParams` step gives an `angle` without `scribbleAngle: "clockwise"` or an `amount` without
-  `puckerBloatAmount: "half"`. Older builds refuse version 15 files. Other files with a `paint.setFill`,
+  `puckerBloatAmount: "half"`, or has either word with an unknown value, also without an `angle` or `amount`. These
+  are the values of the steps in the app, before saving converts them as described below: an applied `amount` of -100
+  is -200 in a file of a lower version. Older builds refuse version 15 files. Other files with a `paint.setFill`,
   `paint.lastColor`, `paint.sampleColor`,
   `transparency.set`, `library.use` or `swatch.library.add` step that has `meshPoints` use version 14, so older builds, which don't read that list, refuse
   the file. Other files with an

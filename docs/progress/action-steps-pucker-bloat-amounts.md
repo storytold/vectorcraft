@@ -3,7 +3,8 @@ Actions with a Pucker & Bloat step move the anchors as far as they did in the ve
 - A step that applies a Pucker & Bloat is saved with its amount doubled, in action set files and the preferences, and halved when it is read.
 - An amount past 100% either way is saved as it is, with `puckerBloatAmount: "full"` beside it.
 - An `effect.setParams` step with an `amount` names no effect. One from before gets `puckerBloatAmount: "half"`, which halves the amount when the effect it changes is a Pucker & Bloat. One saved here has `puckerBloatAmount: "full"`.
-- An action set file is version 15, which earlier versions refuse, when it applies an amount past 100% or has an `effect.setParams` step recorded here that gives an `amount` or an `angle`, of any effect. Earlier versions ignore the words that say how the value counts, and would move the anchors half as far or slope a Scribble's lines the other way. They still do so with such a step in the preferences.
+- An action set file is version 15, which earlier versions refuse, when it applies an amount past 100% or has an `effect.setParams` step recorded here that gives an `amount` or an `angle`, of any effect. So is one with a word that is neither of the two beside such a step, which playback refuses. Earlier versions ignore the words that say how the value counts, and would move the anchors half as far or slope a Scribble's lines the other way. They still do so with such a step in the preferences.
+- An action recorded in a nightly build from after 0.27, before this change, has nothing that tells it from one recorded in 0.27. If that build already moved the anchors the whole amount, they move half as far now. Record the step again, or double its amount when that was up to 100%.
 
 Tests
 

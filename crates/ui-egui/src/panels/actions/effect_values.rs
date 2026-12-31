@@ -45,6 +45,12 @@ impl EditedValue {
         params.get("params").and_then(Value::as_object).is_some_and(|given| given.contains_key(self.key))
     }
 
+    /// Whether the step's `params` hold a word that is neither of the two, beside the value or without
+    /// one. A null word counts as `now`.
+    fn has_unknown_word(&self, params: &Value) -> bool {
+        params.get(self.word).is_some_and(|given| !given.is_null() && given != self.earlier && given != self.now)
+    }
+
     /// Writes the word that the step's `params` need on the other side of `way`. In the app a value
     /// without a word counts as it does now, and in a file as it did before.
     fn mark(&self, params: &mut Map<String, Value>, way: Way) {
@@ -82,19 +88,14 @@ fn applies(effect: &str, command: &str, params: &Value) -> bool {
 
 /// Whether earlier versions would play the step in the app with another look: it applies a Pucker &
 /// Bloat with an amount past 100% either way, or it edits an angle or an amount that counts as it does
-/// now. The edit names no effect, so one of any effect's angle or amount is meant. A Pucker & Bloat
-/// with an unknown word, which playback refuses here, would play there.
+/// now. The edit names no effect, so one of any effect's angle or amount is meant. A Pucker & Bloat or
+/// an edit with an unknown word, which playback refuses here, would play there, also when the edit
+/// gives neither value.
 pub(crate) fn needs_current_values(command: &str, params: &Value) -> bool {
-    let edits = |value: &EditedValue| value.is_in(params) && params.get(value.word).is_none_or(|word| word != value.earlier);
-    applies(PUCKER_BLOAT, command, params) && (has_unknown_word(params) || params.get("params").is_some_and(is_past_full))
+    let counts_as_now = |value: &EditedValue| value.is_in(params) && params.get(value.word).is_none_or(|word| word != value.earlier);
+    let edits = |value: &EditedValue| value.has_unknown_word(params) || counts_as_now(value);
+    applies(PUCKER_BLOAT, command, params) && (PUCKER_BLOAT_AMOUNT.has_unknown_word(params) || params.get("params").is_some_and(is_past_full))
         || command == "effect.setParams" && [SCRIBBLE_ANGLE, PUCKER_BLOAT_AMOUNT].iter().any(edits)
-}
-
-/// Whether the word beside a Pucker & Bloat's amount in the step's `params` is neither of the two. A
-/// null one counts as `full`, as in an edit.
-fn has_unknown_word(params: &Value) -> bool {
-    let EditedValue { word, earlier, now, .. } = PUCKER_BLOAT_AMOUNT;
-    params.get(word).is_some_and(|given| !given.is_null() && given != earlier && given != now)
 }
 
 /// Converts the amount of a step that applies a Pucker & Bloat, in its `params`, whose word is not an
@@ -150,7 +151,7 @@ fn convert(command: &str, params: &mut Value, way: Way) {
         return;
     }
     // An amount beside an unknown word stays as it is, for playback to refuse.
-    let puckers = applies(PUCKER_BLOAT, command, params) && !has_unknown_word(params);
+    let puckers = applies(PUCKER_BLOAT, command, params) && !PUCKER_BLOAT_AMOUNT.has_unknown_word(params);
     let scribbles = applies(SCRIBBLE, command, params);
     let edits = [SCRIBBLE_ANGLE, PUCKER_BLOAT_AMOUNT].map(|value| (command == "effect.setParams" && value.is_in(params)).then_some(value));
     let Some(map) = params.as_object_mut() else { return };
@@ -411,14 +412,23 @@ mod tests {
     }
 
     /// Earlier versions ignore the word beside an edit's angle or amount, so a file with an edit
-    /// recorded here needs version 15 even in a batch preview or an excluded step.
+    /// recorded here needs version 15 even in a batch preview or an excluded step. So does an edit with
+    /// an unknown word and neither value, which playback refuses here.
     #[test]
     fn an_edit_that_counts_as_it_does_now_needs_version_15() {
-        let now = [json!({"params": {"angle": 45}}), json!({"params": {"amount": 40}}), json!({"params": {"amount": 40}, "puckerBloatAmount": null})];
+        let now = [
+            json!({"params": {"angle": 45}}),
+            json!({"params": {"amount": 40}}),
+            json!({"params": {"amount": 40}, "puckerBloatAmount": null}),
+            json!({"visible": false, "puckerBloatAmount": "most"}),
+            json!({"visible": false, "scribbleAngle": "left"}),
+        ];
         let before = [
             json!({"params": {"angle": 45}, "scribbleAngle": "clockwise"}),
             json!({"params": {"amount": 40}, "puckerBloatAmount": "half"}),
             json!({"params": {"spacing": 3}}),
+            json!({"visible": false, "puckerBloatAmount": "full"}),
+            json!({"visible": false, "scribbleAngle": null}),
         ];
         for (edits, version) in [(now, 15_u32), (before, 1)] {
             for params in edits {
