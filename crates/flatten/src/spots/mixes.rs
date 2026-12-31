@@ -106,7 +106,12 @@ impl<'a> Mixes<'a> {
         if !self.seen.insert((source.name.as_str(), format!("{:?}", (&n.extras().symbol_overrides, stain)))) {
             return None;
         }
-        self.objects_left = self.objects_left.checked_sub(source.art.count_with_masks().max(1))?;
+        let Some(left) = self.objects_left.checked_sub(source.art.count_with_masks().max(1)) else {
+            // Art that is not looked at can mix them.
+            self.found = true;
+            return None;
+        };
+        self.objects_left = left;
         Some(Cow::Owned(symbol_overrides::instance_art(&source.art, n)))
     }
 
@@ -117,11 +122,18 @@ impl<'a> Mixes<'a> {
             return false;
         }
         let partly = |amount: f32| amount > 0.0 && amount < 1.0;
-        // A tint reaches one object of the symbol and the objects in it.
-        let source = self.d.symbol(symbol);
-        let tinted = |path: &[u32]| source.and_then(|s| symbol_overrides::part(&s.art, path)).map(|part| self.art_inks(part));
-        let mut tints = n.extras().symbol_overrides.iter().filter(|o| o.tint.is_some_and(partly));
-        if tints.any(|o| o.fill.as_ref().and_then(|p| self.ink(p)).zip(tinted(&o.path)).is_some_and(|(tint, below)| mixes(&tint, &below))) {
+        let Some(source) = self.d.symbol(symbol) else { return false };
+        // A full stain covers the solid paints that a tint mixes. Those of an instance in the art are looked
+        // at with the art that it shows.
+        if self.key_fill(n).is_some_and(|f| f.visible && f.opacity >= 1.0) {
+            return false;
+        }
+        let mut mixed = false;
+        symbol_overrides::each_tint(&source.art, &n.extras().symbol_overrides, &mut |o, below| {
+            let tint = o.fill.as_ref().filter(|_| !mixed && o.tint.is_some_and(partly)).and_then(|p| self.ink(p));
+            mixed |= tint.is_some_and(|tint| mixes(&tint, &self.art_inks(below)));
+        });
+        if mixed {
             return true;
         }
         let Some(stain) = self.key_fill(n).filter(|f| f.visible && partly(f.opacity)) else { return false };

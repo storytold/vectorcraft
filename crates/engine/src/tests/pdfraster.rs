@@ -74,14 +74,22 @@ fn shadow_passes(d: &Document) -> usize {
 
 #[test]
 fn pdf_reuses_isolated_shadows_of_integrally_translated_rectangles() {
-    let mut d = Document::new(240.0, 100.0);
-    for x in [10.0, 60.0, 110.0, 160.0] {
-        let n = rect(&mut d, Rect::new(x, 10.0, x + 24.0, 34.0), Color::rgb(0.25, 0.5, 0.75));
-        add(&mut d, with(n, shadow()));
+    // Scaling a rectangle sets the axes of its connector ports, which draw nothing.
+    for scaled in [false, true] {
+        let mut d = Document::new(240.0, 100.0);
+        for x in [10.0, 60.0, 110.0, 160.0] {
+            let mut n = with(rect(&mut d, Rect::new(x, 10.0, x + 24.0, 34.0), Color::rgb(0.25, 0.5, 0.75)), shadow());
+            if scaled {
+                n.transform(Affine::scale(0.5), false);
+                n.transform(Affine::scale(2.0), false);
+                assert!(n.extras().port_frame.is_some());
+            }
+            add(&mut d, n);
+        }
+        assert_eq!(shadow_passes(&d), 1, "scaled: {scaled}");
+        d.raster_effects_ppi = 300.0;
+        assert_eq!(shadow_passes(&d), 4, "scaled: {scaled}");
     }
-    assert_eq!(shadow_passes(&d), 1);
-    d.raster_effects_ppi = 300.0;
-    assert_eq!(shadow_passes(&d), 4);
 }
 
 fn live_rectangle_shadow_passes(radius: f64) -> usize {
@@ -526,18 +534,34 @@ fn exports_and_print_warn_about_symbols_without_room_for_their_size() {
 }
 
 /// Art made for the sizes of instances has a limit on its anchors apart from the one on its objects:
-/// instances past it keep the art of the symbol.
+/// instances past it keep the art of the symbol. The frame of area type and the areas of an Intertwine
+/// group count as paths do.
 #[test]
 fn art_for_the_sizes_of_instances_has_a_limit_on_anchors() {
-    let mut d = marked(blur());
-    for (i, scale) in [2.0, 3.0, 4.0].into_iter().enumerate() {
-        let one = instance(&mut d, "Mark", Affine::translate((40.0 + 60.0 * i as f64, 100.0)) * Affine::scale(scale));
-        add(&mut d, one);
-    }
-    // Each size holds the four anchors of a square.
-    for (anchors, made) in [(12, 3), (11, 2), (3, 0)] {
-        let flat = with_sized_room((usize::MAX, anchors), || crate::flatten_raster_effects(&d).unwrap());
-        assert_eq!(flat.symbols.iter().filter(|s| s.name.starts_with("Mark ")).count(), made, "room for {anchors} anchors");
+    let square = marked(blur());
+    let mut area_type = marked(blur());
+    let mut text = TextObject::point(Point::ZERO, "Type", CharStyle { size: 4.0, ..CharStyle::default() });
+    text.kind = TextKind::Area { frame: shapes::polygon(Point::ZERO, 10.0, 12, 0.0) };
+    let text = Node::new(area_type.alloc_id(), NodeKind::Text(Box::new(text)));
+    area_type.symbols[0].art = Arc::new(with(text, blur()));
+    let mut intertwined = marked(blur());
+    let mut raised = rect(&mut intertwined, Rect::new(-10.0, -10.0, 5.0, 5.0), Color::BLACK);
+    raised.extras_mut().intertwine = Some(Box::new(shapes::polygon(Point::ZERO, 4.0, 6, 0.0)));
+    raised.extras_mut().intertwine_tiers = vec![shapes::polygon(Point::ZERO, 2.0, 5, 0.0)];
+    let over = rect(&mut intertwined, Rect::new(-5.0, -5.0, 10.0, 10.0), Color::rgb(0.9, 0.2, 0.0));
+    let group = Node::new(intertwined.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(raised), Arc::new(over)] });
+    intertwined.symbols[0].art = Arc::new(with(group, blur()));
+    // The anchors that the art holds at each size: two squares and the areas of both tiers for the group.
+    for (what, mut d, holds) in [("a square", square, 4), ("area type", area_type, 12), ("an Intertwine group", intertwined, 19)] {
+        for (i, scale) in [2.0, 3.0, 4.0].into_iter().enumerate() {
+            let one = instance(&mut d, "Mark", Affine::translate((40.0 + 60.0 * i as f64, 100.0)) * Affine::scale(scale));
+            add(&mut d, one);
+        }
+        for (anchors, made) in [(3 * holds, 3), (3 * holds - 1, 2), (holds - 1, 0)] {
+            let flat = with_sized_room((usize::MAX, anchors), || crate::flatten_raster_effects(&d).unwrap());
+            let sizes = flat.symbols.iter().filter(|s| s.name.starts_with("Mark ")).count();
+            assert_eq!(sizes, made, "{what}, room for {anchors} anchors");
+        }
     }
 }
 
@@ -1308,11 +1332,13 @@ fn stained_blend(art: Paint, opacity: f32, x: f64) -> (Document, Node) {
     (d, blend)
 }
 
-/// An image made of an image that mixes a stain by the amounts of each ink gives the warning in its place
-/// when it keeps the spot ink. A Rasterize effect in grayscale leaves none of the ink.
+/// An image made of an image that mixes a stain by the amounts of each ink, here one without room for the
+/// steps of its blend, gives the warning in its place when it keeps the spot ink. A Rasterize effect in
+/// grayscale leaves none of the ink.
 #[test]
 fn an_image_made_of_an_image_with_mixed_inks_warns_of_them() {
     use crate::cmd::rasterfx::{INKS_MIXED, export_pdf_with_report};
+    use vectorcraft_flatten::testing::with_copied_objects;
 
     let rasterize = |model: &str| effect(effects::RASTERIZE, json!({"colorModel": model}));
     let (mut d, blend) = stained_blend(Paint::solid(Color::BLACK), 0.5, 40.0);
@@ -1324,16 +1350,18 @@ fn an_image_made_of_an_image_with_mixed_inks_warns_of_them() {
         let mut d = d.clone();
         let group = Node::group(d.alloc_id(), vec![Arc::new(card.clone())]);
         add(&mut d, with(group, around));
-        let warnings = export_pdf_with_report(&d, &Default::default()).unwrap().warnings;
+        let warnings = with_copied_objects(0, || export_pdf_with_report(&d, &Default::default())).unwrap().warnings;
         assert_eq!(warnings.iter().filter(|w| *w == INKS_MIXED).count(), times, "{what}: {warnings:?}");
     }
 }
 
 /// A composite print job warns of the images that mix a stain by the amounts of each ink when it prints
-/// spot inks, and not when it prints all colors in sRGB or as a bitmap.
+/// spot inks, and not when it prints all colors in sRGB or as a bitmap. The images have no room for the
+/// steps of the blend here.
 #[test]
 fn composite_print_warns_of_mixed_inks_when_it_prints_spot_inks() {
     use crate::cmd::rasterfx::INKS_MIXED;
+    use vectorcraft_flatten::testing::with_copied_objects;
 
     let (mut d, blend) = stained_blend(Paint::solid(Color::BLACK), 0.5, 40.0);
     d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
@@ -1346,17 +1374,19 @@ fn composite_print_warns_of_mixed_inks_when_it_prints_spot_inks() {
         ("sRGB", json!({"format": "pdf", "documentColors": "srgb"}), 0),
         ("bitmap", json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true, "bitmapResolution": 72}}}), 0),
     ] {
-        let warnings = s.execute("file.print", &p).unwrap()["warnings"].clone();
+        let warnings = with_copied_objects(0, || s.execute("file.print", &p)).unwrap()["warnings"].clone();
         let printed = warnings.as_array().unwrap().iter().filter(|w| **w == INKS_MIXED).count();
         assert_eq!(printed, times, "{what}: {warnings}");
     }
 }
 
-/// PDF export and print say when an image that they write mixes a partial stain of a symbol in a live
-/// blend by the amounts of each ink, and not when the image is off the page.
+/// PDF export and print say when an image that they write mixes a partial stain of a symbol by the amounts
+/// of each ink, as in a blend whose steps are past the limit on copied objects. They do not when the image
+/// is off the page, or has the steps of the blend.
 #[test]
 fn pdf_and_print_warn_of_a_blend_whose_stains_mix_two_inks() {
     use crate::cmd::rasterfx::{INKS_MIXED, export_pdf_with_report};
+    use vectorcraft_flatten::testing::with_copied_objects;
 
     for (what, art, opacity, x, warned) in [
         ("half stains", Paint::solid(Color::BLACK), 0.5, 40.0, true),
@@ -1378,10 +1408,12 @@ fn pdf_and_print_warn_of_a_blend_whose_stains_mix_two_inks() {
         add(&mut d, blend);
         let times = usize::from(warned);
         let exported = |d: &Document, options: &vectorcraft_pdf::PdfOptions| {
-            let warnings = export_pdf_with_report(d, options).unwrap().warnings;
+            let warnings = with_copied_objects(0, || export_pdf_with_report(d, options)).unwrap().warnings;
             warnings.iter().filter(|w| *w == INKS_MIXED).count()
         };
         assert_eq!(exported(&d, &Default::default()), times, "{what}, PDF");
+        let with_steps = export_pdf_with_report(&d, &Default::default()).unwrap().warnings;
+        assert!(!with_steps.iter().any(|w| w == INKS_MIXED), "{what}, PDF with the steps: {with_steps:?}");
         // A PDF/A file has the ink in process colors.
         let mut pdf_a = vectorcraft_pdf::PdfOptions { created: Some(0), ..Default::default() };
         let standard = vectorcraft_pdf::Standard::PdfA2b;
@@ -1392,7 +1424,7 @@ fn pdf_and_print_warn_of_a_blend_whose_stains_mix_two_inks() {
         s.add_document(d, None);
         for format in ["pdf", "postscript"] {
             let p = json!({"format": format, "settings": {"output": {"mode": "separations"}}});
-            let warnings = s.execute("file.print", &p).unwrap()["warnings"].clone();
+            let warnings = with_copied_objects(0, || s.execute("file.print", &p)).unwrap()["warnings"].clone();
             let printed = warnings.as_array().unwrap().iter().filter(|w| **w == INKS_MIXED).count();
             assert_eq!(printed, times, "{what}, print as {format}: {warnings}");
         }
@@ -1813,6 +1845,128 @@ fn pdf_warns_of_blends_that_a_groups_inner_glow_makes_an_image_lose_in_its_membe
     }
 }
 
+/// Does a PDF warn of a lost blend mode when `n`, or a group that holds it, has an Inner Glow of `mode`
+/// in `d`?
+fn glow_loses_blend(mut d: Document, n: Node, mode: &str, in_group: bool) -> bool {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report};
+
+    let glow = Effect { id: "stylize.innerGlow".into(), params: json!({"mode": mode, "color": "#888888", "blur": 4, "opacity": 75}), visible: true };
+    let n = if in_group { Node::group(d.alloc_id(), vec![Arc::new(n)]) } else { n };
+    add(&mut d, with(n, glow));
+    export_pdf_with_report(&d, &Default::default()).unwrap().warnings.iter().any(|w| w == BLENDS_LOST)
+}
+
+/// An Inner Glow with a blend mode blends with the art behind a mesh through its translucent points,
+/// and with the art behind type inside the characters that have a stroke and no fill. Spaces draw no
+/// such characters, and a tab only those of its leader.
+#[test]
+fn pdf_warns_of_blends_that_the_inner_glow_of_a_mesh_or_of_stroked_type_loses() {
+    for in_group in [false, true] {
+        for (opacity, mode, warned) in [(1.0, "multiply", false), (0.5, "multiply", true), (0.5, "normal", false)] {
+            let mut d = over_blue_square(false).0;
+            let mut points: Vec<_> = vectorcraft_doc::live::grid_points(Rect::new(50.0, 50.0, 110.0, 130.0), 1, 1)
+                .into_iter()
+                .map(|p| vectorcraft_doc::MeshPoint::new(p, Color::BLACK, 1.0, Default::default()))
+                .collect();
+            points[0].opacity = opacity;
+            let mesh = Node::new(d.alloc_id(), NodeKind::Mesh(vectorcraft_doc::GradientMesh { rows: 1, cols: 1, points }));
+            assert_eq!(glow_loses_blend(d, mesh, mode, in_group), warned, "a mesh point at {opacity}, {mode} glow, in a group {in_group}");
+        }
+        // Whether the letter is filled, what follows it with a stroke and no fill, the leader of the
+        // tab stop, and the glow.
+        for (filled, after, leader, mode, warned) in [
+            (true, "", "", "multiply", false),
+            (true, " \n", "", "multiply", false),
+            (true, "\t", "", "multiply", false),
+            (true, "\t", ". ", "multiply", true),
+            (true, " \n", ". ", "multiply", false),
+            (true, "H", "", "multiply", true),
+            (false, "", "", "multiply", true),
+            (false, "", "", "normal", false),
+        ] {
+            let (d, mut n) = over_blue_square(true);
+            let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+            t.para.tabs = vec![vectorcraft_doc::TabStop { position: 60.0, align: Default::default(), leader: leader.into(), align_on: '.' }];
+            let style = &mut t.runs[0].style;
+            (style.stroke, style.stroke_width) = (Paint::solid(Color::BLACK), 2.0);
+            let stroked = style.clone();
+            if filled {
+                style.fill = Paint::solid(Color::BLACK);
+            }
+            if !after.is_empty() {
+                t.runs.push(vectorcraft_doc::TextRun::new(after, stroked));
+            }
+            let what = format!("filled type {filled}, stroked {after:?} after it, leader {leader:?}, {mode} glow, in a group {in_group}");
+            assert_eq!(glow_loses_blend(d, n, mode, in_group), warned, "{what}");
+        }
+    }
+}
+
+/// The Inner Glow of a placed document paints in its whole frame. It blends with the art behind the
+/// document unless an opaque background of the file covers the frame, as the blend modes in the file do.
+#[test]
+fn pdf_warns_of_blends_that_the_inner_glow_of_a_placed_document_loses() {
+    use vectorcraft_color::BlendMode::{Multiply, Normal};
+    use vectorcraft_doc::{LinkInfo, PlacedDocument, placed_document};
+
+    let frame = Rect::new(0.0, 0.0, 60.0, 80.0);
+    let corner = Rect::new(10.0, 10.0, 30.0, 30.0);
+    let check = |mut d: Document, source: Document, art: Node, mode: &str, warned: bool, what: &str| {
+        let p = PlacedDocument {
+            link: LinkInfo::new("glowing.vectorcraft"),
+            key: format!("engine-glowing-placed-{what}"),
+            bounding: false,
+            page_box: Default::default(),
+            width: frame.width(),
+            height: frame.height(),
+            xf: Affine::translate((50.0, 50.0)),
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", vec![48]);
+        placed_document::prime(&p, blob.bytes.clone(), (source, art, frame));
+        d.images.insert(p.key.clone(), blob);
+        let placed = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
+        for in_group in [false, true] {
+            assert_eq!(glow_loses_blend(d.clone(), placed.clone(), mode, in_group), warned, "{what}, in a group {in_group}");
+        }
+    };
+    // Whether the lowest object is a clipping path, its box and opacity, and the blend modes of its
+    // fill, the object above it, and the glow.
+    for (clip, lowest, opacity, [fill, blend], mode, warned) in [
+        (false, frame, 1.0, [Normal, Multiply], "multiply", false),
+        (false, frame, 1.0, [Multiply, Normal], "normal", true),
+        (false, frame, 0.5, [Normal, Normal], "multiply", true),
+        (false, frame, 0.5, [Normal, Normal], "normal", false),
+        (false, corner, 1.0, [Normal, Normal], "multiply", true),
+        (false, corner, 1.0, [Normal, Normal], "normal", false),
+        (false, corner, 1.0, [Normal, Multiply], "normal", true),
+        (true, frame, 1.0, [Normal, Normal], "multiply", false),
+        (true, frame, 1.0, [Multiply, Normal], "multiply", true),
+        (true, frame, 0.5, [Normal, Normal], "multiply", true),
+    ] {
+        let mut source = Document::new(60.0, 80.0);
+        let mut back = rect(&mut source, lowest, Color::rgb(1.0, 1.0, 0.0));
+        back.opacity = opacity;
+        back.appearance.fill_mut().unwrap().blend = fill;
+        back.set_clipping_path(clip);
+        let mut over = rect(&mut source, corner, Color::BLACK);
+        over.blend = blend;
+        let art = Node::new(source.alloc_id(), NodeKind::Group { children: vec![Arc::new(back), Arc::new(over)], clip });
+        let what = format!("{lowest:?} at {opacity}, {fill:?} fill, {blend:?} over it, {mode} glow, clipping path {clip}");
+        check(over_blue_square(false).0, source, art, mode, warned, &what);
+    }
+    for (mime, bytes, warned) in [("image/png", png(60, 80), false), ("image/jpeg", vec![0xff, 0xd8], true)] {
+        let mut source = Document::new(60.0, 80.0);
+        source.images.insert("pic".into(), ImageBlob::new(mime, bytes));
+        let image =
+            ImageObject { key: "pic".into(), width: 60, height: 80, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let back = Node::new(source.alloc_id(), NodeKind::Image(Box::new(image)));
+        let over = rect(&mut source, corner, Color::BLACK);
+        let art = Node::group(source.alloc_id(), vec![Arc::new(back), Arc::new(over)]);
+        check(over_blue_square(false).0, source, art, "multiply", warned, mime);
+    }
+}
+
 /// An effect of the object that changes its art draws all its fills and strokes in one image. Their
 /// blend modes are lost in it under an Inner Glow. Under a blur of the object they stay inside the
 /// object on the canvas too.
@@ -1891,6 +2045,67 @@ fn pdf_warns_once_of_blend_modes_an_image_loses() {
         }
         let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
         assert_eq!(r.warnings, vec![crate::cmd::rasterfx::BLENDS_LOST; usize::from(blur_first)], "on the fill: {on_fill}, blur first: {blur_first}");
+    }
+}
+
+/// The export says that images lose a blend mode only when the exported artboard shows one of them. The
+/// image of a blurred symbol instance shows the symbol's live art, and the images in it that Transform
+/// effects move, which are made first.
+#[test]
+fn pdf_warns_of_lost_blend_modes_only_on_the_artboards_that_show_them() {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report};
+    use vectorcraft_doc::{Artboard, PatternDef};
+
+    let multiply = Effect { params: json!({"mode": "multiply", "x": 6, "y": 6, "blur": 0, "opacity": 75}), ..shadow() };
+    let rasterize = Effect { id: effects::RASTERIZE.into(), params: json!({"useDocumentResolution": false, "resolution": 72}), visible: true };
+    let moved = |by: f64| Effect { id: "distort.transform".into(), params: json!({"moveH": by}), visible: true };
+    let image = vec![blur(), multiply.clone()];
+    let moved_image = vec![rasterize, multiply.clone(), moved(5.0)];
+    let to_second = Affine::translate((300.0, 0.0));
+    for (what, own, shown) in [
+        ("on the first artboard", image.clone(), [true, false]),
+        ("moved to the second artboard", vec![moved(300.0), blur(), multiply], [false, true]),
+        ("in an unused symbol", image.clone(), [false, false]),
+        ("in a symbol on the second artboard", image.clone(), [false, true]),
+        ("in a pattern on the second artboard", image.clone(), [false, true]),
+        ("in a blurred symbol", image, [false, false]),
+        ("in a blurred symbol", moved_image.clone(), [true, false]),
+        ("in a blurred group", moved_image, [true, false]),
+    ] {
+        let mut d = Document::new(200.0, 200.0);
+        let second = Artboard { id: 2, rect: Rect::new(300.0, 0.0, 500.0, 200.0), ..d.artboards[0].clone() };
+        d.artboards.push(second);
+        let mut n = rect(&mut d, Rect::new(20.0, 20.0, 50.0, 50.0), Color::rgb(0.2, 0.4, 0.9));
+        n.appearance.effects = own.clone();
+        if what.contains("symbol") {
+            d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(n), dynamic: false });
+            let xf = if what.ends_with("second artboard") { to_second } else { Affine::IDENTITY };
+            n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf });
+        } else if what.contains("pattern") {
+            let tile = Rect::new(0.0, 0.0, 70.0, 70.0);
+            d.patterns.push(PatternDef { tile, ..PatternDef::new("Art", vec![Arc::new(n)]) });
+            n = rect(&mut d, Rect::new(310.0, 10.0, 450.0, 150.0), Color::BLACK);
+            let paint = Paint::Pattern { pattern: "Art".into(), xf: Affine::IDENTITY };
+            n.appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+        } else if what.contains("group") {
+            n = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+        }
+        if what.contains("blurred") {
+            n = with(n, blur());
+        }
+        if !what.contains("unused") {
+            add(&mut d, n);
+        }
+        // Each artboard shows an object of its own.
+        for x in [160.0, 460.0] {
+            let beside = rect(&mut d, Rect::new(x, 160.0, x + 20.0, 180.0), Color::BLACK);
+            add(&mut d, beside);
+        }
+        let warned = [0, 1].map(|artboard| {
+            let opts = vectorcraft_pdf::PdfOptions { artboards: Some(vec![artboard]), ..Default::default() };
+            export_pdf_with_report(&d, &opts).unwrap().warnings.iter().any(|w| w == BLENDS_LOST)
+        });
+        assert_eq!(warned, shown, "{what}: {own:?}");
     }
 }
 
@@ -2416,6 +2631,36 @@ fn pdf_writes_sublayers_when_rasterizing_a_clipping_layers_stroke() {
         .map(|n| (n.name.as_deref(), n.visible, !n.children().unwrap().is_empty()))
         .collect();
     assert_eq!(sublayers, [(Some("Visible sublayer"), true, true), (Some("Hidden sublayer"), false, true)]);
+}
+
+/// The image of the shadow of a layer with Knockout Group on leaves its sublayers, a hidden one too, as
+/// layers of the PDF.
+#[test]
+fn pdf_writes_the_sublayers_of_a_knockout_layer_with_a_shadow() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut layer = Node::layer(d.alloc_id(), "Main", vectorcraft_doc::LayerColor::Preset(0));
+    for (name, visible, x) in [("Visible sublayer", true, 60.0), ("Hidden sublayer", false, 100.0)] {
+        let mut sub = Node::layer(d.alloc_id(), name, vectorcraft_doc::LayerColor::Preset(0));
+        sub.visible = visible;
+        let art = rect(&mut d, Rect::new(x, 60.0, x + 20.0, 80.0), Color::BLACK);
+        sub.children_mut().unwrap().push(Arc::new(art));
+        layer.children_mut().unwrap().push(Arc::new(sub));
+    }
+    layer.knockout = vectorcraft_doc::Knockout::On;
+    let layer = with(layer, shadow());
+    d.layers = vec![Arc::new(layer)];
+
+    let mut opts = vectorcraft_pdf::PdfOptions::default();
+    opts.settings.create_layers = true;
+    opts.settings.compression.compress_text = false;
+    let pdf = crate::cmd::rasterfx::export_pdf(&d, &opts).unwrap();
+    // An import puts all art of a knockout group on one layer, so this reads the marks in the content of the
+    // file.
+    let text = String::from_utf8_lossy(&pdf);
+    for (i, name) in ["Main", "Visible sublayer", "Hidden sublayer"].into_iter().enumerate() {
+        assert!(text.contains(&format!("/OC /VCoc{i} BDC ")), "{name} has content");
+    }
+    assert!(!text.contains("/OC /VCoc3 BDC "), "no other layer");
 }
 
 /// An object that only gives a clip group its region, such as a nested clip group, paints nothing, so

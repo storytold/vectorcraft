@@ -88,6 +88,58 @@ fn a_link_that_opens_on_keeps_the_proportions_it_opens_on() {
     assert_eq!(number(&h, "scaleV"), 100.0, "the other scale followed at the proportions it opened on");
 }
 
+/// A move kept from an infinite canvas opens at the farthest move the canvas of this document takes.
+#[test]
+fn a_kept_move_past_the_limit_opens_at_the_limit() {
+    let (app, _) = square_app();
+    let mut h = start(app);
+    let kept = DialogFields::from_pairs([("moveH", FieldValue::Number(12_000_000.0)), ("moveV", FieldValue::Number(-20.0))]);
+    set_saved_value(&h.ctx, &EACH_KEY, Some(kept));
+    open(h.state_mut());
+    h.run_steps(2);
+    assert_eq!((number(&h, "moveH"), number(&h, "moveV")), (10_000_000.0, -20.0));
+}
+
+#[test]
+fn absolute_move_preserves_sides_past_the_scale_limit() {
+    let (mut app, node) = square_app();
+    app.run("document.setup", json!({"canvas": "infinite"})).unwrap();
+    app.run("object.setBounds", json!({"width": 12_000_000, "height": 13_000_000})).unwrap();
+    let bounds = |app: &VectorcraftApp| app.session.doc().unwrap().doc.node(node).unwrap().geometric_bounds().unwrap();
+    let before = bounds(&app);
+    assert!(before.width() > 1e7 && before.height() > 1e7);
+    let mut h = start(app);
+    open(h.state_mut());
+    h.run_steps(2);
+    set(&mut h, "relative", json!(false));
+    set(&mut h, "moveH", json!(40));
+    confirm(&mut h);
+    assert!(h.state().object_dialogs.each.is_none());
+    let after = bounds(h.state());
+    assert_eq!(after, before + craft_geom::Vec2::new(40.0, 0.0));
+}
+
+#[test]
+fn transform_again_repeats_a_dialog_move_on_an_infinite_canvas() {
+    let (mut app, node) = square_app();
+    app.run("document.setup", json!({"canvas": "infinite"})).unwrap();
+    let x = |app: &VectorcraftApp| app.session.doc().unwrap().doc.node(node).unwrap().geometric_bounds().unwrap().x0;
+    let start_x = x(&app);
+    let mut h = start(app);
+    open(h.state_mut());
+    h.run_steps(2);
+    set(&mut h, "preview", json!(true));
+    set(&mut h, "moveH", json!(12_000_000));
+    h.run_steps(2);
+    assert!(h.state().session.in_interaction());
+    confirm(&mut h);
+    let app = h.state_mut();
+    let moved = x(app) - start_x;
+    assert_eq!(moved, 12_000_000.0);
+    app.run("object.transformAgain", json!({})).unwrap();
+    assert_eq!(x(app) - start_x, 2.0 * moved);
+}
+
 /// #1732: the dialog opens on the values it was last confirmed with (as Move and Offset Path
 /// do), but never on Copy.
 #[test]

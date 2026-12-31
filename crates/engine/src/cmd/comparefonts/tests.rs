@@ -33,6 +33,46 @@ fn add_font(family: &str, chars: &[char]) {
 }
 
 #[test]
+fn partial_font_changes_warn_only_for_readings_whose_font_changes() {
+    const OLD: &str = "Source Sans 3";
+    const BASE: &str = "Partial Ruby Base";
+    const MIX: &str = "Partial Ruby Mix";
+    const CHANGED: &str = "Missing Changed Ruby Part";
+    const UNCHANGED: &str = "Missing Unchanged Ruby Part";
+    add_font(BASE, &['A', 'B']);
+    for cmd in ["text.keepFont", "text.setStyle", "text.setRangeStyle", "text.replaceFont"] {
+        let mut s = session();
+        let composite = json!({
+            "name": MIX,
+            "parts": {"kanji": {"font": BASE}, "roman": {"font": BASE}},
+            "custom": [
+                {"name": "Changed", "characters": "\u{0378}", "font": CHANGED},
+                {"name": "Unchanged", "characters": "\u{0379}", "font": UNCHANGED}
+            ]
+        });
+        s.execute("type.compositeFonts.set", &json!({"fonts": [composite]})).unwrap();
+        let id = new_id(&s.execute("text.create", &json!({"x": 10, "y": 20, "text": "ABx", "font": OLD})).unwrap());
+        s.prefs.missing_glyph_protection = false;
+        s.execute("text.setRangeStyle", &json!({"id": id, "start": 1, "end": 2, "font": MIX})).unwrap();
+        for (start, reading) in [(0, "\u{0378}"), (1, "\u{0379}")] {
+            s.execute("type.ruby", &json!({"ids": [id], "start": start, "end": start + 1, "text": reading})).unwrap();
+        }
+        s.prefs.missing_glyph_protection = cmd == "text.keepFont";
+        let params = match cmd {
+            "text.keepFont" => json!({"id": id, "font": MIX}),
+            "text.replaceFont" => json!({"from": {"family": OLD}, "to": {"family": MIX}}),
+            _ => json!({"id": id, "start": 0, "end": 1, "font": MIX}),
+        };
+        let reply = s.execute(cmd, &params).unwrap();
+        let warning = reply["warning"].as_str().expect("font warning");
+        assert!(warning.contains(CHANGED) && !warning.contains(UNCHANGED), "{cmd}: {reply}");
+        if cmd == "text.keepFont" {
+            assert_eq!(text(&s, id).runs.last().map(|r| (r.text.as_str(), r.style.font_family.as_str())), Some(("x", OLD)));
+        }
+    }
+}
+
+#[test]
 fn comparison_bounds_include_brushed_object_stroke() {
     let mut s = session();
     let id = NodeId(point_type(&mut s, "Compare"));

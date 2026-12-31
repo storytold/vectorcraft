@@ -105,6 +105,12 @@ pub fn has_bars(t: &TextObject) -> bool {
     !t.vertical && !matches!(t.kind, TextKind::OnPath { .. }) && t.runs.iter().any(|r| r.style.underline || r.style.strikethrough)
 }
 
+/// Whether `n` is type that can paint more than its letters: underline or strikethrough bars, a frame or
+/// path with paint of its own, or inline graphics.
+pub fn paints_beside_letters(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Text(t) if has_bars(t) || t.runs.iter().any(|r| r.inline.is_some())) || crate::has_painted_type_frame(n)
+}
+
 /// The box of type `t`'s glyphs and lines in text space (its layout bounds, else laid out now),
 /// with its underline and strikethrough bars. The bars follow a baseline shift and run under
 /// trailing spaces, so they can stand outside the layout bounds: they come from the cached ink

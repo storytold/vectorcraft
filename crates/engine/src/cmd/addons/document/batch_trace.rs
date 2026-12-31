@@ -128,7 +128,7 @@ pub(super) fn batch_trace_folder(s: &mut Session, p: &Value) -> Result<Value> {
         if s.documents().len() > opened_before
             && let Some(i) = s.active_index()
         {
-            // A just-opened image has no work to lose; if closing fails, one extra tab stays open.
+            // test-lint: allow dropped-edit if closing fails, one extra tab stays open and no work is lost
             let _ = s.execute("file.close", &json!({ "index": i }));
         }
         match result {

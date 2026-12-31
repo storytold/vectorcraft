@@ -48,6 +48,7 @@ use egui::{Context, Ui};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Selection as ArtworkSelection;
 use vectorcraft_doc::text::{LIST_HANGING_INDENT, LIST_LEVELS, MAX_LIST_START, NumberStyle, ParaList};
+use vectorcraft_engine::cmd::type_selection::TYPE_SELECTION;
 
 use crate::VectorcraftApp;
 use crate::panels::paragraph::BulletGlyph;
@@ -241,7 +242,9 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     // While typing, the dialog acts on the paragraphs of the text being edited.
     let mut targets = json!({});
     if let Some((id, a, b)) = crate::panels::character::text_editing_kept(app)? {
-        targets = json!({"ids": [id.0], "start": a, "end": b});
+        targets = json!({"ids": [id.0], "start": a, "end": b, TYPE_SELECTION: true});
+    } else {
+        crate::panels::character::target_selected_stories(app, &mut targets);
     }
     let mut values = Map::new();
     let list = shared_para(app, |p| kind(p.list));
@@ -551,7 +554,7 @@ fn params(d: &BulletsDialog) -> Map<String, Value> {
 
 /// Does `p` change anything (more than the targets)?
 fn changes(p: &Map<String, Value>) -> bool {
-    p.keys().any(|k| !matches!(k.as_str(), "ids" | "start" | "end"))
+    p.keys().any(|k| !matches!(k.as_str(), "ids" | "start" | "end" | TYPE_SELECTION))
 }
 
 impl StackDialog for BulletsDialog {
@@ -770,6 +773,19 @@ mod tests {
     /// The `text.setFormat` parameters the open dialog would send.
     fn sent(app: &VectorcraftApp) -> Map<String, Value> {
         with_dialog(app, |d| params(d))
+    }
+
+    #[test]
+    fn selecting_one_frame_targets_the_whole_story() {
+        let (mut app, first) = app();
+        let second = app.run("shape.rectangle", json!({"x": 230, "y": 10, "width": 150, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [first, second]})).unwrap();
+        app.run("text.thread.create", json!({})).unwrap();
+        app.run("select.set", json!({"ids": [second]})).unwrap();
+        app.run("ui.bulletsAndNumbering", json!({})).unwrap();
+        let p = sent(&app);
+        assert_eq!(p.get("ids"), Some(&json!([first, second])));
+        assert_eq!(p.get(TYPE_SELECTION), Some(&json!(true)));
     }
 
     fn other_drawing(app: &mut VectorcraftApp) -> u64 {
@@ -1126,7 +1142,10 @@ mod tests {
         let undo = app.session.active().unwrap().history.undo.len();
         app.run("ui.bulletsAndNumbering", json!({})).unwrap();
         set(&mut app, "listAlign", json!("right"));
-        assert!(!changes(&sent(&app)));
+        let p = sent(&app);
+        assert_eq!(p.get("ids"), Some(&json!([id])));
+        assert_eq!(p.get(TYPE_SELECTION), Some(&json!(true)));
+        assert!(!changes(&p));
         frame(&mut app);
         assert!(!app.session.in_interaction(), "no preview");
         ok(&mut app);

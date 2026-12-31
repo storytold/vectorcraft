@@ -147,6 +147,37 @@ fn the_choices_go_under_the_preview_in_a_narrow_window() {
     assert!(is_whole(&panel, last, Role::CHECK_BOX), "the dialog scrolls to the check box");
 }
 
+/// The Crop To menu names the page boxes in the interface language, by their own rows: the German "Crop" of the
+/// Pathfinder panel is another word. Picking a name picks its box.
+#[test]
+fn the_crop_to_menu_is_in_the_interface_language() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+
+    let german = crate::i18n::tests::lang("de");
+    crate::i18n::in_language(german, || {
+        let mut panel = Panel::new(app(), crate::tests::picks::dialogs);
+        panel.exact_window(egui::vec2(1200.0, 1200.0));
+        io::open_bytes(&mut panel.app(), "three.pdf", &three_pages(), None).unwrap();
+        for _ in 0..4 {
+            panel.frame();
+        }
+        let menu = crate::i18n::tr(german, "Crop To");
+        panel.click_role(menu, Role::COMBO_BOX);
+        panel.frame();
+        let named = |label| crate::i18n::tr_ctx_row(german, "page-box", label).unwrap_or_else(|| panic!("no German row for {label}"));
+        for label in ["Bounding Box", "Art", "Crop", "Trim", "Bleed", "Media"] {
+            assert!(panel.shows_role(named(label), Role::LIST_BOX_OPTION), "{label}: {:?}", panel.names());
+        }
+        let trim = named("Trim");
+        panel.click_menu_item(trim);
+        panel.frame();
+        assert_eq!(panel.value_role(menu, Role::COMBO_BOX).as_deref(), Some(trim), "the closed menu shows the picked box");
+        assert_eq!(field(&panel.app(), "cropTo"), json!("trim"));
+    });
+}
+
 /// Two pages, the second of which can't be read, and why.
 fn second_page_damaged() -> (Vec<u8>, String) {
     let bytes = pdf(&[PdfPage::new(100.0, 100.0, "0 g 0 0 10 10 re f"), PdfPage::new(200.0, 100.0, "0 g (unfinished")], None);

@@ -57,27 +57,30 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         let mut symbols = SymbolNames::new(d);
         let mut sets = vec![];
         let mut boundaries: Vec<(NodeId, Vec<Node>)> = vec![];
-        let mut converted = Beside::replacing(d, &ids);
-        for id in &ids {
-            let (set, mut node, boundary) = symbol_set(d, *id, &mut work, &mut symbols)?;
-            // A Repeater in a clipping path is refused above.
-            settle_object_pieces(d, &mut node, false);
-            sets.push(set);
-            converted.put(d, *id, vec![node])?;
-            let Some(boundary) = boundary else { continue };
-            // The art of a symbol, a pattern or an opacity mask is everything on its editing layer, and
-            // a hidden object there would still count in its bounds. So no boundary is kept.
-            if editing_layer(d).is_some_and(|layer| d.ancestry(*id).is_some_and(|ancestry| ancestry.contains(&layer))) {
-                continue;
+        d.keep_envelope_sources(&ids, |d| -> Result<()> {
+            let mut converted = Beside::replacing(d, &ids);
+            for id in &ids {
+                let (set, mut node, boundary) = symbol_set(d, *id, &mut work, &mut symbols)?;
+                // A Repeater in a clipping path is refused above.
+                settle_object_pieces(d, &mut node, false);
+                sets.push(set);
+                converted.put(d, *id, vec![node])?;
+                let Some(boundary) = boundary else { continue };
+                // The art of a symbol, a pattern or an opacity mask is everything on its editing layer, and
+                // a hidden object there would still count in its bounds. So no boundary is kept.
+                if editing_layer(d).is_some_and(|layer| d.ancestry(*id).is_some_and(|ancestry| ancestry.contains(&layer))) {
+                    continue;
+                }
+                let object = outermost(d, *id);
+                match boundaries.iter_mut().find(|(behind, _)| *behind == object) {
+                    Some((_, kept)) => kept.push(boundary),
+                    None => boundaries.push((object, vec![boundary])),
+                }
             }
-            let object = outermost(d, *id);
-            match boundaries.iter_mut().find(|(behind, _)| *behind == object) {
-                Some((_, kept)) => kept.push(boundary),
-                None => boundaries.push((object, vec![boundary])),
-            }
-        }
-        converted.finish(d)?;
-        d.insert_below(boundaries)?;
+            converted.finish(d)?;
+            d.insert_below(boundaries)?;
+            Ok(())
+        })?;
         threads::leave_threads(d, &threaded);
         record_set_density(d, &sets, DEFAULT_SPRAY_DENSITY);
         sel.set(sets.iter().copied());

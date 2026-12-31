@@ -14,17 +14,22 @@
 //! A library file copied in the folder names the linked files too. They stay with the library they belong
 //! to: each library file with links has that library's id ([`Library::links_owner`]), and in a copy it is
 //! not the copy's own.
+//!
+//! A move writes the destination library first, recording the source and a count above all claims to each
+//! linked file ([`Library::links_moved`]). A claim gives way if its source still claims the file with a lower
+//! count. The highest remaining claim wins, and a copy can keep the file only when no library claims it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 
 use super::super::{EngineError, Result, Session, bad, fileio, str_param};
 use super::{
-    EditedItem, Imported, ItemKind, ItemRef, Libraries, Library, LibraryGraphic, Received, end_edits, file_stem_for, in_one_step, item_param,
-    library_paths, open_to_edit, place_center, read_library, remove_file, stem_of,
+    EditedItem, Imported, ItemKind, ItemRef, Libraries, Library, LibraryGraphic, LinkMove, Received, WriteFailed, end_edits, file_stem_for,
+    in_one_step, item_param, library_paths, open_to_edit, place_center, read_library, remove_file, stem_of,
 };
+use crate::SourceStamp;
 
 /// The folder of the linked graphics' files, in the library folder.
 const LINKED_DIR: &str = "Linked Graphics";
@@ -47,6 +52,58 @@ fn new_file_name(name: &str) -> Result<String> {
     let mut mark = [0; 16];
     getrandom::fill(&mut mark).map_err(|e| EngineError::Other(format!("the linked file can't be named: no random numbers ({e})")))?;
     Ok(format!("{}-{:032x}{SUFFIX}", start.trim_end(), u128::from_be_bytes(mark)))
+}
+
+/// How a library file names a linked file, including copies that have no claim.
+#[derive(Clone, Debug)]
+pub(super) struct LinkClaim {
+    library: String,
+    owned: bool,
+    movement: Option<LinkMove>,
+}
+
+impl LinkClaim {
+    fn count(&self) -> Option<u32> {
+        self.owned.then(|| self.movement.as_ref().map_or(0, |m| m.count))
+    }
+}
+
+/// The claims to each linked file, by its name in lowercase.
+type FileClaims = HashMap<String, Vec<LinkClaim>>;
+
+/// The linked files that library files name, by library id, each with its file's stamp from before it was read.
+pub(super) type KnownClaims = HashMap<String, (SourceStamp, FileClaims)>;
+
+struct BestClaim {
+    index: usize,
+    tied: bool,
+}
+
+/// The first highest claim after excluding unfinished moves, or the first copy if no library claims the file.
+fn best_claim(claims: &[LinkClaim]) -> Option<BestClaim> {
+    if claims.len() == 1 {
+        return Some(BestClaim { index: 0, tied: false });
+    }
+    let counts: HashMap<_, _> = claims.iter().filter_map(|claim| Some((claim.library.as_str(), claim.count()?))).collect();
+    let mut best: Option<BestClaim> = None;
+    let mut highest = None;
+    for (index, claim) in claims.iter().enumerate() {
+        let count = claim.count();
+        if let (Some(count), Some(movement)) = (count, &claim.movement)
+            && counts.get(movement.from.as_str()).is_some_and(|from| *from < count)
+        {
+            continue;
+        }
+        if best.is_none() || count > highest {
+            best = Some(BestClaim { index, tied: false });
+            highest = count;
+        } else if count == highest
+            && let Some(best) = &mut best
+        {
+            best.tied = true;
+        }
+    }
+    best
 }
 
 fn art_bytes(data: &str) -> Option<Vec<u8>> {
@@ -76,40 +133,46 @@ impl Libraries {
     /// too, and the one that names it is added. The graphics here are asked where a library's file can't be
     /// read.
     fn graphic_of_file(&mut self, name: &str) -> Option<EditedItem> {
-        let found = |id: &str, lib: &Library| {
-            let g = lib.graphics.iter().find(|g| g.has_file(name))?;
-            Some(EditedItem { library: id.to_string(), item: ItemRef { kind: ItemKind::Graphic, item: g.id.clone() } })
-        };
+        let name = name.to_lowercase();
+        let mut loaded = vec![];
         for id in self.libs.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>() {
-            if let Some(at) = self.read_again(&id).and_then(|file| found(&id, &file)) {
+            let lib = self.read_again_noting(&id, |lib| {
+                if let Some((_, file)) = lib.naming(&id, &name) {
+                    loaded.push(lib.claim(&id, file));
+                }
+            });
+            if let Some((at, _)) = lib.as_ref().and_then(|lib| lib.naming(&id, &name)) {
                 return Some(at);
             }
         }
-        let mut new: Option<(EditedItem, String, Library)> = None;
+        if let Some((at, lib)) = self.unloaded_graphic(&name, loaded) {
+            self.libs.push((at.library.clone(), lib));
+            self.drop_shared_links();
+            self.changed();
+            return Some(at);
+        }
+        self.libs.iter().find_map(|(id, lib)| lib.naming(id, &name).map(|(at, _)| at))
+    }
+
+    /// Find the best unlisted library naming the file, accounting for claims read from loaded libraries.
+    fn unloaded_graphic(&self, name: &str, loaded: Vec<LinkClaim>) -> Option<(EditedItem, Library)> {
+        let mut new = vec![];
+        let mut claims = vec![];
         for path in self.dir.as_deref().map(|dir| library_paths(dir).0).unwrap_or_default() {
             let id = stem_of(&path);
             let here = |own: &String| *own == id || self.path(own).is_some_and(|own| fileio::same_file(&own, &path));
             if self.libs.iter().any(|(own, _)| here(own)) {
                 continue;
             }
-            if let Some((at, lib)) = read_library(&path).and_then(|lib| Some((found(&id, &lib)?, lib))) {
-                // Of a library file and its copies, the one that the linked file belongs to.
-                let owner = lib.owns_links(&id);
-                if owner || new.is_none() {
-                    new = Some((at, id, lib));
-                }
-                if owner {
-                    break;
-                }
+            if let Some(lib) = read_library(&path)
+                && let Some((at, file)) = lib.naming(&id, name)
+            {
+                claims.push(lib.claim(&id, file));
+                new.push((at, lib));
             }
         }
-        if let Some((at, id, lib)) = new {
-            self.libs.push((id, lib));
-            self.drop_shared_links();
-            self.changed();
-            return Some(at);
-        }
-        self.libs.iter().find_map(|(id, lib)| found(id, lib))
+        claims.extend(loaded);
+        new.into_iter().nth(best_claim(&claims)?.index)
     }
 
     /// Whether library `id` is kept in a file that is gone.
@@ -118,19 +181,22 @@ impl Libraries {
         self.path(id).is_some_and(|path| crate::file_access::unconfined(|| matches!(std::path::Path::new(&path).try_exists(), Ok(false))))
     }
 
-    /// Of the graphics that name one linked file (a library file copied in the folder), only the one in the
-    /// library that the file belongs to keeps it, else the first: a save of another would change what that
-    /// one's links show. The libraries own the links they have from then on.
+    /// Keep each file with its best claimant, taking the first on a tie. The libraries own the links they keep.
     pub(super) fn drop_shared_links(&mut self) {
-        let mut seen = HashSet::new();
-        for owner in [true, false] {
-            for (_, lib) in self.libs.iter_mut().filter(|(id, lib)| lib.owns_links(id) == owner) {
-                for g in &mut lib.graphics {
-                    g.linked_files.retain(|file| seen.insert(file.to_lowercase()));
-                }
-            }
+        let mut named = FileClaims::new();
+        for (id, lib) in &self.libs {
+            lib.add_claims(id, &mut named);
         }
+        let mut owners: HashMap<_, _> =
+            named.into_iter().filter_map(|(file, claims)| Some((file, claims.get(best_claim(&claims)?.index)?.library.clone()))).collect();
         for (id, lib) in &mut self.libs {
+            for g in &mut lib.graphics {
+                // The first graphic of the library takes it.
+                g.linked_files.retain(|file| {
+                    let file = file.to_lowercase();
+                    owners.get(&file).is_some_and(|owner| owner == id) && owners.remove(&file).is_some()
+                });
+            }
             lib.own_links(id);
         }
     }
@@ -142,41 +208,76 @@ impl Libraries {
         }
     }
 
-    /// The linked files that the library files name, in lower case, each with whether it belongs to a library
-    /// that names it, and whether the folder could be listed and each library file read. The file of library
-    /// `but` is left out.
-    fn files_named(&self, but: Option<&str>) -> (HashMap<String, bool>, bool) {
-        let mut named = HashMap::new();
-        let Some((paths, listed)) = self.dir.as_deref().map(library_paths) else { return (named, true) };
-        let mut all_read = listed.is_ok();
+    /// Claims by linked file name, in lowercase, and the first library file that could not be read, or the
+    /// library folder when it could not be listed. Leave out the library `but`.
+    fn files_named(&self, but: Option<&str>) -> (FileClaims, Option<String>) {
+        let mut named = FileClaims::new();
+        let Some(dir) = self.dir.as_deref() else { return (named, None) };
+        let (paths, listed) = library_paths(dir);
+        let mut unread = listed.is_err().then(|| dir.to_string());
         for path in paths {
             let id = stem_of(&path);
             if but == Some(id.as_str()) {
                 continue;
             }
             match read_library(&path) {
-                Some(lib) => {
-                    let owner = lib.owns_links(&id);
-                    for file in lib.linked_files(None) {
-                        *named.entry(file.to_lowercase()).or_default() |= owner;
-                    }
-                }
-                None => all_read = false,
+                Some(lib) => lib.add_claims(&id, &mut named),
+                None => _ = unread.get_or_insert(path),
             }
         }
-        (named, all_read)
+        (named, unread)
     }
 
-    /// Library `id` as its file has it now; its graphics here get the linked files they have there. Of a file
-    /// that another library file names too, one of them is a copy: the linked file stays with the library it
-    /// belongs to, and when that can't be told, with this one only when it had it here. `None` without a
-    /// library file to read: when it is gone, the graphics here keep only the linked files that no other
-    /// library file names; when it can't be read, they keep all.
+    /// The library folder when it is not there. [`Self::files_named`] takes such a folder for one without files.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn missing_dir(&self) -> Option<String> {
+        self.dir.clone().filter(|dir| !std::path::Path::new(dir).is_dir())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn missing_dir(&self) -> Option<String> {
+        None
+    }
+
+    /// Bring [`Self::other_claims`] up to date for the library files beside that of library `id`, when `lib`, which its file
+    /// holds, has linked files. A file is read again when its stamp has changed, when it was too new to tell, or when
+    /// it could not be read.
+    fn refresh_other_claims(&mut self, id: &str, lib: &Library) {
+        if lib.linked_files(None).is_empty() {
+            return;
+        }
+        let mut known = std::mem::take(&mut self.other_claims);
+        for path in self.dir.as_deref().map(|dir| library_paths(dir).0).unwrap_or_default() {
+            let other = stem_of(&path);
+            let kept = known.remove(&other);
+            if other == id {
+                self.other_claims.extend(kept.map(|kept| (other, kept)));
+                continue;
+            }
+            let Some(stamp) = crate::file_access::unconfined(|| fileio::source_stamp(&path)) else { continue };
+            if let Some(kept) = kept.filter(|(at, _)| at.link_time.is_some() && *at == stamp) {
+                self.other_claims.insert(other, kept);
+                continue;
+            }
+            let Some(library) = read_library(&path) else { continue };
+            let mut named = FileClaims::new();
+            library.add_claims(&other, &mut named);
+            self.other_claims.insert(other, (stamp, named));
+        }
+    }
+
+    /// Read library `id` and refresh its linked files here. When its file is gone, keep links nobody else
+    /// names. When it can't be read, keep all of them.
     pub(super) fn read_again(&mut self, id: &str) -> Option<Library> {
+        self.read_again_noting(id, |_| {})
+    }
+
+    /// Let the caller see the claims in the library file before resolving them.
+    fn read_again_noting(&mut self, id: &str, note: impl FnOnce(&Library)) -> Option<Library> {
         let path = self.path(id)?;
-        let had: HashSet<String> = self.get(id)?.linked_files(None).iter().map(|file| file.to_lowercase()).collect();
+        let here = self.get(id)?;
         let Some(mut lib) = read_library(&path) else {
-            if !had.is_empty() && self.file_gone(id) {
+            if here.graphics.iter().any(|g| !g.linked_files.is_empty()) && self.file_gone(id) {
                 let (named, _) = self.files_named(Some(id));
                 for g in self.libs.iter_mut().filter(|(i, _)| i == id).flat_map(|(_, lib)| &mut lib.graphics) {
                     g.linked_files.retain(|file| !named.contains_key(&file.to_lowercase()));
@@ -185,30 +286,78 @@ impl Libraries {
             }
             return None;
         };
-        let own = lib.owns_links(id);
-        let is_new = |file: &String| !had.contains(&file.to_lowercase());
-        let ask = lib.linked_files(None).iter().any(|file| !own || is_new(file));
-        let elsewhere = if ask { self.files_named(Some(id)).0 } else { HashMap::new() };
-        let stays = |key: &String| match elsewhere.get(key) {
-            None => true,
-            Some(true) => own && had.contains(key),
-            Some(false) => own || had.contains(key),
-        };
-        let mut seen = HashSet::new();
+        note(&lib);
+        self.refresh_other_claims(id, &lib);
+        let mut staying = self.links_to_keep(id, &lib, self.get(id)?);
         for g in &mut lib.graphics {
-            g.linked_files.retain(|file| {
-                let key = file.to_lowercase();
-                stays(&key) && seen.insert(key)
-            });
+            g.linked_files.retain(|file| staying.remove(&file.to_lowercase()));
         }
         lib.own_links(id);
-        for g in self.libs.iter_mut().filter(|(i, _)| i == id).flat_map(|(_, lib)| &mut lib.graphics) {
-            // A change first looks for linked files that this leaves out ([`Self::missed_links`]).
-            let there = lib.graphics.iter().find(|x| x.is_still(g));
-            g.linked_files = there.map(|x| x.linked_files.clone()).unwrap_or_default();
+        if let Some((_, here)) = self.libs.iter_mut().find(|(i, _)| i == id) {
+            for g in &mut here.graphics {
+                // A change first looks for linked files that this leaves out ([`Self::missed_links`]).
+                let there = lib.graphics.iter().find(|x| x.is_still(g));
+                g.linked_files = there.map(|x| x.linked_files.clone()).unwrap_or_default();
+            }
+            here.links_moved.clone_from(&lib.links_moved);
+            here.own_links(id);
         }
-        self.own_links(id);
         Some(lib)
+    }
+
+    /// The linked files of `lib` that no other library file has a better claim to, as [`Self::other_claims`] has them. On a
+    /// tie, keep a file only if it was here already, or if no library here has it and this one is the first here that
+    /// claims it as well, as [`Self::drop_shared_links`] chooses.
+    fn links_to_keep(&self, id: &str, lib: &Library, here: &Library) -> HashSet<String> {
+        let had: HashSet<_> = here.linked_files(None).into_iter().map(|file| file.to_lowercase()).collect();
+        let kept_here: HashSet<_> = self.libs.iter().flat_map(|(_, lib)| lib.linked_files(None)).map(|file| file.to_lowercase()).collect();
+        let mut named = FileClaims::new();
+        lib.add_claims(id, &mut named);
+        named
+            .into_iter()
+            .filter_map(|(file, mut claims)| {
+                let others = self.other_claims.iter().filter(|(other, _)| *other != id);
+                claims.extend(others.filter_map(|(_, (_, named))| named.get(&file)).flatten().cloned());
+                let best = best_claim(&claims)?;
+                let takes_tie = || had.contains(&file) || (!kept_here.contains(&file) && self.first_claimant(&claims).as_deref() == Some(id));
+                (best.index == 0 && (!best.tied || takes_tie())).then_some(file)
+            })
+            .collect()
+    }
+
+    /// The first library here, in the order of [`Self::libs`], with the best of `claims`.
+    fn first_claimant(&self, claims: &[LinkClaim]) -> Option<String> {
+        let place: HashMap<_, _> = self.libs.iter().enumerate().map(|(at, (id, _))| (id.as_str(), at)).collect();
+        let mut claims = claims.to_vec();
+        claims.retain(|claim| place.contains_key(claim.library.as_str()));
+        claims.sort_by_key(|claim| place.get(claim.library.as_str()).copied());
+        let best = best_claim(&claims)?;
+        claims.get(best.index).map(|claim| claim.library.clone())
+    }
+
+    /// Record a count above every claim to each file being moved, including unfinished moves. It is an error while a
+    /// library file can't be read, since a higher count in it would win once the file can be read again, and while the
+    /// folder is missing, for the files in it.
+    pub(super) fn next_link_moves(&self, from: &str, source: &Library, files: &[String]) -> Result<BTreeMap<String, LinkMove>> {
+        if files.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let (named, unread) = self.files_named(None);
+        if let Some(path) = unread.or_else(|| self.missing_dir()) {
+            return Err(EngineError::Other(format!(
+                "a graphic that is placed linked can't be moved to another library while `{path}` can't be read"
+            )));
+        }
+        files
+            .iter()
+            .map(|file| {
+                let claims = named.get(&file.to_lowercase()).into_iter().flatten();
+                let count = claims.filter_map(LinkClaim::count).chain(source.claim(from, file).count()).max().unwrap_or(0);
+                let count =
+                    count.checked_add(1).ok_or_else(|| EngineError::Other(format!("the linked file `{file}` has reached its move count limit")))?;
+                Ok((file.clone(), LinkMove { from: from.to_string(), count }))
+            })
+            .collect()
     }
 
     /// Give the graphics of library `id` the linked files that its file gives them ([`Self::read_again`]).
@@ -239,7 +388,7 @@ impl Libraries {
     /// Write the art `data` (base64) to the linked graphic's file `file`, unless it has it already.
     /// The folder is the app's own: automation roots don't apply, as for the library files. A file that was
     /// written whole, though its folder could not be flushed, is written, as a library's is.
-    pub(super) fn write_linked(&self, file: &str, data: &str) -> Result<()> {
+    fn write_linked(&self, file: &str, data: &str) -> std::result::Result<(), WriteFailed> {
         let Some(path) = self.linked_path(file) else { return Ok(()) };
         let bytes = art_bytes(data).ok_or_else(|| EngineError::Other("the graphic's data is damaged".into()))?;
         crate::file_access::unconfined(|| {
@@ -251,7 +400,7 @@ impl Libraries {
             }
             match fileio::write_file_leaving(&path, &bytes) {
                 Err(e) if e.left == fileio::Left::Written => log::warn!("{}", e.error),
-                written => written.map_err(|e| e.error)?,
+                written => written?,
             }
             Ok(())
         })
@@ -265,8 +414,8 @@ impl Libraries {
         if files.is_empty() {
             return vec![];
         }
-        let (named, all_read) = self.files_named(None);
-        if !all_read {
+        let (named, unread) = self.files_named(None);
+        if unread.is_some() {
             let why = "links to the deleted graphics still show their art: the linked files are kept while the library folder, or a library file that may name them, can't be read";
             return vec![why.into()];
         }
@@ -288,15 +437,21 @@ impl Libraries {
 
     /// Write the linked files of graphic `at` that don't have its art, after a save of it. A save that
     /// `changed` nothing writes them only while the library's file has the same art as here: another
-    /// window may have saved newer art.
-    pub(super) fn write_links_of(&mut self, at: &EditedItem, changed: bool) -> Result<()> {
+    /// window may have saved newer art. → a warning for each file that was not written: the library has the art
+    /// by then, and the next save tries again.
+    pub(super) fn write_links_of(&mut self, at: &EditedItem, changed: bool) -> Vec<String> {
         if at.item.kind != ItemKind::Graphic || (!changed && self.read_again(&at.library).is_none_or(|file| file.stored(&at.item) != self.stored(at)))
         {
-            return Ok(());
+            return vec![];
         }
-        let Some(g) = self.get(&at.library).and_then(|lib| lib.graphics.iter().find(|g| g.id == at.item.item)) else { return Ok(()) };
-        // One that fails does not keep the others from being written.
-        g.linked_files.iter().map(|file| self.write_linked(file, &g.data)).fold(Ok(()), Result::and)
+        let Some(g) = self.get(&at.library).and_then(|lib| lib.graphics.iter().find(|g| g.id == at.item.item)) else { return vec![] };
+        let failed = g.linked_files.iter().filter_map(|file| self.write_linked(file, &g.data).err());
+        failed
+            .map(|WriteFailed { left, error }| match left {
+                fileio::Left::Damaged => format!("the graphic was saved, but its linked file is damaged until the next save writes it: {error}"),
+                _ => format!("the graphic was saved, but its linked copies still show the art from before: {error}"),
+            })
+            .collect()
     }
 }
 
@@ -319,7 +474,7 @@ pub struct LinkedGraphic {
     pub library: String,
     /// Its id.
     pub item: String,
-    /// What reading its library again did to other documents that were open.
+    /// What reading its library again did to other documents that were open, or that its file can't be read.
     pub warning: Option<String>,
 }
 
@@ -335,10 +490,17 @@ impl Session {
         let at = self.libraries.graphic_of_file(name).ok_or_else(|| EngineError::Other(gone.into()))?;
         // The id alone could be that of an earlier graphic here.
         let known = self.libraries.get(&at.library).is_some_and(|lib| lib.graphics.iter().any(|g| g.id == at.item.item && g.has_file(name)));
+        let unreadable = "the library's file can't be read: the graphic opens as this window has it, and saving a change to it is an error until the file can be read";
         let mut warning = None;
-        if !(known && self.docs.iter().any(|st| self.libraries.edited_in(st) == Some(&at))) {
-            // A file that can't be read leaves the graphic as it is here.
-            let differ = self.libraries.take_from_file(&at, true).unwrap_or_default();
+        if known && self.docs.iter().any(|st| self.libraries.edited_in(st) == Some(&at)) {
+            if self.libraries.path(&at.library).is_some_and(|path| read_library(&path).is_none()) && !self.libraries.file_gone(&at.library) {
+                warning = Some(unreadable.to_string());
+            }
+        } else {
+            let differ = self.libraries.take_from_file(&at, true).unwrap_or_else(|_| {
+                warning = Some(unreadable.to_string());
+                vec![]
+            });
             if differ.iter().any(|item| open_to_edit(self, item)) {
                 let why = "items open for editing were changed or deleted in the library's file, which was read again: save their documents to files of their own to keep them";
                 warning = Some(why.to_string());
@@ -368,6 +530,16 @@ pub(super) fn keep_links(s: &mut Session, id: &str) -> Result<()> {
 }
 
 impl Library {
+    /// The first graphic that names this lowercase linked file name, and the name as stored.
+    fn naming(&self, id: &str, name: &str) -> Option<(EditedItem, &str)> {
+        let (g, file) = self.graphics.iter().find_map(|g| {
+            let file = g.linked_files.iter().find(|file| file.to_lowercase() == name)?;
+            Some((g, file.as_str()))
+        })?;
+        let at = EditedItem { library: id.to_string(), item: ItemRef { kind: ItemKind::Graphic, item: g.id.clone() } };
+        Some((at, file))
+    }
+
     /// The linked files of its graphics `refs` names, or of all without `refs`.
     pub(super) fn linked_files(&self, refs: Option<&[ItemRef]>) -> Vec<String> {
         let wanted = |g: &LibraryGraphic| refs.is_none_or(|refs| refs.iter().any(|r| r.kind == ItemKind::Graphic && r.item == g.id));
@@ -379,23 +551,41 @@ impl Library {
         self.links_owner.as_deref() == Some(id)
     }
 
+    /// How library `id` names the linked file `file`.
+    fn claim(&self, id: &str, file: &str) -> LinkClaim {
+        LinkClaim { library: id.to_string(), owned: self.owns_links(id), movement: self.links_moved.get(file).cloned() }
+    }
+
+    /// Add one claim per linked file from this library.
+    fn add_claims(&self, id: &str, named: &mut FileClaims) {
+        for file in self.linked_files(None) {
+            let claims = named.entry(file.to_lowercase()).or_default();
+            if claims.last().is_none_or(|claim| claim.library != id) {
+                claims.push(self.claim(id, &file));
+            }
+        }
+    }
+
     /// The linked files it has belong to it, as library `id`, from now on.
     fn own_links(&mut self, id: &str) {
-        let any = self.graphics.iter().any(|g| !g.linked_files.is_empty());
-        self.links_owner = any.then(|| id.to_string());
+        let files: HashSet<String> = self.linked_files(None).into_iter().collect();
+        self.links_owner = (!files.is_empty()).then(|| id.to_string());
+        self.links_moved.retain(|file, _| files.contains(file));
     }
 
     /// Without the linked files, which stay with the graphics this library's were copied from.
     pub(super) fn forget_links(&mut self) {
         self.links_owner = None;
+        self.links_moved.clear();
         for g in &mut self.graphics {
             g.linked_files.clear();
         }
     }
 
-    /// Give the graphics it had already the linked files `links` of the graphics it received as them (`got`,
-    /// in the order of `links`) → the files given.
-    pub(super) fn take_over_links(&mut self, got: &[Received], links: Vec<Vec<String>>) -> Vec<String> {
+    /// Record the moves and give existing graphics the links of the graphics merged into them.
+    /// Return the files given to those graphics.
+    pub(super) fn take_over_links(&mut self, got: &[Received], links: Vec<Vec<String>>, moved: BTreeMap<String, LinkMove>) -> Vec<String> {
+        self.links_moved.extend(moved);
         let mut given = vec![];
         for (now, files) in got.iter().filter(|x| x.r.kind == ItemKind::Graphic).zip(links).filter(|(now, _)| now.existing) {
             if let Some(g) = self.graphics.iter_mut().find(|g| g.id == now.r.item) {
@@ -534,7 +724,7 @@ fn linked_file(s: &mut Session, p: &Value, cmd: &str) -> Result<(String, String,
     if let Err(e) = s.libraries.write_linked(&file, &data) {
         // One cut short would stay with no library that names it.
         let left = if is_new { s.libraries.remove_new(file, false) } else { vec![] };
-        return Err(with_reasons(e, &left));
+        return Err(with_reasons(e.error, &left));
     }
     Ok((path, name, is_new.then_some(NewFile { at, file, data })))
 }
@@ -552,8 +742,54 @@ mod tests {
         std::fs::write(&file, b"").unwrap();
         for (path, kept) in [(file, true), (dir.join("missing"), false)] {
             let libraries = Libraries { dir: Some(path.to_string_lossy().into_owned()), ..Default::default() };
-            assert_eq!(libraries.files_named(None).1, !kept);
+            assert_eq!(libraries.files_named(None).1, libraries.dir.clone().filter(|_| kept));
             assert_eq!(libraries.discard_linked(vec!["Logo-1.vectorcraft".into()]).len(), usize::from(kept));
         }
+    }
+
+    /// Two library files that claim a linked file alike: the library that has it here keeps it, and when none
+    /// does the first one takes it, as after a restart.
+    #[test]
+    fn a_tied_linked_file_goes_to_the_first_library_when_none_has_it() {
+        const FILE: &str = "Logo-1.vectorcraft";
+        let library = |id: &str, files: &[&str]| {
+            let graphic = LibraryGraphic {
+                id: "1".into(),
+                name: "Logo".into(),
+                width: 10.0,
+                height: 10.0,
+                data: String::new(),
+                thumbnail: String::new(),
+                linked_files: files.iter().map(|file| (*file).to_string()).collect(),
+            };
+            let mut lib = Library { name: id.into(), graphics: vec![graphic], ..Default::default() };
+            lib.own_links(id);
+            lib
+        };
+        for (held_by, want) in [(None, "A"), (Some("A"), "A"), (Some("B"), "B")] {
+            let here = |id: &str| library(id, if held_by == Some(id) { &[FILE] } else { &[] });
+            let mut libraries = Libraries { libs: ["A", "B"].map(|id| (id.to_string(), here(id))).into(), ..Default::default() };
+            for id in ["A", "B"] {
+                let mut named = FileClaims::new();
+                library(id, &[FILE]).add_claims(id, &mut named);
+                let stamp = SourceStamp { size: 1, modified: None, link_time: Some(1) };
+                libraries.other_claims.insert(id.into(), (stamp, named));
+            }
+            for id in ["A", "B"] {
+                let kept = libraries.links_to_keep(id, &library(id, &[FILE]), &here(id));
+                assert_eq!(kept.contains(&FILE.to_lowercase()), id == want, "library {id}, held by {held_by:?}");
+            }
+        }
+    }
+
+    /// The libraries of another folder can have the ids and file stamps of those before.
+    #[test]
+    fn another_library_folder_starts_without_the_claims_of_the_one_before() {
+        let dir = vectorcraft_testkit::TempDir::new("library-linked-other-folder");
+        let mut libraries = Libraries::default();
+        let stamp = SourceStamp { size: 1, modified: None, link_time: Some(1) };
+        libraries.other_claims.insert("Brand".into(), (stamp, FileClaims::new()));
+        libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
+        assert_eq!(libraries.other_claims.len(), 0);
     }
 }

@@ -429,6 +429,23 @@ fn large_table_ink_profile() -> Vec<u8> {
     icc
 }
 
+/// The CMYK profile a file embeds is read once: the conversion of its inks holds the profile that the
+/// warnings and the images are made from.
+#[test]
+fn the_embedded_cmyk_profile_is_read_once() {
+    let planes: [&[u8]; 4] = [&[0], &[255], &[255], &[255]];
+    let bytes = psd(1, 4, (1, 1), 8, 4, &[], &icc_resource(&black_ink_only_profile()), &[], &raw(&planes));
+    let file = PsdSource::from(&bytes);
+    let h = file.header().unwrap();
+    let convert = psdread::ink_converter(h);
+    let cyan = convert([1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(cyan.map(|v| v > 0.99), [true; 3], "the profile's cyan prints nothing: {cyan:?}");
+    let profile = psdread::cmyk_profile(h).unwrap().unwrap().read.profile.unwrap();
+    let held = std::sync::Arc::strong_count(&profile);
+    drop(convert);
+    assert_eq!(std::sync::Arc::strong_count(&profile), held - 1);
+}
+
 /// A CMYK profile that nothing converts into can't show the inks of a merged image that comes in as
 /// RGB, and the image says so. A readable profile with trailing padding also gives a note on
 /// conversion. An image that keeps its inks carries either profile with no note. Even under Convert

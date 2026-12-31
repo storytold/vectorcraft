@@ -461,9 +461,9 @@ impl Document {
     /// a new link ([`Self::link_given`]).
     pub fn set_fresh_id(&mut self, n: &mut Node) {
         n.id = self.alloc_id();
-        // Only art with the id 0 uses the flag.
+        // Only art with the id 0 uses the flags.
         if let Some(extras) = n.extras_if_any() {
-            extras.clip_apart = false;
+            (extras.clip_apart, extras.solid_art) = (false, false);
         }
         let linked = match &n.kind {
             NodeKind::Image(im) => im.link.is_some(),
@@ -477,6 +477,11 @@ impl Document {
 
     pub fn peek_next_id(&self) -> u64 {
         self.next_id
+    }
+
+    /// How many ids are left to give out.
+    pub fn ids_left(&self) -> u64 {
+        MAX_NEXT_ID.saturating_sub(self.next_id)
     }
 
     /// Makes the next id at least `id`, so ids below it are not given out again.

@@ -26,7 +26,11 @@ pub(super) fn detail(app: &VectorcraftApp, name: &str) -> Vec<Detail> {
     let title = if builtin { tl!(DEFAULT_PRESET).to_string() } else { name.to_string() };
     let mut out = vec![Detail::Title(title), Detail::Note(crate::i18n::fmt(tl!("Differences from {preset}:"), &[("preset", tl!(DEFAULT_PRESET))]))];
     let settings = app.session.prefs.print_presets.iter().find(|p| p.name == name).map(|p| &p.settings);
-    let mut changed = settings.map(|s| changes(s, &Default::default())).unwrap_or_default();
+    let mut changed = settings.map(|s| changes(s, &app.session.default_print_settings())).unwrap_or_default();
+    // Width and Height print only with custom paper: another paper has its own size.
+    if settings.is_some_and(|s| s.media.size().is_some()) {
+        changed.retain(|c| c["option"] != "width" && c["option"] != "height");
+    }
     changed.sort_by_key(|c| section_of(c["option"].as_str().unwrap_or_default()).0);
     labelled(&mut changed);
     // Lengths in the unit the Print dialog opens with.

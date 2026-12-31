@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::appearance::{Dash, StrokeLayer};
 use vectorcraft_doc::{Appearance, AppearanceItem, Arrowhead, Node, NodeKind};
-use vectorcraft_tools::builder::{clip_area, is_clip_input, node_outline};
+use vectorcraft_tools::builder::{self, is_clip_input, node_outline};
 use vectorcraft_tools::{Mods, Overlay, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
@@ -23,6 +23,11 @@ fn rect(s: &mut Session, x: f64, y: f64, w: f64, h: f64) -> NodeId {
 
 fn node(s: &Session, id: NodeId) -> Node {
     s.doc().unwrap().doc.node(id).cloned().unwrap()
+}
+
+/// The area that clip group `n` shows in the document of `s`, with its fill rule.
+fn clip_area(s: &Session, n: &Node) -> Option<(craft_geom::PathData, craft_geom::FillRule)> {
+    builder::clip_area(&s.doc().unwrap().doc, n)
 }
 
 fn paint(s: &mut Session, id: NodeId, fill: Paint, stroke: Paint) {
@@ -120,7 +125,7 @@ fn shape_builder_delete_cuts_the_clipping_path() {
     assert_eq!(ids.len(), 2, "{r}");
     assert!(ids.contains(&b), "the square is not touched");
     let left = node(&s, *ids.iter().find(|i| **i != b).unwrap());
-    assert!(is_input(&s, &left) && near(area(clip_area(&left).unwrap()), 5000.0), "{left:?}");
+    assert!(is_input(&s, &left) && near(area(clip_area(&s, &left).unwrap()), 5000.0), "{left:?}");
     assert_eq!(members(&left), 11, "the ten strips and the clipping path");
     assert!(left.clipping_path().unwrap().is_clipping_path());
     let r = s.execute("shapeBuilder.merge", &json!({"ids": [left.id.0], "points": [[75, 50]], "erase": true})).unwrap();
@@ -142,14 +147,14 @@ fn shape_builder_delete_replaces_a_group_mask_with_a_clipping_path() {
     let group = NodeId(group["id"].as_u64().unwrap());
     let clipped = node(&s, group);
     assert!(matches!(clipped.clipping_path().unwrap().kind, NodeKind::Group { .. }));
-    assert!(near(area(clip_area(&clipped).unwrap()), 6000.0));
+    assert!(near(area(clip_area(&s, &clipped).unwrap()), 6000.0));
 
     let cutter = rect(&mut s, 50.0, 0.0, 50.0, 100.0);
     let r = s.execute("shapeBuilder.merge", &json!({"ids": [group.0, cutter.0], "points": [[65, 50]], "erase": true})).unwrap();
     let left = r["ids"].as_array().unwrap().iter().filter_map(Value::as_u64).map(|id| node(&s, NodeId(id))).find(|n| n.clips()).unwrap();
     let mask = left.clipping_path().unwrap();
     assert!(mask.is_clipping_path() && matches!(mask.kind, NodeKind::Path { .. }));
-    let (path, rule) = clip_area(&left).unwrap();
+    let (path, rule) = clip_area(&s, &left).unwrap();
     let bounds = path.bounds().unwrap();
     assert!(near(bounds.x0, 20.0) && near(bounds.x1, 50.0), "{bounds:?}");
     assert!(near(area((path, rule)), 3000.0));
@@ -221,7 +226,7 @@ fn shape_builder_merge_takes_the_look_of_clipped_art() {
     let ids = json!([g.0, b.0]);
     let r = s.execute("shapeBuilder.merge", &json!({"ids": ids, "points": [[25, 50]]})).unwrap();
     let merged = node(&s, NodeId(r["merged"].as_u64().unwrap()));
-    assert!(is_input(&s, &merged) && near(area(clip_area(&merged).unwrap()), 5000.0), "{merged:?}");
+    assert!(is_input(&s, &merged) && near(area(clip_area(&s, &merged).unwrap()), 5000.0), "{merged:?}");
     assert_eq!(members(&merged), 11);
     s.execute("edit.undo", &json!({})).unwrap();
 
@@ -251,7 +256,7 @@ fn nested_clip_groups_show_the_overlap_of_their_masks() {
     let r = s.execute("shapeBuilder.merge", &json!({"ids": [outer.0, cutter.0], "points": [[90, 50]], "erase": true})).unwrap();
     assert_eq!(r["regions"], 1);
     let left = node(&s, outer).children().unwrap().iter().find(|c| is_input(&s, c)).cloned().expect("the inner group");
-    assert!(near(area(clip_area(&left).unwrap()), 4000.0), "{left:?}");
+    assert!(near(area(clip_area(&s, &left).unwrap()), 4000.0), "{left:?}");
 }
 
 #[test]
@@ -366,7 +371,7 @@ fn shape_builder_keeps_a_hidden_stroke_of_a_shaper_group_clipped() {
     assert_eq!(strokes.len(), 1);
     let around = doc.node(doc.parent_of(strokes[0]).unwrap()).unwrap();
     assert!(matches!(around.kind, NodeKind::Group { clip: true, .. }), "{around:?}");
-    assert!(near(area(clip_area(around).unwrap()), 5000.0));
+    assert!(near(area(clip_area(&s, around).unwrap()), 5000.0));
 }
 
 /// Two hidden members of one clip group in a Shaper group stay in one copy of it when another member is cut, so

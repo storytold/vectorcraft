@@ -10,10 +10,12 @@ use craft_objects::model::{
 };
 use craft_objects::{Payload, model::Paint as CoPaint};
 use serde_json::json;
-use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint, Swatch, cms};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint, Swatch, cms};
 use vectorcraft_doc::appearance::{AppearanceItem, LineCap, LineJoin, StrokeAlign, StrokeGradientMode, StrokeLayer};
+use vectorcraft_doc::inks::{self, SpotInks};
+use vectorcraft_doc::swatches::{node_paints, node_paints_mut};
 use vectorcraft_doc::text::TypeStyles;
-use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Knockout, Node, NodeKind, Scaling};
+use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, ImageObject, Knockout, Node, NodeKind, Scaling};
 use vectorcraft_render::effects;
 
 use super::super::{Clipboard, SymbolOptions};
@@ -33,6 +35,8 @@ const MIN_FALLBACK_SCALE: f64 = 0.01;
 /// The most distorted images that a fallback holds as images of their own. The fallback of an object
 /// with more is a PNG of the whole object.
 const MAX_DISTORTED_IMAGES: usize = 16;
+/// The most stops a copy adds to its gradients. An object whose gradients need more gets a fallback.
+const MAX_ADDED_STOPS: usize = 1 << 19;
 
 /// The features of VectorCraft objects the format's core can't carry. A node that has one lists
 /// it in `requires`; no reader knows these names, so every reader draws the node's fallback.
@@ -98,13 +102,18 @@ pub(super) struct Mark {
     images: usize,
     stored_image_bytes: usize,
     swatches: usize,
+    /// The swatches of [`Writer::doc`].
+    resource_swatches: usize,
     /// The room for symbol art ([`SymbolBudget::left`]).
     room: u64,
+    stop_room: usize,
 }
 
 pub(super) struct Writer<'a> {
     pub(super) clip: &'a Clipboard,
-    /// The objects' resources (swatches, symbols, patterns, images, brushes) as a document.
+    /// The objects' resources (swatches, symbols, patterns, images, brushes) as a document. Its swatches
+    /// are those of the objects, those of the Normal styles that their text styles lie over, and then
+    /// those of the placed files that fallbacks show the art of ([`adopt_swatches`]).
     pub(super) doc: Document,
     /// The objects' text styles, over the Normal ones they were copied with.
     pub(super) styles: TypeStyles,
@@ -134,6 +143,9 @@ pub(super) struct Writer<'a> {
     showing: Vec<String>,
     /// The symbol art that the copy may still make. An instance that shows more is written as a PNG.
     pub(super) symbols: SymbolBudget,
+    /// How many more stops the copy may add to match the document's gradient colors
+    /// ([`Self::as_mixed`]). An object whose gradients need more gets a fallback.
+    pub(super) stop_room: usize,
     /// The copy goes without this format because its fallbacks draw too much symbol art.
     left_out: bool,
     /// The requirements of the objects written without a fallback. The fallback of an object that holds
@@ -147,6 +159,9 @@ impl<'a> Writer<'a> {
         // Colors convert through [`Self::color_spaces`], not through the profiles assigned to it.
         let mut doc = clip.shown_document();
         doc.color_profiles = Default::default();
+        // Without the swatches of a new document: a placed file's ink can have the name of one ("White").
+        doc.swatches = clip.swatches.iter().chain(&clip.normal_type.swatches).cloned().collect::<Vec<_>>().into();
+        doc.swatch_groups = Default::default();
         // Expanded fallbacks hold their effects as images: at most as fine as [`Self::rendered`]'s.
         doc.raster_effects_ppi = doc.raster_effects_ppi.min(FALLBACK_SCALE * 72.0);
         let mut w = Self {
@@ -165,6 +180,7 @@ impl<'a> Writer<'a> {
             clipping: false,
             showing: Vec::new(),
             symbols: SymbolBudget::default(),
+            stop_room: MAX_ADDED_STOPS,
             left_out: false,
             missing: Vec::new(),
         };
@@ -182,7 +198,8 @@ impl<'a> Writer<'a> {
         cms::for_document(rgb.filter(|_| self.profiles[0].is_some()).or(Some(cms::SRGB)), cmyk)
     }
 
-    pub(super) fn payload(mut self) -> Option<Payload> {
+    /// The clipboard's objects, or what a Copy says when it goes without this format.
+    pub(super) fn payload(mut self) -> Result<Payload, &'static str> {
         let origin = self.clip.source_artboard.map_or(Point::ZERO, |r| r.origin());
         let to_page = Affine::translate(-origin.to_vec2());
         // Document ids are only unique within a process.
@@ -196,17 +213,21 @@ impl<'a> Writer<'a> {
         let mut bounds: Option<Rect> = None;
         // As [`Self::doc`] holds them: the payload keeps no links of the variants of a symbol.
         let clip = self.clip.with_template_names();
+        let mut masks = vectorcraft_doc::TransformedMasks::default();
         for n in &clip.nodes {
             let mut n = n.clone();
             if origin != Point::ZERO {
-                n.transform(to_page, false);
+                n.transform_with(to_page, false, &mut masks);
             }
             if let Some(b) = n.geometric_bounds() {
                 bounds = Some(bounds.map_or(b, |a| a.union(b)));
             }
             roots.extend(self.node(&n, false, Mode::Full, &mut Vec::new()));
-            if self.over_offer_limit() || !self.missing.is_empty() {
-                return None;
+            if self.over_offer_limit() {
+                return Err(super::TOO_MUCH_FOR_OBJECTS);
+            }
+            if !self.missing.is_empty() {
+                return Err(super::NO_FALLBACK_FOR_OBJECTS);
             }
         }
         self.join_text_threads(&mut roots);
@@ -215,7 +236,7 @@ impl<'a> Writer<'a> {
         for file in self.images.into_files() {
             self.payload.add_asset(file.mime, file.bytes);
         }
-        Some(self.payload)
+        Ok(self.payload)
     }
 
     /// What the writer holds now, for [`Self::drop_since`].
@@ -224,12 +245,15 @@ impl<'a> Writer<'a> {
             images: self.images.len(),
             stored_image_bytes: self.stored_image_bytes,
             swatches: self.payload.swatches.len(),
+            resource_swatches: self.doc.swatches.len(),
             room: self.symbols.left(),
+            stop_room: self.stop_room,
         }
     }
 
     /// Drop what the nodes written in [`Mode::Core`] since `mark` added to the payload, when the payload
-    /// goes without those nodes: the images and swatches that no node had before. The room for symbol
+    /// goes without those nodes: the images and swatches that no node had before, with the swatches that
+    /// their placed files brought to [`Self::doc`]. The room for symbol
     /// art is given back too, and counts with the fallbacks ([`SymbolBudget::give_back`]). Nodes of the
     /// core kinds add no stories, fonts or text styles. Their ids are not used again.
     pub(super) fn drop_since(&mut self, mark: Mark) {
@@ -238,7 +262,13 @@ impl<'a> Writer<'a> {
         for swatch in self.payload.swatches.drain(mark.swatches..) {
             self.swatches.remove(&swatch.name);
         }
+        if self.doc.swatches.len() > mark.resource_swatches {
+            for swatch in self.doc.swatches.drain(mark.resource_swatches..) {
+                self.doc.tint_sources.remove(&swatch.name);
+            }
+        }
         self.symbols.give_back(mark.room);
+        self.stop_room = mark.stop_room;
     }
 
     fn over_offer_limit(&self) -> bool {
@@ -550,7 +580,7 @@ impl<'a> Writer<'a> {
             if paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() {
                 own.push(needs::CLIP_PAINT);
             }
-            if c.clips_by_overlap() {
+            if c.holds_clip_overlap() {
                 own.push(needs::CLIP_OVERLAP);
             }
         }
@@ -677,9 +707,10 @@ impl<'a> Writer<'a> {
             Paint::None => CoPaint::None,
             Paint::Solid { color, swatch, tint } => {
                 let linked = swatch.as_deref().and_then(|s| self.swatch(s));
-                let spot = swatch.as_deref().filter(|s| carried(self.clip, s).is_some_and(|w| w.spot));
+                let entry = linked.and_then(|id| self.payload.swatches.get(usize::try_from(id.0).ok()?));
+                let spot = entry.filter(|w| w.spot).map(|w| w.name.clone());
                 let mut colour = self.colour(color);
-                colour.spot = spot.map(String::from);
+                colour.spot = spot;
                 CoPaint::Solid(Solid { colour, opacity, swatch: linked, tint: linked.map(|_| f64::from(*tint)) })
             }
             Paint::Gradient(g) => self.gradient(g, opacity, bounds, own),
@@ -714,6 +745,15 @@ impl<'a> Writer<'a> {
                 GradientShape::Radial
             }
         };
+        let mixed = self.as_mixed(gr);
+        if let Some(mixed) = &mixed {
+            let Some(room) = self.stop_room.checked_sub(mixed.stops.len().saturating_sub(gr.stops.len())) else {
+                own.push(needs::GRADIENT_METHOD);
+                return CoPaint::None;
+            };
+            self.stop_room = room;
+        }
+        let gr = mixed.as_ref().unwrap_or(gr);
         if !gr.spread.is_pad() {
             own.push(needs::GRADIENT_SPREAD);
         }
@@ -723,14 +763,14 @@ impl<'a> Writer<'a> {
         if !gr.painted_midpoints().is_straight() {
             own.push(needs::GRADIENT_MIDPOINTS);
         }
-        // The stops of one gradient share a colour space: the first stop's.
-        let model = gr.stops.first().map(|s| s.color.model());
+        // Stops of different models mix in display RGB.
+        let model = one_model(gr).unwrap_or(cms::Model::Rgb);
         let stops = gr
             .stops
             .iter()
             .map(|s| Stop {
                 offset: f64::from(s.offset),
-                colour: self.colour(&model.map_or(s.color, |m| s.color.in_model(m))),
+                colour: self.colour(&s.color.in_model_separated(model)),
                 opacity: f64::from(s.opacity) * opacity,
                 midpoint: f64::from(s.midpoint),
             })
@@ -747,6 +787,20 @@ impl<'a> Writer<'a> {
         CoPaint::Gradient(out)
     }
 
+    /// `g` with stops that the format mixes as the canvas mixes `g`, which has no inks and one color
+    /// space for all stops: two spot inks side by side are printed over each other
+    /// ([`SpotInks::mixed`]), and in a CMYK document stops of different models are separated into inks
+    /// ([`Gradient::in_inks`]). `None` when `g` stays as it is.
+    fn as_mixed(&self, g: &Gradient) -> Option<Gradient> {
+        let cmyk = self.doc.color_mode == ColorMode::Cmyk;
+        let held = |name: &str| self.doc.swatches.iter().find(|s| s.name == name);
+        let ink = |name: &str| held(name).and_then(inks::swatch_ink).map(|c| self.doc.linked_color(c, true));
+        let mixed = if g.mixes_inks() { SpotInks::among(g, cmyk, ink).and_then(|inks| inks.mixed(g)) } else { None };
+        let shown = mixed.as_ref().unwrap_or(g);
+        let separated = if cmyk && one_model(shown).is_none() { shown.in_inks(Color::inks) } else { None };
+        separated.or(mixed)
+    }
+
     fn colour(&self, c: &Color) -> Colour {
         let (space, components, profile) = match *c {
             Color::Rgb { r, g, b } => (ColourSpace::Rgb, vec![r, g, b], self.profiles[0]),
@@ -758,13 +812,14 @@ impl<'a> Writer<'a> {
         Colour { space, components: components.into_iter().map(f64::from).collect(), profile, spot: None }
     }
 
-    /// The swatch table's entry for the clipboard's swatch `name`, added on first use; `None`
-    /// for a swatch the clipboard doesn't carry (the built-in [Registration]).
+    /// The swatch table's entry for the swatch `name` of [`Self::doc`], added on first use; `None`
+    /// for a swatch it doesn't have (the built-in [Registration]), and for one whose gradient has no
+    /// room for its stops: the paints that use it are written without the link.
     fn swatch(&mut self, name: &str) -> Option<SwatchId> {
         if let Some(id) = self.swatches.get(name) {
             return *id;
         }
-        let Some(sw) = carried(self.clip, name) else {
+        let Some(sw) = self.doc.swatches.iter().find(|s| s.name == name).cloned() else {
             self.swatches.insert(name.to_string(), None);
             return None;
         };
@@ -773,7 +828,14 @@ impl<'a> Writer<'a> {
         self.swatches.insert(name.to_string(), Some(id));
         self.payload.swatches.push(co::Swatch { name: sw.name.clone(), global: sw.global, spot: sw.spot, ..co::Swatch::default() });
         // A swatch's paint has no place on the page; what it can't carry its users' fallbacks show.
-        let mut paint = self.paint(&sw.paint, 1.0, None, &mut Vec::new());
+        let mut lost = Vec::new();
+        let mut paint = self.paint(&sw.paint, 1.0, None, &mut lost);
+        // Without room for its stops, [`Self::gradient`] gives no paint and adds no other swatch.
+        if matches!(paint, CoPaint::None) && lost.contains(&needs::GRADIENT_METHOD) {
+            self.payload.swatches.pop();
+            self.swatches.remove(name);
+            return None;
+        }
         if let CoPaint::Solid(s) = &mut paint {
             if sw.spot {
                 s.colour.spot = Some(sw.name.clone());
@@ -900,7 +962,8 @@ impl<'a> Writer<'a> {
     /// symbol instances, blends, repeats and placed documents ([`expand_painting`]). The symbol
     /// instances that Expand leaves are the art they show ([`draw_instances`]). The images of an object
     /// that holds a distorted one retain their pixels. When there are distorted images, the returned
-    /// clipboard supplies the resources of the document Expand ran in.
+    /// clipboard supplies the resources of the document Expand ran in. [`Self::doc`] gets the swatches
+    /// of the placed files that the art links to ([`adopt_swatches`]).
     fn expanded(&mut self, n: &Node) -> Option<(Vec<Node>, Option<Clipboard>)> {
         self.count_fallback(n, false)?;
         let shows = self.symbols.room_for(&self.doc, n).ok()? > 0;
@@ -961,6 +1024,9 @@ impl<'a> Writer<'a> {
                 if holds_instance(n) {
                     draw_instances(n, &st.doc, &mut Vec::new(), &mut self.symbols).ok()?;
                 }
+                if mixes_inks(n) {
+                    mix_inks(n, &st.doc, &mut self.stop_room)?;
+                }
                 if distorted_images(n) > 0 {
                     distorted = true;
                     hold_pixels(n, &st.doc);
@@ -974,6 +1040,7 @@ impl<'a> Writer<'a> {
                 clip.symbol_variants.extend(st.doc.symbol_variants());
                 clip
             });
+            adopt_swatches(&mut self.doc, &st.doc, &mut self.swatches);
             Some((nodes, clip))
         })();
         if s.doc().is_ok_and(|st| st.doc.symbols.len() != self.doc.symbols.len()) {
@@ -1099,26 +1166,32 @@ impl<'a> Writer<'a> {
 }
 
 /// What `n`, a piece that a Warp effect or the drawing of a distorted image cut from an image, shows:
-/// itself, or what its clip group clips. `None` for other objects.
+/// itself, or the lowest object its clip group clips, below or above the clipping path. A piece with
+/// more art over that object is still a piece: it can knock out its whole outline, which the core cannot
+/// carry. `None` for other objects and for a clip group that clips nothing.
 fn piece_art(n: &Node) -> Option<&Node> {
     if !n.extras().warp_piece {
         return None;
     }
     match &n.kind {
         NodeKind::Image(_) => Some(n),
-        NodeKind::Group { children, clip: true } => children.get(1).map(|c| &**c),
+        NodeKind::Group { children, clip: true } => {
+            let (_, mut clipped) = vectorcraft_doc::split_clipping_path(children)?;
+            clipped.next().map(|c| &**c)
+        }
         _ => None,
     }
 }
 
 /// Whether `n` is the art that draws a distorted image ([`vectorcraft_doc::image_quad::distorted_art`]),
 /// into which Expand cuts one under an effect: pieces of the image that a path with its four corners
-/// clips, in a group of its own or not.
+/// clips from below or above them, in a group of its own or not.
 fn is_cut_image(n: &Node) -> bool {
     let NodeKind::Group { children, clip } = &n.kind else { return false };
     match (&children[..], clip) {
         ([only], false) => is_cut_image(only),
-        ([edge, mesh], true) => {
+        ([below, above], true) => {
+            let (edge, mesh) = if n.clipping_path_index() == Some(1) { (above, below) } else { (below, above) };
             let corners = edge.path_data().is_some_and(|p| matches!(&p.subpaths[..], [sub] if sub.closed && sub.anchors.len() == 4));
             let NodeKind::Group { children: pieces, clip: false } = &mesh.kind else { return false };
             corners && !pieces.is_empty() && pieces.iter().all(|c| c.warp_piece_image().is_some())
@@ -1300,6 +1373,35 @@ fn paint_groups_in(doc: &mut Document, id: vectorcraft_doc::NodeId, symbols: &mu
     Ok(())
 }
 
+/// The color model that the stops of `g` share; `None` when they have different ones, or without stops.
+fn one_model(g: &Gradient) -> Option<cms::Model> {
+    let mut models = g.stops.iter().map(|s| s.color.model());
+    let first = models.next()?;
+    models.all(|m| m == first).then_some(first)
+}
+
+/// Whether `n` or one of its members has a gradient that can mix inks ([`Gradient::mixes_inks`]). Masks
+/// are left out.
+fn mixes_inks(n: &Node) -> bool {
+    node_paints(n).any(|p| matches!(p, Paint::Gradient(g) if g.gradient.mixes_inks())) || n.children().into_iter().flatten().any(|c| mixes_inks(c))
+}
+
+/// Give the gradients of `n` and its members the stops that show the spot inks of `doc` printed over
+/// each other ([`inks::shown_gradient`]): the swatches of a placed document are in the document that
+/// Expand ran in, not in the clipboard. Masks stay, since the canvas mixes their inks in display
+/// colors. The added stops are taken from `room`, and this fails without room for them.
+fn mix_inks(n: &mut Node, doc: &Document, room: &mut usize) -> Option<()> {
+    for p in node_paints_mut(n) {
+        if let Paint::Gradient(g) = p
+            && let Some(shown) = inks::shown_gradient(doc, &g.gradient)
+        {
+            *room = room.checked_sub(shown.stops.len().saturating_sub(g.gradient.stops.len()))?;
+            g.gradient = shown;
+        }
+    }
+    n.children_mut().into_iter().flatten().try_for_each(|c| mix_inks(Arc::make_mut(c), doc, room))
+}
+
 /// Give each image in `n`, its masks included, the pixels that `doc` has for it.
 fn hold_pixels(n: &mut Node, doc: &Document) {
     if let NodeKind::Image(im) = &mut n.kind
@@ -1407,10 +1509,27 @@ fn may_paint(n: &Node) -> bool {
     n.children().is_none() || unknown(n) || !effects::member_shapes(None, n).is_empty()
 }
 
-/// The swatch `name` that `clip` carries for its objects or for the Normal styles its text styles
-/// lie over.
-fn carried<'a>(clip: &'a Clipboard, name: &str) -> Option<&'a Swatch> {
-    clip.swatches.iter().chain(&clip.normal_type.swatches).find(|s| s.name == name)
+/// Gives `doc`, a copy's resources, the color and gradient swatches that `expanded` has besides: Expand
+/// ran in a copy of `doc` and took them, under names that `doc` doesn't use, from the placed files whose
+/// art it made. The art of the next placed file is compared with them, so it shares those it defines
+/// alike. `written` has the entries of the names looked up so far, and forgets that it had none for one
+/// of these.
+fn adopt_swatches(doc: &mut Document, expanded: &Document, written: &mut HashMap<String, Option<SwatchId>>) {
+    if expanded.swatches.len() <= doc.swatches.len() {
+        return;
+    }
+    let held: std::collections::HashSet<&str> = doc.swatches.iter().map(|w| w.name.as_str()).collect();
+    let new = |w: &&Swatch| !matches!(w.paint, Paint::Pattern { .. }) && !held.contains(w.name.as_str());
+    let added: Vec<Swatch> = expanded.swatches.iter().filter(new).cloned().collect();
+    for w in &added {
+        if let Some(source) = expanded.tint_sources.get(&w.name) {
+            doc.tint_sources.insert(w.name.clone(), *source);
+        }
+        if written.get(&w.name).is_some_and(Option::is_none) {
+            written.remove(&w.name);
+        }
+    }
+    doc.swatches.extend(added);
 }
 
 /// `n` without its own opacity, blending, visibility and lock, which the node of a fallback keeps.

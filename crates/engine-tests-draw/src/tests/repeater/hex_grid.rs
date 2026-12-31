@@ -303,6 +303,196 @@ fn replacing_a_hex_grid_source_refits_the_cell_and_spacing() {
     assert_eq!(s.execute("object.repeater.sources", &json!({"id": id.0})).unwrap(), sources);
 }
 
+/// A regular hexagon 20 points across its flats, turned clockwise by `turn` degrees from one with a corner at the top.
+fn hexagon(s: &mut Session, turn: f64) -> NodeId {
+    id_of(&s.execute("shape.polygon", &json!({"cx": 50, "cy": 50, "radius": HEXAGON_HEIGHT / 2.0, "rotation": turn})).unwrap())
+}
+
+/// A Repeater of a hexagon turned by `turn` over a 100 point boundary, made with `options` and selected.
+fn hexagon_repeater(s: &mut Session, turn: f64, options: &Value) -> NodeId {
+    let boundary = rect(s, 0.0, 0.0, 100.0, 100.0);
+    let source = hexagon(s, turn);
+    select(s, &[boundary, source]);
+    id_of(&s.execute("object.repeater.make", options).unwrap())
+}
+
+/// Replace the shape that the Repeater `id` repeats with the shape of `art`, as editing it in place does.
+fn reshape(s: &mut Session, id: NodeId, art: NodeId) {
+    let kind = s.doc().unwrap().doc.node(art).unwrap().kind.clone();
+    s.edit("Edit Artwork", |doc, _| {
+        let NodeKind::Repeat(spec) = &mut doc.node_mut(id).unwrap().kind else { panic!("a Repeat") };
+        std::sync::Arc::make_mut(&mut spec.source[0]).kind = kind;
+        Ok(())
+    })
+    .unwrap();
+    select(s, &[id]);
+}
+
+/// The six copies around the middle one are the hexagon's width and the gap away, and no copy is turned or scaled.
+#[test]
+fn a_hex_grid_that_matches_its_shape_reads_the_hexagons_angle() {
+    for (turn, angle) in [(0.0, 30.0), (15.0, 45.0), (30.0, 0.0), (47.0, 17.0)] {
+        let mut s = session();
+        let id = hexagon_repeater(&mut s, turn, &json!({"clipped": false, "hexGrid": "matchShape", "hexGap": 1}));
+        let i = info(&mut s);
+        assert_eq!(i["hexGrid"], json!("matchShape"), "{turn}");
+        assert_numbers(&i, &[("angle", angle), ("hexGap", 1.0), ("shiftX", 0.0), ("shiftY", 50.0)]);
+        let doc = &s.doc().unwrap().doc;
+        let NodeKind::Repeat(spec) = &doc.node(id).unwrap().kind else { panic!("a Repeat") };
+        let copies = spec.transforms(Some(doc));
+        for copy in &copies {
+            let [a, b, c, d, ..] = copy.as_coeffs();
+            assert!([a - 1.0, b, c, d - 1.0].iter().all(|v| v.abs() < 1e-9), "{turn}: {copy:?}");
+        }
+        let middle = craft_geom::Point::new(50.0, 50.0);
+        let centers: Vec<_> = copies.iter().map(|m| *m * middle).collect();
+        let from = centers.iter().min_by(|a, b| a.distance(middle).total_cmp(&b.distance(middle))).unwrap();
+        let mut near: Vec<f64> = centers.iter().map(|p| p.distance(*from)).collect();
+        near.sort_by(f64::total_cmp);
+        assert!(near[1..7].iter().all(|d| (d - 21.0).abs() < 1e-6) && near[7] > 30.0, "{turn}: {near:?}");
+    }
+}
+
+#[test]
+fn making_a_matched_hex_grid_requires_one_hexagon_path() {
+    for grouped in [false, true] {
+        let mut s = session();
+        let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        let first = hexagon(&mut s, 0.0);
+        if grouped {
+            let group = id_of(&s.execute("object.group", &json!({"ids": [first.0]})).unwrap());
+            select(&mut s, &[boundary, group]);
+        } else {
+            let second = hexagon(&mut s, 15.0);
+            select(&mut s, &[boundary, first, second]);
+        }
+        let st = s.doc().unwrap();
+        let (doc, selection, steps) = (st.doc.clone(), st.selection.clone(), undo_steps(&s));
+        let err = s.execute("object.repeater.make", &json!({"hexGrid": "matchShape"})).unwrap_err().to_string();
+        assert!(err.contains("closed regular hexagon"), "grouped: {grouped}: {err}");
+        let st = s.doc().unwrap();
+        assert_eq!(st.doc, doc);
+        assert_eq!(st.selection, selection);
+        assert_eq!(undo_steps(&s), steps);
+    }
+}
+
+/// The options a matched hex grid reports change nothing when they are given back. Another angle makes it automatic,
+/// unless the call also asks to match the shape.
+#[test]
+fn an_angle_of_its_own_ends_the_match() {
+    let mut s = session();
+    hexagon_repeater(&mut s, 15.0, &json!({"hexGrid": "matchShape", "hexGap": 1}));
+    let mut same = info(&mut s);
+    same.as_object_mut()
+        .unwrap()
+        .retain(|key, _| ["extentW", "extentH", "spaceX", "spaceY", "shiftX", "shiftY", "hexGrid", "hexGap", "angle"].contains(&key.as_str()));
+    assert_eq!(s.execute("object.repeater.options", &same).unwrap()["changed"], 0);
+    let err = s.execute("object.repeater.options", &json!({"hexGrid": "matchShape", "angle": 20})).unwrap_err().to_string();
+    assert!(err.contains("matchShape sets angle"), "{err}");
+    // A sixth of a turn puts the grid on itself.
+    s.execute("object.repeater.options", &json!({"angle": 105})).unwrap();
+    let i = info(&mut s);
+    assert_eq!(i["hexGrid"], json!("matchShape"));
+    assert_numbers(&i, &[("angle", 105.0)]);
+    s.execute("object.repeater.options", &json!({"angle": 20})).unwrap();
+    let i = info(&mut s);
+    assert_eq!(i["hexGrid"], json!("auto"));
+    assert_numbers(&i, &[("angle", 20.0), ("hexGap", 1.0)]);
+}
+
+/// A hexagon turned after the grid was set is read again with the next change to the hex grid, in one undo step. A
+/// shape that is no hexagon any more leaves an automatic hex grid at the same angle, and is refused when asked for.
+#[test]
+fn a_matched_hex_grid_reads_an_edited_shape_again() {
+    let mut s = session();
+    let id = hexagon_repeater(&mut s, 0.0, &json!({"hexGrid": "matchShape"}));
+    let turned = hexagon(&mut s, 47.0);
+    reshape(&mut s, id, turned);
+    assert_numbers(&info(&mut s), &[("angle", 30.0)]);
+    let steps = undo_steps(&s);
+    s.execute("object.repeater.options", &json!({"hexGap": 2})).unwrap();
+    assert_eq!(undo_steps(&s), steps + 1);
+    let i = info(&mut s);
+    assert_eq!(i["hexGrid"], json!("matchShape"));
+    assert_numbers(&i, &[("angle", 17.0), ("hexGap", 2.0)]);
+
+    let square = rect(&mut s, 40.0, 40.0, 20.0, 20.0);
+    reshape(&mut s, id, square);
+    let err = s.execute("object.repeater.options", &json!({"hexGrid": "matchShape"})).unwrap_err().to_string();
+    assert!(err.contains("closed regular hexagon"), "{err}");
+    s.execute("object.repeater.options", &json!({"hexGap": 3})).unwrap();
+    let i = info(&mut s);
+    assert_eq!(i["hexGrid"], json!("auto"));
+    assert_numbers(&i, &[("angle", 17.0), ("hexGap", 3.0)]);
+}
+
+/// Another geometry has an angle of its own, which the match leaves alone until the Grid geometry is back.
+#[test]
+fn a_matched_hex_grid_waits_for_the_grid_geometry() {
+    let mut s = session();
+    hexagon_repeater(&mut s, 15.0, &json!({"hexGrid": "matchShape"}));
+    s.execute("object.repeater.options", &json!({"geometry": "spiral", "angle": 20})).unwrap();
+    s.execute("object.repeater.options", &json!({"hexGap": 2})).unwrap();
+    let i = info(&mut s);
+    assert_eq!(i["hexGrid"], json!("matchShape"));
+    assert_numbers(&i, &[("angle", 20.0), ("hexGap", 2.0)]);
+    s.execute("object.repeater.options", &json!({"geometry": "grid"})).unwrap();
+    let i = info(&mut s);
+    assert_eq!(i["hexGrid"], json!("matchShape"));
+    assert_numbers(&i, &[("angle", 45.0), ("hexGap", 2.0), ("shiftY", 50.0)]);
+}
+
+/// Settings with a matched hex grid read the angle of the next hexagon, and are automatic for another shape.
+#[test]
+fn a_make_that_starts_from_a_matched_hex_grid_reads_the_new_shape() {
+    let mut s = session();
+    let from = hexagon_repeater(&mut s, 0.0, &json!({"hexGrid": "matchShape", "hexGap": 2}));
+    let packet = s.execute("object.repeater.geometry.copy", &json!({"id": from.0})).unwrap();
+    hexagon_repeater(&mut s, 15.0, &json!({"data": packet}));
+    let i = info(&mut s);
+    assert_eq!(i["hexGrid"], json!("matchShape"));
+    assert_numbers(&i, &[("angle", 45.0), ("hexGap", 2.0)]);
+    repeater(&mut s, 40.0, 20.0, json!({"data": packet}));
+    let i = info(&mut s);
+    assert_eq!(i["hexGrid"], json!("auto"));
+    assert_numbers(&i, &[("angle", 30.0), ("hexGap", 2.0)]);
+}
+
+#[test]
+fn pasting_a_matched_hex_grid_reads_the_target_shape() {
+    let mut s = session();
+    let from = hexagon_repeater(&mut s, 0.0, &json!({"hexGrid": "matchShape", "hexGap": 2}));
+    let packet = s.execute("object.repeater.geometry.copy", &json!({"id": from.0})).unwrap();
+
+    let to = hexagon_repeater(&mut s, 15.0, &json!({}));
+    s.execute("object.repeater.geometry.paste", &json!({"id": to.0, "data": packet})).unwrap();
+    let i = info(&mut s);
+    assert_eq!(i["hexGrid"], json!("matchShape"));
+    assert_numbers(&i, &[("angle", 45.0), ("hexGap", 2.0)]);
+
+    let to = repeater(&mut s, 40.0, 20.0, json!({}));
+    s.execute("object.repeater.geometry.paste", &json!({"id": to.0, "data": packet})).unwrap();
+    let i = info(&mut s);
+    assert_eq!(i["hexGrid"], json!("auto"));
+    assert_numbers(&i, &[("angle", 30.0), ("hexGap", 2.0)]);
+}
+
+#[test]
+fn adding_a_source_to_a_matched_hex_grid_keeps_its_angle_in_auto() {
+    let mut s = session();
+    let art = hexagon(&mut s, 15.0);
+    s.execute("symbol.new", &json!({"name": "Hexagon", "ids": [art.0]})).unwrap();
+    let id = hexagon_repeater(&mut s, 15.0, &json!({"hexGrid": "matchShape"}));
+    let before = info(&mut s);
+    assert_eq!(before["hexGrid"], json!("matchShape"));
+    let after = s.execute("object.repeater.editSources", &json!({"id": id.0, "action": "add", "symbol": "Hexagon"})).unwrap();
+    assert_eq!(after["sources"].as_array().unwrap().len(), 2);
+    let i = info(&mut s);
+    assert_eq!(i["hexGrid"], json!("auto"));
+    assert_numbers(&i, &[("angle", num(&before, "angle"))]);
+}
+
 /// Scaling the Repeater evenly keeps the hex grid. A stretch leaves plain spacing.
 #[test]
 fn scaling_a_repeater_carries_its_hex_grid() {

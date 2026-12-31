@@ -8,16 +8,16 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::live::MAX_GENERATED;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes};
 use vectorcraft_render::effects::expanded_live_group_charged;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, without_lobe_fallback};
 
 use crate::DocState;
 
-use super::super::clipboard::resources::{cut_to_layers, names_art_resources, retain_art_symbols_and_patterns};
+use super::super::clipboard::resources::{ArtUsers, cut_to_layers, retain_art_symbols_and_patterns};
 use super::super::links::{LinkBase, LinkPaths};
 use super::super::place::document::{PlacedLinks, placed_links, with_placed_files};
-use super::super::{Result, Session, bad, check_switches, edit, number_or, switch_or, text_param};
+use super::super::{Result, Session, bad, check_switches, edit, is_reading_saved_step, number_or, str_param, switch_or, text_param};
 use super::crop::{crop_of, unclipped_crop_of};
 use super::encode::{encode_native_to, with_single_artboard, writes_native};
 use super::export_names::{check_encoded_reply, check_reply};
@@ -103,6 +103,22 @@ pub(super) fn serialize(s: &mut Session, p: &Value) -> Result<Value> {
         out["linked"] = linked.iter().map(|(name, bytes)| json!({ "name": name, "dataBase64": vectorcraft_format::base64_encode(bytes) })).collect();
     }
     Ok(out)
+}
+
+/// The id of the format that export command `cmd`, which writes only `default` and the formats
+/// `others`, writes for the `format` in `p` (an id or extension, as [`super::format`] reads it):
+/// `default` when it is left out. A format the command does not write is an error, except in a
+/// saved step, which writes `default` as it did when it was recorded, or DWG when `others` has it
+/// and `format` is `dws`, which is read as `dwg`.
+pub(super) fn own_format(cmd: &str, p: &Value, default: &'static str, others: &[&'static str]) -> Result<&'static str> {
+    let ids = || std::iter::once(default).chain(others.iter().copied());
+    let own = |f: &Format| ids().find(|id| *id == f.id);
+    if is_reading_saved_step() {
+        return Ok(str_param(p, "format").and_then(super::format).and_then(own).unwrap_or(default));
+    }
+    let Some(asked) = text_param(p, "format", cmd)? else { return Ok(default) };
+    let f = writable(cmd, Some(asked), None)?;
+    own(f).ok_or_else(|| bad(cmd, format!("`format` must be {} here, not `{asked}`", ids().collect::<Vec<_>>().join(" or "))))
 }
 
 pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
@@ -225,7 +241,7 @@ pub fn export_source<'a>(st: &'a DocState, p: &Value) -> Result<Cow<'a, Document
     if !switch_or(p, "selectedOnly", false, "document.export")? {
         return Ok(Cow::Borrowed(&*st.doc));
     }
-    let keep: HashSet<NodeId> = edit::roots_of(&st.doc, st.selection.in_paint_order(&st.doc)).into_iter().collect();
+    let keep: HashSet<NodeId> = edit::roots_in_paint_order(&st.doc, &st.selection.objects).into_iter().collect();
     if keep.is_empty() {
         return Err(bad("document.export", "select something to export (or turn off selectedOnly)"));
     }
@@ -340,8 +356,12 @@ pub(super) fn raster_art_over_any<'a>(doc: &'a Document, regions: &[craft_geom::
 pub(crate) enum HiddenArtwork {
     /// Hidden objects are left out.
     Omitted,
-    /// PDF writes hidden layers and leaves out other hidden objects.
+    /// PDF writes the hidden layers of the document and leaves out other hidden objects, among them the
+    /// hidden layers in symbols, patterns and placed files.
     PdfLayers,
+    /// DXF and DWG write the hidden layers of the document and those in symbols, and leave out other
+    /// hidden objects.
+    Layers,
     /// Every hidden object is written.
     Included,
 }
@@ -350,7 +370,7 @@ pub(crate) enum HiddenArtwork {
 /// references. Other containers keep their construction inputs, including a clip or trace source.
 fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
     let layer = matches!(node.kind, NodeKind::Layer { .. });
-    if !node.visible && hidden != HiddenArtwork::Included && !(layer && hidden == HiddenArtwork::PdfLayers) {
+    if !node.visible && hidden != HiddenArtwork::Included && !(layer && matches!(hidden, HiddenArtwork::PdfLayers | HiddenArtwork::Layers)) {
         return None;
     }
     if hidden == HiddenArtwork::Included || !(layer || matches!(node.kind, NodeKind::Group { .. })) {
@@ -372,8 +392,34 @@ fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc
     Some(Arc::new(copy))
 }
 
-/// [`resource_reference_art`] without the disabled opacity masks in it, and without the hidden objects
-/// in the art of the others. The root of a mask's art shows also when it is hidden.
+/// `node` with an empty hidden group in place of each hidden clipping path in its ordinary groups and
+/// layers. Such a path clips and draws nothing. `None` when it holds none.
+fn without_hidden_clips(node: &Node) -> Option<Node> {
+    if !matches!(node.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) {
+        return None;
+    }
+    let clip = node.clipping_path().filter(|clip| !clip.visible).and(node.clipping_path_index());
+    let mut out: Option<Node> = None;
+    for (i, child) in node.children()?.iter().enumerate() {
+        let changed = if clip == Some(i) {
+            let mut empty = Node::group(child.id, vec![]);
+            empty.visible = false;
+            Some(empty)
+        } else {
+            without_hidden_clips(child)
+        };
+        if let Some(changed) = changed
+            && let Some(slot) = out.get_or_insert_with(|| node.clone()).children_mut().and_then(|children| children.get_mut(i))
+        {
+            *slot = Arc::new(changed);
+        }
+    }
+    out
+}
+
+/// [`resource_reference_art`] without the disabled opacity masks and the hidden clipping paths in it,
+/// and without the hidden objects in the art of the other masks. The root of a mask's art shows also
+/// when it is hidden.
 fn shown_node(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
     fn has_mask(n: &Node) -> bool {
         n.extras().mask.is_some() || n.children().is_some_and(|ch| ch.iter().any(|c| has_mask(c)))
@@ -395,12 +441,17 @@ fn shown_node(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
         n.children_mut().into_iter().flatten().for_each(show_masks);
     }
     let mut shown = resource_reference_art(node, hidden)?;
+    if hidden != HiddenArtwork::Included
+        && let Some(changed) = without_hidden_clips(&shown)
+    {
+        shown = Arc::new(changed);
+    }
     show_masks(&mut shown);
     Some(shown)
 }
 
 /// `doc` with the art over `regions` that `hidden` lets the file hold. An empty region list includes
-/// the whole document. Clipping paths stay with their groups, and disabled opacity masks come off.
+/// the whole document. Visible clipping paths stay with their groups, and disabled opacity masks come off.
 /// The symbols and patterns keep the art that the file can show.
 pub(crate) fn shown_art(doc: &Document, regions: &[craft_geom::Rect], hidden: HiddenArtwork) -> Document {
     let shown = |art: &[Arc<Node>]| -> Vec<Arc<Node>> { art.iter().filter_map(|n| shown_node(n, hidden)).collect() };
@@ -469,23 +520,153 @@ fn walk_drawn(n: &Node, root: bool, in_blend: bool, visit: &mut impl FnMut(&Node
     }
 }
 
+/// Symbols made of the art that each symbol instance with appearance changes of its own draws, for
+/// [`drawn_definitions`] to look at in place of the art of the instance's symbol.
+struct OverriddenArt {
+    /// The art of the document's symbols by name, and how many objects it holds.
+    symbols: HashMap<String, (Arc<Node>, usize)>,
+    /// The symbols ready to add to the drawing.
+    pending: Vec<Symbol>,
+    /// The document's symbol name for each symbol made.
+    original_names: HashMap<String, String>,
+    /// The symbols (`false`) and patterns (`true`) whose own art has been looked at.
+    done: HashSet<(bool, String)>,
+    /// How many more objects the symbols made may hold together.
+    room: usize,
+}
+
+impl OverriddenArt {
+    /// How many objects the symbols made hold at most.
+    const MOST_NODES: usize = 200_000;
+
+    fn new(doc: &Document) -> Self {
+        let mut symbols = HashMap::new();
+        for symbol in &doc.symbols {
+            symbols.entry(symbol.name.clone()).or_insert_with(|| (symbol.art.clone(), symbol.art.count_with_masks()));
+        }
+        Self { symbols, pending: vec![], original_names: HashMap::new(), done: HashSet::new(), room: Self::MOST_NODES }
+    }
+
+    /// `n` with each drawn instance that changes its symbol's art as an instance of a symbol made of
+    /// the changed art. An instance past the limit stays as it is. `None` when nothing in `n` changes.
+    fn apart(&mut self, n: &Node, root: bool, in_blend: bool) -> Option<Node> {
+        if n.is_ruler_guide() || (!root && !in_blend && (!n.visible || n.opacity <= 0.0)) {
+            return None;
+        }
+        let members = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
+        let mut out = self.instance_apart(n);
+        if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled)
+            && let Some(art) = self.apart(&mask.art, true, false)
+            && let Some(mask) = out.get_or_insert_with(|| n.clone()).extras_mut().mask.as_mut()
+        {
+            mask.art = Arc::new(art);
+        }
+        for (i, child) in n.children().into_iter().flatten().enumerate() {
+            if let Some(changed) = self.apart(child, false, members)
+                && let Some(child) = out.get_or_insert_with(|| n.clone()).children_mut().and_then(|c| c.get_mut(i))
+            {
+                *child = Arc::new(changed);
+            }
+        }
+        out
+    }
+
+    fn instance_apart(&mut self, n: &Node) -> Option<Node> {
+        let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+        if n.extras().symbol_overrides.is_empty() {
+            return None;
+        }
+        let (art, count) = self.symbols.get(symbol)?;
+        self.room = self.room.checked_sub(count + 1)?;
+        let art = Arc::new(vectorcraft_render::instance_art(art, n));
+        let mut name = format!("\0{}", self.original_names.len());
+        while self.symbols.contains_key(&name) {
+            name.insert(0, '\0');
+        }
+        let mut out = n.clone();
+        out.extras_mut().symbol_overrides.clear();
+        if let NodeKind::SymbolInstance { symbol, .. } = &mut out.kind {
+            symbol.clone_from(&name);
+        }
+        self.original_names.insert(name.clone(), symbol.clone());
+        self.pending.push(Symbol { name, art, dynamic: false });
+        Some(out)
+    }
+
+    /// [`Self::apart`] of each of `art`, in place.
+    fn all_apart<'a>(&mut self, art: impl IntoIterator<Item = &'a mut Arc<Node>>, root: bool) {
+        for n in art {
+            if let Some(changed) = self.apart(n, root, false) {
+                *n = Arc::new(changed);
+            }
+        }
+    }
+
+    /// [`Self::apart`] of the art of the symbols and patterns of `drawn` in `found`, each of them once.
+    /// Were symbols made for it?
+    fn found_apart(&mut self, drawn: &mut Document, found: &HashSet<(bool, String)>) -> bool {
+        for symbol in &mut drawn.symbols {
+            let key = (false, symbol.name.clone());
+            if found.contains(&key) && self.done.insert(key) {
+                self.all_apart([&mut symbol.art], true);
+            }
+        }
+        for pattern in &mut drawn.patterns {
+            let key = (true, pattern.name.clone());
+            if found.contains(&key) && self.done.insert(key) {
+                self.all_apart(&mut pattern.art, false);
+            }
+        }
+        !self.pending.is_empty()
+    }
+
+    /// The symbols made since this was last called.
+    fn take_made(&mut self) -> Vec<Symbol> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// `used` with the document's symbols in place of the ones made of them.
+    fn names(&self, used: HashSet<(bool, String)>) -> HashSet<(bool, String)> {
+        used.into_iter()
+            .map(|(pattern, name)| match self.original_names.get(&name) {
+                Some(original) if !pattern => (false, original.clone()),
+                _ => (pattern, name),
+            })
+            .collect()
+    }
+}
+
 /// The symbols (`false`) and patterns (`true`), by name, that the layers of `art` draw
 /// ([`vectorcraft_render::effects::drawn_definitions`]): also through one another, in the art of the
 /// files placed there and of the brushes that strokes there draw with, and on the surfaces that 3D
-/// effects map symbols onto.
-pub(crate) fn drawn_definitions(art: &Document) -> HashSet<(bool, String)> {
-    use vectorcraft_render::effects;
+/// effects map symbols onto. A symbol instance with appearance changes of its own draws the changed
+/// art, so a pattern that each instance of a symbol replaces does not count ([`OverriddenArt`]). With
+/// them, the keys of the placed files that all of this art shows.
+pub(crate) fn drawn_definitions(art: &Document) -> (HashSet<(bool, String)>, HashSet<String>) {
+    /// The art of the symbols and patterns of `drawn` in `found` and not in `used`, and whether it is the
+    /// root of a symbol. The first of a name is the one drawn.
+    fn art_added(drawn: &Document, found: &HashSet<(bool, String)>, used: &HashSet<(bool, String)>) -> Vec<(Arc<Node>, bool)> {
+        let mut seen = HashSet::new();
+        let mut added = |key: (bool, String)| found.contains(&key) && !used.contains(&key) && seen.insert(key);
+        let mut art = vec![];
+        for symbol in &drawn.symbols {
+            if added((false, symbol.name.clone())) {
+                art.push((symbol.art.clone(), true));
+            }
+        }
+        for pattern in &drawn.patterns {
+            if added((true, pattern.name.clone())) {
+                art.extend(pattern.art.iter().map(|n| (n.clone(), false)));
+            }
+        }
+        art
+    }
 
-    let mut definitions: HashMap<(bool, String), Vec<Arc<Node>>> = HashMap::new();
-    for symbol in &art.symbols {
-        definitions.entry((false, symbol.name.clone())).or_insert_with(|| vec![symbol.art.clone()]);
-    }
-    for pattern in &art.patterns {
-        definitions.entry((true, pattern.name.clone())).or_insert_with(|| pattern.art.clone());
-    }
     let instance = |symbol| Arc::new(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::IDENTITY }));
     let brushes = vectorcraft_brush::BrushLookup::default();
+    let mut overridden = OverriddenArt::new(art);
     let mut drawn = art.clone();
+    overridden.all_apart(&mut drawn.layers, false);
     // Every name in the stored brush library would count.
     drawn.unknown.remove(vectorcraft_brush::DOC_KEY);
     // Each brush tile counts once across all strokes.
@@ -521,13 +702,20 @@ pub(crate) fn drawn_definitions(art: &Document) -> HashSet<(bool, String)> {
                 }
             });
         }
+        overridden.all_apart(&mut held, false);
         drawn.layers.extend(held.iter().cloned());
-        let found = effects::drawn_definitions(&drawn, true);
+        let found = loop {
+            drawn.symbols.extend(overridden.take_made());
+            let found = vectorcraft_render::effects::drawn_definitions(&drawn, true);
+            if !overridden.found_apart(&mut drawn, &found) {
+                break found;
+            }
+        };
         look = held.into_iter().map(|n| (n, false)).collect();
-        look.extend(found.difference(&used).flat_map(|key| definitions.get(key).into_iter().flatten().map(move |n| (n.clone(), !key.0))));
+        look.extend(art_added(&drawn, &found, &used));
         used = found;
     }
-    used
+    (overridden.names(used), files)
 }
 
 /// `doc` without the symbols and patterns whose names nothing else in it holds: not its written artwork,
@@ -649,7 +837,7 @@ pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::
     ) -> bool {
         let written = match hidden {
             HiddenArtwork::Omitted => false,
-            HiddenArtwork::PdfLayers => matches!(n.kind, NodeKind::Layer { .. }),
+            HiddenArtwork::PdfLayers | HiddenArtwork::Layers => matches!(n.kind, NodeKind::Layer { .. }),
             HiddenArtwork::Included => true,
         };
         if !(n.visible || shown || written) {
@@ -803,6 +991,194 @@ pub(crate) fn shows_blend_left_out(doc: &Document, regions: &[craft_geom::Rect],
         || artwork.patterns.iter().flat_map(|p| &p.art).any(|n| holds_one(n))
 }
 
+/// The art of a document that an exported file can hold besides its shown objects.
+#[derive(Clone, Copy)]
+pub(crate) struct HeldArt {
+    /// The hidden objects.
+    pub(crate) hidden: HiddenArtwork,
+    /// The art of opacity masks.
+    pub(crate) masks: bool,
+    /// The art of pattern tiles.
+    pub(crate) tiles: bool,
+    /// Layers that do not print.
+    pub(crate) non_printing: bool,
+}
+
+impl Default for HeldArt {
+    fn default() -> Self {
+        Self::with_hidden(HiddenArtwork::Omitted)
+    }
+}
+
+impl HeldArt {
+    /// Opacity masks, pattern tiles, non-printing layers and the objects that `hidden` says.
+    pub(crate) fn with_hidden(hidden: HiddenArtwork) -> Self {
+        Self { hidden, masks: true, tiles: true, non_printing: true }
+    }
+
+    /// The art to bake for a file that holds this.
+    fn written_layers(self) -> vectorcraft_render::effects::WrittenLayers {
+        vectorcraft_render::effects::WrittenLayers {
+            hidden: self.hidden != HiddenArtwork::Omitted,
+            non_printing: self.non_printing,
+            hidden_objects: self.hidden == HiddenArtwork::Included,
+            masks: self.masks,
+            tiles: self.tiles,
+        }
+    }
+}
+
+/// The objects of `nodes` whose ids are not in `ids`, in their plain groups and layers. A group or layer
+/// with an appearance of its own, or another object, that is in `ids` is left out whole.
+fn objects_besides(nodes: &[Arc<Node>], ids: &HashSet<NodeId>) -> Vec<Arc<Node>> {
+    let besides = |n: &Arc<Node>| {
+        if !ids.contains(&n.id) {
+            return Some(n.clone());
+        }
+        if !is_plain_container(n) {
+            return None;
+        }
+        let mut rest = Node::clone(n);
+        rest.extras_mut().mask = None;
+        let children = rest.children_mut()?;
+        *children = objects_besides(children, ids);
+        Some(Arc::new(rest))
+    };
+    nodes.iter().filter_map(besides).collect()
+}
+
+/// `nodes` through the last object whose id is in `ids`, in the order that a bake takes them. Of what follows
+/// it, only what `shows_file` tells stays, without its own effects, as the art of placed files is baked before all
+/// the layers. `clip` is the clipping path among `nodes`, which keeps its place. Where all of `nodes` follow the last
+/// object, a plain path stands for it.
+fn through_last(nodes: &[Arc<Node>], clip: Option<NodeId>, ids: &HashSet<NodeId>, shows_file: &dyn Fn(&Node) -> bool) -> Vec<Arc<Node>> {
+    let last = nodes.iter().rposition(|n| ids.contains(&n.id));
+    let keep = |(at, n): (usize, &Arc<Node>)| {
+        if clip == Some(n.id) && last.is_none() {
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0));
+            let mut path = Node::path(n.id, square, vectorcraft_doc::Appearance::default());
+            if let NodeKind::Path { clipping, .. } = &mut path.kind {
+                *clipping = true;
+            }
+            return Some(Arc::new(path));
+        }
+        if last.is_some_and(|last| at < last) || clip == Some(n.id) {
+            return Some(n.clone());
+        }
+        let follows = last != Some(at);
+        if follows && !shows_file(n) {
+            return None;
+        }
+        let mut kept = n.clone();
+        if follows {
+            let kept = Arc::make_mut(&mut kept);
+            kept.appearance.items.clear();
+            kept.appearance.effects.clear();
+            if kept.extras().mask.as_ref().is_some_and(|m| !shows_file(&m.art)) {
+                kept.extras_mut().mask = None;
+            }
+        }
+        if is_plain_container(&kept)
+            && let Some(children) = n.children()
+        {
+            let children = through_last(children, n.clipping_path().map(|c| c.id), ids, shows_file);
+            if let Some(all) = Arc::make_mut(&mut kept).children_mut() {
+                *all = children;
+            }
+        }
+        Some(kept)
+    };
+    nodes.iter().enumerate().filter_map(keep).collect()
+}
+
+/// The names of the symbols of `doc` whose art shows a placed document, also through other symbols.
+fn symbols_with_files(doc: &Document) -> HashSet<&str> {
+    let mut names = HashSet::new();
+    loop {
+        let before = names.len();
+        for s in &doc.symbols {
+            if !names.contains(s.name.as_str()) && shows_placed_file(&s.art, &names) {
+                names.insert(s.name.as_str());
+            }
+        }
+        if names.len() == before {
+            return names;
+        }
+    }
+}
+
+/// Whether `n` holds a placed document, or shows one of `symbols` as an instance or an inline graphic.
+fn shows_placed_file(n: &Node, symbols: &HashSet<&str>) -> bool {
+    let mut shows = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+        shows |= match &n.kind {
+            NodeKind::PlacedDocument(_) => true,
+            NodeKind::SymbolInstance { symbol, .. } => symbols.contains(symbol.as_str()),
+            NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|g| symbols.contains(g.symbol.as_str())),
+            _ => false,
+        };
+    });
+    shows
+}
+
+/// Whether `n` is a group or layer without an appearance of its own.
+fn is_plain_container(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) && n.appearance.items.is_empty() && n.appearance.effects.is_empty()
+}
+
+/// Whether an effect that baking all of `doc` left incomplete
+/// ([`vectorcraft_render::effects::incomplete_bakes`]) can be in the art over `regions` that `held` lets the
+/// file hold, including sources whose raster padding reaches a region. It is when baking that art alone
+/// leaves one incomplete, or when baking it with the other art before it does and that other art alone leaves
+/// none, because the two share a limit. Art baked after it takes nothing from it, except from the pattern tiles
+/// it paints with, which are baked after all the layers. The art of placed files is baked before the layers,
+/// wherever they are.
+/// Template layers are excluded. An empty region list checks the whole document.
+pub(crate) fn shows_incomplete_effect(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> bool {
+    let scoped = vectorcraft_brush::with_placed_brushes(doc);
+    let over = raster_art_over_any(&scoped, regions);
+    let mut shown = shown_art(&over, &[], held.hidden);
+    if let Some(layers) = super::pdf::without_left_out(&shown.layers, held.non_printing) {
+        shown.layers = layers;
+    }
+    loses_effect_in(&scoped, &shown, held)
+}
+
+/// [`shows_incomplete_effect`] for the art `shown` of `doc`, whose placed files have their brushes in it.
+pub(super) fn loses_effect_in(doc: &Document, shown: &Document, held: HeldArt) -> bool {
+    use vectorcraft_render::addons::halftone::{restore_uncut_strokes, uncut_strokes};
+    use vectorcraft_render::effects::{WrittenLayers, leaves_effect_incomplete};
+
+    let count = uncut_strokes();
+    let incomplete = |d: &Document, written| vectorcraft_render::without_rasterize_band_fallbacks(|| leaves_effect_incomplete(d, written));
+    // `shown` has only the art to check, so all of it is baked. The other art is baked as the file holds it.
+    let all = WrittenLayers { hidden: true, non_printing: true, hidden_objects: true, masks: held.masks, tiles: held.tiles };
+    let after_other_art = || {
+        let ids = ids_with_masks(shown);
+        let symbols = symbols_with_files(doc);
+        let baked = cut_to_layers(doc, through_last(&doc.layers, None, &ids, &|n| shows_placed_file(n, &symbols)));
+        let written = held.written_layers();
+        incomplete(&baked, written) && !incomplete(&cut_to_layers(&baked, objects_besides(&baked.layers, &ids)), written)
+    };
+    let shows = incomplete(shown, all) || after_other_art() || held.tiles && shows_incomplete_tile(doc, shown, held);
+    restore_uncut_strokes(count);
+    shows
+}
+
+/// Whether the art `shown` of `doc` paints with a pattern whose tile is left incomplete when a file that holds what
+/// `held` says is baked. All the layers take from the limits before the tiles, also those outside the file's area.
+fn shows_incomplete_tile(doc: &Document, shown: &Document, held: HeldArt) -> bool {
+    use vectorcraft_render::effects::{WrittenLayers, drawn_patterns, patterns_left_incomplete};
+
+    let painted = drawn_patterns(shown, held.masks);
+    if painted.is_empty() {
+        return false;
+    }
+    let written = WrittenLayers { tiles: true, ..held.written_layers() };
+    let left = vectorcraft_render::without_rasterize_band_fallbacks(|| patterns_left_incomplete(doc, written));
+    !painted.is_disjoint(&left)
+}
+
 /// Whether preparing the raster effects of the artwork that reaches any of `regions`, with only
 /// the symbols and patterns that artwork uses, makes an image over `regions` that holds a
 /// Rasterize image drawn at the resolution of the drawing around it ([`band_fallback_over`]). An
@@ -863,13 +1239,22 @@ fn writes_band_fallback(prepared: &Document, regions: &[craft_geom::Rect], hidde
 }
 
 /// `node` without transparent objects or members of plain groups and layers that miss the written
-/// area. `expand` places live copies before filtering them. Leading construction inputs stay,
-/// and enabled opacity mask art keeps its own coordinate space. Disabled masks are dropped.
-fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool, expand: &mut dyn FnMut(&Node) -> Option<Node>) -> Option<Arc<Node>> {
+/// area. `expand` places live copies and the art of symbol instances before filtering them, given how
+/// deep in the art they are. Leading construction inputs stay, and enabled opacity mask art keeps its
+/// own coordinate space. Disabled masks are dropped.
+fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool, expand: ExpandAt<'_>) -> Option<Arc<Node>> {
+    blend_reference_art_at(node, 0, reaches, expand)
+}
+
+/// What [`blend_reference_art`] shows in place of an object at a depth in the art.
+type ExpandAt<'a> = &'a mut dyn FnMut(&Node, usize) -> Option<Node>;
+
+/// [`blend_reference_art`] for `node`, which is `depth` levels deep in the art.
+fn blend_reference_art_at(node: &Arc<Node>, depth: usize, reaches: &dyn Fn(&Node) -> bool, expand: ExpandAt<'_>) -> Option<Arc<Node>> {
     if node.opacity <= 0.0 {
         return None;
     }
-    let mut kept = expand(node).map_or_else(|| node.clone(), Arc::new);
+    let mut kept = expand(node, depth).map_or_else(|| node.clone(), Arc::new);
     if matches!(kept.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
         && kept.appearance.items.is_empty()
         && !kept.appearance.effects.iter().any(|effect| effect.visible)
@@ -883,7 +1268,7 @@ fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool, expand
                 if leading && i == 0 {
                     Some(child.clone())
                 } else if reaches(child) {
-                    blend_reference_art(child, reaches, expand)
+                    blend_reference_art_at(child, depth + 1, reaches, expand)
                 } else {
                     None
                 }
@@ -894,7 +1279,7 @@ fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool, expand
         }
     }
     if let Some(mask) = &kept.extras().mask {
-        let art = if mask.disabled { None } else { blend_reference_art(&mask.art, &|_| true, &mut |_| None) };
+        let art = if mask.disabled { None } else { blend_reference_art(&mask.art, &|_| true, &mut |_, _| None) };
         if art.as_ref().is_none_or(|art| !Arc::ptr_eq(art, &mask.art)) {
             let mask = art.map(|art| {
                 let mut mask = mask.clone();
@@ -907,9 +1292,74 @@ fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool, expand
     Some(kept)
 }
 
+/// Places the art of symbol instances, so that the objects in it are found where they lie.
+struct PlacedInstances<'a> {
+    doc: &'a Document,
+    /// Quick boxes of `doc`, which find a symbol and measure it for its 9-slice guides once.
+    symbols: SymbolBoxes<'a>,
+    /// Whether the art of a symbol is worth placing.
+    wanted: &'a dyn Fn(&Node) -> bool,
+    /// The number of objects in the art of each symbol looked at, `None` for art not worth placing.
+    known: HashMap<String, Option<u64>>,
+    /// How many more objects can be placed, of [`PlacedInstances::MOST`].
+    left: u64,
+}
+
+impl<'a> PlacedInstances<'a> {
+    fn new(doc: &'a Document, wanted: &'a dyn Fn(&Node) -> bool) -> Self {
+        Self { doc, symbols: doc.symbol_boxes().quick(), wanted, known: HashMap::new(), left: Self::MOST }
+    }
+
+    /// The most objects placed in one search.
+    const MOST: u64 = 200_000;
+
+    /// The group of art that `n`, an instance of `symbol` placed by `xf`, draws, with the opacity mask of
+    /// `n`. `None` leaves `n` as it is: when the art is not wanted, when `n` has visible effects, and when
+    /// the art is too deep (`depth` counts the levels around `n`) or has too many objects.
+    fn place(&mut self, n: &Node, symbol: &str, xf: craft_geom::Affine, depth: usize) -> Option<Node> {
+        if depth >= vectorcraft_doc::depth::MAX_DEPTH || n.appearance.effects.iter().any(|effect| effect.visible) {
+            return None;
+        }
+        let art = &self.symbols.symbol(symbol)?.art;
+        let count = match self.known.get(symbol) {
+            Some(count) => *count,
+            None => {
+                // The predicate also follows each use of shared opacity mask art.
+                let count = placement_count(art, Self::MOST).filter(|_| (self.wanted)(art));
+                self.known.insert(symbol.to_owned(), count);
+                count
+            }
+        };
+        self.left = self.left.checked_sub(count?)?;
+        let art = vectorcraft_doc::symbol_overrides::instance_art(art, n);
+        let left = &mut self.left;
+        let reserve = |pieces: u64| {
+            let fits = pieces <= *left;
+            *left -= if fits { pieces } else { 0 };
+            fits
+        };
+        let placed = self.doc.place_symbol_art_with(&self.symbols, symbol, &art, xf, reserve)?;
+        Some(Node::group(n.id, vec![Arc::new(placed)]).with_mask(n.extras().mask.clone()))
+    }
+}
+
+/// Counts each visit to an object, including ruler guides and each use of shared opacity mask art.
+/// Returns `None` as soon as another visit exceeds `limit`.
+fn placement_count(art: &Node, limit: u64) -> Option<u64> {
+    let mut left = limit.checked_sub(1)?;
+    if let Some(mask) = &art.extras().mask {
+        left -= placement_count(&mask.art, left)?;
+    }
+    for child in art.children().into_iter().flatten() {
+        left -= placement_count(child, left)?;
+    }
+    Some(limit - left)
+}
+
 /// Whether the art of `prepared` over `regions` (all of it when there is none) that `hidden` lets
 /// the file hold, or a symbol or pattern that art uses, holds one of the images `lost`, which lose a
-/// blend mode ([`crate::cmd::rasterfx::BLENDS_LOST`]).
+/// blend mode ([`crate::cmd::rasterfx::BLENDS_LOST`]). The art of a symbol instance counts where the
+/// instance places it.
 pub(crate) fn writes_blend_loss(
     prepared: &Document,
     regions: &[craft_geom::Rect],
@@ -931,13 +1381,15 @@ pub(crate) fn writes_blend_loss(
             vectorcraft_render::drawn_bounds_with(symbols, n).is_none_or(|bounds| regions.iter().any(|region| bounds.overlaps(region.abs())))
         })
     };
-    let resources_hold_lost = OnceCell::new();
-    let may_use_lost = |node: &Node| {
-        let resource_art = || prepared.symbols.iter().map(|s| &s.art).chain(prepared.patterns.iter().flat_map(|p| &p.art));
-        *resources_hold_lost.get_or_init(|| resource_art().any(|art| holds_lost(art))) && names_art_resources(node)
-    };
+    let users = OnceCell::new();
+    let may_use_lost = |node: &Node| users.get_or_init(|| ArtUsers::of(prepared, holds_lost)).includes(node);
     let mut left = MAX_GENERATED;
-    let mut expand = |node: &Node| {
+    let shows_lost = |art: &Node| holds_lost(art) || may_use_lost(art);
+    let mut instances = (!regions.is_empty()).then(|| PlacedInstances::new(prepared, &shows_lost));
+    let mut expand = |node: &Node, depth: usize| {
+        if let NodeKind::SymbolInstance { symbol, xf } = &node.kind {
+            return instances.as_mut()?.place(node, symbol, *xf, depth);
+        }
         if !regions.is_empty()
             && left > 0
             && matches!(node.kind, NodeKind::Repeat(_) | NodeKind::Blend { .. })
@@ -950,13 +1402,14 @@ pub(crate) fn writes_blend_loss(
         }
     };
     let mut over = if regions.is_empty() { prepared.clone() } else { art_over_any(prepared, regions) };
+    over.keep_inline_sizes_of(prepared);
     let layer_art = |node: &Arc<Node>| resource_reference_art(node, hidden).and_then(|n| blend_reference_art(&n, &reaches, &mut expand));
     over.layers = over.layers.iter().filter_map(layer_art).collect();
     for symbol in &mut over.symbols {
-        symbol.art = blend_reference_art(&symbol.art, &|_| true, &mut |_| None).unwrap_or_else(|| Arc::new(Node::group(symbol.art.id, vec![])));
+        symbol.art = blend_reference_art(&symbol.art, &|_| true, &mut |_, _| None).unwrap_or_else(|| Arc::new(Node::group(symbol.art.id, vec![])));
     }
     for pattern in &mut over.patterns {
-        pattern.art = pattern.art.iter().filter_map(|node| blend_reference_art(node, &|_| true, &mut |_| None)).collect();
+        pattern.art = pattern.art.iter().filter_map(|node| blend_reference_art(node, &|_| true, &mut |_, _| None)).collect();
     }
     retain_art_symbols_and_patterns(&mut over);
     let filter: Option<&dyn Fn(&Node) -> bool> = if regions.is_empty() { None } else { Some(&reaches) };
@@ -1007,7 +1460,7 @@ fn node_image_bytes_match(doc: &Document, n: &Node, filter: Option<&dyn Fn(&Node
 /// `written` is the art before preparation that the files can show and `regions` the areas they
 /// show. When there is no region and that art is all of `prepared`, `check` does not run. When
 /// `shared` returns the flattener's lowest resolution (the flattener draws overlapping objects
-/// into one image, with one work allowance) and whether it leaves out the layers at 0% opacity,
+/// into one image, with one work allowance) and whether it leaves out all layers at 0% opacity,
 /// `check` is given the art over [`with_overlapping_art`]'s areas instead (the whole document if
 /// that list is empty), and its prepared images are checked over `regions`. The notes of
 /// [`contour_warnings_over`], or with a flattener [`flattened_contour_warnings_over`], follow when
@@ -1073,9 +1526,10 @@ pub(crate) fn contour_warnings_over(
 }
 
 /// [`contour_warnings_over`] for the flattener, whose lowest resolution is `ppi` and which leaves out
-/// the layers at 0% opacity with `omits_clear`. It draws the art that overlaps into one image, so art
+/// all layers at 0% opacity with `omits_clear`. It draws the art that overlaps into one image, so art
 /// beside a region can turn a gradient that reaches the region into an
-/// image, and `prepare` gets that art too ([`with_overlapping_art`]). Without a contour gradient in the
+/// image, and `prepare` gets that art too ([`with_overlapping_art`]), but not for art in the layers that
+/// draws nothing. Without a contour gradient in the
 /// art that reaches the regions there is no note. With one, a gradient beside the regions that art over
 /// them overlaps can give the note.
 pub(crate) fn flattened_contour_warnings_over(
@@ -1088,7 +1542,8 @@ pub(crate) fn flattened_contour_warnings_over(
     if !regions.is_empty() && !holds_contour(&raster_art_over_any(doc, regions), hidden) {
         return vec![];
     }
-    contour_warnings_over(doc, &with_overlapping_art(doc, regions, ppi, omits_clear), hidden, prepare)
+    let areas = with_overlapping_art(&crate::cmd::flatten::without_clear_art(doc), regions, ppi, omits_clear);
+    contour_warnings_over(doc, &areas, hidden, prepare)
 }
 
 /// Whether the art of `doc`, a symbol or pattern that it uses, or a brush can hold a contour gradient.
@@ -1104,9 +1559,9 @@ fn holds_contour(doc: &Document, hidden: HiddenArtwork) -> bool {
 /// `regions` followed by one box per region, grown until the art reaching that region and its
 /// box draws nothing outside the box. Measures whole objects and their brush art with a 1 pt antialiasing margin;
 /// groups, and layers with their own appearance or transparency, count whole. Layers at the top of
-/// the document at 0% opacity are left out with `omits_clear`. Each area reaches one flattener pixel
-/// further at `ppi`, as the flattener's images do. An empty list means the whole document when any
-/// region does not settle after 16 rounds, or when `regions` is empty.
+/// the document at 0% opacity count only if they knock out art and `omits_clear` is false.
+/// Each area reaches one flattener pixel further at `ppi`, as the flattener's images do. An empty list
+/// means the whole document when any region does not settle after 16 rounds, or when `regions` is empty.
 fn with_overlapping_art(doc: &Document, regions: &[craft_geom::Rect], ppi: f64, omits_clear: bool) -> Vec<craft_geom::Rect> {
     if regions.is_empty() {
         return vec![];
@@ -1119,7 +1574,9 @@ fn with_overlapping_art(doc: &Document, regions: &[craft_geom::Rect], ppi: f64, 
     let Some(bounds) = bounds else { return areas };
     let margin = 1.0 / crate::cmd::flatten::raster_scale(bounds, ppi);
     let boxes = vectorcraft_render::drawn_bounds_with_brush_art_each(&symbols, |measure| {
-        let mut objects: Vec<_> = doc.layers.iter().filter(|l| !omits_clear || l.opacity > 0.0).map(AsRef::as_ref).collect();
+        let knocks = doc.layers_in_knockout_page();
+        let draws = |l: &&Arc<Node>| !vectorcraft_flatten::draws_nothing(l, !omits_clear && knocks(l.id));
+        let mut objects: Vec<_> = doc.layers.iter().filter(draws).map(AsRef::as_ref).collect();
         let mut boxes = vec![];
         while let Some(node) = objects.pop() {
             if !node.visible {
@@ -1214,6 +1671,7 @@ fn flatten_warning_overlap_keeps_whole_groups_and_both_margins() {
     clear.children_mut().unwrap().push(Arc::new(bar));
     clear.opacity = 0.0;
     doc.layers.push(Arc::new(clear));
+    doc.page_knockout = true;
     for (omits_clear, right) in [(true, 44.0), (false, 62.0)] {
         let areas = with_overlapping_art(&doc, &[region], 72.0, omits_clear);
         assert_eq!(areas, vec![region, Rect::new(9.75, 0.0, right, 10.0)], "{omits_clear}");
@@ -1278,9 +1736,10 @@ fn trim_source<'a>(doc: &'a Document, regions: &[craft_geom::Rect], prepare_rast
     if prepare_raster_effects { raster_art_over_any(doc, regions) } else { Cow::Owned(art_over_any(doc, regions)) }
 }
 
-/// The parts of `regions` in the box of the clipping path `clip`. `None` when its stored shape does not
-/// give that box: for type, a group or a live object, and for a path with effects, which can reshape it.
-fn clipped_regions(clip: &Node, symbols: &SymbolBoxes, regions: &[craft_geom::Rect]) -> Option<Vec<craft_geom::Rect>> {
+/// The parts of `regions` inside the clipping path's bounds. Plain paths and compound paths use
+/// their visual bounds. Other clips use the bounds of the outline the PDF writer clips to.
+/// An empty result means the clip shows no members in `regions`.
+fn clipped_regions(clip: &Node, symbols: &SymbolBoxes, regions: &[craft_geom::Rect]) -> Vec<craft_geom::Rect> {
     let mut plain = true;
     clip.walk(&mut |n| {
         let look = &n.appearance;
@@ -1288,9 +1747,15 @@ fn clipped_regions(clip: &Node, symbols: &SymbolBoxes, regions: &[craft_geom::Re
             && look.effects.is_empty()
             && look.items.iter().all(|i| i.effects().is_empty());
     });
-    let shape = clip.visual_bounds_with(symbols).filter(|_| plain)?;
+    let shape = if plain {
+        clip.visual_bounds_with(symbols)
+    } else {
+        // `None` for an outline without segments, whose bounding box would be a point at the origin.
+        vectorcraft_render::effects::clip_outline(clip).and_then(|(outline, _)| craft_geom::path::drawn_curve_bounds(&outline, false))
+    };
+    let Some(shape) = shape else { return vec![] };
     let meets = |r: &&craft_geom::Rect| shape.x0 <= r.x1 && r.x0 <= shape.x1 && shape.y0 <= r.y1 && r.y0 <= shape.y1;
-    Some(regions.iter().filter(meets).map(|r| r.intersect(shape)).collect())
+    regions.iter().filter(meets).map(|r| r.intersect(shape)).collect()
 }
 
 /// Keep artwork that reaches any requested export region.
@@ -1315,7 +1780,21 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             }
             ArtboardCrop::Artwork | ArtboardCrop::Shown => false,
         };
-        n.visual_bounds_with(symbols).is_none_or(brushed) || renderer.effect_bounds(symbols, n).is_some_and(brushed) || painted() || prepared()
+        // A path or compound path without bounds has no anchors, or its effects leave none, and shows nothing.
+        let unmeasured_shows = !(matches!(crop, ArtboardCrop::Shown) && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }));
+        if matches!(crop, ArtboardCrop::Shown) && reshaped(n) {
+            return renderer.effect_bounds(symbols, n).map_or(unmeasured_shows, brushed) || painted();
+        }
+        n.visual_bounds_with(symbols).map_or(unmeasured_shows, brushed)
+            || renderer.effect_bounds(symbols, n).is_some_and(brushed)
+            || painted()
+            || prepared()
+    }
+    /// Whether geometry effects can draw `n` elsewhere than its own bounds. A clip group without effects of
+    /// its own keeps the region that its clipping path gives, and its members are looked at one by one.
+    fn reshaped(n: &Node) -> bool {
+        use vectorcraft_render::effects::{has_geometry, needs_reshaping};
+        if n.clips() { has_geometry(&n.appearance.effects) } else { needs_reshaping(n) }
     }
     fn kept(
         n: &Arc<Node>,
@@ -1324,6 +1803,9 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         renderer: &mut vectorcraft_render::Renderer,
         crop: ArtboardCrop,
     ) -> Option<Arc<Node>> {
+        if matches!(crop, ArtboardCrop::Shown) && regions.is_empty() {
+            return None;
+        }
         // Preserve the members that feed a container's own paint or effects, even if a member
         // alone would miss the artboard. A layer without its own paint keeps its name when empty.
         // The leading members that `Node::editing_children` passes over (a Shaper group's source
@@ -1340,21 +1822,144 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             let mut container = Node::clone(n);
             let children = container.children_mut()?;
             // A clip group shows its members inside its clipping path only.
-            let inside = clip.and_then(|at| clipped_regions(children.get(at)?, symbols, regions));
-            let regions = inside.as_deref().unwrap_or(regions);
+            let inside = clip.and_then(|at| children.get(at)).map(|path| clipped_regions(path, symbols, regions));
+            // The paint of a clipping path can reach past it, as a brush stroke does, and is masked too.
+            let painted = clip.and_then(|at| children.get_mut(at)).is_some_and(|path| {
+                if path.visible && !reaches(path, symbols, regions, renderer, crop) {
+                    // Zero opacity keeps the clipping geometry and excludes the path's paint.
+                    Arc::make_mut(path).opacity = 0.0;
+                }
+                path.visible && (path.opacity > 0.0 || path.opacity.is_nan()) && vectorcraft_render::effects::clip_paints(path)
+            });
+            let member_regions = inside.as_deref().unwrap_or(regions);
+            let masked = if painted { regions } else { member_regions };
             *children = children
                 .iter()
                 .enumerate()
-                .filter_map(|(i, c)| if i < skipped || clip == Some(i) { Some(c.clone()) } else { kept(c, symbols, regions, renderer, crop) })
+                .filter_map(|(i, c)| if i < skipped || clip == Some(i) { Some(c.clone()) } else { kept(c, symbols, member_regions, renderer, crop) })
                 .collect();
-            return (plain_layer || children.len() > skipped).then(|| Arc::new(container));
+            let shows = plain_layer || children.len() > skipped;
+            return shows.then(|| mask_kept(Arc::new(container), symbols, masked, renderer, crop));
         }
-        reaches(n, symbols, regions, renderer, crop).then(|| n.clone())
+        reaches(n, symbols, regions, renderer, crop).then(|| mask_kept(n.clone(), symbols, regions, renderer, crop))
+    }
+    /// `n`, which shows in `regions` only, with the art of its opacity mask there, for
+    /// [`ArtboardCrop::Shown`]. The mask of an object whose effects move or reshape it, which move its
+    /// mask too, stays whole.
+    fn mask_kept(
+        mut n: Arc<Node>,
+        symbols: &SymbolBoxes,
+        regions: &[craft_geom::Rect],
+        renderer: &mut vectorcraft_render::Renderer,
+        crop: ArtboardCrop,
+    ) -> Arc<Node> {
+        if !matches!(crop, ArtboardCrop::Shown) || vectorcraft_render::effects::has_geometry(&n.appearance.effects) {
+            return n;
+        }
+        let Some(art) = n.extras().mask.as_ref().map(|m| vectorcraft_doc::symbol_overrides::root_shown(&m.art)) else { return n };
+        let left = kept(&art, symbols, regions, renderer, crop);
+        let mut extras = Arc::make_mut(&mut n).extras_mut();
+        match left {
+            Some(art) => {
+                if let Some(mask) = extras.mask.as_mut() {
+                    mask.art = art;
+                }
+            }
+            None => extras.mask = None,
+        }
+        drop(extras);
+        n
     }
     let symbols = doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach);
     let mut d = doc.clone();
     d.layers = without_lobe_fallback(|| doc.layers.iter().filter_map(|l| kept(l, &symbols, regions, renderer, crop)).collect());
     d
+}
+
+/// A Transform effect moves the mask of its object along, so the mask art of an object that it brings
+/// onto the artboard counts although it lies beside the artboard itself. The mask of a clip group shows
+/// past the clipping path when the path paints on the artboard, and only inside it otherwise. An object
+/// that its effects leave nothing of shows no mask.
+#[test]
+fn shown_art_keeps_the_mask_art_of_moved_objects_and_of_painted_clipping_paths() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect, OpacityMask};
+
+    let board = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let black = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let square =
+        |doc: &mut Document, x: f64, look: Appearance| Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 90.0)), look);
+    // Whether the art counts of a mask at 60 pt, on the artboard, or at 205 pt, beside it.
+    let mask_counts = |mut doc: Document, mut masked: Node, x: f64| {
+        let art = square(&mut doc, x, black());
+        let id = art.id;
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        doc.insert(doc.default_layer(), 0, masked).unwrap();
+        ids_with_masks(&shown_art(&doc, &[board], HiddenArtwork::Omitted)).contains(&id)
+    };
+
+    let mut doc = Document::new(100.0, 100.0);
+    let mut moved = square(&mut doc, 200.0, black());
+    moved.appearance.effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": -180}), visible: true }];
+    assert!(mask_counts(doc, moved, 205.0), "the mask of an object that an effect moves onto the artboard");
+
+    let emptied = || Effect { id: "path.offsetPath".into(), params: json!({"offset": -60}), visible: true };
+    let mut doc = Document::new(100.0, 100.0);
+    let mut nothing = square(&mut doc, 10.0, black());
+    nothing.appearance.effects = vec![emptied()];
+    assert!(!mask_counts(doc, nothing, 60.0), "the mask of an object that an effect leaves nothing of");
+
+    let moved_away = Effect { id: "distort.transform".into(), params: json!({"moveH": 200}), visible: true };
+    for (paint, visible, effect, counts) in [
+        (Paint::solid(Color::BLACK), true, None, true),
+        (Paint::None, true, None, false),
+        (Paint::solid(Color::BLACK), false, None, false),
+        (Paint::solid(Color::BLACK), true, Some(moved_away), false),
+        (Paint::solid(Color::BLACK), true, Some(emptied()), false),
+    ] {
+        let mut doc = Document::new(100.0, 100.0);
+        let what = format!("a clipping path with {paint:?}, visible {visible}, with {effect:?}");
+        let mut clip = square(&mut doc, 10.0, Appearance::basic(paint, Paint::None, 0.0));
+        clip.visible = visible;
+        clip.appearance.effects.extend(effect);
+        let member = square(&mut doc, 12.0, black());
+        let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+        assert_eq!(mask_counts(doc, group, 60.0), counts, "{what}");
+    }
+
+    let mut doc = Document::new(100.0, 100.0);
+    let shape = square(&mut doc, 10.0, black());
+    let clip = Node::group(doc.alloc_id(), vec![Arc::new(shape)]);
+    let member = square(&mut doc, 12.0, black());
+    let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+    assert!(!mask_counts(doc, group, 60.0), "a group clips without painting");
+}
+
+/// The symbols made of changed instances hold a limited number of objects together. An instance past the
+/// limit keeps the document's symbol.
+#[test]
+fn a_changed_instance_past_the_object_limit_keeps_its_symbol() {
+    use craft_geom::{Affine, Rect, shapes};
+    use vectorcraft_doc::{Appearance, SymbolOverride};
+
+    let mut doc = Document::new(100.0, 100.0);
+    let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    doc.symbols.push(Symbol { name: "Leaf".into(), art: Arc::new(art), dynamic: true });
+    let mut instances: Vec<Arc<Node>> = (0..2)
+        .map(|_| {
+            let mut n = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Leaf".into(), xf: Affine::IDENTITY });
+            n.extras_mut().symbol_overrides = vec![SymbolOverride { opacity: Some(0.5), ..Default::default() }];
+            Arc::new(n)
+        })
+        .collect();
+    let mut overridden = OverriddenArt::new(&doc);
+    // Each symbol made takes one object of room and one more for each object in it.
+    overridden.room = 3;
+    overridden.all_apart(&mut instances, false);
+    let keeps_symbol = |n: &Arc<Node>| matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Leaf");
+    assert_eq!(instances.iter().map(keeps_symbol).collect::<Vec<_>>(), [false, true]);
+    assert_eq!(overridden.take_made().len(), 1);
 }
 
 /// `doc` with the background colors of `artboards` drawn behind its art
@@ -1450,8 +2055,8 @@ pub fn selection_doc(st: &DocState, cmd: &str, format: &str) -> Result<(Document
     let doc = &st.doc;
     let kind = CropKind::of(format);
     let isolated = match kind {
-        CropKind::Art => isolated(doc, &ids, "Selection"),
-        CropKind::Plot | CropKind::Drawing | CropKind::Whole => OutputCrops::of(doc, &ids).isolated_as(&ids, "Selection", kind),
+        CropKind::Art => isolated(doc, &ids, "Selection", LinkBase::of(st)),
+        CropKind::Plot | CropKind::Drawing | CropKind::Whole => OutputCrops::of(doc, &ids, LinkBase::of(st)).isolated_as(&ids, "Selection", kind),
     };
     let (mut d, bounds) = isolated
         .or_else(|| {
@@ -1491,7 +2096,7 @@ pub(crate) fn selected_artwork(s: &Session) -> Result<Vec<NodeId>> {
 
 /// [`selected_artwork`] of document `st`.
 fn artwork_of(st: &DocState) -> Vec<NodeId> {
-    let ids = edit::roots_of(&st.doc, st.selection.in_paint_order(&st.doc));
+    let ids = edit::roots_in_paint_order(&st.doc, &st.selection.objects);
     let is_template = |id| st.doc.node(id).is_some_and(|l| matches!(l.kind, NodeKind::Layer { template: true, .. }));
     // On a template layer or sublayer, at any depth.
     let on_template = |id| st.doc.ancestry(id).is_some_and(|a| a.into_iter().any(is_template));
@@ -1518,7 +2123,8 @@ pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::
 /// template sublayers once the objects are in their layers. An instance whose art an appearance reads is
 /// measured by the copy of its symbol that the file draws ([`Document::with_read_symbols_apart`]). The
 /// file holds only the objects [`alone`], so the objects that are left out decide nothing about the
-/// symbols that the exported ones show.
+/// symbols that the exported ones show. When the copies that their clipping paths make do not fit in the
+/// limit on generated objects, those paths are open ([`opened_crop`]).
 pub(super) fn crop_by(doc: &Document, ids: &[NodeId], kind: CropKind) -> Option<craft_geom::Rect> {
     let keep: HashSet<NodeId> = ids.iter().copied().collect();
     let alone = alone(doc, ids);
@@ -1527,10 +2133,24 @@ pub(super) fn crop_by(doc: &Document, ids: &[NodeId], kind: CropKind) -> Option<
     let filtered = apart.without_template_sublayers();
     // The file draws brush art without the fills that Don't Fill Open Paths leaves out.
     let filtered = filtered.with_open_fills_hidden();
-    let symbols = filtered.symbol_boxes();
+    let opened = opened_crop(&filtered, &drawn, &keep);
+    let (measured, drawn) = opened.as_ref().map_or((&*filtered, &drawn), |d| (d, &d.layers));
+    let symbols = measured.symbol_boxes();
     let bounds = drawn.iter().filter_map(|l| kind.bounds(&symbols, l, &keep)).reduce(|a, b| a.union(b));
     let layout = || drawn.iter().filter_map(|l| kind.layout(&symbols, l, &keep)).reduce(|a, b| a.union(b));
     bounds.or_else(layout)
+}
+
+/// `doc` with `layers`, which hold the exported objects `keep`, to measure their crop in when the copies in
+/// the clipping paths do not fit ([`vectorcraft_render::encode::opened_for_size`]). A clipping path in
+/// `keep`, or with one of those objects in it, contributes to the crop. `None` when the copies fit.
+fn opened_crop(doc: &Document, layers: &[Arc<Node>], keep: &HashSet<NodeId>) -> Option<Document> {
+    let picked = |clip: &Node| {
+        let mut found = false;
+        clip.walk(&mut |n| found |= keep.contains(&n.id));
+        found
+    };
+    vectorcraft_render::encode::opened_for_size(doc, layers, &picked)
 }
 
 /// The layers of `apart`, the objects `keep` [`alone`] with the symbols that appearances read apart
@@ -1574,11 +2194,13 @@ fn restore_picked_clips(n: &mut Arc<Node>, held: &Arc<Node>, keep: &HashSet<Node
 }
 
 /// `doc` with only objects `ids`, each in the layers and groups that hold it ([`enclosed`], made
-/// visible), to measure them. A template layer that holds one of them shows it. It has all resources
-/// of `doc`: a file of the objects is a [`cut_out`].
+/// visible), to measure them. Hidden and template layers in `ids` are editing data and are left out.
+/// A template layer that holds one of the other objects shows it. It has all resources of `doc`:
+/// a file of the objects is a [`cut_out`].
 pub(super) fn alone(doc: &Document, ids: &[NodeId]) -> Document {
     let mut d = doc.clone();
-    d.layers = enclosed(doc, &ids.iter().copied().collect(), true);
+    let keep = ids.iter().copied().filter(|id| !doc.node(*id).is_some_and(|n| n.is_layer() && (!n.visible || n.is_template()))).collect();
+    d.layers = enclosed(doc, &keep, true);
     d
 }
 
@@ -1664,6 +2286,9 @@ pub(crate) struct ObjectCrops<'a> {
     symbols: SymbolBoxes<'a>,
     /// The layers, groups and compound paths met, without the members a crop leaves out ([`holder_part`]).
     holders: RefCell<HashMap<NodeId, Node>>,
+    /// Whether the copies that all the clipping paths of the document make pass the limit. When they do
+    /// not, those of one object do not either.
+    copies_pass: OnceCell<bool>,
 }
 
 impl<'a> ObjectCrops<'a> {
@@ -1672,7 +2297,7 @@ impl<'a> ObjectCrops<'a> {
     /// ([`Document::without_template_sublayers`]) and with the open fills hidden that it does not
     /// draw ([`Document::with_open_fills_hidden`]).
     pub(crate) fn new(doc: &'a Document, drawn: &'a Document) -> Self {
-        Self { doc, symbols: drawn.symbol_boxes(), holders: RefCell::new(HashMap::new()) }
+        Self { doc, symbols: drawn.symbol_boxes(), holders: RefCell::new(HashMap::new()), copies_pass: OnceCell::new() }
     }
 
     /// The [`export_crop`] of object `id` alone, and with `art` the same bounds without brush art,
@@ -1691,12 +2316,25 @@ impl<'a> ObjectCrops<'a> {
         Document::empty_template_sublayers(std::slice::from_mut(&mut part));
         // Each crop has its own measurement limits, as in `isolated`.
         let keep = HashSet::from([id]);
-        let crop = CropKind::Art
-            .bounds(&self.symbols.unmeasured(), &part, &keep)
-            .or_else(|| CropKind::Art.layout(&self.symbols.unmeasured(), &part, &keep))?;
-        let without_brush_art = |n: &Node| vectorcraft_render::effect_bounds_without_brush_art(&self.symbols, n);
-        let plain = if art { crop_of(&part, &keep, &without_brush_art) } else { None };
+        let opened = self.opened(&part, &keep);
+        let boxes = opened.as_ref().map(Document::symbol_boxes);
+        let symbols = boxes.as_ref().unwrap_or(&self.symbols);
+        let part = opened.as_ref().and_then(|d| d.layers.first()).unwrap_or(&part);
+        let crop = CropKind::Art.bounds(&symbols.unmeasured(), part, &keep).or_else(|| CropKind::Art.layout(&symbols.unmeasured(), part, &keep))?;
+        let without_brush_art = |n: &Node| vectorcraft_render::effect_bounds_without_brush_art(symbols, n);
+        let plain = if art { crop_of(part, &keep, &without_brush_art) } else { None };
         Some((crop, plain.unwrap_or(crop)))
+    }
+
+    /// The document to measure `part` in, the layer around the exported object `keep`, when the copies in
+    /// its clipping paths do not fit ([`opened_crop`]).
+    fn opened(&self, part: &Arc<Node>, keep: &HashSet<NodeId>) -> Option<Document> {
+        let doc = self.symbols.document();
+        let pass = || vectorcraft_render::effects::clip_copies_pass_limit(doc, &self.doc.layers);
+        if !*self.copies_pass.get_or_init(pass) {
+            return None;
+        }
+        opened_crop(doc, std::slice::from_ref(part), keep)
     }
 }
 
@@ -1704,6 +2342,8 @@ impl<'a> ObjectCrops<'a> {
 /// files back ([`with_placed_files`]), once for every object measured, and read.
 pub(crate) struct OutputCrops {
     doc: Document,
+    /// Where the files are looked for from.
+    base: LinkPaths,
     /// `doc` with those placed files of the objects measured back that they all link to in one way.
     shared: Document,
     /// `shared` with the files in `links` back too.
@@ -1723,18 +2363,18 @@ pub(crate) struct OutputCrops {
 
 impl OutputCrops {
     /// For the crops of objects `ids` of `doc`, each alone or some together: the files that just
-    /// other objects show are not opened ([`all_crops`]).
-    pub(crate) fn of(doc: &Document, ids: &[NodeId]) -> Self {
+    /// other objects show are not opened ([`all_crops`]). The files are looked for from `base`.
+    pub(crate) fn of(doc: &Document, ids: &[NodeId], base: LinkBase<'_>) -> Self {
         let part = all_crops(doc, ids);
         let (relinked, once): (PlacedLinks, PlacedLinks) = placed_links(&part).into_iter().partition(|(_, links)| links.len() > 1);
-        let shared = with_placed_files(doc, &part, &once).into_owned();
-        Self::over(doc.clone(), shared, &part, relinked)
+        let shared = with_placed_files(doc, &part, &once, base).into_owned();
+        Self::over(doc.clone(), shared, &part, relinked, LinkPaths::in_base(base))
     }
 
     /// The crops of the objects in `part` of `doc`, with the files in `links` put back in `shared`.
-    fn over(doc: Document, shared: Document, part: &Document, links: PlacedLinks) -> Self {
-        let full = with_placed_files(&shared, part, &links).into_owned();
-        Self { doc, shared, full, links, apart: Default::default(), holders: Default::default(), resources_agree: OnceCell::new() }
+    fn over(doc: Document, shared: Document, part: &Document, links: PlacedLinks, base: LinkPaths) -> Self {
+        let full = with_placed_files(&shared, part, &links, base.base()).into_owned();
+        Self { doc, base, shared, full, links, apart: Default::default(), holders: Default::default(), resources_agree: OnceCell::new() }
     }
 
     /// Does `n`, with everything in it and the art of its brushes, show a placed file that the
@@ -1785,7 +2425,8 @@ impl OutputCrops {
             return None;
         }
         let mut apart = self.apart.borrow_mut();
-        let own = apart.entry(links.clone()).or_insert_with(|| Rc::new(Self::over(self.doc.clone(), self.shared.clone(), &part, links)));
+        let over = |links| Self::over(self.doc.clone(), self.shared.clone(), &part, links, self.base.clone());
+        let own = apart.entry(links.clone()).or_insert_with(|| Rc::new(over(links)));
         Some(own.clone())
     }
 
@@ -1851,17 +2492,31 @@ impl OutputCrops {
 
     /// [`Self::isolated`] with the crop of `kind`.
     pub(super) fn isolated_as(&self, ids: &[NodeId], name: &str, kind: CropKind) -> Option<(Document, craft_geom::Rect)> {
-        let bounds = self.crop_as(ids, kind)?;
+        self.isolated_on(ids, name, kind, |_| None)
+    }
+
+    /// [`Self::isolated_as`], on the artboard that `page` gives for the crop instead of the crop itself
+    /// when it gives one.
+    pub(super) fn isolated_on(
+        &self,
+        ids: &[NodeId],
+        name: &str,
+        kind: CropKind,
+        page: impl FnOnce(craft_geom::Rect) -> Option<craft_geom::Rect>,
+    ) -> Option<(Document, craft_geom::Rect)> {
+        let crop = self.crop_as(ids, kind)?;
+        let bounds = page(crop).unwrap_or(crop);
         Some((cut_out(&self.doc, ids, bounds, name), bounds))
     }
 }
 
-/// [`OutputCrops::isolated`] of objects `ids` of `doc`, for one export.
-pub(crate) fn isolated(doc: &Document, ids: &[NodeId], name: &str) -> Option<(Document, craft_geom::Rect)> {
-    OutputCrops::of(doc, ids).isolated(ids, name)
+/// [`OutputCrops::isolated`] of objects `ids` of `doc`, whose links are looked for from `base`, for one
+/// export.
+pub(crate) fn isolated(doc: &Document, ids: &[NodeId], name: &str, base: LinkBase<'_>) -> Option<(Document, craft_geom::Rect)> {
+    OutputCrops::of(doc, ids, base).isolated(ids, name)
 }
 
-/// `doc`, objects alone ([`isolated`]), without the template sublayers that the crop leaves out, when
+/// `doc`, objects alone ([`isolated`]), with its template layers emptied ([`Document::without_template_layers_for_output`]), when
 /// the file that command `cmd` writes in format `f` with options `p` is a legacy version 7 `.ai`
 /// file: it draws the art of template layers and has no editing data. `None` when `doc` is written as
 /// it is.
@@ -1869,7 +2524,7 @@ pub fn for_format(cmd: &str, f: &Format, p: &Value, doc: &Document) -> Option<Do
     if !super::save::legacy_file(cmd, f, p) {
         return None;
     }
-    match doc.without_template_sublayers() {
+    match doc.without_template_layers_for_output() {
         Cow::Owned(d) => Some(d),
         Cow::Borrowed(_) => None,
     }
@@ -1918,6 +2573,8 @@ struct Selected {
     bounds: craft_geom::Rect,
     /// Whether measuring the selection used an outline that kept its inner lobes.
     lobe_fallback: bool,
+    /// The warning when the crop was measured with clipping paths open.
+    opened_clips: Option<&'static str>,
     /// The notes on options that the format doesn't read.
     unused: Vec<String>,
 }
@@ -1925,7 +2582,8 @@ struct Selected {
 impl Selected {
     /// `warnings`, the encoder's, with the notes from before it ran.
     fn notes(&self, mut warnings: Vec<String>) -> Vec<String> {
-        for note in self.lobe_fallback.then_some(STROKE_OUTLINE_LOBES).into_iter().chain(self.unused.iter().map(String::as_str)) {
+        let measured = self.lobe_fallback.then_some(STROKE_OUTLINE_LOBES).into_iter().chain(self.opened_clips);
+        for note in measured.chain(self.unused.iter().map(String::as_str)) {
             if !warnings.iter().any(|w| w == note) {
                 warnings.push(note.to_owned());
             }
@@ -1956,13 +2614,14 @@ fn selected(s: &Session, p: &Value, path: Option<&str>) -> Result<Selected> {
     let p = selection_page_params(C, f, &p)?;
     check_linked_scripts(C, f.id, s.doc()?, &p)?;
     let st = s.doc()?;
-    let (selection, lobe_fallback) = with_lobe_fallback(|| selection_doc(st, C, f.id));
+    let ((selection, lobe_fallback), opened_clips) =
+        crate::cmd::rasterfx::with_opened_clip_warning(|| with_lobe_fallback(|| selection_doc(st, C, f.id)));
     let (d, bounds) = selection?;
     // The selected objects' links are looked for from the document they are in.
     let links = LinkPaths::of(st);
     check_images_in(C, f.id, &d, links.base(), &p)?;
     let doc = for_format(C, f, &p, &d).unwrap_or(d);
-    Ok(Selected { f, params: p, doc, links, bounds, lobe_fallback, unused })
+    Ok(Selected { f, params: p, doc, links, bounds, lobe_fallback, opened_clips, unused })
 }
 
 impl Session {
@@ -2072,6 +2731,32 @@ pub(super) fn export_for_office(s: &mut Session, p: &Value) -> Result<Value> {
     // The pixel size, from the PNG header.
     let side = |at: usize| bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_be_bytes);
     write_or_return(path, &bytes, json!({ "width": side(16), "height": side(20), "warnings": warnings }))
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::{PlacedInstances, placement_count};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Node, NodeId, OpacityMask};
+
+    #[test]
+    fn placement_count_stops_at_the_limit_for_nested_shared_masks() {
+        let with_shared_mask = |art| {
+            let mask = OpacityMask { art, ..OpacityMask::new(Node::group(NodeId(0), vec![]), true) };
+            let first = Node::group(NodeId(1), vec![]).with_mask(Some(Box::new(mask.clone())));
+            let second = Node::group(NodeId(2), vec![]).with_mask(Some(Box::new(mask)));
+            Arc::new(Node::group(NodeId(3), vec![Arc::new(first), Arc::new(second)]))
+        };
+        let mut art = with_shared_mask(Arc::new(Node::group(NodeId(0), vec![])));
+        let count = art.count_with_masks() as u64;
+        assert_eq!(placement_count(&art, count), Some(count));
+        assert_eq!(placement_count(&art, count - 1), None);
+
+        for _ in 1..30 {
+            art = with_shared_mask(art);
+        }
+        assert_eq!(placement_count(&art, PlacedInstances::MOST), None);
+    }
 }
 
 #[cfg(all(test, unix))]

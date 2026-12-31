@@ -1831,6 +1831,68 @@ fn a_path_taken_out_of_a_compound_path_keeps_its_look() {
     }
 }
 
+/// Two paths, the first one linked to the graphic style Member, made into one compound path.
+fn compound_of_a_styled_path() -> (Session, NodeId, [NodeId; 2]) {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+    let paths = [rect(&mut s, 0.0), rect(&mut s, 10.0)];
+    run(&mut s, "paint.setFill", json!({"color": "#00ff00", "ids": [paths[0].0]}));
+    run(&mut s, "graphicStyle.new", json!({"id": paths[0].0, "name": "Member"}));
+    assert_eq!(style_link(&s, paths[0]).as_deref(), Some("Member"));
+    run(&mut s, "select.set", json!({"ids": paths.map(|p| p.0)}));
+    run(&mut s, "object.compoundPath.make", json!({}));
+    let compound = s.doc().unwrap().selection.objects[0];
+    (s, compound, paths)
+}
+
+/// The name of the graphic style that `id` itself is linked to.
+fn style_link(s: &Session, id: NodeId) -> Option<String> {
+    let d = &s.doc().unwrap().doc;
+    let link = d.node(id).unwrap().extras().graphic_style?;
+    Some(d.graphic_style_by_id(link).unwrap().name.clone())
+}
+
+/// A path that leaves a compound path, released, moved or copied, is linked to the graphic style of
+/// the compound path, whose look it takes, and not to the style it had before.
+#[test]
+fn a_path_out_of_a_compound_path_takes_its_graphic_style() {
+    let release = "object.compoundPath.release";
+    for styled in [false, true] {
+        for command in [release, "copy"].into_iter().chain(TAKE_OUT) {
+            let (mut s, compound, paths) = compound_of_a_styled_path();
+            run(&mut s, "paint.setFill", json!({"color": "#ff0000", "ids": [compound.0]}));
+            if styled {
+                run(&mut s, "graphicStyle.new", json!({"id": compound.0, "name": "Sign"}));
+            }
+            let mut out = paths[0];
+            if command == release {
+                run(&mut s, "select.set", json!({"ids": [compound.0]}));
+                run(&mut s, release, json!({}));
+            } else if command == "copy" {
+                let layer = s.doc().unwrap().doc.layers[0].id;
+                let made = run(&mut s, "layer.move", json!({"ids": [out.0], "target": layer.0, "place": "inside", "copy": true}));
+                out = NodeId(made["ids"][0].as_u64().unwrap());
+            } else {
+                take_out(&mut s, command, out);
+            }
+            assert_eq!(paint(&s, out, true), solid("#ff0000"), "{command}");
+            assert_eq!(style_link(&s, out).as_deref(), styled.then_some("Sign"), "{command}, styled: {styled}");
+        }
+    }
+}
+
+/// A compound path is linked to the graphic style of the backmost path, whose look it takes, and gives
+/// the link to its paths when it is released.
+#[test]
+fn a_compound_path_takes_the_graphic_style_of_the_backmost_path() {
+    let (mut s, compound, paths) = compound_of_a_styled_path();
+    assert_eq!(style_link(&s, compound).as_deref(), Some("Member"));
+    run(&mut s, "object.compoundPath.release", json!({}));
+    for path in paths {
+        assert_eq!(style_link(&s, path).as_deref(), Some("Member"));
+    }
+}
+
 /// A copy that Alt-dragging the row of a compound path's path makes in a layer has the compound path's
 /// look, with mask art of its own, and the path stays as it was.
 #[test]

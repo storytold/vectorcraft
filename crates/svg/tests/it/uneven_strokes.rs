@@ -131,11 +131,13 @@ fn a_reused_non_scaling_stroke_hides_no_uneven_one() {
     assert!(notes(200.0, reused).is_empty());
     let found = notes(200.0, &format!(r#"{reused}<path transform="scale(1 .3)" d="M10 10H110V80" fill="none" stroke="red" stroke-width="20"/>"#));
     assert!(found.len() == 1 && found[0].starts_with("a stroke") && !found[0].contains('\''), "{found:?}");
-    // A shape in an entity gets no id, which would end the entity.
+    // Nor does it hide that of a shape an entity holds.
+    let uneven = "<path transform='scale(1 .3)' d='M10 10H110V80' fill='none' stroke='red' stroke-width='20'/>";
     let svg = format!(
-        r#"<!DOCTYPE svg [<!ENTITY r "<rect width='5' height='5'/>">]><svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">{reused}&r;&r;</svg>"#
+        r#"<!DOCTYPE svg [<!ENTITY r "{uneven}">]><svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 200 200">{reused}&r;</svg>"#
     );
-    assert!(import_with_report(&svg).is_ok());
+    let (_, warnings) = import_with_report(&svg).unwrap();
+    assert_eq!(warnings.into_iter().filter(|w| w.contains("one direction")).collect::<Vec<_>>(), found);
     let tile = r#"<!ENTITY p "<pattern id='a' width='4' height='4'><path d='M0 0H3' stroke='red' vector-effect='non-scaling-stroke'/></pattern>">"#;
     assert!(
         import_with_report(&format!(r#"<!DOCTYPE svg [{tile}]><svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">&p;</svg>"#)).is_ok()

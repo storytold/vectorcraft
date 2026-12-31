@@ -81,8 +81,7 @@ type Direct<'a> = (&'a str, &'a [(&'a str, usize)], &'a str);
 /// The calls that need no check. Lower a number when a call goes, and take a function off when its last
 /// call does.
 const DIRECT: &[Direct<'_>] = &[
-    ("crates/engine/src/cmd/arrowheads.rs", &[("edit", 1), ("read", 1), ("same_file", 1)], "the arrowheads file in the app's own folder"),
-    ("crates/engine/src/cmd/bevels.rs", &[("edit", 1)], "makes the app's own folder of the bevels file"),
+    ("crates/engine/src/cmd/arrowheads.rs", &[("read", 1), ("same_file", 1)], "the arrowheads file in the app's own folder"),
     (
         "crates/engine/src/cmd/fileinfo.rs",
         &[("save_template", 1), ("template_bytes", 2), ("template_files", 1)],
@@ -375,7 +374,7 @@ mod tests {
 
     #[test]
     fn the_lists_apply_only_to_the_repository_that_has_them() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let root = crate::root();
         assert!(root.join(LIST).is_file(), "the check does nothing when {LIST} is another file");
         assert_eq!(check(&root, &[]), Ok(()));
         assert!(check(&root, &[LIST.to_owned()]).is_err_and(|told| told.contains("`OWN_FILES`")), "no listed file is among the files");

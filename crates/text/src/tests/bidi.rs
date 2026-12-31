@@ -166,6 +166,7 @@ fn lines_of_clusters(lines: &[&[(usize, usize, f64)]], rtl: bool) -> TextLayout 
                 bend: None,
                 unturned: Affine::IDENTITY,
                 pivot: Point::new(x, baseline),
+                pair_rise: 0.0,
                 turn_center: Point::new(x, baseline),
                 carets: Vec::new(),
                 width: advance,

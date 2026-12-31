@@ -6,7 +6,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use crate::{Document, Node, NodeKind};
+use crate::{ChangedMasks, Document, Node, NodeKind};
 
 /// Where [`Document::put_clipping_paths`] puts each clipping path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,27 +106,31 @@ impl Document {
     /// while making their symbol overrides follow the same symbol moves as all other instances.
     pub fn put_clipping_paths_with_native_art(&mut self, at: ClippingPathAt, native_roots: usize) {
         let mut moved: HashMap<String, Moves> = HashMap::new();
+        let mut masks = ChangedMasks::default();
         for s in &mut self.symbols {
             let mut moves = Moves::new();
-            put_tree(&mut s.art, at, &mut moves);
+            put_tree(&mut s.art, at, &mut moves, &mut masks);
             moved.entry(s.name.clone()).or_insert(moves);
         }
         moved.retain(|_, moves| !moves.is_empty());
         let mounted_roots = self.mounted_art.len();
         let native_start = self.other_roots_mut().count().saturating_sub(mounted_roots);
         // The temporary roots precede any art already mounted by a caller.
+        let mut native_masks = ChangedMasks::default();
         for (i, root) in self.other_roots_mut().enumerate() {
-            let order = if (native_start..native_start.saturating_add(native_roots)).contains(&i) { ClippingPathAt::First } else { at };
-            put_tree(root, order, &mut Moves::new());
+            let native = (native_start..native_start.saturating_add(native_roots)).contains(&i);
+            let (order, masks) = if native { (ClippingPathAt::First, &mut native_masks) } else { (at, &mut masks) };
+            put_tree(root, order, &mut Moves::new(), masks);
         }
         if moved.is_empty() {
             return;
         }
+        let mut masks = ChangedMasks::default();
         for s in &mut self.symbols {
-            follow_tree(&mut s.art, &moved, moved_path);
+            follow_tree(&mut s.art, &moved, moved_path, &mut masks);
         }
         for root in self.other_roots_mut() {
-            follow_tree(root, &moved, moved_path);
+            follow_tree(root, &moved, moved_path, &mut masks);
         }
     }
 
@@ -153,12 +157,13 @@ impl Document {
             return;
         }
         for (moved, follow) in [(&before, moved_path as Follow), (&after, path_before as Follow)] {
+            let mut masks = ChangedMasks::default();
             let symbols = self.symbols.iter_mut().map(|s| &mut s.art);
             for root in symbols {
-                follow_tree(root, moved, follow);
+                follow_tree(root, moved, follow, &mut masks);
             }
             for root in self.other_roots_mut() {
-                follow_tree(root, moved, follow);
+                follow_tree(root, moved, follow, &mut masks);
             }
         }
     }
@@ -170,7 +175,7 @@ impl Document {
         overridden_symbols(n, &mut names);
         let moved = self.moves_to_file_order(names, sent);
         if !moved.is_empty()
-            && let Some(after) = followed(&Arc::new(n.clone()), &moved, follow)
+            && let Some(after) = followed(&Arc::new(n.clone()), &moved, follow, &mut ChangedMasks::default())
         {
             *n = after;
         }
@@ -189,7 +194,7 @@ impl Document {
                 },
             };
             let mut moves = Moves::new();
-            placed(&art, ClippingPathAt::First, &mut vec![], &mut moves);
+            placed(&art, ClippingPathAt::First, &mut vec![], &mut moves, &mut ChangedMasks::default());
             if !moves.is_empty() {
                 moved.insert(name, moves);
             }
@@ -230,7 +235,12 @@ impl Node {
     /// stored art: for art kept elsewhere, as a brush keeps its art (first, as files keep it) and
     /// the art it draws into a document (on top, marked).
     pub fn put_clipping_paths(&mut self, at: ClippingPathAt) {
-        if let Some(n) = placed(self, at, &mut vec![], &mut Moves::new()) {
+        self.put_clipping_paths_with(at, &mut ChangedMasks::default());
+    }
+
+    /// [`Self::put_clipping_paths`] for one tree of a pass over several, with `masks` for all of them.
+    pub fn put_clipping_paths_with(&mut self, at: ClippingPathAt, masks: &mut ChangedMasks) {
+        if let Some(n) = placed(self, at, &mut vec![], &mut Moves::new(), masks) {
             *self = n;
         }
     }
@@ -246,8 +256,8 @@ impl Node {
 }
 
 /// [`placed`] in place for the tree `root`.
-fn put_tree(root: &mut Arc<Node>, at: ClippingPathAt, moves: &mut Moves) {
-    if let Some(n) = placed(root, at, &mut vec![], moves) {
+fn put_tree(root: &mut Arc<Node>, at: ClippingPathAt, moves: &mut Moves, masks: &mut ChangedMasks) {
+    if let Some(n) = placed(root, at, &mut vec![], moves, masks) {
         *root = Arc::new(n);
     }
 }
@@ -255,18 +265,19 @@ fn put_tree(root: &mut Arc<Node>, at: ClippingPathAt, moves: &mut Moves) {
 /// `n` with the clipping paths of the clips in it (itself, its members, and the opacity-mask art of
 /// each) put at `at`, or None when none changes. Each clip whose clipping path moved is added to
 /// `moves` with its place (`path` is `n`'s), except those in opacity-mask art, which no override
-/// names.
-fn placed(n: &Node, at: ClippingPathAt, path: &mut Vec<u32>, moves: &mut Moves) -> Option<Node> {
+/// names. `masks` holds the mask art changed so far in a pass with the same `at`.
+fn placed(n: &Node, at: ClippingPathAt, path: &mut Vec<u32>, moves: &mut Moves, masks: &mut ChangedMasks) -> Option<Node> {
     let mut out = own(n, at).map(|(m, from, to)| {
         if from != to {
             moves.insert(path.clone(), (from, to));
         }
         m
     });
-    if let Some(art) = n.extras().mask.as_deref().and_then(|m| placed(&m.art, at, &mut vec![], &mut Moves::new())) {
+    let put_art = |art: &Arc<Node>, masks: &mut ChangedMasks| placed(art, at, &mut vec![], &mut Moves::new(), masks).map(Arc::new);
+    if let Some(art) = n.extras().mask.as_deref().and_then(|m| masks.changed(&m.art, put_art)) {
         let m = out.get_or_insert_with(|| n.clone());
         if let Some(mask) = m.extras_mut().mask.as_mut() {
-            mask.art = Arc::new(art);
+            mask.art = art;
         }
     }
     let mut changed = vec![];
@@ -281,7 +292,7 @@ fn placed(n: &Node, at: ClippingPathAt, path: &mut Vec<u32>, moves: &mut Moves) 
             // Only an explicit key start needs its moves isolated. These are the same moves
             // used for symbol overrides, including moves inside a group used as a key.
             let mut key_moves = Moves::new();
-            if let Some(after) = placed(c, at, &mut vec![], &mut key_moves) {
+            if let Some(after) = placed(c, at, &mut vec![], &mut key_moves, masks) {
                 if !key_moves.is_empty() {
                     let remapped = crate::blend::moved_start(c, &after, start as usize, |p, i| {
                         key_moves.get(p).map_or(i, |&(from, to)| child_index_after_move(i, from, to))
@@ -295,7 +306,7 @@ fn placed(n: &Node, at: ClippingPathAt, path: &mut Vec<u32>, moves: &mut Moves) 
                 full.extend(suffix);
                 moves.insert(full, movement);
             }
-        } else if let Some(after) = placed(c, at, path, moves) {
+        } else if let Some(after) = placed(c, at, path, moves, masks) {
             changed.push((i, after));
         }
         path.pop();
@@ -393,8 +404,8 @@ fn tidied(n: &Node, first: bool) -> Option<Node> {
 }
 
 /// [`followed`] in place for the tree `root`.
-fn follow_tree(root: &mut Arc<Node>, moved: &HashMap<String, Moves>, follow: Follow) {
-    if let Some(n) = followed(root, moved, follow) {
+fn follow_tree(root: &mut Arc<Node>, moved: &HashMap<String, Moves>, follow: Follow, masks: &mut ChangedMasks) {
+    if let Some(n) = followed(root, moved, follow, masks) {
         *root = Arc::new(n);
     }
 }
@@ -419,8 +430,8 @@ fn overridden_symbols(n: &Node, names: &mut BTreeSet<String>) {
 
 /// `n` with the overrides of the dynamic symbol instances in it (opacity-mask art included)
 /// following by `follow` the clipping paths `moved` moved in their symbols' art, or None when none
-/// changes.
-fn followed(n: &Arc<Node>, moved: &HashMap<String, Moves>, follow: Follow) -> Option<Node> {
+/// changes. `masks` holds the mask art changed so far in a pass with the same `moved` and `follow`.
+fn followed(n: &Arc<Node>, moved: &HashMap<String, Moves>, follow: Follow, masks: &mut ChangedMasks) -> Option<Node> {
     let mut out = None;
     if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
         && let Some(moves) = moved.get(symbol)
@@ -435,14 +446,15 @@ fn followed(n: &Arc<Node>, moved: &HashMap<String, Moves>, follow: Follow) -> Op
             out = Some(m);
         }
     }
-    if let Some(art) = n.extras().mask.as_deref().and_then(|m| followed(&m.art, moved, follow)) {
+    let follow_art = |art: &Arc<Node>, masks: &mut ChangedMasks| followed(art, moved, follow, masks).map(Arc::new);
+    if let Some(art) = n.extras().mask.as_deref().and_then(|m| masks.changed(&m.art, follow_art)) {
         let m = out.get_or_insert_with(|| (**n).clone());
         if let Some(mask) = m.extras_mut().mask.as_mut() {
-            mask.art = Arc::new(art);
+            mask.art = art;
         }
     }
     let changed: Vec<(usize, Node)> =
-        n.children().into_iter().flatten().enumerate().filter_map(|(i, c)| followed(c, moved, follow).map(|c| (i, c))).collect();
+        n.children().into_iter().flatten().enumerate().filter_map(|(i, c)| followed(c, moved, follow, masks).map(|c| (i, c))).collect();
     if !changed.is_empty() {
         let m = out.get_or_insert_with(|| (**n).clone());
         if let Some(children) = m.children_mut() {
@@ -507,6 +519,45 @@ mod tests {
 
     fn ids(n: &Node) -> Vec<u64> {
         n.children().unwrap().iter().map(|c| c.id.0).collect()
+    }
+
+    /// Moving the clipping paths, and the overrides that follow them, changes an opacity mask that objects
+    /// of the layers, a symbol and a pattern share once, and they share the result.
+    #[test]
+    fn an_opacity_mask_that_objects_share_is_changed_once() {
+        let mut d = Document::new(100.0, 100.0);
+        let clip = |id, art| Node::new(NodeId(id), NodeKind::Group { children: vec![art, marked(id + 1)], clip: true });
+        d.symbols.push(Symbol { name: "s".into(), art: Arc::new(clip(10, rect(12))), dynamic: true });
+        let mut instance = Node::new(NodeId(20), NodeKind::SymbolInstance { symbol: "s".into(), xf: Default::default() });
+        instance.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![0], ..Default::default() });
+        let mask = crate::OpacityMask::new(clip(30, Arc::new(instance)), true);
+        let masked = |id| Arc::new(Node::clone(&rect(id)).with_mask(Some(Box::new(mask.clone()))));
+        let layer = d.layers[0].id;
+        for id in [40, 41] {
+            d.insert(Some(layer), usize::MAX, Node::clone(&masked(id))).unwrap();
+        }
+        d.symbols.push(Symbol { name: "masked".into(), art: masked(42), dynamic: false });
+        d.patterns.push(crate::PatternDef::new("tile", vec![masked(43), masked(44)]));
+        // Two tiles hold the one object that has this mask.
+        let owner = Node::clone(&rect(50)).with_mask(Some(Box::new(crate::OpacityMask::new(clip(60, rect(62)), true))));
+        let owner = Arc::new(owner);
+        for id in [51, 52] {
+            d.patterns.push(crate::PatternDef::new("owner", vec![Arc::new(Node::group(NodeId(id), vec![owner.clone()]))]));
+        }
+
+        for (at, order, path) in [(ClippingPathAt::First, [31, 20], 1), (ClippingPathAt::Top, [20, 31], 0)] {
+            d.put_clipping_paths(at);
+            let objects = d.layers[0].children().unwrap().iter().chain([&d.symbols[1].art]).chain(&d.patterns[0].art);
+            let arts: Vec<_> = objects.map(|n| &n.extras().mask.as_deref().unwrap().art).collect();
+            assert_eq!(arts.len(), 5);
+            assert_eq!(arts.iter().filter(|art| Arc::ptr_eq(art, arts[0])).count(), 5);
+            assert_eq!(ids(arts[0]), order);
+            let instance = arts[0].children().unwrap().iter().find(|n| n.id == NodeId(20)).unwrap();
+            assert_eq!(instance.extras().symbol_overrides[0].path, [path]);
+            let [first, second] = [1, 2].map(|i| &d.patterns[i].art[0].children().unwrap()[0].extras().mask.as_deref().unwrap().art);
+            assert!(Arc::ptr_eq(first, second), "{at:?}");
+            assert_eq!(ids(first)[usize::from(path == 0)], 61, "{at:?}");
+        }
     }
 
     /// A file keeps each clipping path first in its clip: a mark on another member (one moved up

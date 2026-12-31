@@ -7,10 +7,12 @@ use vectorcraft_engine_base::params::is_reading_saved_step;
 
 use super::analysis::{draws_image, reach};
 use super::apply::hidden_keys_draw;
+use super::clear_art::draws_nothing;
 use super::presets::{FlattenerPreset, saved_preset};
 use super::spots::SpotPlates;
 use super::{
-    BTreeSet, Color, ColorMode, Deserialize, Document, ImageBlob, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Value, effects, json,
+    BTreeSet, Color, ColorMode, Deserialize, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Value,
+    effects, json,
 };
 
 /// The images whose see-through pixels a file without transparency writes over white
@@ -49,7 +51,18 @@ impl OverWhite {
         }
     }
 
-    fn look_at(&mut self, key: &str, blob: &ImageBlob) {
+    /// Whether the image of `key` was looked at.
+    pub(super) fn looked_at(&self, key: &str) -> bool {
+        self.checked.contains(key)
+    }
+
+    /// The same file, with no image looked at yet.
+    pub(super) fn unlooked(&self) -> Self {
+        Self { masks_clear: self.masks_clear, ..Self::default() }
+    }
+
+    /// Looks at the image `blob` of `key`.
+    pub(super) fn look_at(&mut self, key: &str, blob: &ImageBlob) {
         self.checked.insert(key.to_owned());
         let whitened = if self.masks_clear { ImageBlob::has_partial_transparency } else { ImageBlob::has_transparency };
         if blob.mime != "image/jpeg" && whitened(blob) {
@@ -401,7 +414,7 @@ impl FlattenOptions {
 
     /// The visible images under object `root` of `d` (itself included) that
     /// [`Self::keeps_overprinting_colorize`] accepts under `white`, added to `out` with their image
-    /// keys. Hidden objects and everything inside them are left out, and so are images inside a
+    /// keys. Hidden objects, those at 0% opacity and everything inside them are left out, and so are images inside a
     /// knockout group, a blend object whose steps knock each other out, a clip group or a clipping
     /// layer, the groups and layers around `root` included: those stay transparency, which knocks
     /// out and clips as the groups do. `pixels`: as [`Self::keeps_overprinting_colorize`] says.
@@ -417,6 +430,9 @@ impl FlattenOptions {
         let ancestry = d.ancestry(root).unwrap_or_default();
         let (mut knockout, mut inside) = (false, false);
         for a in ancestry.iter().take(ancestry.len().saturating_sub(1)).filter_map(|id| d.node(*id)) {
+            if a.opacity <= 0.0 {
+                return;
+            }
             knockout = members_knock_out(a, knockout);
             inside |= knockout || a.clips();
         }
@@ -435,7 +451,7 @@ impl FlattenOptions {
         pixels: &mut HashMap<String, Option<(u32, u32)>>,
         out: &mut HashMap<NodeId, String>,
     ) {
-        if !n.visible {
+        if !n.visible || n.opacity <= 0.0 {
             return;
         }
         if let NodeKind::Image(im) = &n.kind
@@ -475,6 +491,11 @@ impl FlattenOptions {
         }
         let draws = |n: &Node| keys.is_some_and(|keys| draws_image(n, keys)) || over_white.is_some_and(|w| w.drawn_by(n));
         draws(n) || hidden_keys_draw(n, &draws)
+    }
+
+    /// Whether the pixels that image `im` holds itself were looked at for [`Self::over_white`].
+    pub fn knows_made_pixels(&self, im: &ImageObject) -> bool {
+        im.pixels.is_some() && self.over_white.as_ref().is_some_and(|w| w.looked_at(&im.key))
     }
 
     /// Whether the file writes fully clear pixels white too ([`Self::over_white`]).
@@ -610,7 +631,8 @@ impl<'a> Painters<'a> {
             converted_spots,
             symbols: d.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach),
         };
-        for layer in &d.layers {
+        let knocks = d.layers_in_knockout_page();
+        for layer in d.layers.iter().filter(|l| !draws_nothing(l, knocks(l.id))) {
             out.add(layer, transparent, None);
         }
         out.columns = tiers(&out.art, |r| (r.x0, r.x1 - r.x0));
@@ -662,8 +684,8 @@ impl<'a> Painters<'a> {
                 let clip_at = n.clipping_path_index().filter(|_| !own_effects);
                 let inner = match clip_at.and_then(|at| n.children()?.get(at)) {
                     Some(path) => {
-                        let bounds = effects::clip_outline(path).map(|(p, _)| craft_geom::kurbo::Shape::bounding_box(&p).inflate(1.0, 1.0));
-                        // A clipping path without an outline shows nothing.
+                        let bounds = effects::preview::clip_region_box(path).map(|b| b.inflate(1.0, 1.0));
+                        // A clipping path without an outline, or with an empty one, shows nothing.
                         Some(match (bounds, clip) {
                             (Some(b), Some(c)) => b.intersect(c),
                             (Some(b), None) => b,
@@ -933,6 +955,29 @@ mod tests {
         assert!(near <= 4, "{near} candidates");
         let found: Vec<NodeId> = painters.near(Rect::new(-9_000.0, 0.0, -8_990.0, 5.0)).map(|p| p.0).collect();
         assert_eq!(found.len(), 1, "the wide box reaches far left");
+    }
+
+    /// Art over the origin in a clip group paints there while Offset Path leaves part of the clipping
+    /// path, and nowhere once the effect shrinks the path to nothing.
+    #[test]
+    fn art_in_a_clipping_path_shrunk_to_nothing_paints_nowhere() {
+        use std::sync::Arc;
+
+        for (inset, paints) in [(2.0, true), (20.0, false)] {
+            let mut d = Document::new(200.0, 200.0);
+            let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)), Appearance::default());
+            clip.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": -inset}), visible: true });
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-5.0, -5.0, 5.0, 5.0)), look);
+            let id = art.id;
+            let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, group).unwrap();
+            let none = BTreeSet::new();
+            let painters = Painters::of(&d, false, &none, &|_| false);
+            let found: Vec<NodeId> = painters.near(Rect::new(-1.0, -1.0, 1.0, 1.0)).map(|p| p.0).collect();
+            assert_eq!(found.contains(&id), paints, "inset by {inset}: {found:?}");
+        }
     }
 
     #[test]

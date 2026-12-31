@@ -7,15 +7,17 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
-use vectorcraft_doc::placed_document::BrushOwners;
+use vectorcraft_doc::placed_document::{BrushOwners, PlacedBrushIdentity};
 use vectorcraft_doc::{Appearance, Document, Effect, Knockout, Node, NodeId, NodeKind, ObjectAttributes, ShapeMode};
 pub use vectorcraft_engine_art::outlines::{node_path, text_outline};
 use vectorcraft_engine_art::plain_shape;
 use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::is_id_seeded as seeded;
 
-use crate::expand::{ItemImage, fill_shape, image_at, item_images, placed_image_items, placing_images, reshaped, unexpanded_copy};
-use crate::wraps::note_dropped;
+use crate::expand::{
+    ItemImage, drawn_pieces, fill_shape, image_at, item_images, placed_image_items, placing_images, reshaped, unexpanded_copy, with_own_ids,
+};
+use crate::wraps::{note_dropped, take_joinable_wrap};
 
 /// Paint identity carried through a Pathfinder operation.
 #[derive(Clone, Debug, PartialEq)]
@@ -140,12 +142,62 @@ pub fn without_transparent_strokes(n: &Node) -> std::borrow::Cow<'_, Node> {
 /// A brush of a placed file, and whether its art uses resources of that file
 /// ([`vectorcraft_brush::placed_brush_with_resources`]).
 type FileBrush = Option<(Arc<vectorcraft_brush::Brush>, bool)>;
-type FileBrushes = HashMap<(Arc<str>, String), FileBrush>;
+
+/// The brushes of placed files that [`KeptBrushes`] keeps.
+struct FileBrushes {
+    /// Documents that do not mount their placed files share the brushes: they are one document and
+    /// its copies.
+    one_document: bool,
+    /// The mounted files that `read` is of.
+    mounted: Option<PlacedBrushIdentity>,
+    /// The brushes read, by placement key and name.
+    read: HashMap<(Arc<str>, String), FileBrush>,
+}
+
+impl FileBrushes {
+    fn new(one_document: bool) -> Self {
+        Self { one_document, mounted: None, read: HashMap::new() }
+    }
+}
 
 thread_local! {
-    /// The brushes of placed files read while [`PlacedBrushes`] is alive on this thread, by placement
-    /// key and name.
+    /// The brushes of placed files read while [`KeptBrushes`] is alive on this thread.
     static FILE_BRUSHES: RefCell<Option<FileBrushes>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many brushes of placed files [`file_brush`] read.
+    pub(crate) static FILE_BRUSH_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// While alive, [`stroke_brush`] reads each brush of a placed file once on this thread, as long as the
+/// documents it is asked about mount the same files with the same brush art and swatch links.
+#[must_use]
+pub struct KeptBrushes {
+    /// What was kept before. `None` when this one joined it.
+    outer: Option<Option<FileBrushes>>,
+}
+
+impl KeptBrushes {
+    /// Keep brushes from here on. Those of documents that do not mount their placed files are kept
+    /// only for `one_document`: one document and its copies, whose placed files do not change.
+    fn start(one_document: bool) -> Self {
+        Self { outer: Some(FILE_BRUSHES.replace(Some(FileBrushes::new(one_document)))) }
+    }
+
+    /// [`Self::start`], or what is kept already when this is inside another one.
+    pub fn join(one_document: bool) -> Self {
+        if FILE_BRUSHES.with_borrow(Option::is_some) { Self { outer: None } } else { Self::start(one_document) }
+    }
+}
+
+impl Drop for KeptBrushes {
+    fn drop(&mut self) {
+        if let Some(outer) = self.outer.take() {
+            FILE_BRUSHES.set(outer);
+        }
+    }
 }
 
 /// While alive, the strokes in the art made of a document's placed files on this thread name the file
@@ -154,37 +206,59 @@ thread_local! {
 #[must_use]
 pub struct PlacedBrushes {
     _owners: BrushOwners,
-    outer: Option<FileBrushes>,
+    _kept: KeptBrushes,
 }
 
 impl PlacedBrushes {
     pub fn name() -> Self {
-        Self { _owners: BrushOwners::name(), outer: FILE_BRUSHES.replace(Some(HashMap::new())) }
-    }
-}
-
-impl Drop for PlacedBrushes {
-    fn drop(&mut self) {
-        FILE_BRUSHES.set(self.outer.take());
+        Self { _owners: BrushOwners::name(), _kept: KeptBrushes::start(true) }
     }
 }
 
 /// The brush `name` of the file placed in `d` under `key`.
 fn file_brush(d: &Document, key: &Arc<str>, name: &str) -> FileBrush {
-    let read = || vectorcraft_brush::placed_brush_with_resources(d, key, name);
     let at = (key.clone(), name.to_owned());
-    if let Some(found) = FILE_BRUSHES.with_borrow(|known| Some(known.as_ref()?.get(&at).cloned())) {
-        return found.unwrap_or_else(|| {
-            let brush = read();
-            FILE_BRUSHES.with_borrow_mut(|known| {
-                if let Some(known) = known {
-                    known.insert(at, brush.clone());
-                }
-            });
-            brush
-        });
+    let mounted = d.mounted_brush_identity();
+    let keeps = |kept: &FileBrushes| kept.one_document || mounted.is_some();
+    let found = FILE_BRUSHES.with_borrow_mut(|kept| {
+        let kept = kept.as_mut().filter(|kept| keeps(kept))?;
+        if kept.mounted != mounted {
+            kept.mounted.clone_from(&mounted);
+            kept.read.clear();
+        }
+        kept.read.get(&at).cloned()
+    });
+    if let Some(brush) = found {
+        return brush;
     }
-    read()
+    #[cfg(test)]
+    FILE_BRUSH_READS.with(|count| count.set(count.get() + 1));
+    let brush = vectorcraft_brush::placed_brush_with_resources(d, key, name);
+    FILE_BRUSHES.with_borrow_mut(|kept| {
+        if let Some(kept) = kept.as_mut().filter(|kept| keeps(kept)) {
+            kept.read.insert(at, brush.clone());
+        }
+    });
+    brush
+}
+
+/// The brush that [`stroke_brush`] finds.
+pub enum StrokeBrush<'a> {
+    /// One of the document's own.
+    Own(&'a vectorcraft_brush::Brush),
+    /// One of a placed file.
+    File(Arc<vectorcraft_brush::Brush>),
+}
+
+impl std::ops::Deref for StrokeBrush<'_> {
+    type Target = vectorcraft_brush::Brush;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Own(brush) => brush,
+            Self::File(brush) => brush,
+        }
+    }
 }
 
 /// The brush of stroke `st` of art in `d`, and the stroke to draw: the brush of that name in
@@ -198,16 +272,16 @@ pub fn stroke_brush<'a>(
     d: &Document,
     brushes: &'a [vectorcraft_brush::Brush],
     st: &'a StrokeLayer,
-) -> Option<(std::borrow::Cow<'a, vectorcraft_brush::Brush>, std::borrow::Cow<'a, StrokeLayer>)> {
+) -> Option<(StrokeBrush<'a>, std::borrow::Cow<'a, StrokeLayer>)> {
     use std::borrow::Cow;
     let name = st.brush.as_deref()?;
-    let own = || brushes.iter().find(|b| b.name == name).map(Cow::Borrowed);
+    let own = || brushes.iter().find(|b| b.name == name).map(StrokeBrush::Own);
     let Some(key) = &st.brush_placement else { return Some((own()?, Cow::Borrowed(st))) };
     let (brush, uses_resources) = file_brush(d, key, name)?;
     if uses_resources && !d.holds_placed_resources(key) {
         return Some((own()?, Cow::Owned(StrokeLayer { brush_placement: None, ..st.clone() })));
     }
-    Some((Cow::Owned(Arc::unwrap_or_clone(brush)), Cow::Borrowed(st)))
+    Some((StrokeBrush::File(brush), Cow::Borrowed(st)))
 }
 
 /// The art stroke `st` of a path (`path`, `rule`) paints, as fills: its brush art (with the
@@ -229,7 +303,7 @@ pub fn outlined_stroke(
             1 => pieces.remove(0),
             _ => Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect()),
         };
-        let art = d.reid(&art);
+        let art = d.reid_drawn(art);
         let mut art = with_transparency(d, art, st.opacity, blend);
         if !st.effects.is_empty() {
             if !art.appearance.effects.is_empty() {
@@ -239,8 +313,8 @@ pub fn outlined_stroke(
         }
         return Ok(Some(art));
     }
-    let outline =
-        vectorcraft_render::effects::stroke::try_outline_region(path, rule, st).map_err(|_| EngineError::Other(OUTLINE_TOO_COMPLEX.into()))?;
+    // As close to the stroke as other outlines are where the art is placed.
+    let outline = vectorcraft_render::effects::try_live_outline_region(path, rule, st).map_err(|_| EngineError::Other(OUTLINE_TOO_COMPLEX.into()))?;
     if outline.is_empty() {
         return Ok(None);
     }
@@ -409,7 +483,7 @@ fn outline_reshaped(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sour
     let Some(mut art) = vectorcraft_render::effects::reshape(Some(&*d), source, None) else { return Ok(None) };
     stand_in_once(&mut art, source);
     outline_member_strokes(d, brushes, &mut art)?;
-    Ok(Some(d.reid(&art)))
+    Ok(Some(with_own_ids(d, art)))
 }
 
 /// [`outline_strokes`] of path `source`, which its Transform effects make into art of separate objects
@@ -425,24 +499,11 @@ fn outline_beside_images(
     images: &[usize],
     strokes: &[ItemImage],
 ) -> Result<Option<Node>> {
-    use vectorcraft_render::effects::{draws, has_transform_art, is_geometry, pin_transforms, reshape};
+    use vectorcraft_render::effects::{draws, has_transform_art};
     let reshaped = reshaped(d, source);
     let placing = reshaped.as_ref().and_then(|_| placing_images(d, source));
     let l = reshaped.as_ref().unwrap_or(source);
-    let mut others = source.clone();
-    let items = std::mem::take(&mut others.appearance.items);
-    // Its own Transform effects keep the reference points that its raster effects give them.
-    pin_transforms(&mut others);
-    others.appearance.effects.retain(|e| e.visible && is_geometry(&e.id));
-    (others.name, others.visible, others.locked) = (None, true, false);
-    (others.opacity, others.blend, others.isolate) = (1.0, BlendMode::Normal, false);
-    (others.knockout, others.knockout_shape) = (Knockout::default(), false);
-    others.extras_mut().mask = None;
-    // [`assemble`] gives them to the art that these parts are in.
-    drop_copied_attributes(&mut others, source);
-    if others.extras().shape_mode != ShapeMode::Add {
-        others.extras_mut().shape_mode = ShapeMode::Add;
-    }
+    let (mut others, items) = without_paint(source);
     let drawn: Vec<usize> = items.iter().enumerate().filter(|(_, i)| draws(i)).map(|(at, _)| at).collect();
     let mut parts = vec![];
     let kind = |at: usize| (images.contains(&at), image_at(strokes, at).is_some());
@@ -468,8 +529,8 @@ fn outline_beside_images(
             parts.extend(outline_strokes(d, brushes, &others)?);
         } else if !has_transform_art(&others) {
             parts.push(unexpanded_copy(d, l, None, run));
-        } else if let Some(art) = reshape(Some(&*d), &others, None) {
-            parts.push(d.reid(&art));
+        } else {
+            parts.extend(drawn_pieces(d, &others));
         }
     }
     Ok(assemble(d, l, parts).map(|mut root| {
@@ -479,6 +540,27 @@ fn outline_beside_images(
         }
         root
     }))
+}
+
+/// Path `l` without its fills and strokes, and those: a path with its visible geometry effects as its only
+/// effects, for parts that [`assemble`] gives the attributes, transparency, opacity mask, states and other
+/// effects of `l` together.
+pub(crate) fn without_paint(l: &Node) -> (Node, Vec<AppearanceItem>) {
+    use vectorcraft_render::effects::{is_geometry, pin_transforms};
+    let mut bare = l.clone();
+    let items = std::mem::take(&mut bare.appearance.items);
+    // Its own Transform effects keep the reference points that its raster effects give them.
+    pin_transforms(&mut bare);
+    bare.appearance.effects.retain(|e| e.visible && is_geometry(&e.id));
+    (bare.name, bare.visible, bare.locked) = (None, true, false);
+    (bare.opacity, bare.blend, bare.isolate) = (1.0, BlendMode::Normal, false);
+    (bare.knockout, bare.knockout_shape) = (Knockout::default(), false);
+    bare.extras_mut().mask = None;
+    drop_copied_attributes(&mut bare, l);
+    if bare.extras().shape_mode != ShapeMode::Add {
+        bare.extras_mut().shape_mode = ShapeMode::Add;
+    }
+    (bare, items)
 }
 
 /// Retry a failed outline without eligible transparent stroke rows. The second result holds the
@@ -617,7 +699,7 @@ pub fn try_outline_compound_shape(d: &mut Document, brushes: &[vectorcraft_brush
     art.extras_mut().compound_shape = false;
     stand_in_once(&mut art, n);
     outline_member_strokes(d, brushes, &mut art)?;
-    Ok(Some(d.reid(&art)))
+    Ok(Some(with_own_ids(d, art)))
 }
 
 /// Outline the strokes of every member of group `n`, however deep ([`try_outline_strokes`]). The
@@ -694,7 +776,14 @@ pub fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Option<Node
     let root = match parts.len() {
         0 => return None,
         1 if parts[0].appearance.effects.is_empty() && !blends(&parts[0]) => parts.remove(0),
-        _ => Node::group(d.alloc_id(), parts.into_iter().map(Arc::new).collect()),
+        _ => {
+            let mut group = Node::group(d.alloc_id(), parts.into_iter().map(Arc::new).collect());
+            // `l` is one element of a knockout group around it: its parts never knock each other out.
+            if crate::envelope::in_knockout_group(d, l.id) {
+                group.knockout = Knockout::Off;
+            }
+            group
+        }
     };
     let mut root = stand_in(d, l, root);
     if matches!(root.kind, NodeKind::Group { .. }) {
@@ -707,7 +796,7 @@ pub fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Option<Node
 }
 
 /// Replace each leaf shape under `root` ([`leaves`]) by what `f` makes of it (`Ok(None)` keeps it),
-/// which takes the leaf's text wrap options ([`Node::take_text_wrap`]), or notes their loss
+/// which takes the leaf's text wrap options ([`take_joinable_wrap`]), or notes their loss
 /// ([`note_dropped`]).
 /// Returns the id now standing for `root` and how many leaves changed, or the first error.
 /// On error, earlier replacements stay in place. Call this inside an edit that rolls back.
@@ -729,14 +818,17 @@ pub fn replace_objects(
     let (mut replacement, mut changed) = (root, 0);
     for l in objects {
         let Some(mut new) = f(d, &l)? else { continue };
-        note_dropped(new.take_text_wrap(&l));
+        note_dropped(take_joinable_wrap(&mut new, &l));
         let nid = new.id;
-        let parent = d.parent_of(l.id);
+        let around = d.ancestry(l.id).unwrap_or_default();
         *d.node_mut(l.id).ok_or(EngineError::NoNode(l.id))? = new;
-        if let Some(bounds) = parent.and_then(|id| d.node_mut(id)).and_then(Node::extras_if_any).and_then(|extras| extras.clip_paint_bounds.as_mut())
-            && let Some(paint) = bounds.paint.iter_mut().find(|id| **id == l.id)
-        {
-            *paint = nid;
+        // Separated clipping paint stays out of the effect bounds of each group and layer that lists it.
+        for id in around.into_iter().filter(|id| *id != l.id) {
+            if d.node(id).and_then(Node::clip_paint_bounds).is_some_and(|bounds| bounds.paint.contains(&l.id))
+                && let Some(bounds) = d.node_mut(id).and_then(Node::extras_if_any).and_then(|extras| extras.clip_paint_bounds.as_mut())
+            {
+                bounds.paint.iter_mut().filter(|paint| **paint == l.id).for_each(|paint| *paint = nid);
+            }
         }
         changed += 1;
         if l.id == root {
@@ -744,4 +836,64 @@ pub fn replace_objects(
         }
     }
     Ok((replacement, changed))
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::{Affine, Rect};
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument};
+
+    use super::*;
+
+    /// A kept brush of a placed file serves the documents that mount the file alike. One that mounts
+    /// other brush art reads it again, and one that does not mount its files reads it each time, unless
+    /// it is the only document.
+    #[test]
+    fn a_kept_brush_serves_the_documents_that_mount_it_alike() {
+        let mut source = Document::new(100.0, 20.0);
+        let mut pen = vectorcraft_brush::library(&source).into_iter().find(|b| b.name == "3 pt. Round").unwrap();
+        pen.name = "Pen".into();
+        vectorcraft_brush::store(&mut source, &[pen]);
+        let placed = PlacedDocument {
+            link: LinkInfo::new("pen.vectorcraft"),
+            key: "kept-brushes".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", placed.key.as_bytes().to_vec());
+        let read = (source, Node::group(NodeId(0), vec![]), Rect::new(0.0, 0.0, 100.0, 20.0));
+        vectorcraft_doc::placed_document::prime(&placed, blob.bytes.clone(), read);
+        let mut unmounted = Document::new(100.0, 20.0);
+        unmounted.images.insert(placed.key.clone(), blob);
+        let node = Node::new(unmounted.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+        unmounted.insert(Some(unmounted.layers[0].id), 0, node).unwrap();
+        let mut mounted = unmounted.clone();
+        vectorcraft_brush::scope_placed_brushes(&mut mounted);
+        let mut other = mounted.clone();
+        other.set_mounted_brush_art("kept-brushes", "Other".into(), "Pen".into(), vec![]);
+        let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let stroke = StrokeLayer { brush: Some("Pen".into()), brush_placement: Some("kept-brushes".into()), ..StrokeLayer::new(black, 1.0) };
+        let reads = |docs: &[&Document]| {
+            FILE_BRUSH_READS.with(|count| count.set(0));
+            for d in docs {
+                let (brush, _) = stroke_brush(d, &[], &stroke).unwrap();
+                assert_eq!(brush.name, "Pen");
+            }
+            FILE_BRUSH_READS.with(std::cell::Cell::get)
+        };
+
+        let kept = KeptBrushes::join(false);
+        assert_eq!(reads(&[&mounted, &mounted.clone()]), 1);
+        assert_eq!(reads(&[&mounted, &other, &other]), 1, "only the other brush art is read");
+        assert_eq!(reads(&[&unmounted, &unmounted]), 2);
+        drop(kept);
+        assert_eq!(reads(&[&mounted, &mounted]), 2, "nothing is kept any more");
+
+        let _kept = KeptBrushes::join(true);
+        assert_eq!(reads(&[&unmounted, &unmounted]), 1);
+    }
 }

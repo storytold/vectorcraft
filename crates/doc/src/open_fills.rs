@@ -17,8 +17,9 @@
 //!   fills: what draws is the closed area the operation makes of them. A symbol instance among them
 //!   shows its symbol's art, which follows the rule. On a blend, an envelope, a repeat, an
 //!   Intertwine group or a clip group, a Pathfinder effect joins nothing and the members follow the
-//!   rule, but on a blend, an envelope, a repeat or a clip group with a visible 3D effect it joins
-//!   the faces.
+//!   rule, but on one of them other than a clip group, with a visible 3D effect, it joins the faces. A
+//!   3D effect builds none from a live object that shows an image, in the art of its symbols and placed
+//!   documents too.
 //! - Type keeps its fills, its type path's included. A placed document follows its own setting.
 //!
 //! An open path left with no stroke to draw is marked [`OpenFill::Outline`], so that a vector file
@@ -37,12 +38,14 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use craft_geom::PathData;
 use vectorcraft_color::Paint;
 
 use crate::coverage::draws_color;
+use crate::node::Looked;
+use crate::symbol_variants::VariantLookup;
 use crate::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeId, NodeKind};
 
 /// The geometry effect that keeps the closed subpaths of the art a fill paints. It exists only in
@@ -429,7 +432,40 @@ impl Within {
 /// An object, the place it was asked for, and what it draws as: `None` when that is itself. While
 /// the weak pointer is held, nothing else can be at the object's address, and an edit moves the
 /// object, so an entry never answers for a changed one.
-type Entry = (Weak<Node>, Option<Arc<Node>>);
+struct Entry {
+    of: Weak<Node>,
+    made: Option<Arc<Node>>,
+    /// The live objects at or under `of` whose Pathfinder operation acts or not by what a symbol or a
+    /// placed document shows. That can change while the objects do not.
+    asked: Vec<Asked>,
+}
+
+/// A live object of [`Entry::asked`].
+#[derive(Clone)]
+struct Asked {
+    of: Weak<Node>,
+    /// Did its operation act?
+    acts: bool,
+    /// The art that decided it.
+    looked: Arc<[Looked]>,
+}
+
+impl Asked {
+    /// Does the operation still act as it did, given the art of `doc`? The object is searched again
+    /// only when some of that art is other art now. `variants` looks up the symbols of `doc`.
+    fn holds(&mut self, doc: &Document, variants: &VariantLookup) -> bool {
+        if self.looked.iter().all(|art| art.is_current(doc, variants)) {
+            return true;
+        }
+        let Some(n) = self.of.upgrade() else { return false };
+        let (operation, looked) = operation_looking(Some(doc), &n);
+        if operation.is_some() != self.acts {
+            return false;
+        }
+        self.looked = looked.into();
+        true
+    }
+}
 
 /// The objects as they are drawn, kept from one call to the next so that an unchanged object stays
 /// the same `Arc`, which is what the renderer's caches go by. Clones of a document share it.
@@ -443,14 +479,19 @@ struct Kept {
     held: usize,
     /// The weight at which entries of dropped objects are let go.
     prune_at: usize,
+    /// What the objects looked at so far in this call add to [`Entry::asked`].
+    asked: Vec<Asked>,
+    /// The symbols of the document, looked up once for all the entries of this call.
+    variants: VariantLookup,
 }
 
 /// The least weight at which entries of dropped objects are let go.
 const PRUNE_FROM: usize = 4096;
 
-/// How much an entry holds: itself and the member list of the container it made, which is a copy.
-fn weight((_, made): &Entry) -> usize {
-    1 + made.as_ref().and_then(|n| n.children()).map_or(0, Vec::len)
+/// How much an entry holds: itself, the member list of the container it made, which is a copy, and
+/// [`Entry::asked`].
+fn weight(entry: &Entry) -> usize {
+    1 + entry.made.as_ref().and_then(|n| n.children()).map_or(0, Vec::len) + entry.asked.len()
 }
 
 impl PartialEq for OpenFillCache {
@@ -467,32 +508,46 @@ impl std::fmt::Debug for OpenFillCache {
 }
 
 impl Kept {
-    /// `n` as it draws; `None` when that is `n` itself.
-    fn shared(&mut self, n: &Arc<Node>, at: Within) -> Option<Arc<Node>> {
+    /// The cache of `doc`, for one call.
+    fn of(doc: &Document) -> MutexGuard<'_, Self> {
+        let mut kept = doc.open_fill_cache.0.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.asked.clear();
+        kept.variants = VariantLookup::default();
+        kept
+    }
+
+    /// `n` as it draws in `doc`; `None` when that is `n` itself.
+    fn shared(&mut self, doc: &Document, n: &Arc<Node>, at: Within) -> Option<Arc<Node>> {
         let key = (Arc::as_ptr(n) as usize, at);
-        if let Some((_, made)) = self.made.get(&key) {
-            return made.clone();
+        if let Some(entry) = self.made.get_mut(&key)
+            && entry.asked.iter_mut().all(|asked| asked.holds(doc, &self.variants))
+        {
+            self.asked.extend_from_slice(&entry.asked);
+            return entry.made.clone();
         }
-        let made = self.node(n, at).map(Arc::new);
+        let before = self.asked.len();
+        let made = self.node(doc, n, Some(n), at).map(Arc::new);
         // An unchanged object without members or a mask is as quick to look at as to look up.
         if made.is_some() || n.children().is_some() || n.extras().mask.is_some() {
             if self.held >= self.prune_at.max(PRUNE_FROM) {
-                self.made.retain(|_, (w, _)| w.strong_count() > 0);
+                self.made.retain(|_, entry| entry.of.strong_count() > 0);
                 self.held = self.made.values().map(weight).sum();
                 self.prune_at = self.held * 2;
             }
-            let entry = (Arc::downgrade(n), made.clone());
+            let entry = Entry { of: Arc::downgrade(n), made: made.clone(), asked: self.asked.get(before..).unwrap_or_default().to_vec() };
             self.held += weight(&entry);
-            self.made.insert(key, entry);
+            if let Some(old) = self.made.insert(key, entry) {
+                self.held -= weight(&old);
+            }
         }
         made
     }
 
-    /// [`Self::shared`] of an object that no document holds.
-    fn node(&mut self, n: &Node, at: Within) -> Option<Node> {
+    /// [`Self::shared`] of an object that need not be in a document. `held` is `n` where it is in one.
+    fn node(&mut self, doc: &Document, n: &Node, held: Option<&Arc<Node>>, at: Within) -> Option<Node> {
         let mut out: Option<Node> = None;
         let own_mask = n.extras().mask.as_ref().filter(|_| !at.joined);
-        let mask = own_mask.and_then(|m| self.shared(&m.art, Within { piece: at.piece, ..Within::default() }));
+        let mask = own_mask.and_then(|m| self.shared(doc, &m.art, Within { piece: at.piece, ..Within::default() }));
         if let Some(art) = mask
             && let Some(m) = out.get_or_insert_with(|| n.clone()).extras_if_any().and_then(|e| e.mask.as_mut())
         {
@@ -508,8 +563,16 @@ impl Kept {
                 }
             }
             _ => {
+                // Only an object with members has any to join.
+                let (operation, looked) = if n.children().is_some() { operation_looking(Some(doc), n) } else { (None, Vec::new()) };
+                if !looked.is_empty()
+                    && let Some(held) = held
+                {
+                    self.asked.push(Asked { of: Arc::downgrade(held), acts: operation.is_some(), looked: looked.into() });
+                }
                 // A group in a joined one whose Crop applies after the paint draws its own members.
-                let joined = joins_members(n) || (at.joined && !first_operation(n).is_some_and(crops_paint));
+                let joins = n.is_compound_shape() || operation.is_some_and(|e| !crops_paint(e));
+                let joined = joins || (at.joined && !operation.is_some_and(crops_paint));
                 let inner = Within { blend: at.blend || matches!(n.kind, NodeKind::Blend { .. }), joined, ..at };
                 let mask = n.clipping_path_index();
                 let made: Vec<Option<Arc<Node>>> = n
@@ -517,7 +580,7 @@ impl Kept {
                     .into_iter()
                     .flatten()
                     .enumerate()
-                    .map(|(i, c)| self.shared(c, Within { clip: at.clip || mask == Some(i), ..inner }))
+                    .map(|(i, c)| self.shared(doc, c, Within { clip: at.clip || mask == Some(i), ..inner }))
                     .collect();
                 if made.iter().any(Option::is_some)
                     && let Some(children) = out.get_or_insert_with(|| n.clone()).children_mut()
@@ -529,7 +592,7 @@ impl Kept {
                     }
                 }
                 let paints = n.appearance.items.iter().any(paints_fill);
-                if !joined && (paints || at.symbol) && n.children().is_some() && !fills_closed_parts(&n.appearance) && holds_open(n) {
+                if !joined && (paints || at.symbol) && n.children().is_some() && !fills_closed_parts(&n.appearance) && holds_open(doc, n) {
                     let ap = &mut out.get_or_insert_with(|| n.clone()).appearance;
                     close_parts(ap);
                     if at.symbol {
@@ -561,21 +624,30 @@ pub const PATHFINDER_OPERATIONS: [&str; 12] = [
 
 /// Does what `n` draws replace its members by the closed areas a Pathfinder operation makes of them:
 /// is it a compound shape, or an object that a Pathfinder effect acts on (`Node::runs_pathfinder`)
-/// whose first visible one of [`PATHFINDER_OPERATIONS`] is no Crop of the painted members?
-pub fn joins_members(n: &Node) -> bool {
-    n.is_compound_shape() || first_operation(n).is_some_and(|e| !crops_paint(e))
+/// whose first visible one of [`PATHFINDER_OPERATIONS`] is no Crop of the painted members? `doc` has
+/// the symbols and placed documents of a live object: without it, their art is taken to show no image.
+pub fn joins_members(doc: Option<&Document>, n: &Node) -> bool {
+    n.is_compound_shape() || first_operation(doc, n).is_some_and(|e| !crops_paint(e))
 }
 
-/// Is `n` a compound shape, or an object whose members a Pathfinder operation replaces?
+/// Is `n`, a group or a layer, a compound shape or an object whose members a Pathfinder operation
+/// replaces?
 pub(crate) fn replaces_members(n: &Node) -> bool {
-    n.is_compound_shape() || first_operation(n).is_some()
+    n.is_compound_shape() || first_operation(None, n).is_some()
 }
 
 /// The first visible one of [`PATHFINDER_OPERATIONS`] that acts on `n` and gives its members other
-/// shapes.
-fn first_operation(n: &Node) -> Option<&Effect> {
+/// shapes, with the symbols and placed documents of `doc`.
+fn first_operation<'a>(doc: Option<&Document>, n: &'a Node) -> Option<&'a Effect> {
+    operation_looking(doc, n).0
+}
+
+/// [`first_operation`], and the art of symbols and placed documents that the answer depends on.
+fn operation_looking<'a>(doc: Option<&Document>, n: &'a Node) -> (Option<&'a Effect>, Vec<Looked>) {
     let operates = |e: &&Effect| e.visible && PATHFINDER_OPERATIONS.contains(&e.id.as_str()) && !e.leaves_members();
-    n.appearance.effects.iter().find(operates).filter(|_| n.runs_pathfinder())
+    let Some(operation) = n.appearance.effects.iter().find(operates) else { return (None, Vec::new()) };
+    let (acts, looked) = n.runs_pathfinder_looking(doc);
+    (acts.then_some(operation), looked)
 }
 
 /// Is `e` a Crop that applies after the paint? It leaves the front object by the fill that it shows.
@@ -597,11 +669,11 @@ fn count_parts(n: &Node) -> (usize, usize) {
 
 /// Can `n` hold an open path whose area its own fills would paint? A symbol instance can, whatever
 /// its symbol's art is now.
-fn holds_open(n: &Node) -> bool {
+fn holds_open(doc: &Document, n: &Node) -> bool {
     match &n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => count_parts(n).0 > 0,
         NodeKind::SymbolInstance { .. } => true,
-        _ => !joins_members(n) && n.children().is_some_and(|ch| ch.iter().any(|c| holds_open(c))),
+        _ => n.children().is_some_and(|ch| ch.iter().any(|c| holds_open(doc, c))) && !joins_members(Some(doc), n),
     }
 }
 
@@ -688,7 +760,7 @@ pub fn has_closed_part(n: &Node) -> bool {
                 // The fill paints the region that a clip group clips to.
                 return n.clipping_path().is_some_and(|c| clips_to_area(c) || has_closed_part(c));
             }
-            joins_members(n) || children.iter().any(|c| c.visible && has_closed_part(c))
+            joins_members(None, n) || children.iter().any(|c| c.visible && has_closed_part(c))
         }
         // The steps, copies and pieces made of members without a closed subpath have none either.
         NodeKind::Blend { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
@@ -882,12 +954,12 @@ fn open_form(n: &Node, clip: bool, around: Around, how: &Bakes, unseen: &Unseen)
 }
 
 /// [`Document::expandable_with_open_fills_hidden`]; `None` when it is `n` itself. `around`: what the
-/// effects of the groups and layers around `n` do.
-fn expandable_form(n: &Node, at: Within, around: Around, how: &Bakes, unseen: &Unseen) -> Option<Node> {
+/// effects of the groups and layers around `n` do. `doc` has the symbols and placed documents.
+fn expandable_form(doc: &Document, n: &Node, at: Within, around: Around, how: &Bakes, unseen: &Unseen) -> Option<Node> {
     if !around.bakes && unseen.left.contains(&n.id) {
         return None;
     }
-    let made = form_of(n, at, around, how, unseen);
+    let made = form_of(doc, n, at, around, how, unseen);
     if !unseen.bare.contains(&n.id) || !n.appearance.effects.iter().any(how.images) {
         return made;
     }
@@ -896,18 +968,18 @@ fn expandable_form(n: &Node, at: Within, around: Around, how: &Bakes, unseen: &U
     Some(out)
 }
 
-/// `art`, a symbol's art, as Expand Appearance takes it apart where the effects around its instance
-/// close no open path: one that stays open keeps its fill, as in
+/// `art`, the art of a symbol of `doc`, as Expand Appearance takes it apart where the effects around its
+/// instance close no open path: one that stays open keeps its fill, as in
 /// [`Document::expandable_with_open_fills_hidden`]. `parts`: those effects can open a closed subpath.
 /// The instance gives the art no fill of its own. `None` when the form is `art` itself.
-pub fn expandable_symbol_art(art: &Node, parts: bool, how: &Bakes) -> Option<Node> {
+pub fn expandable_symbol_art(doc: &Document, art: &Node, parts: bool, how: &Bakes) -> Option<Node> {
     let around = Around { bakes: true, closes: false, parts };
-    expandable_form(art, Within::default(), around, how, &Unseen::default())
+    expandable_form(doc, art, Within::default(), around, how, &Unseen::default())
 }
 
 /// [`expandable_form`] of an object that is not left as it is, with the raster effects of the object
 /// itself.
-fn form_of(n: &Node, at: Within, around: Around, how: &Bakes, unseen: &Unseen) -> Option<Node> {
+fn form_of(doc: &Document, n: &Node, at: Within, around: Around, how: &Bakes, unseen: &Unseen) -> Option<Node> {
     let inner = around.with(&n.appearance, how);
     match &n.kind {
         NodeKind::Path { guide: true, .. } => None,
@@ -942,20 +1014,21 @@ fn form_of(n: &Node, at: Within, around: Around, how: &Bakes, unseen: &Unseen) -
             }
             Some(Node { appearance: ap.into(), ..n.clone() })
         }
-        _ if joins_members(n) => None,
+        _ if joins_members(Some(doc), n) => None,
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             let clip_at = n.clipping_path_index();
-            let form = |(i, c): (usize, &Arc<Node>)| expandable_form(c, Within { clip: at.clip || clip_at == Some(i), ..at }, inner, how, unseen);
+            let form =
+                |(i, c): (usize, &Arc<Node>)| expandable_form(doc, c, Within { clip: at.clip || clip_at == Some(i), ..at }, inner, how, unseen);
             let made: Vec<Option<Node>> = children.iter().enumerate().map(form).collect();
             // The fills of the group paint its members as their own effects leave them.
             // A fill that paints none of the members makes an image of nothing, and there is no closed
             // subpath that an effect can open.
             let nothing = !has_closed_part(n);
             let changes = if nothing { how.closes } else { how.parts };
-            let changed = (if nothing { inner.closes } else { inner.parts }) || members_close(n, changes);
+            let changed = (if nothing { inner.closes } else { inner.parts }) || members_close(doc, n, changes);
             let shut = |i: &AppearanceItem| paints_fill(i) && (changed || i.effects().iter().any(changes));
             let imaged = |i: &AppearanceItem| paints_fill(i) && nothing && i.effects().iter().any(how.images);
-            let fills = n.appearance.items.iter().any(|i| shut(i) || imaged(i)) && holds_open(n);
+            let fills = n.appearance.items.iter().any(|i| shut(i) || imaged(i)) && holds_open(doc, n);
             if !fills && made.iter().all(Option::is_none) {
                 return None;
             }
@@ -981,7 +1054,7 @@ fn form_of(n: &Node, at: Within, around: Around, how: &Bakes, unseen: &Unseen) -
         NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => None,
         // The art a live object makes follows the subpaths of the objects in it.
         _ if inner.parts => {
-            let mut out = Kept::default().node(n, at)?;
+            let mut out = Kept::default().node(doc, n, None, at)?;
             keep_masks(&mut out, n);
             Some(out)
         }
@@ -990,9 +1063,9 @@ fn form_of(n: &Node, at: Within, around: Around, how: &Bakes, unseen: &Unseen) -
 }
 
 /// Has an object in the group or layer `n` an effect that `closes` accepts?
-fn members_close(n: &Node, closes: fn(&Effect) -> bool) -> bool {
-    let mut members = n.children().into_iter().flatten().filter(|c| !joins_members(c));
-    members.any(|c| c.appearance.effects.iter().any(closes) || members_close(c, closes))
+fn members_close(doc: &Document, n: &Node, closes: fn(&Effect) -> bool) -> bool {
+    let mut members = n.children().into_iter().flatten().filter(|c| !joins_members(Some(doc), c));
+    members.any(|c| c.appearance.effects.iter().any(closes) || members_close(doc, c, closes))
 }
 
 /// Give the objects in `drawn`, which is `n` as it is drawn, the opacity masks they have in `n`.
@@ -1218,9 +1291,9 @@ impl Document {
         }
         let mut d = self.clone();
         {
-            let mut kept = self.open_fill_cache.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut kept = Kept::of(self);
             let mut settle = |n: &mut Arc<Node>, at: Within| {
-                if let Some(new) = kept.shared(n, at) {
+                if let Some(new) = kept.shared(self, n, at) {
                     *n = new;
                 }
             };
@@ -1266,7 +1339,7 @@ impl Document {
         if !self.open_fills_hidden && !self.setup.dont_fill_open_paths {
             return Cow::Borrowed(n);
         }
-        let made = self.open_fill_cache.0.lock().unwrap_or_else(PoisonError::into_inner).node(n, at);
+        let made = Kept::of(self).node(self, n, None, at);
         made.map_or(Cow::Borrowed(n), Cow::Owned)
     }
 
@@ -1276,7 +1349,7 @@ impl Document {
         if !self.open_fills_hidden && !self.setup.dont_fill_open_paths {
             return n.clone();
         }
-        let made = self.open_fill_cache.0.lock().unwrap_or_else(PoisonError::into_inner).shared(n, Within::alone(n));
+        let made = Kept::of(self).shared(self, n, Within::alone(n));
         made.unwrap_or_else(|| n.clone())
     }
 
@@ -1288,7 +1361,7 @@ impl Document {
             return false;
         }
         let nodes: Vec<&Node> = self.ancestry(id).unwrap_or_default().iter().filter_map(|a| self.node(*a)).collect();
-        if nodes.iter().rev().skip(1).any(|n| joins_members(n)) {
+        if nodes.iter().rev().skip(1).any(|n| joins_members(Some(self), n)) {
             return false;
         }
         let clips = nodes.windows(2).any(|w| matches!(w, [n, c] if n.clips_by(c)));
@@ -1315,7 +1388,7 @@ impl Document {
             return Cow::Borrowed(n);
         }
         let at = Within { clip, ..Within::default() };
-        expandable_form(n, at, Around::default(), bakes, unseen).map_or(Cow::Borrowed(n), Cow::Owned)
+        expandable_form(self, n, at, Around::default(), bakes, unseen).map_or(Cow::Borrowed(n), Cow::Owned)
     }
 
     /// Name the objects of `form` ([`Self::expandable_with_open_fills_hidden`] of `kept`) that
@@ -1614,8 +1687,8 @@ mod tests {
             for id in ["pathfinder.add", "pathfinder.divide"] {
                 assert_eq!(drawn_members(&kind, &[effect(id)]), plain, "{what} with {id}");
             }
-            // A 3D effect builds no faces from an Intertwine group.
-            if matches!(kind, NodeKind::Intertwine { .. }) {
+            // The faces that a 3D effect builds from a clip group stay apart.
+            if matches!(kind, NodeKind::Group { .. }) {
                 let solid = [effect("threeD.extrude"), effect("pathfinder.add")];
                 assert_eq!(drawn_members(&kind, &solid), plain, "{what} with a 3D effect too");
             }
@@ -1633,17 +1706,17 @@ mod tests {
         let (add, extrude) = (effect("pathfinder.add"), effect("threeD.extrude"));
         let mut layer = Node::layer(NodeId(10), "Layer", crate::LayerColor::Preset(0));
         layer.children_mut().unwrap().extend(closed_and_open());
-        let group = |clip: bool| NodeKind::Group { children: closed_and_open(), clip };
+        let group = NodeKind::Group { children: closed_and_open(), clip: false };
         let blend = NodeKind::Blend { children: closed_and_open(), spec: Default::default() };
         // Whether the Pathfinder effect joins something only when a 3D effect gives the object faces.
         let repeat = NodeKind::Repeat(crate::RepeatSpec::grid(closed_and_open(), 2.0, 2.0));
         let kinds = [
-            ("group", group(false), false),
+            ("group", group, false),
             ("layer", layer.kind, false),
             ("blend", blend, true),
             ("envelope", envelope(), true),
             ("repeat", repeat, true),
-            ("clip group", group(true), true),
+            ("Intertwine group", NodeKind::Intertwine { children: closed_and_open() }, true),
         ];
         for (what, kind, solid) in kinds {
             let open_keeps = |effects: &[Effect]| {
@@ -1661,6 +1734,373 @@ mod tests {
         shape.extras_mut().compound_shape = true;
         let drawn = doc(vec![]).with_open_fills_hidden_in(&shape).into_owned();
         assert!(keeps_fill(&drawn.children().unwrap()[1]), "a compound shape");
+    }
+
+    /// A 3D effect builds nothing from a live object that shows an image, so its Pathfinder effect
+    /// joins nothing and the open path loses its fill. Hidden images and plain images outside the
+    /// clipping box are left out. An image's own effects can move it into the clip. A group is
+    /// joined whatever it shows.
+    #[test]
+    fn a_live_object_that_shows_an_image_has_no_faces_to_join() {
+        let image = |visible: bool| {
+            let pixels = crate::ImageObject {
+                key: "k".into(),
+                width: 2,
+                height: 2,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let mut n = Node::new(NodeId(13), NodeKind::Image(Box::new(pixels)));
+            n.visible = visible;
+            Arc::new(n)
+        };
+        let holding = |member: Arc<Node>| {
+            let mut members = closed_and_open();
+            members.push(member);
+            members
+        };
+        // In a group, clipped by a triangle at `clip`.
+        let in_group = |clip: Option<f64>, member| {
+            let area = clip.map(|x| Arc::new(Node::path(NodeId(15), PathData::new(vec![triangle(x, true)]), filled())));
+            let children = area.into_iter().chain([member]).collect();
+            Arc::new(Node::new(NodeId(14), NodeKind::Group { children, clip: clip.is_some() }))
+        };
+        let plain = image(true);
+        let mut moving = plain.clone();
+        let mut transform = effect("distort.transform");
+        transform.params = serde_json::json!({"moveH": 40.0});
+        Arc::make_mut(&mut moving).appearance.effects.push(transform.clone());
+        let mut inner_path = Node::path(NodeId(17), PathData::new(vec![triangle(0.0, true)]), filled());
+        inner_path.appearance.effects.push(transform);
+        let inner = Arc::new(Node::new(NodeId(16), NodeKind::Group { children: vec![Arc::new(inner_path), plain.clone()], clip: true }));
+        let empty_path = Arc::new(Node::path(NodeId(19), PathData::default(), filled()));
+        let in_empty = Arc::new(Node::new(NodeId(18), NodeKind::Group { children: vec![empty_path, plain.clone()], clip: true }));
+        let effects = [effect("threeD.extrude"), effect("pathfinder.add")];
+        for (what, member, joined) in [
+            ("an image in an empty clipping path", in_empty, true),
+            ("an image", plain.clone(), false),
+            ("an image in a group", in_group(None, plain.clone()), false),
+            ("an image in its clipping path", in_group(Some(0.0), plain.clone()), false),
+            ("an image outside its clipping path", in_group(Some(40.0), plain), true),
+            ("an image moved into its clip by Transform", in_group(Some(40.0), moving), false),
+            ("an image outside the outer clip with a visible effect on the inner clipping path", in_group(Some(40.0), inner), true),
+            ("a hidden image", image(false), true),
+        ] {
+            let kinds = [
+                ("blend", NodeKind::Blend { children: holding(member.clone()), spec: Default::default() }, joined),
+                ("repeat", NodeKind::Repeat(crate::RepeatSpec::grid(holding(member.clone()), 2.0, 2.0)), joined),
+                ("Intertwine group", NodeKind::Intertwine { children: holding(member.clone()) }, joined),
+                ("group", NodeKind::Group { children: holding(member), clip: false }, true),
+            ];
+            for (object, kind, joined) in kinds {
+                assert_eq!(keeps_fill(&drawn_members(&kind, &effects)[1]), joined, "{object} with {what}");
+            }
+        }
+    }
+
+    fn picture(id: u64) -> Node {
+        let pixels = crate::ImageObject {
+            key: "k".into(),
+            width: 2,
+            height: 2,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        Node::new(NodeId(id), NodeKind::Image(Box::new(pixels)))
+    }
+
+    fn instance(id: u64, symbol: &str, xf: Affine) -> Node {
+        Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf })
+    }
+
+    /// A clip group of `art` under a triangle at `x`.
+    fn clipped(id: u64, x: f64, art: Node) -> Node {
+        let area = Node::path(NodeId(id + 1), PathData::new(vec![triangle(x, true)]), filled());
+        Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(area), Arc::new(art)], clip: true })
+    }
+
+    fn with_symbols(mut d: Document, symbols: Vec<(&str, Node)>) -> Document {
+        d.symbols.extend(symbols.into_iter().map(|(name, art)| Symbol { dynamic: false, name: name.into(), art: Arc::new(art) }));
+        d
+    }
+
+    /// The search for an image counts the objects of a clipping path toward its limit at each place: art
+    /// without an image passes it with 300 instances of a clipping path of 500 paths, and not with 100.
+    #[test]
+    fn the_objects_of_clipping_paths_count_toward_the_search_for_an_image() {
+        let closed = |id| Node::path(NodeId(id), PathData::new(vec![triangle(0.0, true)]), filled());
+        let paths = (100..600).map(|id| Arc::new(closed(id))).collect();
+        let area = Node::new(NodeId(31), NodeKind::Compound { children: paths, rule: craft_geom::FillRule::NonZero });
+        let clip = Node::new(NodeId(30), NodeKind::Group { children: vec![Arc::new(area), Arc::new(closed(32))], clip: true });
+        let d = with_symbols(Document::new(100.0, 100.0), vec![("Mark", clip)]);
+        for (instances, past) in [(100, false), (300, true)] {
+            let members = (0..instances).map(|i| Arc::new(instance(1000 + i, "Mark", Affine::IDENTITY))).collect();
+            assert_eq!(Node::group(NodeId(10), members).shows_image_in(Some(&d)).shows, past, "{instances} instances");
+        }
+    }
+
+    /// Hidden objects count toward that limit too, in a group and in a painted compound shape: 300 instances
+    /// of 1,000 hidden paths pass it, and 100 do not.
+    #[test]
+    fn hidden_objects_count_toward_the_search_for_an_image() {
+        let hidden: Vec<Arc<Node>> = (100..1100)
+            .map(|id| {
+                let mut n = Node::path(NodeId(id), PathData::new(vec![triangle(0.0, true)]), filled());
+                n.visible = false;
+                Arc::new(n)
+            })
+            .collect();
+        let mut area = Node::group(NodeId(30), hidden.clone());
+        area.extras_mut().compound_shape = true;
+        area.appearance = filled().into();
+        for (what, art) in [("a group", Node::group(NodeId(30), hidden)), ("a compound shape", area)] {
+            let d = with_symbols(Document::new(100.0, 100.0), vec![("Mark", art)]);
+            for (instances, past) in [(100, false), (300, true)] {
+                let members = (0..instances).map(|i| Arc::new(instance(2000 + i, "Mark", Affine::IDENTITY))).collect();
+                assert_eq!(Node::group(NodeId(10), members).shows_image_in(Some(&d)).shows, past, "{what}, {instances} instances");
+            }
+        }
+    }
+
+    /// A blend with a 3D effect and a Pathfinder effect, of a closed path, an open one and `member`.
+    fn solid_blend(member: Node) -> Node {
+        let mut children = closed_and_open();
+        children.push(Arc::new(member));
+        let mut n = Node::new(NodeId(10), NodeKind::Blend { children, spec: Default::default() });
+        n.appearance.effects = vec![effect("threeD.extrude"), effect("pathfinder.add")];
+        n
+    }
+
+    /// Does the open path in [`solid_blend`] `n` keep its fill, as `d` draws it?
+    fn open_member_keeps(d: &Document, n: &Node) -> bool {
+        keeps_fill(&d.with_open_fills_hidden_in(n).children().unwrap()[1])
+    }
+
+    /// The art of a symbol instance counts as the instance shows it: an image in it leaves the 3D effect
+    /// without faces, so the open path loses its fill.
+    #[test]
+    fn an_image_in_the_art_of_a_symbol_leaves_no_faces_to_join() {
+        let nested = Node::group(NodeId(32), vec![Arc::new(instance(33, "Photo", Affine::IDENTITY))]);
+        let mut hidden = picture(37);
+        hidden.visible = false;
+        let symbols = vec![
+            ("Photo", picture(30)),
+            ("Hidden", hidden),
+            ("Plain", path(31, &[true], filled())),
+            ("Nested", nested),
+            ("Outside", clipped(34, 40.0, picture(36))),
+        ];
+        let d = with_symbols(doc(vec![]), symbols);
+        let moved = Affine::translate((40.0, 0.0));
+        for (what, member, joined) in [
+            ("an image", instance(20, "Photo", Affine::IDENTITY), false),
+            ("a path", instance(20, "Plain", Affine::IDENTITY), true),
+            ("an image that is hidden in the symbol, which its instances show", instance(20, "Hidden", Affine::IDENTITY), false),
+            ("an instance of a symbol with an image", instance(20, "Nested", Affine::IDENTITY), false),
+            ("an image outside a clipping path in the symbol", instance(20, "Outside", Affine::IDENTITY), true),
+            ("an image that the instance moves out of a clipping path", clipped(20, 0.0, instance(22, "Photo", moved)), true),
+            ("an image that the instance moves into a clipping path", clipped(20, 40.0, instance(22, "Photo", moved)), false),
+        ] {
+            assert_eq!(open_member_keeps(&d, &solid_blend(member)), joined, "{what}");
+        }
+    }
+
+    /// The paints that an instance gives a compound shape in its symbol decide whether that shape is built from
+    /// the area of its members, which leaves an image out, or as a group.
+    #[test]
+    fn the_paints_of_an_instance_decide_whether_an_image_leaves_no_faces() {
+        let shape = |look: Appearance| {
+            let mut shape = Node::group(NodeId(30), vec![Arc::new(path(31, &[true], filled())), Arc::new(picture(32))]);
+            shape.extras_mut().compound_shape = true;
+            shape.appearance = look.into();
+            shape
+        };
+        let d = with_symbols(doc(vec![]), vec![("Bare", shape(Appearance::default())), ("Painted", shape(filled()))]);
+        let painted_by = |symbol: &str, fill: Paint| {
+            let mut n = instance(20, symbol, Affine::IDENTITY);
+            n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { fill: Some(fill), ..Default::default() }];
+            n
+        };
+        for (what, member, joined) in [
+            ("no paint", instance(20, "Bare", Affine::IDENTITY), false),
+            ("a paint of the instance", painted_by("Bare", red()), true),
+            ("a paint", instance(20, "Painted", Affine::IDENTITY), true),
+            ("a paint that the instance takes away", painted_by("Painted", Paint::None), false),
+        ] {
+            assert_eq!(open_member_keeps(&d, &solid_blend(member)), joined, "{what}");
+        }
+    }
+
+    /// The boundary of a Repeater only clips the copies, so an image there leaves the faces of the copies to
+    /// join. One that is repeated does not.
+    #[test]
+    fn an_image_as_the_boundary_of_a_repeater_is_not_drawn() {
+        let repeat = |member: Node, boundary: Node| {
+            Node::new(NodeId(20), NodeKind::Repeat(crate::RepeatSpec::repeater(vec![Arc::new(member)], Arc::new(boundary))))
+        };
+        let square = || path(21, &[true], filled());
+        let d = doc(vec![]);
+        for (what, member, joined) in [
+            ("an image as the boundary", repeat(square(), picture(22)), true),
+            ("an image that is repeated", repeat(picture(21), path(22, &[true], filled())), false),
+            ("no image", repeat(square(), path(22, &[true], filled())), true),
+        ] {
+            assert_eq!(open_member_keeps(&d, &solid_blend(member)), joined, "{what}");
+        }
+    }
+
+    /// The 3D effect refuses art with an instance of a symbol that the document does not have, so the open
+    /// path loses its fill. A hidden instance is no part of that art. A painted compound shape is built from
+    /// the area of its members, for which only the symbols of its own instances have to be there. One
+    /// without paint is built as a group.
+    #[test]
+    fn a_missing_symbol_leaves_no_faces_to_join() {
+        let shape = |symbol: &str, look: Appearance| {
+            let mut shape = Node::group(NodeId(20), vec![Arc::new(path(21, &[true], filled())), Arc::new(instance(22, symbol, Affine::IDENTITY))]);
+            shape.extras_mut().compound_shape = true;
+            shape.appearance = look.into();
+            shape
+        };
+        let bare = Appearance::default;
+        let symbols = vec![
+            ("Plain", path(31, &[true], filled())),
+            ("Photo", picture(30)),
+            ("Holder", Node::group(NodeId(32), vec![Arc::new(instance(33, "Gone", Affine::IDENTITY))])),
+            ("Shape", shape("Holder", filled())),
+        ];
+        let d = with_symbols(doc(vec![]), symbols);
+        let mut hidden = instance(20, "Gone", Affine::IDENTITY);
+        hidden.visible = false;
+        for (what, member, joined) in [
+            ("a missing symbol", instance(20, "Gone", Affine::IDENTITY), false),
+            ("a missing symbol in the art of another", instance(20, "Holder", Affine::IDENTITY), false),
+            ("a hidden instance", hidden, true),
+            ("a missing symbol in a painted compound shape", shape("Gone", filled()), false),
+            ("a symbol in a painted compound shape", shape("Plain", filled()), true),
+            ("a symbol with an image in a painted compound shape", shape("Photo", filled()), true),
+            ("a symbol that misses another in a painted compound shape", shape("Holder", filled()), true),
+            ("a symbol whose art is that compound shape", instance(20, "Shape", Affine::IDENTITY), true),
+            ("a symbol in a compound shape without paint", shape("Plain", bare()), true),
+            ("a symbol with an image in a compound shape without paint", shape("Photo", bare()), false),
+            ("a symbol that misses another in a compound shape without paint", shape("Holder", bare()), false),
+        ] {
+            assert_eq!(open_member_keeps(&d, &solid_blend(member)), joined, "{what}");
+        }
+    }
+
+    /// An envelope keeps the instances of missing symbols in the art that it bends, those in a painted group
+    /// too, with and without Distort Appearance. The 3D effect refuses that art.
+    #[test]
+    fn a_missing_symbol_in_an_envelope_leaves_no_faces_to_join() {
+        let painted = |symbol: &str| {
+            let members = vec![Arc::new(path(21, &[true], filled())), Arc::new(instance(22, symbol, Affine::IDENTITY))];
+            let mut group = Node::group(NodeId(20), members);
+            group.appearance = stroked().into();
+            group
+        };
+        let d = with_symbols(doc(vec![]), vec![("Plain", path(31, &[true], filled()))]);
+        for (what, member, distorts, joined) in [
+            ("a missing symbol in a painted group", painted("Gone"), true, false),
+            ("a missing symbol in a painted group, without Distort Appearance", painted("Gone"), false, false),
+            ("a missing symbol", instance(22, "Gone", Affine::IDENTITY), true, false),
+            ("a symbol in a painted group", painted("Plain"), true, true),
+        ] {
+            let mut n = solid_blend(member);
+            let members = n.children().unwrap().clone();
+            n.kind = envelope();
+            if let NodeKind::Envelope { content, options, .. } = &mut n.kind {
+                *content = members;
+                options.distort_appearance = distorts;
+            }
+            assert_eq!(open_member_keeps(&d, &n), joined, "{what}");
+        }
+    }
+
+    /// An edit of only the symbol changes what the unchanged live object that shows it draws, also when the
+    /// object was drawn before.
+    #[test]
+    fn an_edited_symbol_changes_the_fills_of_the_live_object_that_shows_it() {
+        let layer = doc(vec![Node::group(NodeId(9), vec![Arc::new(solid_blend(instance(20, "Art", Affine::IDENTITY)))])]);
+        let mut d = with_symbols(layer, vec![("Art", path(30, &[true], filled()))]);
+        let group = d.layers[0].children().unwrap()[0].clone();
+        for (what, art, joined) in
+            [("a path", path(30, &[true], filled()), true), ("an image", picture(30), false), ("a path again", path(30, &[true], filled()), true)]
+        {
+            d.symbols[0].art = Arc::new(art);
+            let drawn = d.with_open_fills_hidden();
+            let blend = &drawn.layers[0].children().unwrap()[0].children().unwrap()[0];
+            assert_eq!(keeps_fill(&blend.children().unwrap()[1]), joined, "{what}");
+            assert!(Arc::ptr_eq(&group, &d.layers[0].children().unwrap()[0]), "{what}: the object is unchanged");
+        }
+    }
+
+    /// An area of a Template takes an unnamed instance of a variant by the name of the variant's symbol. Making a
+    /// symbol a variant, or no longer one, changes what the unchanged live object draws, though no art changed.
+    #[test]
+    fn a_symbol_made_a_variant_changes_the_fills_of_the_template_that_draws_it() {
+        use crate::repeater::RepeaterGeometry;
+        use crate::repeater_template::{RepeaterTemplate, TemplateArea};
+        use crate::{RepeatKind, RepeatSpec, SymbolVariant};
+        let mut repeat = RepeatSpec::repeater(vec![Arc::new(instance(21, "Photo", Affine::IDENTITY))], Arc::new(path(22, &[true], filled())));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
+        grid.geometry = RepeaterGeometry::Template;
+        let bounds = craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0);
+        grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Tile".into(), bounds }]).map(Box::new);
+        let blend = solid_blend(Node::new(NodeId(20), NodeKind::Repeat(repeat)));
+        let layer = doc(vec![Node::group(NodeId(9), vec![Arc::new(blend)])]);
+        let mut d = with_symbols(layer, vec![("Tile", path(30, &[true], filled())), ("Photo", picture(31))]);
+        let variant = SymbolVariant { of: "Tile".into(), swaps: vec![] };
+        for (what, made, joined) in [("no variant", None, true), ("a variant of Tile", Some(&variant), false), ("no variant again", None, true)] {
+            d.set_symbol_variant("Photo", made);
+            let drawn = d.with_open_fills_hidden();
+            let blend = &drawn.layers[0].children().unwrap()[0].children().unwrap()[0];
+            assert_eq!(keeps_fill(&blend.children().unwrap()[1]), joined, "{what}");
+        }
+    }
+
+    /// The art of a placed document counts too, with the symbols of its own file. A file that is not read
+    /// yet shows nothing to count, nor does the crossed box of Outline mode, whose answer is not kept for
+    /// Preview.
+    #[test]
+    fn an_image_in_a_placed_document_leaves_no_faces_to_join() {
+        let frame = craft_geom::Rect::new(0.0, 0.0, 40.0, 20.0);
+        let cases = [
+            ("open-fills-image", Some(picture(40)), false),
+            ("open-fills-path", Some(path(40, &[true], filled())), true),
+            ("open-fills-symbol", Some(instance(40, "Art", Affine::IDENTITY)), false),
+            ("open-fills-unread", None, true),
+        ];
+        for (key, art, joined) in cases {
+            let placed = crate::PlacedDocument {
+                link: crate::LinkInfo::new("/art/open-fills.vectorcraft"),
+                key: key.into(),
+                bounding: false,
+                page_box: crate::PageBox::Crop,
+                width: 40.0,
+                height: 20.0,
+                xf: Affine::IDENTITY,
+                placement: Default::default(),
+            };
+            // The document has a symbol of the same name without an image.
+            let member = Node::new(NodeId(20), NodeKind::PlacedDocument(Box::new(placed.clone())));
+            let mut host = with_symbols(doc(vec![solid_blend(member)]), vec![("Art", path(30, &[true], filled()))]);
+            let blob = crate::ImageBlob::new("application/json", key.as_bytes().to_vec());
+            if let Some(art) = art {
+                let file = with_symbols(Document::new(40.0, 20.0), vec![("Art", picture(41))]);
+                crate::placed_document::prime(&placed, blob.bytes.clone(), (file, art, frame));
+            }
+            host.images.insert(key.into(), blob);
+            for (outline, keeps) in [(true, true), (false, joined)] {
+                let _mode = crate::placed_document::Crossed::set(outline);
+                let drawn = host.with_open_fills_hidden();
+                let blend = &drawn.layers[0].children().unwrap()[0];
+                assert_eq!(keeps_fill(&blend.children().unwrap()[1]), keeps, "{key}, in Outline mode: {outline}");
+            }
+        }
     }
 
     #[test]

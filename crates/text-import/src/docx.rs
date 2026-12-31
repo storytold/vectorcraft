@@ -1431,6 +1431,7 @@ impl<'a> Reader<'a> {
         while !self.full
             && let Some(content) = boxes.pop()
         {
+            self.lists.start_again();
             match content.name.as_str() {
                 "a:txBody" => self.shape_text(content),
                 "a:tbl" => self.shape_table(content),

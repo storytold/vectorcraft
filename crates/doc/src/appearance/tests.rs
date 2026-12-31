@@ -162,7 +162,16 @@ fn a_weightless_strokes_svg_filter_needs_a_primitive_that_creates_pixels() {
     let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
     let filter = r#"<filter id="f"><feFlood/></filter>"#;
     let padding = crate::SvgFilter::MAX_XML - filter.len();
+    let picture = |length: usize| format!(r#"<filter id="f"><feImage href="data:{}"/></filter>"#, "A".repeat(length - "data:".len()));
+    let payload = "A".repeat(padding);
     for (params, paints) in [
+        (serde_json::json!({"xml": picture(crate::SvgFilter::MAX_PICTURES)}), true),
+        (serde_json::json!({"xml": picture(crate::SvgFilter::MAX_PICTURES + 1)}), false),
+        // Only the links of images count as pictures.
+        (serde_json::json!({"xml": filter.replace("<feFlood", &format!(r#"<!-- <feImage href="data:{payload}"/> --><feFlood"#))}), false),
+        (serde_json::json!({"xml": filter.replace("<feFlood", &format!(r#"<feImage result='href="data:{payload}"'/><feFlood"#))}), false),
+        (serde_json::json!({"xml": filter.replace("<feFlood", &format!(r#"<feImage data-href="data:{payload}"/><feFlood"#))}), false),
+        (serde_json::json!({"xml": filter.replace("<feFlood", &format!(r#"<feImage hrefx="data:{payload}"/><feFlood"#))}), false),
         (serde_json::json!({}), false),
         (serde_json::json!({"xml": "<filtering/>"}), false),
         (serde_json::json!({"xml": r#"<filter id="f"><feGaussianBlur stdDeviation="2"/></filter>"#}), false),

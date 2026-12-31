@@ -94,29 +94,32 @@ fn combined_shapes(n: &Node, t: &TextObject, layout: &TextLayout, db: &FontDb) -
 }
 
 /// Does `t` draw a glyph, an underline or a strikethrough that a Pathfinder effect can combine?
-pub(crate) fn has_letters(t: &TextObject) -> bool {
+pub fn has_letters(t: &TextObject) -> bool {
     !crate::reshape::glyph_outlines(t).elements().is_empty()
 }
 
 /// Type `n` as the one nonzero path in document space that the shapes of its letters fill: what its
-/// Pathfinder effects leave of them, or all its glyphs, underlines and strikethroughs. `None` for other
-/// objects. `doc` gives the inline graphics their size ([`Document::inline_resolved`]).
-pub(crate) fn letters_outline(doc: Option<&Document>, n: &Node) -> Option<PathData> {
+/// Pathfinder effects leave of them, or all its glyphs, underlines and strikethroughs as the fills or
+/// strokes of a group take them ([`crate::reshape::group_glyph_outlines`]). `stroked`: strokes of the
+/// type itself go along that path. `None` for other objects. `doc` gives the inline graphics their size
+/// ([`Document::inline_resolved`]).
+pub(crate) fn letters_outline(doc: Option<&Document>, n: &Node, stroked: bool) -> Option<PathData> {
     let NodeKind::Text(t) = &n.kind else { return None };
     combined_type_outline(doc, n).or_else(|| {
         let t = resolved(doc, t);
-        Some(PathData::from_bezpath(&crate::reshape::glyph_outlines(&t)).transformed(t.xf))
+        Some(PathData::from_bezpath(&crate::reshape::group_glyph_outlines(&t, stroked)).transformed(t.xf))
     })
 }
 
 /// The shapes in document space that the art of type `n` paints apart: each one its Pathfinder effects
-/// leave, or one path for each run. None for other objects. `doc`: [`letters_outline`].
+/// leave, or one path for each run, which a stroke of the run follows too. None for other objects.
+/// `doc`: [`letters_outline`].
 pub(crate) fn letter_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRule)> {
     let NodeKind::Text(t) = &n.kind else { return vec![] };
     let shapes: Vec<_> = if let Some(pieces) = combined_type_pieces(doc, n) {
         pieces.iter().filter_map(leaf_geometry).collect()
     } else {
-        let runs = crate::reshape::glyph_outlines_by_run(&resolved(doc, t));
+        let runs = crate::reshape::glyph_outlines_by_run(&resolved(doc, t), n.extras().hidden_text_strokes);
         runs.iter().map(|run| (PathData::from_bezpath(run).transformed(t.xf), FillRule::NonZero)).collect()
     };
     shapes.into_iter().filter(|(path, _)| !path.is_empty()).collect()

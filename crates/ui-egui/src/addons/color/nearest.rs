@@ -85,6 +85,7 @@ struct Line {
 
 /// The lines of an answer of the query: each colour, then its matches, closest first.
 fn lines(found: &Value) -> Vec<Line> {
+    // test-lint: allow hex-alpha the query writes its colors without an alpha
     let color = |hex: &Value| Srgba::from_hex(hex.as_str().unwrap_or_default()).unwrap_or(Srgba::rgb(0.0, 0.0, 0.0));
     let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
     let mut lines = Vec::new();

@@ -277,9 +277,18 @@ struct ShownArt<'a> {
 }
 
 impl<'a> ShownArt<'a> {
-    /// Add the art of the symbol and the patterns that `n` itself shows, once for each way that
-    /// instances repaint it.
+    /// Add the art of the symbols and the patterns that `n` itself shows, inline graphics included, once
+    /// for each way that instances repaint it. A stain does not reach the art of an inline graphic.
     fn follow(&mut self, doc: &'a Document, n: &Node) {
+        if let NodeKind::Text(t) = &n.kind {
+            for graphic in t.runs.iter().filter_map(|run| run.inline.as_ref()) {
+                if self.followed.insert((false, graphic.symbol.clone(), None))
+                    && let Some(symbol) = doc.symbol(&graphic.symbol)
+                {
+                    self.waiting.push((&*symbol.art, None));
+                }
+            }
+        }
         for (pattern, name) in crate::depth::uses(n) {
             if pattern {
                 if self.followed.insert((true, name.to_owned(), None)) {
@@ -324,12 +333,15 @@ impl<'a> ShownArt<'a> {
 
 /// What symbol instance `n` changes in the paints of its symbol's art, as far as it decides which
 /// swatches the art stays linked to: whether its fill stains the art and covers it, with the swatch of
-/// that fill, whether a Repeater color replaces the paints and is a solid one, which mesh points take,
+/// that fill and whether it has a tint of it, whether a Repeater color replaces the paints and is a solid one, which mesh points take,
 /// and its changes to objects of the art. `None` for nothing.
 fn repaint_key(n: &Node) -> Option<String> {
     let extras = n.extras();
     let covers = symbol_overrides::stain(n).map(|(_, amount)| {
-        let swatch = if let Paint::Solid { swatch, .. } = n.appearance.fill_paint() { swatch } else { None };
+        let swatch = match n.appearance.fill_paint() {
+            Paint::Solid { swatch: Some(swatch), tint, .. } => Some((swatch, tint > 0.0)),
+            _ => None,
+        };
         (amount >= 1.0, swatch)
     });
     let sampled = extras.repeater_color.as_deref().map(|paint| paint.color().is_some());
@@ -375,10 +387,12 @@ fn mixed_links(n: &Node, links: &mut BTreeMap<String, Color>, include_kept: bool
     }
 }
 
-/// Give `sources` to the first path of `n` that paints. Whether there is one.
+/// Give `sources` to the first path of `n` that paints a fill. Whether there is one. What writes the plates of
+/// In-RIP Separations reads the note of a path with its fills, so one that only has strokes, as in a wireframe,
+/// does not take it.
 fn note_in_first_path(n: &mut Node, sources: &PaintSources) -> bool {
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-        let paints = n.appearance.items.iter().any(|item| item.visible() && !item.paint().is_none());
+        let paints = n.appearance.items.iter().any(|item| item.is_fill() && item.visible() && !item.paint().is_none());
         if paints {
             n.extras_mut().mesh_ink_sources = sources.clone();
         }
@@ -416,6 +430,47 @@ mod tests {
         assert_eq!(names, ["Lost"]);
     }
 
+    /// Art in strokes only, as that of a wireframe, keeps the note itself. A fill among its paths takes it.
+    #[test]
+    fn a_note_goes_to_a_path_with_a_fill() {
+        let path = |id, fill, stroke| Arc::new(Node::path(NodeId(id), Default::default(), crate::Appearance::basic(fill, stroke, 1.0)));
+        let black = || Paint::solid(Color::BLACK);
+        let (line, face) = (path(2, Paint::None, black()), path(3, black(), Paint::None));
+        let sources: PaintSources = Some(Arc::new(vec![(Color::BLACK, Some("Gold".into()))]));
+        for (members, noted) in [(vec![line.clone()], None), (vec![line, face], Some(1))] {
+            let mut art = Node::group(NodeId(1), members);
+            assert_eq!(note_in_first_path(&mut art, &sources), noted.is_some());
+            let notes: Vec<_> = art.children().unwrap().iter().map(|c| c.extras().mesh_ink_sources.is_some()).collect();
+            assert_eq!(notes.iter().position(|noted| *noted), noted);
+        }
+    }
+
+    /// A stain in a tint of the swatch of a mesh gives a corner without that swatch a tint of it, and one in
+    /// a zero tint does not. The mesh then has the swatch at every corner or not, in any order of the instances.
+    #[test]
+    fn stains_in_different_tints_of_a_swatch_are_different_repaints() {
+        use craft_geom::{Affine, Rect, shapes};
+
+        use crate::live::{GradientMesh, MeshAppearance};
+        use crate::{Appearance, Symbol};
+
+        let gold = |tint: f32| Paint::Solid { color: Color::rgb(1.0, 0.5, 0.0), swatch: Some("Gold".into()), tint };
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut mesh = GradientMesh::for_path(&square, 1, 1, Color::WHITE, MeshAppearance::Flat, 0.0).unwrap();
+        mesh.points.iter_mut().enumerate().for_each(|(i, p)| p.set_paint(&gold(if i == 0 { 0.0 } else { 1.0 })));
+        let mut d = Document::new(20.0, 20.0);
+        d.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(Node::new(NodeId(2), NodeKind::Mesh(mesh))), dynamic: false });
+        let stained = |tint: f32| {
+            let mut n = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+            n.appearance = Appearance::basic(gold(tint), Paint::None, 0.0).into();
+            n.appearance.fill_mut().unwrap().opacity = 0.5;
+            Arc::new(n)
+        };
+        let noted = |tints: &[f32]| mesh_ink_notes(Some(&d), &Node::group(NodeId(3), tints.iter().map(|t| stained(*t)).collect()), true).is_some();
+        assert_eq!([noted(&[0.0]), noted(&[1.0])], [true, false], "one zero tint corner is left or none");
+        assert_eq!([noted(&[0.0, 1.0]), noted(&[1.0, 0.0])], [true, true]);
+    }
+
     /// The meshes of a symbol count with the paints that each instance gives them. A stain does not
     /// reach the art of an instance inside the symbol that has no fill of its own.
     #[test]
@@ -423,7 +478,7 @@ mod tests {
         use craft_geom::{Affine, Rect, shapes};
 
         use crate::live::{GradientMesh, MeshAppearance};
-        use crate::{Symbol, SymbolOverride};
+        use crate::{CharStyle, InlineArt, Symbol, SymbolOverride, TextObject, TextRun};
 
         let black = || Paint::solid(Color::BLACK);
         let mut mesh =
@@ -457,8 +512,15 @@ mod tests {
         gold.appearance.set_fill(Paint::Solid { color: Color::rgb(1.0, 0.8, 0.5), swatch: Some("Gold".into()), tint: 0.5 });
         gold.appearance.fill_mut().unwrap().opacity = 0.5;
         let half_stains = Node::group(NodeId(5), vec![Arc::new(gold), Arc::new(stained("Mark", 0.5))]);
+        let type_with = |symbol: &str| {
+            let mut t = TextObject::point(craft_geom::Point::new(0.0, 10.0), "A", CharStyle::default());
+            t.runs.push(TextRun::inline(InlineArt::new(symbol), CharStyle::default()));
+            Node::new(NodeId(6), NodeKind::Text(Box::new(t)))
+        };
         for (what, source, noted) in [
             ("an instance", instance("Mark"), true),
+            ("an inline graphic", type_with("Mark"), true),
+            ("an inline graphic whose symbol holds a stained instance", type_with("Stained holder"), false),
             ("a half stain in the swatch of the mesh beside one in black", half_stains, true),
             ("a stain at 0%", stained("Mark", 0.0), true),
             ("a half stain", stained("Mark", 0.5), false),

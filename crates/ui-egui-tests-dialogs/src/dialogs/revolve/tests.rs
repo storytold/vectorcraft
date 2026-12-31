@@ -175,6 +175,7 @@ fn map_arts_line_about_symbols_fits_a_narrow_window_and_a_larger_ui_scale() {
             h.set("__page", json!("mapArt"));
             let case = format!("{effect} in {window:?} at {scale}");
             let dialogs = h.fixture.by_role(craft::ui::contract::Role::DIALOG);
+            assert_eq!(dialogs.len(), 1, "{case}: one dialog is open");
             let line = h.fixture.texts().iter().find(|t| t.text == NO_SYMBOLS).unwrap_or_else(|| panic!("{case}: the line shows"));
             assert!(!line.elided, "{case}: the line is whole");
             assert!(line.clip.expand(0.5).contains_rect(line.rect), "{case}: the line {:?} is not clipped by {:?}", line.rect, line.clip);
@@ -538,6 +539,22 @@ fn the_track_cube_turns_the_classic_effects_live_in_one_undo_step() {
     assert_eq!(stored(&h, CLASSIC_ROTATE)["rotationZ"].as_f64(), Some(last));
     undo(&h);
     assert_eq!(doc(&h), before);
+}
+
+/// A press on the cube held past the longest click turns the object by a movement smaller than the click's slop. One
+/// that stays still turns nothing.
+#[test]
+fn a_slow_small_drag_turns_the_track_cube() {
+    for (by, turns) in [(egui::Vec2::ZERO, false), (vec2(2.0, 0.0), true)] {
+        let mut h = drawn(SQUARE, CLASSIC_ROTATE);
+        h.set("__page", json!("rotation"));
+        let angles = |h: &ThreeD| ["rotationX", "rotationY", "rotationZ"].map(|k| number(h, k));
+        let start = angles(&h);
+        let at = h.target("Track cube").center();
+        h.fixture.drag_slowly_at(at, by);
+        h.settle();
+        assert_eq!(angles(&h) != start, turns, "moved by {by:?}");
+    }
 }
 
 #[test]

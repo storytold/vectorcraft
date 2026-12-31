@@ -90,9 +90,10 @@ fn unicode_escape(after: &str) -> Option<(char, usize)> {
 }
 
 /// `\U+XXXX` Unicode escapes (how files before DXF 2007 hold characters outside their code page)
-/// and caret escapes: `^ ` is a caret, `^I` a tab; other control characters are dropped. In
-/// multiline text (`mtext`) `\\` is an escaped backslash and is kept as is, so that a `U+` after
-/// it stays literal, and the `^` in a stacked fraction `\Snum^den;` is left for the caller.
+/// and caret escapes: `^ ` is a caret and `^I` a tab. Multiline text keeps `^J` and decoded
+/// line feeds as paragraph breaks. Other control characters are dropped. In multiline text,
+/// `\\` is kept so that a `U+` after it stays literal, and the `^` in a stacked fraction
+/// `\Snum^den;` is left for the caller.
 fn escapes(s: &str, mtext: bool) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -126,12 +127,13 @@ fn escapes(s: &str, mtext: bool) -> String {
             match next {
                 ' ' => out.push('^'),
                 'I' => out.push('\t'),
+                'J' if mtext => out.push('\n'),
                 _ => {}
             }
             rest = after.get(next.len_utf8()..).unwrap_or("");
             continue;
         }
-        if !c.is_control() || c == '\t' {
+        if !c.is_control() || c == '\t' || (mtext && c == '\n') {
             out.push(c);
         }
         rest = after;
@@ -201,6 +203,12 @@ mod tests {
         assert_eq!(plain("%%065%%066"), "AB");
         assert_eq!(plain("50%% off"), "50%% off", "an unknown code stays");
         assert_eq!(plain("\\U+"), "\\U+");
+    }
+
+    #[test]
+    fn multiline_text_keeps_a_predecoded_line_feed() {
+        assert_eq!(mtext("First\nSecond").0, "First\nSecond");
+        assert_eq!(plain("First\nSecond"), "FirstSecond");
     }
 
     #[test]

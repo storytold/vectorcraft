@@ -38,6 +38,16 @@ fn document_portal_paths_are_one_file_in_a_portal_folder() {
     }
 }
 
+#[test]
+fn the_error_for_a_document_portal_counts_the_other_files() {
+    let [path, second, third] = ["poster.png", "poster-2.png", "poster-3.png"].map(|name| format!("/run/user/1000/doc/a1b2/{name}"));
+    let refused = |files: &[&str]| export_names::portal_grants_only(&path, files.iter().copied()).unwrap_err().to_string();
+    let one = refused(&[&path, &second]);
+    assert!(one.contains("writes 1 other file with it"), "{one}");
+    let two = refused(&[&path, &second, &third]);
+    assert!(two.contains("writes 2 other files with it"), "{two}");
+}
+
 /// The legacy `.ai` options that the notes go by are the ones the `.ai` option table describes as
 /// the legacy file's ("with aiVersion 7"), so an option added to the table is not noted as unread
 /// on a legacy export by mistake.

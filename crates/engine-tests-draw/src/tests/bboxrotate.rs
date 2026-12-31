@@ -1767,8 +1767,8 @@ fn set_bounds_by_default_follows_the_turned_box() {
 #[test]
 fn set_bounds_whole_number_references_match_integer_references() {
     for direct in [false, true] {
-        for index in 0..=9 {
-            let run = |reference: Value| {
+        for index in 0..=8 {
+            let run = |reference: Value, saved: bool| {
                 let mut s = session();
                 let a = rect(&mut s, 10.0, 20.0, 100.0, 50.0);
                 sel(&mut s, &[a]);
@@ -1778,12 +1778,19 @@ fn set_bounds_whole_number_references_match_integer_references() {
                 let before = anchors(&s, a);
                 let selection = s.doc().unwrap().selection.clone();
                 let n = undo_len(&s);
-                s.execute("object.setBounds", &json!({"x": 200, "y": 300, "reference": reference})).unwrap();
+                let params = json!({"x": 200, "y": 300, "reference": reference});
+                if saved {
+                    let error = s.execute("object.setBounds", &params).unwrap_err().to_string();
+                    assert!(error.contains("`reference` must be"), "{error}");
+                    s.replay("object.setBounds", &params).unwrap();
+                } else {
+                    s.execute("object.setBounds", &params).unwrap();
+                }
                 assert_eq!(undo_len(&s), n + 1);
                 assert_eq!(s.doc().unwrap().selection, selection);
                 if !direct {
                     let b = selection_box(&s);
-                    assert!(b.reference_point(index.min(8)).distance(Point::new(200.0, 300.0)) < 1e-6, "{b:?}");
+                    assert!(b.reference_point(index).distance(Point::new(200.0, 300.0)) < 1e-6, "{b:?}");
                 }
                 let after = anchors(&s, a);
                 s.execute("edit.undo", &json!({})).unwrap();
@@ -1792,10 +1799,12 @@ fn set_bounds_whole_number_references_match_integer_references() {
                 assert_eq!(anchors(&s, a), after);
                 after
             };
-            assert_eq!(run(json!(index as f64)), run(json!(index)), "reference {index}, direct {direct}");
+            assert_eq!(run(json!(index as f64), false), run(json!(index), false), "reference {index}, direct {direct}");
             if index == 8 {
-                assert_eq!(run(json!(u64::MAX)), run(json!(8)), "large reference, direct {direct}");
-                assert_eq!(run(json!(1e100)), run(json!(8)), "large float reference, direct {direct}");
+                let corner = run(json!(8), false);
+                for past in [json!(9), json!(9.0), json!(u64::MAX), json!(1e100)] {
+                    assert_eq!(run(past.clone(), true), corner, "reference {past}, direct {direct}");
+                }
             }
         }
     }

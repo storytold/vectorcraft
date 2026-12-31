@@ -142,6 +142,27 @@ pub(crate) type ArtInTypeGrid = (usize, [u64; 4], [i64; 2]);
 /// Rasterize effect of their own.
 pub(crate) type MemberGrids = std::collections::HashMap<ArtInTypeGrid, (Affine, AntiAlias)>;
 
+/// Each view and edge smoothing that draws the letters of a placed Rasterize image, and the places it
+/// draws them in ([`crate::Renderer::placed_type_grids`]).
+pub(crate) type PlacedGrids = Vec<((Affine, AntiAlias), Vec<Affine>)>;
+
+/// Type (kept alive), the type that its Rasterize image is made of, and the places that Transform effects
+/// put the image in.
+pub(crate) type PlacedType = (Arc<Node>, Arc<Node>, PlacedGrids);
+
+/// What draws the type of the members of a group on pixels of its own.
+#[derive(Default)]
+pub(crate) struct FoundGrids<'a, 'f> {
+    /// The frame that draws the group, to find `placed` in. `None` leaves those out.
+    pub(crate) frame: Option<&'a Frame<'f>>,
+    /// The edge smoothing of the pixels that the members being looked at are drawn on, when it is known.
+    pub(crate) anti_alias: Option<AntiAlias>,
+    pub(crate) grids: MemberGrids,
+    /// The members whose Rasterize image Transform effects place, by address. Their grids are in
+    /// `grids` too, under the type that the image is made of.
+    pub(crate) placed: HashMap<usize, PlacedType>,
+}
+
 /// The [`ArtInView`] of `n` drawn through `view`.
 pub(crate) fn art_in_view(n: &Arc<Node>, view: Affine) -> ArtInView {
     (Arc::as_ptr(n) as usize, view.as_coeffs().map(f64::to_bits))
@@ -215,8 +236,8 @@ impl InlineSizes {
 pub(crate) type ClipPaintEntry = (Arc<Node>, Option<Arc<Node>>, Option<Arc<Node>>, Option<Arc<Node>>);
 
 /// A layer (kept alive) whose evaluated art was measured, the painted boxes of each piece in that art,
-/// and the brush art the measure made.
-pub(crate) type PiecesEntry = (Arc<Node>, Arc<[Vec<Rect>]>, crate::fx::LiveBrushes);
+/// and what the measure took from the counts of brush art.
+pub(crate) type PiecesEntry = (Arc<Node>, Arc<[Vec<Rect>]>, (crate::fx::LiveBrushes, Option<crate::encode::BrushesTaken>));
 
 /// An object with effects (kept alive), the art drawn for it ([`Renderer::fx_art`]), and, when that
 /// art can be made from evaluated live objects (`fx::evaluates_live`) or from type, symbol art or

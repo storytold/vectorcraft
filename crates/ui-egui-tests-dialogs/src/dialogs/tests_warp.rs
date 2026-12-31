@@ -287,6 +287,7 @@ fn warp_options_edit_keeps_each_targets_map_version() {
 fn a_plug_in_parameter_named_as_a_built_in_dialog_field_is_stored() {
     use vectorcraft_plugins::wat as tpl;
     let params = r#"{"styleChosen":{"type":"bool","default":false,"label":"Chosen"},
+        "stackOrderChosen":{"type":"bool","default":false,"label":"Order Chosen"},
         "texturePath":{"type":"string","default":"","label":"Path"},
         "amount":{"type":"number","default":1,"min":0,"max":10,"label":"Amount"}}"#;
     let src = tpl::module(&tpl::manifest("test.ui.dialogkeys", "effect", params), tpl::ECHO, "", 1);
@@ -297,15 +298,21 @@ fn a_plug_in_parameter_named_as_a_built_in_dialog_field_is_stored() {
     app.run("effect.dialog", json!({"effect": "plugin.test.ui.dialogkeys", "item": null})).unwrap();
     let dialog = effect_dialog(&app);
     set(&app, dialog, "styleChosen", json!(true));
+    set(&app, dialog, "stackOrderChosen", json!(true));
     set(&app, dialog, "texturePath", json!("a"));
     set(&app, dialog, "amount", json!(2));
     accept(&mut app, dialog);
     let applied = stored(&app);
 
-    app.run("effect.setParams", json!({"item": null, "index": 0, "params": {"styleChosen": false, "texturePath": "", "amount": 1}})).unwrap();
+    app.run(
+        "effect.setParams",
+        json!({"item": null, "index": 0, "params": {"styleChosen": false, "stackOrderChosen": false, "texturePath": "", "amount": 1}}),
+    )
+    .unwrap();
     app.run("effect.dialog", json!({"effect": "plugin.test.ui.dialogkeys", "item": null, "index": 0})).unwrap();
     let dialog = effect_dialog(&app);
     set(&app, dialog, "styleChosen", json!(true));
+    set(&app, dialog, "stackOrderChosen", json!(true));
     set(&app, dialog, "texturePath", json!("b"));
     set(&app, dialog, "amount", json!(3));
     accept(&mut app, dialog);
@@ -313,7 +320,9 @@ fn a_plug_in_parameter_named_as_a_built_in_dialog_field_is_stored() {
     app.run("plugin.remove", json!({"id": "test.ui.dialogkeys"})).unwrap();
 
     assert_eq!((applied["amount"].as_f64(), edited["amount"].as_f64()), (Some(2.0), Some(3.0)), "{applied} {edited}");
-    let lost = |p: &Value, path: &str| (p["styleChosen"].clone(), p["texturePath"].clone()) != (json!(true), json!(path));
+    let lost = |p: &Value, path: &str| {
+        (p["styleChosen"].clone(), p["stackOrderChosen"].clone(), p["texturePath"].clone()) != (json!(true), json!(true), json!(path))
+    };
     assert!(!lost(&applied, "a") && !lost(&edited, "b"), "applied: {applied}, edited: {edited}");
 }
 

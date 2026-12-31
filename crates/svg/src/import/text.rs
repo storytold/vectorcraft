@@ -51,6 +51,7 @@ use vectorcraft_text::{
 
 pub(super) use copies::needs_inline_styles;
 
+use super::budget::first_ids;
 use super::convert::made_up;
 use super::css::{self, Styles, XNode};
 use super::foreign_object::usvg_reads;
@@ -413,7 +414,8 @@ fn clig_sets_ligatures(st: &CharStyle, settings: &std::collections::BTreeMap<Str
 /// that type has: its OpenType features, Proportional Metrics, an East Asian glyph form and, for the capital
 /// forms (`case`) of characters that are all capitals (`capitals`), All Caps. A ligature or
 /// alternates setting that type has without asking is left out, and so is a feature type has no
-/// setting for. Either `liga` or `clig` gives the ligature setting ([`clig_sets_ligatures`]).
+/// setting for. Either `liga` or `clig` gives the ligature setting ([`clig_sets_ligatures`]). The
+/// caller reads `kern`, which gives manual kerning.
 fn set_features(st: &mut CharStyle, settings: &std::collections::BTreeMap<String, u32>, capitals: impl Fn() -> bool) {
     for (tag, value) in settings {
         let on = *value != 0;
@@ -816,7 +818,7 @@ fn replaced<'s>(
 
 /// Write the attributes that `edits` puts in the value of an entity in the quotes that don't end it: a `"`
 /// would end one in double quotes. Their values hold no quote ([`xml_escape`]).
-fn quote_for_entities(svg: &str, edits: &mut [(Range<usize>, String)]) {
+pub(super) fn quote_for_entities(svg: &str, edits: &mut [(Range<usize>, String)]) {
     let values = depth::in_double_quotes(svg);
     if values.is_empty() {
         return;
@@ -1173,17 +1175,6 @@ const IDENTITY: &str = "matrix(1 0 0 1 0 0)";
 /// prepass has written in SVG syntax), else its `transform` attribute; empty when it has none.
 fn own_transform(css: &Styles, n: XNode) -> String {
     css.own(n, "transform").filter(|v| !v.eq_ignore_ascii_case("none")).unwrap_or_default()
-}
-
-/// Each id of `doc` with the first element that has it (a reference goes to that one, as in usvg).
-fn first_ids<'a, 'i>(doc: &'a roxmltree::Document<'i>) -> HashMap<&'a str, XNode<'a, 'i>> {
-    let mut ids = HashMap::new();
-    for n in doc.descendants() {
-        if let Some(id) = n.attribute("id") {
-            ids.entry(id).or_insert(n);
-        }
-    }
-    ids
 }
 
 /// The properties of clip path content that the placeholder of text `t` keeps, as a `style` value:
@@ -1721,19 +1712,21 @@ impl Ctx {
             st.kerning = Some(v / size * 1000.0);
         }
         // `font-kerning: none` turns the font's kerning off, which manual kerning of 0 does here. It
-        // is no presentation attribute, and a value CSS ignores leaves the one inherited.
+        // is no presentation attribute, and a value CSS ignores leaves the one inherited. A `kern` of
+        // `font-feature-settings` takes precedence over it
+        // (<https://www.w3.org/TR/css-fonts-4/#feature-variation-precedence>).
         let font_kerning = |a: XNode| match css.declared(a).get("font-kerning")?.to_ascii_lowercase().as_str() {
             "none" => Some(false),
             "auto" | "normal" | "initial" => Some(true),
             _ => None,
         };
-        if st.kerning.is_none() && self.lineage(n).find_map(font_kerning) == Some(false) {
+        let own = |a: XNode| css.own_as(a, "font-feature-settings", feature_settings);
+        let settings = self.lineage(n).find_map(own).unwrap_or_default();
+        let kern = settings.get("kern").map(|v| *v != 0).or_else(|| self.lineage(n).find_map(font_kerning));
+        if st.kerning.is_none() && kern == Some(false) {
             st.kerning = Some(0.0);
         }
-        let own = |a: XNode| css.own_as(a, "font-feature-settings", feature_settings);
-        if let Some(settings) = self.lineage(n).find_map(own) {
-            set_features(&mut st, &settings, || all_capitals(n));
-        }
+        set_features(&mut st, &settings, || all_capitals(n));
         if let Some(d) = self.prop(n, "text-decoration") {
             st.underline = d.contains("underline");
             st.strikethrough = d.contains("line-through");

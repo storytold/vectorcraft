@@ -314,6 +314,10 @@ fn what_the_reader_left_out_or_set_differently_is_warned_about() {
     assert!(p.warnings.iter().any(|w| w == "2 drawing elements cut short or describing no shape were left out"), "{:?}", p.warnings);
     assert_eq!(paths(&p.document).len(), 1);
 
+    let bytes = cgm(&[], &[extent()], &[el(4, 11, &be(&[0, 0])), el(4, 11, &be(&[0, 0, 10, 10]))]);
+    let p = import_cgm(&bytes).unwrap();
+    assert_eq!(p.warnings, ["1 drawing element cut short or describing no shape was left out"]);
+
     // Continuous horizontal alignment before a text, and a marker type past cross before a marker.
     let bytes = cgm(
         &[],

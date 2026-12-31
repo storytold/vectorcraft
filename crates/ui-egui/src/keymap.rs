@@ -48,6 +48,12 @@ pub const TOGGLES: &[&str] = &[
     "perspective.grid.rulers",
 ];
 
+/// `name` with `chords`, every shortcut of what it names, as a hover text shows them: "Pen Tool (P, Shift+F6)". The name
+/// alone when there is none.
+pub(crate) fn with_keys(name: &str, chords: &[Chord]) -> String {
+    craft::ui::contract::tooltip::with_chords(name, chords, platform())
+}
+
 // ---------- entry keys ----------
 
 /// The command an entry key runs.

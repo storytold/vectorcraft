@@ -1039,6 +1039,58 @@ fn creating_outlines_of_clipping_type_without_letters_keeps_the_art_hidden() {
     }
 }
 
+/// Outlines of clipping type without letters that paints only its frame, with an effect that reshapes it
+/// and Crop Marks, keep the frame below the hidden art and the marks above it.
+#[test]
+fn creating_outlines_of_clipping_type_without_letters_keeps_its_crop_marks_over_its_frame() {
+    fn only_frame(t: &mut TextObject) {
+        framed(t);
+        for r in &mut t.runs {
+            (r.style.fill, r.style.stroke) = (Paint::None, Paint::None);
+        }
+    }
+    let _fonts = adding_fonts();
+    let (mut s, mask) = type_clip(only_frame, true, None, false);
+    let text = the_type(&s.doc().unwrap().doc);
+    s.execute("text.setText", &json!({"ids": [text.0], "text": "  "})).unwrap();
+    for (effect, params) in [("distort.transform", json!({"moveH": 30.0})), ("cropMarks", json!({}))] {
+        s.execute("effect.apply", &json!({"ids": [text.0], "effect": effect, "params": params, "item": null})).unwrap();
+    }
+    let before = picture(&s.doc().unwrap().doc);
+    create_outlines(&mut s, mask, "only the frame");
+    let doc = &s.doc().unwrap().doc;
+    same_look("only the frame", &before, &picture(doc)).unwrap();
+    let art = doc.node(mask).unwrap().children().unwrap();
+    let marked = |n: &Node| {
+        let mut marked = false;
+        n.walk(&mut |c| marked |= c.appearance.has_crop_marks());
+        marked
+    };
+    let pieces: Vec<(bool, bool)> = art.iter().map(|c| (c.clips(), marked(c))).collect();
+    assert_eq!(pieces, [(false, false), (true, false), (false, true)], "the frame, the clip group and the marks, bottom to top");
+}
+
+/// Outlines of painted clipping type with an effect that reshapes it and Crop Marks have the marks on
+/// the art over the clip group and not on the clipping path.
+#[test]
+fn creating_outlines_of_reshaped_clipping_type_moves_its_crop_marks_off_the_clipping_path() {
+    let _fonts = adding_fonts();
+    let (mut s, mask) = type_clip(painted, false, None, false);
+    let text = the_type(&s.doc().unwrap().doc);
+    for (effect, params) in [("distort.transform", json!({"moveH": 30.0})), ("cropMarks", json!({}))] {
+        s.execute("effect.apply", &json!({"ids": [text.0], "effect": effect, "params": params, "item": null})).unwrap();
+    }
+    create_outlines(&mut s, mask, "painted");
+    let marked = |n: &Node| {
+        let mut marked = false;
+        n.walk(&mut |c| marked |= c.appearance.has_crop_marks());
+        marked
+    };
+    let art = s.doc().unwrap().doc.node(mask).unwrap().children().unwrap();
+    let pieces: Vec<(bool, bool)> = art.iter().map(|c| (c.clips(), marked(c))).collect();
+    assert_eq!(pieces, [(true, false), (false, true)], "the clip group and the strokes with the marks, bottom to top");
+}
+
 /// A clip group of a blue rectangle whose clipping path is the group of two threaded frames of type with `change`, painting as
 /// its members do ([`vectorcraft_doc::NodeExtras::clip_pieces`]): the session, the clip group and the frames.
 fn story_clip(change: Change) -> (Session, NodeId, [NodeId; 2]) {
@@ -1071,6 +1123,167 @@ fn story_clip(change: Change) -> (Session, NodeId, [NodeId; 2]) {
     })
     .unwrap();
     (s, mask, frames)
+}
+
+/// The selection tools pick a frame of a story that clips on the frame's edge, where no letter shows the
+/// clipped art, and find the art below after it. Other tools find only the art below.
+#[test]
+fn a_frame_of_a_story_that_clips_is_picked_on_its_edge() {
+    use vectorcraft_doc::hit::{HitOptions, leaves_at};
+
+    let (mut s, _, [first, _]) = story_clip(|_| ());
+    let below = s.execute("shape.rectangle", &json!({"x": 380, "y": 300, "width": 200, "height": 40})).unwrap();
+    let below = NodeId(below["id"].as_u64().unwrap());
+    s.execute("object.arrange.sendToBack", &json!({"ids": [below.0]})).unwrap();
+    let edge = craft_geom::Point::new(470.0, 320.0);
+    let picked = [true, false].map(|clip_outlines| {
+        let opt = HitOptions { clip_outlines, tol: 1.0, ..Default::default() };
+        leaves_at(&s.doc().unwrap().doc, edge, opt).iter().map(|h| h.leaf).collect::<Vec<_>>()
+    });
+    assert_eq!(picked, [vec![first, below], vec![below]]);
+}
+
+/// The stroke of a path that clips together with type is hit past the path, where it paints.
+#[test]
+fn the_stroke_of_a_path_beside_type_that_clips_is_hit_outside_the_path() {
+    use vectorcraft_doc::hit::{HitOptions, hit_test};
+
+    let (mut s, mask, _) = story_clip(painted);
+    let path = s.execute("shape.rectangle", &json!({"x": 600, "y": 340, "width": 80, "height": 40})).unwrap();
+    let path = NodeId(path["id"].as_u64().unwrap());
+    s.execute("paint.setStroke", &json!({"color": "#ff0000", "ids": [path.0]})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 8, "ids": [path.0]})).unwrap();
+    s.edit("Clip by the path too", |d, _| {
+        let path = d.remove(path)?;
+        let story = d.node(mask).unwrap().clipping_path().unwrap().id;
+        d.node_mut(story).unwrap().children_mut().unwrap().push(path);
+        Ok(())
+    })
+    .unwrap();
+    let at = |y: f64| hit_test(&s.doc().unwrap().doc, craft_geom::Point::new(640.0, y), HitOptions::default()).map(|h| h.leaf);
+    assert_eq!([at(338.0), at(330.0)], [Some(path), None], "on the stroke, and past it");
+}
+
+/// A story that clips, with a path in front of the first frame and a point on both strokes
+/// outside the clipping region.
+fn overlapping_clip_strokes() -> (Session, NodeId, [NodeId; 2], craft_geom::Point) {
+    use craft_geom::{Point, Shape as _};
+
+    let (mut s, mask, [first, _]) = story_clip(|t| {
+        for r in &mut t.runs {
+            (r.style.stroke, r.style.stroke_width) = (Paint::solid(Color::BLACK), 8.0);
+        }
+    });
+    let d = &s.doc().unwrap().doc;
+    let story = d.node(mask).unwrap().clipping_path().unwrap().id;
+    let (letters, _) = vectorcraft_render::effects::clip_outline(d.node(first).unwrap()).unwrap();
+    let bounds = letters.bounding_box();
+    let p = (0..100)
+        .map(|i| Point::new(bounds.x0 + bounds.width() * f64::from(i) / 100.0, bounds.y0 - 1.0))
+        .find(|p| craft_geom::hit::stroke_contains(&letters, 0.0, 2.0, *p))
+        .unwrap();
+    let shape = craft_geom::shapes::rectangle(Rect::new(p.x - 10.0, p.y + 2.0, p.x + 10.0, p.y + 12.0));
+    let path = s
+        .edit("Add a stroke beside the letters", |d, _| {
+            let path = d.alloc_id();
+            let piece = Node::path(path, shape, vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0));
+            d.node_mut(story).unwrap().children_mut().unwrap().push(Arc::new(piece));
+            Ok(path)
+        })
+        .unwrap();
+    (s, story, [first, path], p)
+}
+
+/// Overlapping strokes of a path and type are picked in the order the pieces paint.
+#[test]
+fn clicks_pick_overlapping_clipping_strokes_in_member_order() {
+    use vectorcraft_doc::hit::{HitOptions, hit_test_passing};
+
+    let (mut s, story, [text, path], p) = overlapping_clip_strokes();
+    let hit = |s: &Session, skip| {
+        let opt = HitOptions { tol: 0.5, ..Default::default() };
+        hit_test_passing(&s.doc().unwrap().doc, p, opt, &|id| Some(id) == skip).map(|h| h.leaf)
+    };
+    assert_eq!(hit(&s, None), Some(path));
+    assert_eq!(hit(&s, Some(path)), Some(text));
+    s.edit("Reverse the clip pieces", |d, _| {
+        d.node_mut(story).unwrap().children_mut().unwrap().reverse();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(hit(&s, None), Some(text));
+    assert_eq!(hit(&s, Some(text)), Some(path));
+}
+
+#[test]
+fn a_clipping_stroke_takes_clicks_over_the_painted_type_frame() {
+    use craft_geom::Point;
+    use vectorcraft_doc::hit::{HitOptions, hit_test_passing};
+
+    let (mut s, mask, _) = story_clip(|t| {
+        t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+    });
+    let story = s.doc().unwrap().doc.node(mask).unwrap().clipping_path().unwrap().id;
+    let path = s
+        .edit("Add a clipping path", |d, _| {
+            let id = d.alloc_id();
+            let shape = craft_geom::shapes::rectangle(Rect::new(510.0, 314.0, 535.0, 340.0));
+            let piece = Node::path(id, shape, vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0));
+            d.node_mut(story).unwrap().children_mut().unwrap().push(Arc::new(piece));
+            Ok(id)
+        })
+        .unwrap();
+    let opt = HitOptions { tol: 0.5, ..Default::default() };
+    let d = &s.doc().unwrap().doc;
+    let at = |skip| hit_test_passing(d, Point::new(525.0, 312.0), opt, &|id| Some(id) == skip).map(|h| h.leaf);
+    assert_eq!([at(None), at(Some(path))], [Some(path), Some(story)]);
+}
+
+#[test]
+fn type_path_only_keeps_the_stroke_of_a_path_beside_clipping_type() {
+    use vectorcraft_doc::hit::{HitOptions, hit_test_passing};
+
+    let (s, _, [text, path], p) = overlapping_clip_strokes();
+    let d = &s.doc().unwrap().doc;
+    let at = |type_path_only, skip| {
+        let opt = HitOptions { type_path_only, tol: 0.5, ..Default::default() };
+        hit_test_passing(d, p, opt, &|id| Some(id) == skip).map(|h| h.leaf)
+    };
+    assert_eq!([at(true, None), at(true, Some(path)), at(false, Some(path))], [Some(path), None, Some(text)]);
+}
+
+/// The locked list reaches a locked piece outside the clipping region under an unlocked stroke.
+#[test]
+fn locked_objects_at_lists_the_locked_piece_on_its_clipping_stroke() {
+    use vectorcraft_doc::hit::{HitOptions, locked_objects_at};
+
+    let (mut s, _, [text, _], p) = overlapping_clip_strokes();
+    s.edit("Lock the clipping text", |d, _| {
+        d.node_mut(text).unwrap().locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let opt = HitOptions { tol: 0.5, ..Default::default() };
+    assert_eq!(locked_objects_at(&s.doc().unwrap().doc, p, opt), [text]);
+}
+
+/// A locked frame in a mask is listed by its own ID at its unpainted edge.
+#[test]
+fn locked_objects_at_lists_the_locked_piece_on_its_type_path() {
+    use craft_geom::Point;
+    use vectorcraft_doc::hit::{HitOptions, hit_test, locked_objects_at};
+
+    let (mut s, _, [text, _]) = story_clip(|_| ());
+    let edge = Point::new(470.0, 320.0);
+    let opt = HitOptions { tol: 0.5, ..Default::default() };
+    let selecting = HitOptions { clip_outlines: true, ..opt };
+    assert_eq!(hit_test(&s.doc().unwrap().doc, edge, selecting).map(|h| h.leaf), Some(text));
+    s.edit("Lock the clipping text", |d, _| {
+        d.node_mut(text).unwrap().locked = true;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(locked_objects_at(&s.doc().unwrap().doc, edge, opt), [text]);
 }
 
 #[test]
@@ -1236,6 +1449,104 @@ fn outlining_a_hidden_clipping_frame_keeps_its_paint_hidden() {
         assert!(found, "{paint:?}");
     }
     same_look("outlined hidden frame", &before, &picture(doc)).unwrap();
+}
+
+/// Take the underline and strikethrough of `t` off, which draw under spaces too.
+fn without_bars(t: &mut TextObject) {
+    for r in &mut t.runs {
+        (r.style.underline, r.style.strikethrough) = (false, false);
+    }
+}
+
+/// The number of groups in `n` that hold no objects.
+fn empty_groups(n: &Node) -> usize {
+    let mut empty = 0;
+    n.walk(&mut |c| empty += usize::from(c.children().is_some_and(|members| members.is_empty())));
+    empty
+}
+
+/// The fill and stroke of clipping type without letters add no object in Create Outlines and Flatten
+/// Transparency: the clip group keeps its two members, or becomes the type's painted frame and the clip group.
+#[test]
+fn outlining_clipping_type_without_letters_adds_no_empty_group() {
+    fn filled(t: &mut TextObject) {
+        painted(t);
+        without_bars(t);
+    }
+    fn filled_and_framed(t: &mut TextObject) {
+        framed(t);
+        without_bars(t);
+    }
+    let _fonts = adding_fonts();
+    let kinds: [(&str, Change, bool, Option<&str>); 3] =
+        [("filled", filled, false, None), ("framed", filled_and_framed, true, None), ("filled in a group", filled, false, Some("group"))];
+    for (name, change, frame, holder) in kinds {
+        for (flattens, effect) in [(false, false), (false, true), (true, false), (true, true)] {
+            let what = format!("{name}, flattens {flattens}, effect {effect}");
+            let (mut s, mask) = type_clip(change, frame, holder, false);
+            let text = the_type(&s.doc().unwrap().doc);
+            s.execute("text.setText", &json!({"ids": [text.0], "text": "  "})).unwrap();
+            assert!(s.doc().unwrap().doc.node(text).unwrap().paints_as_clip(), "{what}: the spaces have a fill and a stroke");
+            if effect {
+                s.execute("effect.apply", &json!({"ids": [text.0], "effect": "distort.transform", "params": {"moveH": 30.0}, "item": null})).unwrap();
+            }
+            let before = picture(&s.doc().unwrap().doc);
+            if flattens {
+                s.execute("object.flattenTransparency", &json!({"ids": [mask.0], "textToOutlines": true})).unwrap();
+            } else {
+                create_outlines(&mut s, mask, &what);
+            }
+            let doc = &s.doc().unwrap().doc;
+            vectorcraft_testkit::invariants::check_document(doc).unwrap();
+            let n = doc.node(mask).unwrap();
+            assert!(outlined(n), "{what}");
+            assert_eq!(empty_groups(n), 0, "{what}");
+            assert_eq!((n.children().unwrap().len(), n.clips()), (2, !frame), "{what}");
+            same_look(&what, &before, &picture(doc)).unwrap();
+        }
+    }
+}
+
+/// A frame without letters in a painted story that clips adds no empty group when the story is
+/// outlined, and stays type, with its paint, when only the other frame is.
+#[test]
+fn outlining_a_clipping_story_with_a_frame_without_letters_adds_no_empty_group() {
+    let _fonts = adding_fonts();
+    let kinds: [(&str, Change); 2] = [("painted", painted), ("framed", framed)];
+    for (name, change) in kinds {
+        for how in ["clip group", "one frame", "flatten"] {
+            let what = format!("{name}, {how}");
+            let (mut s, mask, [first, blank]) = story_clip(change);
+            s.edit("Empty the second frame", |d, _| {
+                d.text_threads.clear();
+                let Some(NodeKind::Text(t)) = d.node_mut(blank).map(|n| &mut n.kind) else { panic!("type") };
+                without_bars(t);
+                for r in &mut t.runs {
+                    r.text = " ".into();
+                }
+                t.cached_bounds = None;
+                Ok(())
+            })
+            .unwrap();
+            assert!(s.doc().unwrap().doc.node(blank).unwrap().paints_as_clip(), "{what}: the spaces have a fill and a stroke");
+            let before = picture(&s.doc().unwrap().doc);
+            match how {
+                "clip group" => drop(create_outlines(&mut s, mask, &what)),
+                "one frame" => {
+                    s.execute("select.set", &json!({"ids": [first.0]})).unwrap();
+                    s.execute("type.createOutlines", &json!({})).unwrap();
+                }
+                _ => drop(s.execute("object.flattenTransparency", &json!({"ids": [mask.0], "textToOutlines": true})).unwrap()),
+            }
+            let doc = &s.doc().unwrap().doc;
+            vectorcraft_testkit::invariants::check_document(doc).unwrap();
+            let mut left = vec![];
+            doc.walk(|n| left.extend(matches!(n.kind, NodeKind::Text(_)).then_some(n.id)));
+            assert_eq!(left, if how == "one frame" { vec![blank] } else { vec![] }, "{what}");
+            assert_eq!(empty_groups(doc.node(mask).unwrap()), 0, "{what}");
+            same_look(&what, &before, &picture(doc)).unwrap();
+        }
+    }
 }
 
 #[test]

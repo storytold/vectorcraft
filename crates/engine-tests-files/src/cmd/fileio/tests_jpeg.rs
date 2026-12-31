@@ -116,11 +116,9 @@ fn an_image_map_area_covers_a_path_with_a_line_and_a_square() {
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, ImageMap, Node, StrokeAlign};
 
-    let areas = |line_y, appearance| {
+    let export = |path, appearance| {
         let mut s = session();
         s.edit("Insert", |d, _| {
-            let mut path = shapes::line(Point::new(5.0, line_y), Point::new(15.0, line_y));
-            path.subpaths.extend(shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)).subpaths);
             let mut node = Node::path(d.alloc_id(), path, appearance);
             node.edit_attrs(|attrs| {
                 attrs.url = "https://example.com/path".into();
@@ -133,6 +131,12 @@ fn an_image_map_area_covers_a_path_with_a_line_and_a_square() {
         let r = s.execute("document.export", &json!({"format": "jpg", "imageMap": "server"})).unwrap();
         String::from_utf8(b64(&r["linked"][0])).unwrap()
     };
+    let path_with_square = |line_y| {
+        let mut path = shapes::line(Point::new(5.0, line_y), Point::new(15.0, line_y));
+        path.subpaths.extend(shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)).subpaths);
+        path
+    };
+    let areas = |line_y, appearance| export(path_with_square(line_y), appearance);
 
     let map = areas(5.0, Appearance::default_art());
     assert_eq!(map.matches("rect https://example.com/path ").count(), 1, "{map}");
@@ -157,6 +161,16 @@ fn an_image_map_area_covers_a_path_with_a_line_and_a_square() {
         assert_eq!(map.matches(&format!("{shape} https://example.com/path ")).count(), 1, "{align:?}: {map}");
         assert_eq!(map.matches("https://example.com/path ").count(), 1, "{align:?}: {map}");
     }
+
+    // The closed line is 2 pt below the artboard. The path ends open, so the stroke reaches 4 pt on either side.
+    let mut path = path_with_square(42.0);
+    path.subpaths[0].closed = true;
+    path.subpaths.extend(shapes::line(Point::new(35.0, 50.0), Point::new(45.0, 50.0)).subpaths);
+    let mut look = Appearance::basic(red.clone(), red.clone(), 8.0);
+    look.stroke_mut().unwrap().align = StrokeAlign::Inside;
+    let map = export(path, look);
+    assert_eq!(map.matches("rect https://example.com/path ").count(), 1, "{map}");
+    assert!(!map.contains("poly "), "{map}");
 
     // A line has no corner for a miter to reach out of, so this stroke ends 1.5 pt below the artboard.
     let map = areas(42.0, Appearance::default_art());

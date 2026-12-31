@@ -507,9 +507,10 @@ pub(crate) fn underlay(
                 underlay.push(Arc::new(grown));
             }
             NodeKind::Group { children, clip: true } if children.len() == 2 => {
-                let clip = children.first()?.path_data()?.to_bezpath();
+                let (clip, mut clipped) = vectorcraft_doc::split_clipping_path(children)?;
+                let clip = clip.path_data()?.to_bezpath();
                 let wider = Node::path(id, craft_geom::PathData::from_bezpath(&footprint(&clip, UNDERLAY_SEAM)), Appearance::default());
-                let colors = children.get(1)?.clone();
+                let colors = clipped.next()?.clone();
                 outline.extend(clip.iter());
                 underlay.push(Arc::new(Node::new(id, NodeKind::Group { children: vec![Arc::new(wider), colors], clip: true })));
             }
@@ -745,6 +746,35 @@ mod tests {
     use serde_json::json;
     use vectorcraft_doc::color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
 
+    /// The underlay of a clipped facet grows its clipping path and keeps its colors, whichever is on top.
+    /// A facet whose clipping path has no outline of its own has no underlay.
+    #[test]
+    fn the_underlay_of_a_clipped_facet_finds_its_clipping_path() {
+        use craft_geom::Rect;
+        use kurbo::Shape;
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
+
+        let id = NodeId(9);
+        let square = |n: u64, side: f64| Node::path(NodeId(n), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default());
+        let facet = |mut clip: Node, on_top: bool| {
+            clip.set_clipping_path(true);
+            let mut children = vec![Arc::new(clip), Arc::new(Node::group(NodeId(2), vec![Arc::new(square(3, 40.0))]))];
+            if on_top {
+                children.reverse();
+            }
+            [Arc::new(Node::new(id, NodeKind::Group { children, clip: true }))]
+        };
+        for on_top in [false, true] {
+            let (outline, grown) = underlay(id, &facet(square(1, 10.0), on_top)).unwrap();
+            assert_eq!(outline.path_data().unwrap().to_bezpath().bounding_box(), Rect::new(0.0, 0.0, 10.0, 10.0), "on top: {on_top}");
+            let colors: Vec<NodeId> = grown.iter().flat_map(|n| n.children().unwrap()).map(|n| n.id).collect();
+            assert_eq!(colors, [id, NodeId(2)], "on top: {on_top}");
+            let group = Node::group(NodeId(1), vec![Arc::new(square(4, 10.0))]);
+            assert!(underlay(id, &facet(group, on_top)).is_none(), "on top: {on_top}");
+        }
+    }
+
     /// Under a working RGB space other than sRGB, the one flat color a highlight screens shows as
     /// the light it stands for.
     #[test]
@@ -798,6 +828,7 @@ mod tests {
             swatch: None,
             freeform: None,
             contour: None,
+            shape: None,
         };
         let paint = Paint::Gradient(Box::new(g.clone()));
         let items = fills(&paint, [1.0, 0.25, 0.25], 1.0, true);
