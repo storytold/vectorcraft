@@ -106,7 +106,8 @@ and replace any file that the person can, in the open window and in a session wi
   not set it. The answer of `prefs.agents` has it as `filesOutsideFolders`.
 - Turning it off asks nothing and counts at once. Every call of a session that was started without folders is then
   refused, also in a session without a window, and files it was still opening or saving are refused too. The call that
-  ends an open undo group still runs.
+  ends an open undo group still runs. If the change can't be saved, only this window keeps agents to their folders: the
+  page says that other windows and sessions without a window can still use all files, until it is turned off again.
 - Folders on the command line still limit a session, also while the setting is on, and in the open window such a session
   stays in the agent folders of the page.
 - When the session can use any file, `mcp` reports that access on stderr and in the MCP session's `instructions`.
