@@ -1245,7 +1245,8 @@ fn the_solid_of_type_takes_its_frame_after_the_frames_own_effects() {
         Node::new(NodeId(33), NodeKind::Text(Box::new(text)))
     };
     let plain = profile(&type_with(None, true)).unwrap().0;
-    let frame = Rect::new(0.0, 0.0, 90.0, 40.0);
+    // The type of `area_type` is placed at (20, 60).
+    let frame = Rect::new(20.0, 60.0, 110.0, 100.0);
     let cases = [
         ("path.offsetPath", json!({"offset": 10.0, "joins": "miter"}), frame.inflate(10.0, 10.0)),
         ("distort.transform", json!({"moveH": 200.0}), frame + Vec2::new(200.0, 0.0)),
