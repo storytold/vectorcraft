@@ -234,8 +234,13 @@ enum Outcome {
 impl VectorcraftApp {
     /// Answers the Apple events that arrive on `requests`.
     pub fn with_apple_events(mut self, requests: Receiver<EventRequest>) -> Self {
-        self.apple_events.requests = Some(requests);
+        self.set_apple_events(requests);
         self
+    }
+
+    /// [`Self::with_apple_events`] for an app that stays where it is.
+    pub fn set_apple_events(&mut self, requests: Receiver<EventRequest>) {
+        self.apple_events.requests = Some(requests);
     }
 }
 
@@ -373,7 +378,11 @@ fn allow_own_file(app: &VectorcraftApp, path: &str) -> Result<(), EventError> {
         if any_file_event() {
             return e;
         }
-        outside(app, "Not saved: the document's own file is not in a folder that programs may save files to. Say where to save it, with in".into())
+        outside(
+            app,
+            "Not saved: the document's own file can't be found, or is not in a folder that programs may save files to. Say where to save it, with in"
+                .into(),
+        )
     })
 }
 

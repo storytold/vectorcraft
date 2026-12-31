@@ -560,11 +560,12 @@ fn hand_drawn() -> Vec<GraphicStyle> {
     ]
 }
 
-/// Painted and Sketched: one catalog paint or sketch effect over the whole appearance, so it
-/// repaints the fill and the stroke together (sponge, bristles, pastels, pen strokes, ink and
-/// smudges). A filter that spreads the object's tones turns a shape of one color black or white, so
-/// each style has an effect that keeps its fill or draws strokes from it. When a released style's
-/// look changes, [`crate::painted_styles`] gets the look it had.
+/// Painted and Sketched: one catalog raster effect over the whole appearance, so it repaints the
+/// fill and the stroke together (sponge, bristles, a weave, pen strokes, ink and smudges). A filter
+/// that spreads the object's tones turns a shape of one color black or white, and one that drags in
+/// the paper beside the object fades a round shape, so each style has an effect that keeps its fill
+/// or draws strokes from it. When a released style's look changes, [`crate::painted_styles`] gets
+/// the look it had.
 fn painted_sketched() -> Vec<GraphicStyle> {
     vec![
         style("Washed Blue", vec![F(fill("#8ab9c9"))], vec![fx("artistic.sponge", json!({"brushSize": 4.0, "definition": 6.0, "smoothness": 5.0}))]),
@@ -577,16 +578,8 @@ fn painted_sketched() -> Vec<GraphicStyle> {
             "Pastel Heather",
             vec![F(fill("#a78ca5"))],
             vec![fx(
-                "artistic.roughPastels",
-                json!({
-                    "strokeLength": 8.0,
-                    "strokeDetail": 9.0,
-                    "texture": "canvas",
-                    "scaling": 100.0,
-                    "relief": 45.0,
-                    "lightDirection": "topLeft",
-                    "invert": false
-                }),
+                "texture.texturizer",
+                json!({"texture": "burlap", "scaling": 60.0, "relief": 4.0, "lightDirection": "topLeft", "invert": false}),
             )],
         ),
         style(
@@ -1003,7 +996,7 @@ mod tests {
             [
                 "artistic.sponge",
                 "artistic.paintDaubs",
-                "artistic.roughPastels",
+                "texture.texturizer",
                 "sketch.graphicPen",
                 "brushStrokes.inkOutlines",
                 "artistic.smudgeStick",

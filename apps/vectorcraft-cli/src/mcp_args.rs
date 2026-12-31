@@ -95,7 +95,7 @@ impl Given {
             return Err("use either --connect or --headless".into());
         }
         if safe_mode && self.connect.is_some() {
-            return Err("--safe-mode runs a headless session without plug-ins; a running app loads its own: start it with `vectorcraft --safe-mode --control <port>`".into());
+            return Err("--safe-mode runs a headless session without plug-ins; a running app loads its own: start it with `vectorcraft --safe-mode --control <port> --automation-read-root <dir> --automation-write-root <dir>`".into());
         }
         let when_closed = self
             .when_closed

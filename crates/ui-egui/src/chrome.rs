@@ -32,7 +32,7 @@ pub use control_bar::{
 };
 pub(crate) use control_bar::{
     BarOpener, BarPopovers, close_hidden_bar_popovers, control_bar_place, control_version, group_on, keep_control_bar_place, note_popover_opener,
-    preference_switch, rank,
+    preference_switch, rank, with_shortcut,
 };
 pub use document_bar::{DOCUMENT_BAR_SLOT, document_bar};
 pub(crate) use document_bar::{document_bar_version, document_bar_visible};
@@ -131,7 +131,8 @@ impl Trailing {
     fn show(self, app: &mut VectorcraftApp, ui: &mut Ui) {
         match self {
             Trailing::Safe => {
-                let shown = Button::new(tl!("Safe Mode")).variant(Variant::GHOST).tooltip(tl!("Safe Mode…")).show(ui);
+                let tip = menus::name_with_keys(app, tl!("Safe Mode…"), "help.safeMode");
+                let shown = Button::new(tl!("Safe Mode")).variant(Variant::GHOST).tooltip(tip).show(ui);
                 if shown.clicks > 0 {
                     app.run("help.safeMode", json!({})).ok();
                 }

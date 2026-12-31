@@ -19,7 +19,9 @@ pub const WRITE_ROOT: &str = "--automation-write-root";
 pub enum SessionFiles {
     /// Those in the folders given, to open files from and to save them to; both kinds have at least one.
     Folders(Arc<AutomationRoots>),
-    /// Any file: no folder was given, and “Let agents use files outside their folders” is on.
+    /// Any file, as long as “Let agents use files outside their folders” is on: no folder was given. The setting was on
+    /// when the caller of [`Self::new`] looked; `mcp --connect` leaves that to the app it connects to, which can also
+    /// answer with its own folders.
     Any,
 }
 

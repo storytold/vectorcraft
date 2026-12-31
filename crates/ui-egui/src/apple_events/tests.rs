@@ -343,6 +343,13 @@ fn events_use_any_file_only_while_the_person_allows_it() {
         assert!(w.folder.path().join("outside/d.svg").is_file(), "{folders:?}");
         let answer = w.send(DO_SCRIPT, vec![(codes::DIRECT, script.clone())], Desc::Missing);
         assert_eq!(finish(&mut w, &answer), Ok(Some(text("ran"))), "{folders:?}");
+        // The error of a script names its file as the event may see it.
+        let failing = w.folder.path().join("outside/fails.js");
+        let full = failing.to_string_lossy().into_owned();
+        std::fs::write(&failing, format!("throw new Error({})", json!(full))).unwrap();
+        let answer = w.send(DO_SCRIPT, vec![(codes::DIRECT, Desc::File(failing))], Desc::Missing);
+        let error = finish(&mut w, &answer).unwrap_err();
+        assert!(error.message.contains(&full), "{folders:?}: {error:?}");
 
         crate::agents::set_files_outside_folders(&mut w.app, false).unwrap();
         assert_eq!(w.get(property(codes::FILE, nth(1))), Ok(Some(Desc::Missing)), "{folders:?}");

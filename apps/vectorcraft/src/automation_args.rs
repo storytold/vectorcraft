@@ -68,9 +68,10 @@ impl AutomationArgs {
         })
     }
 
-    /// A command line for this install with the folders given, and `default` for a missing kind.
+    /// A command line for this install with the folders given, and `default` for a missing kind. A folder whose name isn't
+    /// Unicode has `�` for what can't be written.
     fn example(&self, port: u16, exe: &Path, env: impl Fn(&str) -> Option<OsString>, default: &Path) -> String {
-        let text = |folders: &[PathBuf]| folders.iter().filter_map(|folder| folder.to_str().map(str::to_owned)).collect::<Vec<_>>();
+        let text = |folders: &[PathBuf]| folders.iter().map(|folder| folder.to_string_lossy().into_owned()).collect::<Vec<_>>();
         let (read, write) = (text(&self.read_roots), text(&self.write_roots));
         let options = vec!["--control".to_owned(), port.to_string()];
         FolderCommand { program: Program::App, options, read: &read, write: &write }.line(exe, env, default)
@@ -223,6 +224,14 @@ mod tests {
         let args = AutomationArgs::new(Some("/work/in".into()), None);
         let line = args.example(7979, Path::new("/usr/bin/vectorcraft"), |_| None, Path::new("/work/agents"));
         assert_eq!(line, "/usr/bin/vectorcraft --control 7979 --automation-read-root /work/in --automation-write-root /work/agents");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            let args = AutomationArgs::new(Some(OsString::from_vec(b"/work/\xff".to_vec()).into()), None);
+            let line = args.example(7979, Path::new("/usr/bin/vectorcraft"), |_| None, Path::new("/work/agents"));
+            assert_eq!(line.matches("/work/agents").count(), 1, "the default folder does not replace the one given: {line}");
+            assert!(line.contains("/work/\u{fffd}"), "{line}");
+        }
     }
 
     #[test]

@@ -127,7 +127,7 @@ use app::bring_window_forward;
 use app::open_or_hold;
 use app::{NOT_UNICODE, report_not_unicode};
 use host_services::{file_service, services, start_pen};
-use prefs::{load_prefs, log_dir, open_store, prefs_enabled};
+use prefs::{log_dir, open_store, prefs_enabled, start_app};
 
 /// The window's size when no saved placement overrides it, and the smallest it may be, in points.
 const DEFAULT_SIZE: [f32; 2] = [1440.0, 900.0];
@@ -340,7 +340,7 @@ fn nightly_root() -> Option<&'static std::path::Path> {
 }
 
 struct App {
-    app: VectorcraftApp,
+    app: Box<VectorcraftApp>,
     /// The window's egui context, for the exit hook, which eframe gives none
     /// ([`prefs::save_at_exit`]).
     ctx: egui::Context,
@@ -413,8 +413,10 @@ Opens the VectorCraft desktop app with the given files.
 Options:
   --control <port>               Start the localhost JSON-lines control server on <port>
                                  (or VECTORCRAFT_CONTROL_PORT); needs both
-                                 --automation-read-root and --automation-write-root
-  --control-token <token>        The token control connections send first
+                                 --automation-read-root and --automation-write-root,
+                                 or neither while Preferences › AI Integrations lets
+                                 agents use files outside their folders
+  --control-token<token>        The token control connections send first
                                  (or VECTORCRAFT_CONTROL_TOKEN)
   --control-token-file <file>    Read that token from <file>
                                  (or VECTORCRAFT_CONTROL_TOKEN_FILE)
@@ -793,18 +795,22 @@ fn control_channel(
     Ok((token_of(&options)?, files))
 }
 
+/// The roots of control requests that may use `files` in `app`: for any file, those that end with `app`'s setting.
+fn control_roots(app: &VectorcraftApp, files: &SessionFiles) -> Arc<file_access::AutomationRoots> {
+    match files {
+        SessionFiles::Folders(roots) => Arc::clone(roots),
+        SessionFiles::Any => app.any_file_roots(),
+    }
+}
+
 /// Keeps what the control channel does in `app` to `files`; `None`: nothing listens.
-fn confine_control(app: VectorcraftApp, files: Option<&SessionFiles>) -> VectorcraftApp {
-    let roots = match files {
-        None => return app,
-        Some(SessionFiles::Folders(roots)) => Arc::clone(roots),
-        Some(SessionFiles::Any) => app.any_file_roots(),
-    };
+fn confine_control(app: &mut VectorcraftApp, files: Option<&SessionFiles>) {
+    let Some(roots) = files.map(|files| control_roots(app, files)) else { return };
     // Everywhere the app doesn't say whose work it is (worker threads), the roots hold: unconfined is
     // only what the person at the keyboard does.
     file_access::confine_process(Arc::clone(&roots));
     log::info!("control channel confined to the automation roots: {}", roots.describe());
-    app.with_automation_roots(Some(roots))
+    app.set_automation_roots(Some(roots));
 }
 
 /// The port of `options` and, with a port, the token that every connection sends first: the one given or a new one.
@@ -1268,8 +1274,7 @@ fn main() -> std::process::ExitCode {
                 prefs_dir::attach_script_data(&mut session);
                 // Create Font installs fonts into the font store the Craft apps share.
                 prefs_dir::attach_own_fonts(&mut session);
-                let mut app = VectorcraftApp::new(session, services);
-                load_prefs(&mut app, &settings);
+                let mut app = start_app(session, services, prefs_enabled().then_some(&settings));
                 app.titlebar_from_env = titlebar_from_env;
                 app.desktop_keeps_frame = desktop_keeps_frame;
                 // The OpenGL renderer's window has no transparent background.
@@ -1407,7 +1412,7 @@ fn main() -> std::process::ExitCode {
                             eprintln!("{notice}");
                             log::info!("control channel: {listening:?}");
                             control_server = Some(listening);
-                            app = app.with_control(rx);
+                            app.set_control(rx);
                         }
                         Err(e) => {
                             log::error!("no control channel on port {port}: {e}");
@@ -1419,14 +1424,14 @@ fn main() -> std::process::ExitCode {
                     && prefs_enabled()
                     && let Some(agents) = agents_link(&cc.egui_ctx, control_port, control_server.as_ref())
                 {
-                    app = app.with_agents(agents);
+                    app.set_agents(agents);
                 }
                 // After the agents: they hold the setting that allows any file.
-                app = confine_control(app, control_server.as_ref().and(control_files.as_ref()));
+                confine_control(&mut app, control_server.as_ref().and(control_files.as_ref()));
                 #[cfg(target_os = "macos")]
                 {
                     open_documents::set_ui(&cc.egui_ctx);
-                    app = app.with_apple_events(mac_apple_events::requests(&cc.egui_ctx));
+                    app.set_apple_events(mac_apple_events::requests(&cc.egui_ctx));
                     // The macOS menu bar, installed now so winit's default menu doesn't stay up.
                     if !in_window_menus {
                         app.services.native_menu = vectorcraft_ui_egui::menus::native::install(&cc.egui_ctx, &mut app);

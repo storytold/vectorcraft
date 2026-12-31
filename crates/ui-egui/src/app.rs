@@ -427,10 +427,22 @@ impl VectorcraftApp {
         }
     }
 
+    /// Returns the app from [`Self::new`] in a box. The caller keeps the roughly 100 KB app without storing it in its
+    /// own stack frame. Constructing the app still uses about 100 KB of stack.
+    #[inline(never)]
+    pub fn boxed(session: Session, services: Services) -> Box<Self> {
+        Box::new(Self::new(session, services))
+    }
+
     /// Answers the control channel whose requests arrive on `rx`.
     pub fn with_control(mut self, rx: Receiver<ControlRequest>) -> Self {
-        self.channel = Some(ControlChannel::new(rx));
+        self.set_control(rx);
         self
+    }
+
+    /// [`Self::with_control`] for an app that stays where it is: the app is too large to pass by value on a small stack.
+    pub fn set_control(&mut self, rx: Receiver<ControlRequest>) {
+        self.channel = Some(ControlChannel::new(rx));
     }
 
     /// Confine what the control channel does to `roots` (#832): its requests, the input it
@@ -439,10 +451,16 @@ impl VectorcraftApp {
     /// against the roots in force, and so does the engine; outside those scopes the person at the
     /// keyboard works as usual.
     pub fn with_automation_roots(mut self, roots: Option<Arc<AutomationRoots>>) -> Self {
-        let Some(roots) = roots else { return self };
+        self.set_automation_roots(roots);
+        self
+    }
+
+    /// [`Self::with_automation_roots`] for an app that stays where it is.
+    /// `None` leaves the roots that are in force.
+    pub fn set_automation_roots(&mut self, roots: Option<Arc<AutomationRoots>>) {
+        let Some(roots) = roots else { return };
         self.automation_roots = Some(roots);
         self.check_file_services();
-        self
     }
 
     /// Lets agents into this window while the person lets them use it (“Let AI agents use this
@@ -450,9 +468,15 @@ impl VectorcraftApp {
     /// write only inside the agent folders, as with [`Self::with_automation_roots`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
+        self.set_agents(agents);
+        self
+    }
+
+    /// [`Self::with_agents`] for an app that stays where it is.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_agents(&mut self, agents: crate::agents::Agents) {
         self.agents = Some(Box::new(agents));
         self.check_file_services();
-        self
     }
 
     /// The roots of a window started with `--control` and without folders: any file while the person has “Let agents use
