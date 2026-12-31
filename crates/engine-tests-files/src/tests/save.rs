@@ -7,7 +7,7 @@ use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::SavedView;
 
-use crate::cmd::fileio::{SaveMode, save_plan, screen_first_file_at};
+use crate::cmd::fileio::{SaveMode, save_plan, screen_file_names, screen_first_file_at};
 use crate::*;
 
 fn session() -> Session {
@@ -57,6 +57,7 @@ fn exports_and_libraries_of_an_unsaved_document_keep_every_part_of_its_name() {
         assert_eq!(screens, [format!("{stem}.svg")]);
         let screens = json!({"range": "1", "name": "<filename>", "formats": [{"format": "svg"}]});
         assert_eq!(screen_first_file_at(&s, &screens, None).unwrap(), format!("{stem}.svg"));
+        assert_eq!(screen_file_names(&s, &screens).unwrap(), [format!("{stem}.svg")]);
         let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
         let web = names(&run("document.exportForWeb", json!({"output": "html", "outputSettings": {"fileName": "<document>-web"}})));
         assert_eq!(web, [format!("{stem}.html"), format!("images/{stem}-web.gif")]);
