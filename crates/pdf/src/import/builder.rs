@@ -128,6 +128,7 @@ impl<'p> Builder<'p> {
             page_boxes: vec![],
             view: Rect::ZERO,
             seen: Rect::ZERO,
+            crop_box: Rect::ZERO,
             clips: vec![],
             clip_pair: Default::default(),
             shared_pages: false,
@@ -387,6 +388,7 @@ impl<'p> Builder<'p> {
         self.clips.clear();
         self.view = if ai_boxes.is_some() { artboard.inflate(AI_VIEW, AI_VIEW) } else { artboard };
         self.seen = self.view.union(shown);
+        self.crop_box = shown;
         self.page_boxes = ai_boxes.map(Vec::from).unwrap_or_default();
         self.view
     }
@@ -1921,6 +1923,44 @@ impl<'p> Builder<'p> {
         craft_geom::union_opt(shown, crate::import_lines::pending_round_bounds(n, &self.pages.round_strokes, shown))
     }
 
+    /// Does `n` paint past `page`? Type whose box reaches past it is measured by what it paints where that
+    /// is known ([`LineFacts::painted`]), also in groups: the box has room round the letters.
+    pub(super) fn paints_past(&self, page: Rect, n: &Node) -> bool {
+        if let NodeKind::Group { children, clip: false } = &n.kind {
+            return children.iter().any(|c| self.paints_past(page, c));
+        }
+        let past = |r: Rect| !contains(page, r);
+        crate::import_lines::page_art_bounds(n, &self.pages.round_strokes).is_some_and(past)
+            && self.lines.get(&n.id).and_then(|line| line.painted).is_none_or(past)
+    }
+
+    /// Does `n` show on `artboard`, or touch it? Type is measured by what it paints where that is known
+    /// ([`LineFacts::painted`]), also in groups, and art without bounds counts as shown.
+    pub(super) fn shows_on(&self, artboard: Rect, n: &Node) -> bool {
+        if let NodeKind::Group { children, clip: false } = &n.kind {
+            return children.is_empty() || children.iter().any(|c| self.shows_on(artboard, c));
+        }
+        let on = |r| touches(r, artboard);
+        crate::import_lines::page_art_bounds(n, &self.pages.round_strokes).is_none_or(on)
+            && self.lines.get(&n.id).and_then(|line| line.painted).is_none_or(on)
+    }
+
+    /// The box of what a line of type paints ([`LineFacts::painted`]): `glyphs`, its painted glyphs with
+    /// their strokes, and `ink`, the ink of all its glyphs, including invisible glyphs (text rendering
+    /// mode 3). A glyph whose stroke cannot reach past the page's crop box is measured by how far it
+    /// may reach. `None` for stroked type that `xf` slants, whose characters' pen leans with them,
+    /// unless the object has the stroke with the file's round pen (`round_stroke`).
+    fn painted_box(&self, xf: Affine, glyphs: &[GlyphRun], ink: &[Rect], round_stroke: Option<Rect>) -> Option<Rect> {
+        if round_stroke.is_none() && crate::import_lines::slants(xf) && glyphs.iter().any(|glyph| glyph.stroke.is_some()) {
+            return None;
+        }
+        let painted = |glyph: &GlyphRun| {
+            let reach = glyph.reach();
+            if contains(self.crop_box, reach) { reach } else { glyph.painted_box() }
+        };
+        glyphs.iter().map(painted).chain(ink.iter().copied()).reduce(|a, b| a.union(b))
+    }
+
     /// Does a clip to `path`, a polygon covering the artboard, cut some of `n`? Art without bounds
     /// shows nothing to cut.
     fn cuts(&self, path: &BezPath, n: &Node) -> bool {
@@ -3175,6 +3215,7 @@ impl<'p> Builder<'p> {
         let line_file_font = line.file_font;
         let line_conflict = line.file_conflict;
         let line_type3 = line.has_type3;
+        let measured = line.outlines_draw_text();
         let over_fill = line.over_fill;
         let textless = line.textless;
         let can_outline = !glyphs.is_empty() && !line_type3;
@@ -3234,6 +3275,7 @@ impl<'p> Builder<'p> {
                         None
                     };
                 let replaced = self.replaced_fills(&glyphs, opacity);
+                facts.painted = measured.then(|| self.painted_box(t.xf, &glyphs, &facts.ink, round_stroke)).flatten();
                 self.push_line(t, opacity, facts, strokes, (round_stroke, replaced));
                 if !over.is_empty() {
                     self.note_covering_outlines(&glyphs, &over);
@@ -3394,13 +3436,13 @@ impl<'p> Builder<'p> {
         strokes: LineStrokes,
         (round_stroke, replaced): (Option<Rect>, Option<Rect>),
     ) {
-        let LineFacts { knockout_object, apart, fill_stroke, strokes_own_fills, .. } = facts;
+        let LineFacts { painted, knockout_object, apart, fill_stroke, strokes_own_fills, .. } = facts;
         let line = self.id();
         if let Some(bounds) = round_stroke {
             self.pages.round_strokes.insert(line, bounds);
         }
         let over = strokes.finish(&t, &facts).into_iter().map(|(t, opacity, told)| {
-            let facts = LineFacts { knockout_object, apart, fill_stroke, strokes_own_fills, as_drawn: None, over: Some(line), ..told };
+            let facts = LineFacts { painted, knockout_object, apart, fill_stroke, strokes_own_fills, as_drawn: None, over: Some(line), ..told };
             (t, opacity, facts)
         });
         for (t, opacity, facts) in std::iter::once((t, opacity, facts)).chain(over) {
