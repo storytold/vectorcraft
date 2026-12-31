@@ -3823,6 +3823,55 @@ fn effects_on_overlapping_clipping_pieces_place_the_region_and_fill_alike() {
     }
 }
 
+/// Checks the bounds of the region and of the painted fill of `effected`, a group of clipping pieces with
+/// effects, for the group alone, in another group and in a group with an Add effect.
+fn check_region_and_fill(effected: &Node, name: &str, region: Rect, fill: Rect) {
+    let nested = |effects: Vec<Effect>| {
+        let mut n = Node::group(NodeId(2), vec![Arc::new(effected.clone())]);
+        n.appearance.effects = effects;
+        n
+    };
+    for (what, mut clip) in
+        [("alone", effected.clone()), ("nested", nested(vec![])), ("in an operation", nested(vec![fx("pathfinder.add", json!({}))]))]
+    {
+        clip.extras_mut().clip_pieces = true;
+        let painted = clip.clip_paint().fill.expect("the pieces paint a fill");
+        // An effect that moves nothing draws the members of its group.
+        let mut still = Node::group(NodeId(1), vec![Arc::new(painted)]);
+        still.appearance.effects = vec![fx("distort.transform", json!({}))];
+        let art = crate::evaluate_container(None, &still).expect("the Transform draws the fill");
+        let drawn = art.geometric_bounds().expect("the fill has bounds");
+        assert!(near_rect(bounds(&clip), region), "{name}, {what}: region {:?}, expected {region:?}", bounds(&clip));
+        assert!(near_rect(drawn, fill), "{name}, {what}: fill {drawn:?}, expected {fill:?}");
+    }
+}
+
+/// The own fill of a group of clipping pieces adds nothing to the region, but the Transform effects around
+/// it are placed about what it paints, for the region as for the fills, also where an operation gives the
+/// region its shapes.
+#[test]
+fn effects_around_an_own_fill_of_clipping_pieces_place_the_region_and_fills_alike() {
+    let add = || fx("pathfinder.add", json!({}));
+    let halved = || fx("distort.transform", json!({"scaleH": 50, "reference": 0}));
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let piece = Node::path(NodeId(5), square, Appearance::basic(blue(), Paint::None, 0.0));
+    // The fill of this group reaches 10 pt past its piece.
+    let mut filled = Node::group(NodeId(4), vec![Arc::new(piece)]);
+    filled.appearance = Appearance::basic(blue(), Paint::None, 0.0).into();
+    filled.appearance.items[0].effects_mut().push(fx("path.offsetPath", json!({"offset": 10})));
+
+    let mut after = Node::group(NodeId(3), vec![Arc::new(filled.clone())]);
+    after.appearance.effects = vec![add(), halved()];
+    let mut added = Node::group(NodeId(6), vec![Arc::new(filled)]);
+    added.appearance.effects = vec![add()];
+    let mut around = Node::group(NodeId(3), vec![Arc::new(added)]);
+    around.appearance.effects = vec![halved()];
+    // The Transform is about the left edge of the fill, at -10.
+    for (name, effected) in [("after the operation", after), ("around the group of the operation", around)] {
+        check_region_and_fill(&effected, name, Rect::new(-5.0, 0.0, 45.0, 100.0), Rect::new(-10.0, -10.0, 50.0, 110.0));
+    }
+}
+
 /// A Transform after a Pathfinder effect places the region and the painted fills of a group of clipping
 /// pieces about what the operation makes of all the pieces, also in a nested group and in the operation of
 /// the group around it.
@@ -3855,24 +3904,7 @@ fn effects_after_an_operation_on_clipping_pieces_place_the_region_and_fills_alik
         let mut combined = Node::group(NodeId(3), pieces);
         combined.appearance.effects = before;
         combined.appearance.effects.extend([fx(operation, json!({})), after]);
-        let nested = |effects: Vec<Effect>| {
-            let mut n = Node::group(NodeId(2), vec![Arc::new(combined.clone())]);
-            n.appearance.effects = effects;
-            n
-        };
-        for (what, mut clip) in
-            [("alone", combined.clone()), ("nested", nested(vec![])), ("in an operation", nested(vec![fx("pathfinder.add", json!({}))]))]
-        {
-            clip.extras_mut().clip_pieces = true;
-            let painted = clip.clip_paint().fill.expect("two pieces paint a fill");
-            // An effect that moves nothing draws the members of its group.
-            let mut still = Node::group(NodeId(1), vec![Arc::new(painted)]);
-            still.appearance.effects = vec![fx("distort.transform", json!({}))];
-            let art = crate::evaluate_container(None, &still).expect("the Transform draws the fill");
-            let drawn = art.geometric_bounds().expect("the fill has bounds");
-            assert!(near_rect(bounds(&clip), region), "{operation}, {what}: region {:?}, expected {region:?}", bounds(&clip));
-            assert!(near_rect(drawn, fill), "{operation}, {what}: fill {drawn:?}, expected {fill:?}");
-        }
+        check_region_and_fill(&combined, operation, region, fill);
     }
 }
 

@@ -3650,6 +3650,22 @@ impl OnShapesOnly {
     pub(crate) fn enter() -> Self {
         OnShapesOnly(ON_SHAPES_ONLY.replace(true))
     }
+
+    /// The own fills and strokes take part as in painted art until it is dropped.
+    fn leave() -> Self {
+        OnShapesOnly(ON_SHAPES_ONLY.replace(false))
+    }
+}
+
+/// Run `f`, which makes art of a group of clipping pieces that its effects only measure
+/// ([`vectorcraft_doc::NodeExtras::measured_as`]). It is the same art for the region of the clipping path as
+/// for the painted fills and strokes, so operations in it take the own fills of groups in both, and it does
+/// not count toward the limits on what is drawn ([`crate::marks::outside_copy_room`]).
+fn as_measured<T>(f: impl FnOnce() -> T) -> T {
+    let on_shapes = OnShapesOnly::leave();
+    // The operation of a region gives its members by another hook, and without the own fills.
+    let _refused = on_shapes.0.then(RefusedScope::with_own_hook);
+    crate::marks::outside_copy_room(f)
 }
 
 impl Drop for OnShapesOnly {
@@ -5535,14 +5551,32 @@ fn combine_whole(doc: Option<&Document>, whole: &mut Node) {
     if !cuts_members(whole) {
         return;
     }
-    let hide = |n: &mut Node, hidden: fn(&str) -> bool| {
-        n.appearance.effects.iter_mut().filter(|e| hidden(&e.id)).for_each(|e| e.visible = false);
-    };
-    hide(whole, |id| id == crate::trap::TRAP);
-    if crate::marks::outside_copy_room(|| counting_own_members(|| combine_members(doc, whole))) && whole.extras().clip_intersect {
+    hide_effects(whole, |id| id == crate::trap::TRAP);
+    if as_measured(|| counting_own_members(|| combine_members(doc, whole))) && whole.extras().clip_intersect {
         whole.extras_mut().clip_intersect = false;
     }
-    hide(whole, is_pathfinder);
+    hide_effects(whole, is_pathfinder);
+}
+
+/// Hide the effects of `n` whose id is one of `hidden`.
+fn hide_effects(n: &mut Node, hidden: fn(&str) -> bool) {
+    n.appearance.effects.iter_mut().filter(|e| hidden(&e.id)).for_each(|e| e.visible = false);
+}
+
+/// All the pieces of `n` to measure, with the effects that `n` has now and combined by its operation
+/// ([`combine_whole`]). `m` is `n` after that operation: the pieces that it combined already
+/// ([`combine_measured_pieces`]) are taken from there.
+fn combined_whole(doc: Option<&Document>, n: &Node, m: &Node) -> Option<Node> {
+    let pieces = n.extras().measured_as.as_deref()?;
+    let combined = m.extras().measured_as.as_deref().filter(|whole| cuts_members(pieces) && !cuts_members(whole));
+    let mut whole = combined.unwrap_or(pieces).clone();
+    whole.appearance.effects.clone_from(&n.appearance.effects);
+    if combined.is_some() {
+        hide_effects(&mut whole, is_pathfinder);
+    } else {
+        combine_whole(doc, &mut whole);
+    }
+    Some(whole)
 }
 
 /// The exact pre-copy source shared by rendering and stored gradient placement. The compound
@@ -5759,14 +5793,9 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     let letters = crate::marks::MarkedLetters::for_marks_among(n.appearance.effects.get(..t).unwrap_or_default());
     let CopiedPiece { mut m, guides, source, mut piece, mut left } = copied_piece(doc, n, t, keep, settled);
     let measured = crate::marks::measured_art(n, |shown| copied_piece(doc, shown, t, keep, settled).piece);
-    let whole = n.extras().measured_as.as_deref().map(|whole| {
-        let mut whole = whole.clone();
-        whole.appearance.effects.clone_from(&n.appearance.effects);
-        // Also by the Pathfinder effects listed after the Transform effect, which the copies below leave out.
-        combine_whole(doc, &mut whole);
-        whole
-    });
-    let whole_piece = whole.as_ref().map(|whole| crate::marks::outside_copy_room(|| copied_piece(doc, whole, t, keep, settled).piece));
+    // Also by the Pathfinder effects listed after the Transform effect, which the copies below leave out.
+    let whole = combined_whole(doc, n, &m);
+    let whole_piece = whole.as_ref().map(|whole| as_measured(|| copied_piece(doc, whole, t, keep, settled).piece));
     // The copies are made about the piece's bounds, measured first: a layer leaves its hidden
     // members out of them, and a group does not. A Shaper group's are those of the shapes it draws,
     // without the art of its own fills and strokes, which paint its original shapes too. The crop
@@ -5800,7 +5829,7 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
         && n.appearance.effects.iter().skip(t + 1).any(|e| e.visible && crate::is_geometry(&e.id))
     {
         whole.appearance.effects.truncate(t + 1);
-        let copies = crate::marks::outside_copy_room(|| copied_container(doc, &whole, t, keep, settled).0);
+        let copies = as_measured(|| copied_container(doc, &whole, t, keep, settled).0);
         piece.extras_mut().measured_as = Some(Arc::new(copies));
     }
     // For a solid each copy has the fills and strokes of `n` ([`evaluate_for_solid`]). Placed gradients
@@ -6077,7 +6106,7 @@ fn placed_symbol_art(symbols: &vectorcraft_doc::SymbolBoxes, n: &Node) -> Option
 
 /// The art used for a group's reference boxes, with its members drawn on a budget of their own.
 pub(crate) fn measured_members_as_drawn(doc: Option<&Document>, whole: &Node) -> Arc<Node> {
-    Arc::new(crate::marks::outside_copy_room(|| {
+    Arc::new(as_measured(|| {
         let mut art = crate::member_images::without_places(|| crate::reshape::outlined_members(doc, whole));
         crate::reshape::restore_clip_appearance(&mut art);
         counting_own_members(|| draw_members(doc, &mut art, true));
