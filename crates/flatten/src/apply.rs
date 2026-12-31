@@ -342,9 +342,10 @@ pub struct Raster {
     height: u32,
     xf: Affine,
     clip: Option<PathData>,
-    /// The outline of the pixels the art paints, when the image's [`Around::gapped`] is set, it is one
-    /// of [`FlattenOptions::ink_images`] or `clip` would have more than [`MAX_GROWN_CONTOURS`] contours,
-    /// which it then replaces. `None` when that outline has too many corners.
+    /// The outline of the pixels the art paints. It replaces `clip` only when `clip` outlines all the
+    /// art, has more than [`MAX_GROWN_CONTOURS`] contours, and has at least as many anchors as this
+    /// outline. A gapped image can have both outlines. The pixel outline can also clip an ink image.
+    /// It is `None` when the pixel outline has too many corners.
     painted: Option<PathData>,
     /// Whether it holds art in a spot ink as process colors.
     mixed_spots: bool,
@@ -4268,6 +4269,7 @@ fn draw_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Aroun
     }
     if !raster.painted.as_ref().is_some_and(replaces_clip) {
         raster.clip = clip.map(|c| grown_clip(c, 1.0 / raster_scale(rect, ppi), po::Join::Miter));
+        vectorcraft_doc::cancel::check()?;
     }
     Ok(raster)
 }
@@ -6368,26 +6370,28 @@ fn enters(curve: CubicBez, rect: Rect, halvings: u32) -> bool {
 }
 
 /// The most pairs of an image and an object that [`keeps_images_over_paper`] compares.
-const PAPER_CHECKS: usize = 1 << 24;
+const PAPER_CHECKS: usize = if cfg!(test) { 8 } else { 1 << 24 };
 
-/// Whether the only see-through art of `doc` is images over bare paper, which the file writes as they
-/// look ([`images_over_paper`]), so that a plan would keep every object. It is found without the plan,
-/// which outlines every stroke. `false` for art whose paint is known only once it is planned: art with
-/// geometry effects, live art and type, brush strokes, see-through pattern tiles, and on a plate
-/// overprints and blend modes, which show the ink under them. `false` too when the images and the art
-/// under them make more than [`PAPER_CHECKS`] pairs. Only the planner classifies images that hold
-/// their own pixels, so this check returns `false` for them. `pages` are the output pages.
+/// Returns whether the only see-through art of `doc` is images over bare paper, which the file writes
+/// as they look ([`images_over_paper`]), so that a plan would keep every object. This check skips
+/// planning, which outlines every stroke. It returns `false` for art whose paint is known only once
+/// it is planned: art with geometry effects, live art and type, brush strokes, see-through pattern
+/// tiles, and on a plate overprints and blend modes, which show the ink under them. It also returns
+/// `false` when the images and the art under them make more than [`PAPER_CHECKS`] pairs. Only the
+/// planner classifies images that hold their own pixels or whose keys `o.over_white` has not looked
+/// at, so this check returns `false` for them. `pages` are the output pages.
 fn keeps_images_over_paper(doc: &Document, o: &FlattenOptions, pages: &[Rect]) -> bool {
     use std::ops::ControlFlow;
 
-    if !(o.over_white.is_some() && o.no_transparency.is_none()) {
+    let Some(over_white) = &o.over_white else { return false };
+    if o.no_transparency.is_some() {
         return false;
     }
     let (mut images, mut objects) = (0_usize, 0_usize);
     for l in &doc.layers {
         let found = l.try_walk(&mut |n| {
             if let NodeKind::Image(im) = &n.kind {
-                if im.pixels.is_some() {
+                if im.pixels.is_some() || !over_white.looked_at(&im.key) {
                     return ControlFlow::Break(());
                 }
                 images += 1;
@@ -11894,6 +11898,28 @@ mod tests {
         bars
     }
 
+    /// The fallback clip outlines all the art only when none of the art stays below the image.
+    #[test]
+    fn complex_art_clip_outlines_all_art_only_when_none_stays() {
+        let mut d = Document::new(800.0, 600.0);
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let bars = bars_too_complex_to_intersect();
+        let bounds = bars.bounds();
+        let mut bars = Node::path(d.alloc_id(), bars, look.clone());
+        bars.opacity = 0.5;
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(745.0, 300.0, 760.0, 310.0)), look);
+        let o = FlattenOptions { balance: 100.0, ..Default::default() };
+        let art = [&square, &bars];
+        for (plain, nodes, outlines_art) in [(&art[1..], 0, true), (&art[..], 1, false)] {
+            let stays = Staying { nodes, objects: vec![], fills: vec![], others: None };
+            let (_, area, _, _, _) =
+                flatten_group((plain, &stays, false), None, None, &o, false, Default::default(), (true, &HashSet::new(), None)).unwrap();
+            let area = area.unwrap();
+            assert_eq!(area.clip.as_ref().and_then(PathData::bounds), bounds, "{nodes} staying nodes");
+            assert_eq!(area.outlines_art, outlines_art, "{nodes} staying nodes");
+        }
+    }
+
     /// Art too complex to intersect covers the parts of the region that its contours reach.
     #[test]
     fn art_too_complex_to_intersect_covers_what_its_contours_reach() {
@@ -12056,8 +12082,9 @@ mod tests {
     }
 
     /// Printing keeps a see-through image over bare paper and the art over it without a plan of the page.
-    /// It plans the page when an image lies over other art or holds its own pixels, when a stroke has
-    /// a brush, and for a plate with an overprint. The image over other art flattens.
+    /// It plans the page when an image lies over other art, holds its own pixels, or has an unchecked
+    /// key. It also plans when the pair budget runs out, a stroke has a brush, or a plate has an
+    /// overprint. The image over other art flattens.
     #[test]
     fn see_through_images_over_bare_paper_print_without_a_plan() {
         use crate::options::OverWhite;
@@ -12068,13 +12095,15 @@ mod tests {
             image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 0, alpha])).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
             ImageBlob::png(bytes.into_inner())
         };
-        for (what, image_on_top, own_pixels, brush, plate, overprint, plans, flattens) in [
-            ("under the square", false, false, None, false, false, 0, Some(false)),
-            ("on a plate", false, false, None, true, false, 0, Some(false)),
-            ("over the square", true, false, None, false, false, 1, Some(true)),
-            ("with a brush", false, false, Some("Pen".to_owned()), false, false, 1, Some(false)),
-            ("with an overprint on a plate", false, false, None, true, true, 1, None),
-            ("with its own pixels under the square", false, true, None, false, false, 1, None),
+        for (what, image_on_top, own_pixels, late_image, squares, brush, plate, overprint, plans, flattens) in [
+            ("under the square", false, false, false, 1, None, false, false, 0, Some(false)),
+            ("on a plate", false, false, false, 1, None, true, false, 0, Some(false)),
+            ("over the square", true, false, false, 1, None, false, false, 1, Some(true)),
+            ("with a brush", false, false, false, 1, Some("Pen".to_owned()), false, false, 1, Some(false)),
+            ("with an overprint on a plate", false, false, false, 1, None, true, true, 1, None),
+            ("with its own pixels under the square", false, true, false, 1, None, false, false, 1, None),
+            ("with an unchecked image under the square", false, false, true, 1, None, false, false, 1, Some(false)),
+            ("over the pair budget", false, false, false, PAPER_CHECKS, None, false, false, 1, Some(false)),
         ] {
             let mut d = Document::new(100.0, 100.0);
             d.images.insert("soft".into(), png(128));
@@ -12086,14 +12115,16 @@ mod tests {
                 pixels: Some(Arc::new(png(128))),
                 ..image.clone()
             });
-            let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
             let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
             let stroke = look.stroke_mut().unwrap();
             (stroke.brush, stroke.overprint) = (brush, overprint);
-            let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), look);
             let layer = d.layers[0].id;
-            d.insert(Some(layer), 0, square).unwrap();
-            d.insert(Some(layer), usize::from(image_on_top), image).unwrap();
+            for i in 0..squares {
+                let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), look.clone());
+                d.insert(Some(layer), i, square).unwrap();
+            }
+            let soft = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image.clone())));
+            d.insert(Some(layer), usize::from(image_on_top), soft).unwrap();
             if let Some(own) = own {
                 // The other see-through image makes the document reach the check for bare paper.
                 d.images.insert("opaque".into(), png(255));
@@ -12101,6 +12132,12 @@ mod tests {
                 d.insert(Some(layer), 0, own).unwrap();
             }
             let o = FlattenOptions { over_white: Some(OverWhite::of(&d, false).unwrap()), plate, ..Default::default() };
+            if late_image {
+                d.images.insert("late".into(), png(128));
+                let late = ImageObject { key: "late".into(), xf: Affine::translate((45.0, 0.0)) * image.xf, ..image };
+                let late = Node::new(d.alloc_id(), NodeKind::Image(Box::new(late)));
+                d.insert(Some(layer), 0, late).unwrap();
+            }
             let before = PLANS.with(std::cell::Cell::get);
 
             let (flat, notes) = flatten_expanded_noting_in(&d, &o, &[page]).unwrap();
