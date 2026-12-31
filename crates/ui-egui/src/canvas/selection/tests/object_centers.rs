@@ -22,10 +22,11 @@ fn hidden_art_and_the_content_of_envelopes_and_repeats_have_no_center_marks() {
     let hidden = rectangle(&mut app, 120, 0, 20);
     let warped = rectangle(&mut app, 160, 0, 20);
     app.run("select.set", json!({"ids": [warped.0]})).unwrap();
-    app.run("object.envelope.makeWithWarp", json!({"style": "arc", "bend": 20})).unwrap();
+    let envelope = id_of(&app.run("object.envelope.makeWithWarp", json!({"style": "arc", "bend": 20})).unwrap());
     let repeated = rectangle(&mut app, 200, 0, 20);
     app.run("select.set", json!({"ids": [repeated.0]})).unwrap();
-    app.run("object.repeat.radial", json!({})).unwrap();
+    let repeat = id_of(&app.run("object.repeat.radial", json!({})).unwrap());
+    app.run("object.repeat.options", json!({"startAngle": 45, "endAngle": 270})).unwrap();
     app.run("object.setProps", json!({"ids": [locked.0], "locked": true})).unwrap();
     app.run("object.setProps", json!({"ids": [hidden.0], "visible": false})).unwrap();
     app.run("layer.setProps", json!({"id": hidden_layer.0, "visible": false})).unwrap();
@@ -34,6 +35,11 @@ fn hidden_art_and_the_content_of_envelopes_and_repeats_have_no_center_marks() {
     let at = |hides| object_centers(doc, None, hides, &opts).into_iter().map(|(at, _)| at).collect::<Vec<_>>();
     assert_eq!(at(hides), [Point::new(50.0, 10.0), Point::new(90.0, 10.0)], "the template's and the locked one's");
     assert_eq!(at(ViewHides { templates: true, ..hides }), [Point::new(90.0, 10.0)], "Hide Template");
+    for (child, holder) in [(warped, envelope), (repeated, repeat)] {
+        assert!(doc.ancestry(child).unwrap().contains(&holder));
+        assert!(doc.node(child).unwrap().shows_center());
+        assert!(object_centers(doc, Some(child), hides, &opts).is_empty(), "isolating {child:?} leaves its stored center hidden");
+    }
     let color = c32(doc.layer_color(locked));
     assert_eq!(object_centers(doc, Some(locked), hides, &opts), [(Point::new(90.0, 10.0), color)], "the color of its own layer");
     assert_eq!(object_centers(doc, None, hides, &opts)[1].1, color);
@@ -49,12 +55,9 @@ fn painted_center_count(app: &mut VectorcraftApp, ctx: &egui::Context, events: V
     nodes.iter().find(|(_, node)| node.label() == Some("Object Centers")).map(|(_, node)| node.value().unwrap().parse().unwrap())
 }
 
-#[test]
-fn trace_center_marks_follow_the_held_source_and_outline() {
-    crate::i18n::set_current(crate::i18n::Lang::EN);
+fn trace_scene(view: &str) -> (VectorcraftApp, NodeId) {
     let mut app = blank();
     app.ui.task_bar = false;
-    let ctx = crate::testing::window_context();
     let (a, b) = (rectangle(&mut app, 20, 20, 20), rectangle(&mut app, 80, 20, 20));
     let group = id_of(&app.run("object.group", json!({"ids": [a.0, b.0]})).unwrap());
     app.run("select.none", json!({})).unwrap();
@@ -73,30 +76,83 @@ fn trace_center_marks_follow_the_held_source_and_outline() {
     );
     source.visible = false;
     doc.insert(Some(group), 0, source).unwrap();
-    doc.node_mut(group).unwrap().extras_mut().trace = Some(Box::new(json!({"view": "outlines"})));
+    doc.node_mut(group).unwrap().extras_mut().trace = Some(Box::new(json!({"view": view})));
 
     app.ui.view.object_centers = true;
-    let button = |pressed| egui::Event::PointerButton {
-        pos: egui::pos2(-10.0, -10.0),
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: egui::Modifiers::NONE,
-    };
+    (app, group)
+}
+
+fn trace_hold_button(pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos: egui::pos2(-10.0, -10.0), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+}
+
+#[test]
+fn trace_center_marks_follow_the_held_source_and_outline() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let ctx = crate::testing::window_context();
+    let (mut app, group) = trace_scene("outlines");
     assert_eq!(painted_center_count(&mut app, &ctx, vec![]), Some(2));
     app.ui.trace_hold_source = Some(Arc::new(vec![group]));
-    assert_eq!(painted_center_count(&mut app, &ctx, vec![button(true)]), None);
+    assert_eq!(painted_center_count(&mut app, &ctx, vec![trace_hold_button(true)]), None);
     assert!(app.ui.trace_hold_source.is_some());
     app.run("view.outline", json!({})).unwrap();
     assert_eq!(painted_center_count(&mut app, &ctx, vec![]), Some(2), "Outline draws the traced shapes during the hold");
     app.run("view.outline", json!({})).unwrap();
     assert_eq!(painted_center_count(&mut app, &ctx, vec![]), None, "Preview still shows only the held source");
-    assert_eq!(painted_center_count(&mut app, &ctx, vec![button(false)]), Some(2), "releasing the hold restores the marks");
+    assert_eq!(painted_center_count(&mut app, &ctx, vec![trace_hold_button(false)]), Some(2), "releasing the hold restores the marks");
 
     let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
     doc.node_mut(group).unwrap().extras_mut().trace = Some(Box::new(json!({"view": "sourceImage"})));
     assert_eq!(painted_center_count(&mut app, &ctx, vec![]), None, "the saved Source view also hides the traced shapes");
     app.run("view.outline", json!({})).unwrap();
     assert_eq!(painted_center_count(&mut app, &ctx, vec![]), Some(2), "Outline overrides the saved Source view");
+}
+
+#[test]
+fn tiled_windows_keep_the_center_marks_of_their_own_trace_view() {
+    let (mut app, group) = trace_scene("sourceImage");
+    app.run("window.newWindow", json!({})).unwrap();
+    app.run("window.arrange.tile", json!({})).unwrap();
+    let live = crate::doc_windows::current(&app).unwrap();
+    let pane = [(0, 1), (0, 2)].into_iter().find(|win| *win != live).unwrap();
+    crate::doc_windows::view_mut(&mut app, pane).unwrap().outline = true;
+    let ctx = crate::testing::ui_context();
+    let color = c32(app.session.active().unwrap().doc.layer_color(group));
+    let frame = |app: &mut VectorcraftApp, events| {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0));
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| app.canvas_area(ui));
+        let painted = crate::tests::labels::flat_painted_shapes(&out.shapes);
+        [live, pane].map(|win| {
+            let (_, rect) = app.pane_rects().iter().find(|(shown, _)| *shown == win).unwrap();
+            painted.iter().filter(|shape| matches!(shape, Shape::Rect(mark) if mark.fill == color && rect.contains(mark.rect.center()))).count()
+        })
+    };
+    let built = || CENTERS_BUILT.with(std::cell::Cell::get);
+    let start = built();
+    frame(&mut app, vec![]);
+    assert!(built() >= start + 2, "each window builds its centers");
+    // Font inputs can change while other tests run.
+    let (before, after, marks) = (0..100)
+        .find_map(|_| {
+            let fonts = vectorcraft_text::shared_layout_inputs();
+            frame(&mut app, vec![]);
+            let before = built();
+            let marks = frame(&mut app, vec![]);
+            (fonts == vectorcraft_text::shared_layout_inputs()).then(|| (before, built(), marks))
+        })
+        .expect("two frames with the same font inputs");
+    assert_eq!(after, before, "neither window rebuilds on the second frame");
+    assert_eq!(marks, [0, 2], "only the pane is in Outline for the saved Source Image view");
+
+    crate::doc_windows::view_mut(&mut app, pane).unwrap().outline = false;
+    assert_eq!(frame(&mut app, vec![]), [0, 0], "the pane's own Preview setting hides its marks");
+    let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    doc.node_mut(group).unwrap().extras_mut().trace = Some(Box::new(json!({"view": "outlines"})));
+    assert_eq!(frame(&mut app, vec![]), [2, 2], "both windows show marks before the hold");
+    app.ui.trace_hold_source = Some(Arc::new(vec![group]));
+    frame(&mut app, vec![trace_hold_button(true)]);
+    assert!(app.ui.trace_hold_source.is_some());
+    assert_eq!(frame(&mut app, vec![]), [0, 2], "the Preview pane ignores the live view's hold");
 }
 
 /// The center of an object in the turned key of a blend is marked where the blend draws the object, which is where a
@@ -134,20 +190,30 @@ fn pattern_editing_marks_only_the_centers_in_the_tile() {
     let normal = canvas_frame(&mut app, &ctx, vec![]);
     let normal_view = app.canvas_view().unwrap();
     app.session.active_mut().unwrap().isolation = Some(page);
-    let isolated = canvas_frame(&mut app, &ctx, vec![]);
+    let page_isolated = canvas_frame(&mut app, &ctx, vec![]);
+    let page_isolated_view = app.canvas_view().unwrap();
     let doc = &app.session.active().unwrap().doc;
     let layer = doc.pattern_edit.as_ref().unwrap().layer;
     let tile = object_centers(doc, Some(layer), ViewHides::default(), &trace_options(false, None));
     assert_eq!(tile.len(), 2, "the tile's two rectangles");
     let (tile_color, page_color) = (c32(doc.layer_color(layer)), c32(doc.layer_color(page)));
     assert_ne!(tile_color, page_color);
-    for (out, view) in [(normal, normal_view), (isolated, app.canvas_view().unwrap())] {
+    let tile_child = doc.node(layer).unwrap().children().unwrap()[0].id;
+    let child_center = doc.node(tile_child).unwrap().center_point_with(&doc.symbol_boxes()).unwrap();
+    app.run("object.isolate", json!({"id": tile_child.0})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let child_isolated = canvas_frame(&mut app, &ctx, vec![]);
+    for (out, view, isolated_center) in
+        [(normal, normal_view, None), (page_isolated, page_isolated_view, None), (child_isolated, app.canvas_view().unwrap(), Some(child_center))]
+    {
         let painted = crate::tests::labels::flat_painted_shapes(&out.shapes);
         let marks = |color: Color32, at: Point| {
             let at = view.to_screen(at);
             painted.iter().filter(|shape| matches!(shape, Shape::Rect(mark) if mark.fill == color && mark.rect.center().distance(at) < 0.01)).count()
         };
-        assert_eq!(tile.iter().map(|(at, _)| marks(tile_color, *at)).collect::<Vec<_>>(), [1, 1]);
+        for (at, _) in &tile {
+            assert_eq!(marks(tile_color, *at), usize::from(isolated_center.is_none_or(|center| center == *at)), "tile center at {at:?}");
+        }
         assert_eq!(marks(page_color, Point::new(30.0, 30.0)), 0, "the page's art has no mark even when isolated");
     }
 }

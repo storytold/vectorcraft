@@ -20,7 +20,7 @@ use craft::ui::canvas_controls::{HoverOutline, HoverShape, SelectionOutline, lin
 use craft::ui::contract::{Access, Common, Component, Cx, MeasureCx, PaintUi, Props as _, Role, Show as _, Styled as _};
 use craft::ui::runtime::env::Env;
 use craft::ui::style::{ComponentStyle, DataColor, StyleCx};
-use craft_geom::{AnchorKind, BezPath, PathData, PathEl, Point, SubPath, Vec2};
+use craft_geom::{Affine, AnchorKind, BezPath, PathData, PathEl, Point, SubPath, Vec2};
 use egui::{Color32, Rect, Response, Shape, Stroke, StrokeKind, vec2};
 use vectorcraft_doc::hit::{drawn_object, placed_within};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes, artboard_holds};
@@ -272,27 +272,38 @@ pub(super) fn show_outline_registrations(app: &VectorcraftApp, ui: &egui::Ui, sp
 /// The most centers View › Show Object Centers paints without leaving any out ([`centers_in_view`]).
 const MOST_OBJECT_CENTERS: usize = 20_000;
 
-/// The center of each object the canvas shows in `doc` that shows one (Attributes › Show Center), where the canvas
-/// draws the object, with the color of the layer it is on: locked objects and the art in clipping groups included,
-/// hidden art, what `hides` leaves out and the content of envelopes and repeats left out. With `root`, only the
-/// centers in that object, itself included.
+/// Centers and layer colors for visible art, scoped to `root` when given.
 fn object_centers(doc: &Document, root: Option<NodeId>, hides: ViewHides, opts: &RenderOptions) -> Vec<(Point, Color32)> {
-    fn draws_trace_shapes(node: &Node, opts: &RenderOptions) -> bool {
+    fn shows_child_centers(node: &Node, opts: &RenderOptions) -> bool {
+        // Envelopes and repeats draw evaluated art. A source-only trace draws no traced shapes.
         let view = opts.trace_view(node);
-        view.shows_result() || view.shows_outlines()
+        (view.shows_result() || view.shows_outlines()) && !matches!(node.kind, NodeKind::Envelope { .. } | NodeKind::Repeat(_))
     }
 
-    fn walk(node: &Node, color: Color32, symbols: &SymbolBoxes<'_>, hides: ViewHides, opts: &RenderOptions, out: &mut Vec<(Point, Color32)>) {
+    // Each split excludes its source rectangle from the traced art.
+    type SourceClips = Vec<(Affine, craft_geom::Rect)>;
+    fn walk(
+        node: &Node,
+        color: Color32,
+        symbols: &SymbolBoxes<'_>,
+        hides: ViewHides,
+        opts: &RenderOptions,
+        clips: &mut SourceClips,
+        out: &mut Vec<(Point, Color32)>,
+    ) {
         let color = if let NodeKind::Layer { color, .. } = &node.kind { c32(color.rgb()) } else { color };
         if node.shows_center()
             && let Some(at) = node.center_point_with(symbols)
+            && !clips.iter().any(|(to_source, rect)| rect.contains(*to_source * at))
         {
             out.push((at, color));
         }
-        // An envelope draws its content bent and a repeat draws copies of it, so the content's own centers are not
-        // where it shows. An Image Trace object that shows its source image alone draws no traced shapes.
-        if !draws_trace_shapes(node, opts) || matches!(node.kind, NodeKind::Envelope { .. } | NodeKind::Repeat(_)) {
+        if !shows_child_centers(node, opts) {
             return;
+        }
+        let clip_count = clips.len();
+        if let Some((xf, rect)) = opts.trace_split_source(node) {
+            clips.push((xf.inverse(), rect));
         }
         let outline = opts.layer_outline(node);
         let layer_opts;
@@ -303,32 +314,38 @@ fn object_centers(doc: &Document, root: Option<NodeId>, hides: ViewHides, opts: 
             &layer_opts
         };
         for child in hides.children(node) {
-            walk(child, color, symbols, hides, opts, out);
+            walk(child, color, symbols, hides, opts, clips, out);
         }
+        clips.truncate(clip_count);
     }
     let shown = |node: &Node| node.visible && !node.hidden_by_view(hides.templates, hides.guides);
     let symbols = doc.symbol_boxes();
     let mut out = Vec::new();
+    let mut clips = Vec::new();
     if let Some(id) = root {
         let Some(path) = doc.ancestry(id) else { return out };
         let mut opts = opts.clone();
         for ancestor in path {
             let Some(node) = doc.node(ancestor).filter(|node| shown(node)) else { return out };
             if ancestor != id {
-                if !draws_trace_shapes(node, &opts) {
+                if !shows_child_centers(node, &opts) {
                     return out;
+                }
+                if let Some((xf, rect)) = opts.trace_split_source(node) {
+                    let placed = vectorcraft_doc::hit::drawn_transform(doc, ancestor) * xf;
+                    clips.push((placed.inverse(), rect));
                 }
                 opts.outline = opts.layer_outline(node);
             }
         }
         if let Some(node) = drawn_object(doc, id) {
-            walk(&node, c32(doc.layer_color(id)), &symbols, hides, &opts, &mut out);
+            walk(&node, c32(doc.layer_color(id)), &symbols, hides, &opts, &mut clips, &mut out);
         }
         return out;
     }
     for layer in doc.layers.iter().filter(|layer| shown(layer)) {
         let placed = placed_within(layer);
-        walk(placed.as_ref().unwrap_or(layer), Color32::BLACK, &symbols, hides, opts, &mut out);
+        walk(placed.as_ref().unwrap_or(layer), Color32::BLACK, &symbols, hides, opts, &mut clips, &mut out);
     }
     out
 }
@@ -379,19 +396,25 @@ fn centers_in_view(centers: &[(Point, Color32)], view: &CanvasView, side: f32) -
     shown
 }
 
-/// View › Show Object Centers: the centers of the objects in window `win`'s document, selected or not, while edges
-/// show. The positions are kept between frames, for the document as shown and what the view hides. In isolation and in
-/// Pattern Editing Mode only the art being edited has marks, and in Trim View only the centers on an artboard show. The
-/// marks of a selected object show wherever it is ([`show`]).
-pub(super) fn show_object_centers(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, win: Win, kind: BodyKind) {
+/// One window's cached object center positions and layer colors.
+pub(crate) struct ObjectCenters {
+    doc: Weak<Document>,
+    stamp: u64,
+    centers: Vec<(Point, Color32)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CENTERS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Draws and describes the visible object center marks in `win`.
+pub(super) fn show_object_centers(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, win: Win, kind: BodyKind) {
     let flags = &app.ui.view;
     if !flags.object_centers || !flags.edges || app.ui.presenting() || (super::shows_current(app, win) && super::revolve_editing(app)) {
         return;
     }
     let Some(st) = app.session.documents().get(win.0).filter(|st| !hidden(app, st)) else { return };
-    thread_local! {
-        static CENTERS: std::cell::RefCell<Memo<Document, Vec<(Point, Color32)>>> = Default::default();
-    }
     let hides = view_hides(app);
     let root = match &st.doc.pattern_edit {
         Some(edit) => Some(st.isolation.filter(|id| st.doc.ancestry(*id).is_some_and(|path| path.contains(&edit.layer))).unwrap_or(edit.layer)),
@@ -403,7 +426,11 @@ pub(super) fn show_object_centers(app: &VectorcraftApp, ui: &mut egui::Ui, space
     let trim = flags.trim_view && !st.doc.artboards.is_empty();
     (st.revision, root, hides.templates, hides.guides, trim, vectorcraft_text::shared_layout_inputs()).hash(&mut stamp);
     (opts.outline, &opts.trace_source).hash(&mut stamp);
-    let build = || {
+    let stamp = stamp.finish();
+    let memo = &mut app.canvas.object_centers;
+    if memo.as_ref().is_none_or(|memo| memo.doc.as_ptr() != Arc::as_ptr(&st.doc) || memo.stamp != stamp) {
+        #[cfg(test)]
+        CENTERS_BUILT.with(|count| count.set(count.get() + 1));
         let mut centers = object_centers(&st.doc, root, hides, &opts);
         if trim {
             let mut rects: Vec<_> = st.doc.artboards.iter().map(|board| board.rect).collect();
@@ -411,12 +438,11 @@ pub(super) fn show_object_centers(app: &VectorcraftApp, ui: &mut egui::Ui, space
                 centers.retain(|(at, _)| artboards.contains(*at));
             }
         }
-        centers
-    };
-    let centers = CENTERS.with(|memo| memo.borrow_mut().get(&st.doc, stamp.finish(), build));
+        *memo = Some(ObjectCenters { doc: Arc::downgrade(&st.doc), stamp, centers });
+    }
     let grow = grow(&app.session.prefs);
     let side = selection_dot_side(Env::of(ui).tokens.tokens().size.handle.sm, grow);
-    let centers = centers_in_view(&centers, &space.view, side);
+    let centers = centers_in_view(memo.as_ref().map_or(&[], |memo| memo.centers.as_slice()), &space.view, side);
     if !centers.is_empty() {
         describe_centers(ui, space.view.rect, centers.len(), super::canvas_id(win));
         let dots = Dots { centers, grow, ..Dots::default() };

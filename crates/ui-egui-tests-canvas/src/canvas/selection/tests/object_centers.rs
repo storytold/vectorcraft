@@ -39,6 +39,67 @@ fn rectangle(app: &mut VectorcraftApp, x: i32, y: i32, side: i32) -> NodeId {
     id_of(&app.run("shape.rectangle", json!({"x": x, "y": y, "width": side, "height": side})).unwrap())
 }
 
+fn trace_art(view: &str) -> (VectorcraftApp, NodeId, NodeId) {
+    use std::sync::Arc;
+
+    use vectorcraft_doc::{ImageObject, Node, NodeKind};
+
+    let mut app = blank();
+    app.ui.task_bar = false;
+    let source_side = rectangle(&mut app, 55, 20, 20);
+    let result_side = rectangle(&mut app, 80, 20, 20);
+    let beyond_image = rectangle(&mut app, 20, 80, 20);
+    let group = id_of(&app.run("object.group", json!({"ids": [source_side.0, result_side.0, beyond_image.0]})).unwrap());
+    app.run("select.none", json!({})).unwrap();
+    let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    let mut source = Node::new(
+        doc.alloc_id(),
+        NodeKind::Image(Box::new(ImageObject {
+            key: "synthetic".into(),
+            width: 120,
+            height: 60,
+            xf: craft_geom::Affine::translate((10.0, 0.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    source.visible = false;
+    doc.insert(Some(group), 0, source).unwrap();
+    doc.node_mut(group).unwrap().extras_mut().trace = Some(Box::new(json!({"view": view, "split": 0.5})));
+    app.ui.view.object_centers = true;
+    (app, source_side, result_side)
+}
+
+#[test]
+fn trace_split_marks_centers_where_the_result_is_drawn() {
+    let (mut app, source_side, result_side) = trace_art("split");
+    let ctx = crate::testing::ui_context();
+    assert_eq!(centers_shown(&mut app, &ctx), BTreeSet::from([(30, 90), (90, 30)]));
+    for (id, expected) in [(source_side, BTreeSet::new()), (result_side, BTreeSet::from([(90, 30)]))] {
+        app.run("object.isolate", json!({"id": id.0})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        assert_eq!(centers_shown(&mut app, &ctx), expected);
+    }
+}
+
+#[test]
+fn trace_center_marks_follow_layer_outline_overrides() {
+    let (mut app, _, _) = trace_art("sourceImage");
+    let ctx = crate::testing::ui_context();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    let all = BTreeSet::from([(30, 90), (65, 30), (90, 30)]);
+    assert!(centers_shown(&mut app, &ctx).is_empty(), "Preview draws the source image alone");
+    app.run("layer.setProps", json!({"id": layer.0, "preview": false})).unwrap();
+    assert_eq!(centers_shown(&mut app, &ctx), all, "Preview off draws the layer in Outline");
+
+    app.run("layer.setProps", json!({"id": layer.0, "preview": true})).unwrap();
+    app.run("view.outline", json!({})).unwrap();
+    assert_eq!(centers_shown(&mut app, &ctx), all, "Outline draws the traced shapes");
+    app.run("layer.setProps", json!({"id": layer.0, "template": true})).unwrap();
+    assert!(centers_shown(&mut app, &ctx).is_empty(), "a visible template layer draws in Preview");
+}
+
 /// A rectangle around (30, 30), an ellipse around (100, 100) with Show Center off, a plain path around (220, 30) with
 /// Show Center on and a clipping group of rectangles around (320, 30) and (340, 60). Nothing is selected.
 fn mixed_art() -> (VectorcraftApp, NodeId) {
@@ -185,4 +246,18 @@ fn trim_view_marks_only_the_centers_on_an_artboard() {
     assert_eq!(centers_shown(&mut app, &ctx), BTreeSet::from([(110, 110)]));
     app.run("select.set", json!({"ids": [outside.0]})).unwrap();
     assert!(centers_shown(&mut app, &ctx).contains(&(-20, 110)), "the selected object keeps its center mark");
+}
+
+#[test]
+fn trim_view_keeps_all_center_marks_when_there_are_no_artboards() {
+    let (mut app, _) = mixed_art();
+    let ctx = crate::testing::ui_context();
+    app.ui.view.object_centers = true;
+    let all = BTreeSet::from([(30, 30), (220, 30), (320, 30), (340, 60)]);
+    assert_eq!(centers_shown(&mut app, &ctx), all);
+    // The Delete Artboard command requires at least one artboard to remain.
+    std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc).artboards.clear();
+    assert_eq!(centers_shown(&mut app, &ctx), all);
+    app.ui.view.trim_view = true;
+    assert_eq!(centers_shown(&mut app, &ctx), all);
 }
