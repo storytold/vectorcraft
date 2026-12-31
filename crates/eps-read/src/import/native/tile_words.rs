@@ -274,11 +274,22 @@ fn drawn_alone(on: OnPage<'_>, texts: &[&TileText], (words, b): (&[String], Rect
 /// Do two or more repeats of `texts` whose middles are on the page text `n` have every one of `words`
 /// between them, and take up about as much as `n`, which is one line of them? `b` is the box of `n`. The
 /// page can have the repeats on a line as one text. Each has all that the page shows of it
-/// ([`each_repeat`]). The line is measured with the page turned so that it runs across.
-fn drawn_together(on: OnPage<'_>, texts: &[&TileText], (n, words, b): (&Node, &[String], Rect), work: &mut usize) -> bool {
+/// ([`each_repeat`]). The line can run as any of `texts` does.
+fn drawn_together(on: OnPage<'_>, texts: &[&TileText], page: (&Node, &[String], Rect), work: &mut usize) -> bool {
+    // The angles of the lines looked at, in whole degrees: less apart than MAX_TURN allows.
+    let mut tried = HashSet::new();
+    texts.iter().any(|t| {
+        let along = t.along(on.1.at);
+        let degrees = along.y.atan2(along.x).to_degrees().rem_euclid(180.0).round() as i64;
+        tried.insert(degrees % 180) && joined_along(along, on, texts, page, work)
+    })
+}
+
+/// [`drawn_together`] for repeats on a line that runs along `along`, which is measured with the page turned
+/// so that it runs across.
+fn joined_along(along: Vec2, on: OnPage<'_>, texts: &[&TileText], (n, words, b): (&Node, &[String], Rect), work: &mut usize) -> bool {
     let at = on.1.at;
-    // Type that runs as the first of them does makes the line, and is as thick as one repeat of it.
-    let Some(along) = texts.first().map(|t| t.along(at)) else { return false };
+    // Type that runs that way makes the line, and is as thick as one repeat of it.
     let parallel = |t: &TileText| {
         let own = t.along(at);
         own.cross(along).abs() <= MAX_TURN * own.hypot() * along.hypot()
@@ -786,6 +797,9 @@ mod tests {
         let one = repeated(vec![typed("Words", 10.0, 40.0)], step);
         let two = repeated(vec![typed("Words", 10.0, 40.0), typed("Other", 10.0 + step, 40.0)], step * 2.0);
         let long = repeated(vec![typed("Words of the tile", 10.0, 40.0)], width("Words of the tile "));
+        let mut slanted = Node::clone(&typed("Words", 0.0, 0.0));
+        slanted.transform(Affine::translate((10.0, 40.0)) * craft_geom::rotate_deg(-30.0), false);
+        let beside = repeated(vec![Arc::new(slanted), typed("Words", 10.0, 40.0)], step);
         for (what, text, doc, found) in [
             ("the second repeat", typed("Words", 10.0 + step, 100.0), &one, true),
             ("two repeats", typed("Words Words", 10.0, 100.0), &one, true),
@@ -795,6 +809,7 @@ mod tests {
             ("over the repeats of several lines, larger", sized("Words", 24.0, 10.0, 104.0), &one, false),
             ("over several lines of long type, larger", sized("Words", 24.0, 10.0, 104.0), &long, false),
             ("two texts of the tile", typed("Words Other", 10.0, 100.0), &two, true),
+            ("two repeats of type after slanted type in the tile", typed("Words Words", 10.0, 100.0), &beside, true),
         ] {
             assert_eq!(taken(text, doc), found, "{what}");
         }
