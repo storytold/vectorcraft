@@ -217,7 +217,7 @@ pub fn expand_in_place(d: &mut Document, id: NodeId) -> Result<bool> {
     let Some(inst) = d.node(id).cloned() else { return Ok(false) };
     let Some(mut art) = expanded_instance(d, &inst, false) else { return Ok(false) };
     let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
-    art.id = id;
+    d.take_instance_id(&mut art, id);
     take_instance_wrap(&mut art, &inst);
     art.visible &= inst.visible;
     art.locked |= inst.locked;

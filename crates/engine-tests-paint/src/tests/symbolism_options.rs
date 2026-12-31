@@ -874,16 +874,80 @@ fn a_set_in_a_symbol_keeps_its_density() {
     }
 }
 
+/// A symbol set that takes the place and the id of an instance keeps the density it was sprayed at in the
+/// symbol: after Expand, after Break Link in the art of a dynamic symbol that is edited, and after Delete
+/// Symbol in the art of another symbol.
+#[test]
+fn a_set_with_the_id_of_its_instance_keeps_its_density() {
+    for case in ["expand", "edit", "delete"] {
+        let mut s = session();
+        let row: Vec<Value> = (0..4).map(|i| json!([60.0 + 60.0 * f64::from(i), 60.0])).collect();
+        let r = s.execute("symbol.spray", &json!({"name": "Dot", "points": row, "radius": 4, "density": 2})).unwrap();
+        s.execute("symbol.new", &json!({"name": "Row", "ids": [r["id"]]})).unwrap();
+        let instance = s.execute("symbol.place", &json!({"name": "Row", "x": 200, "y": 150})).unwrap()["id"].clone();
+        let mut set = NodeId(instance.as_u64().unwrap());
+        if case == "expand" {
+            s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+            s.execute("object.expand", &json!({"object": true, "fill": false, "stroke": false})).unwrap();
+        } else {
+            let holder = s.execute("symbol.new", &json!({"name": "Holder", "ids": [instance], "type": "dynamic"})).unwrap()["id"].clone();
+            if case == "edit" {
+                let layer = NodeId(s.execute("symbol.edit", &json!({"name": "Holder"})).unwrap()["layer"].as_u64().unwrap());
+                let mut inner = None;
+                node(&s, layer).walk(&mut |n| {
+                    if matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Row") {
+                        inner = Some(n.id);
+                    }
+                });
+                set = inner.unwrap();
+                s.execute("symbol.breakLink", &json!({"ids": [set.0]})).unwrap();
+            } else {
+                s.execute("symbol.delete", &json!({"name": "Row", "expandInstances": true})).unwrap();
+                let made = s.execute("symbol.breakLink", &json!({"ids": [holder]})).unwrap();
+                set = NodeId(made["ids"][0].as_u64().unwrap());
+            }
+        }
+        assert!(vectorcraft_engine::cmd::is_symbol_set(&node(&s, set)), "{case}");
+        let ids = members(&s, set);
+        assert_eq!(ids.len(), 4, "{case}");
+        let xs = |s: &Session| ids.iter().map(|id| center(s, *id).x).collect::<Vec<_>>();
+        let was = xs(&s);
+        let middle = was.iter().sum::<f64>() / 4.0;
+        s.execute("symbol.setDensity", &json!({"from": 5, "to": 9, "ids": [set.0]})).unwrap();
+        for (before, after) in was.iter().zip(xs(&s)) {
+            // Density 2 has spacing 0.95, and density 9 has 0.25.
+            assert!((after - (middle + (before - middle) * 0.25 / 0.95)).abs() < 1e-9, "{case}: {before} -> {after}");
+        }
+    }
+}
+
 /// The marks and columns of a graph, which it draws again at each change, record no density for the copies
-/// of a set in their design. The set and the one in the design keep theirs.
+/// of a set in their design, or in the opacity mask of a total in it. The set and the one in the design keep
+/// theirs.
 #[test]
 fn a_graph_drawn_with_a_set_adds_no_densities() {
-    for (ty, command) in [("line", "graph.marker"), ("column", "graph.column")] {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, OpacityMask, TextObject, swatches::walk_with_masks};
+    for (ty, command, total) in [("line", "graph.marker", false), ("column", "graph.column", false), ("column", "graph.column", true)] {
         let mut s = session();
         let row: Vec<Value> = (0..4).map(|i| json!([60.0 + 60.0 * f64::from(i), 60.0])).collect();
         let r = s.execute("symbol.spray", &json!({"name": "Dot", "points": row, "radius": 4, "density": 2})).unwrap();
         s.execute("graph.design", &json!({"new": "Row", "ids": [r["id"]]})).unwrap();
         s.select(|_, sel| sel.clear()).unwrap();
+        if total {
+            // A square, and type with a total that the set masks.
+            s.edit("Mask Total", |d, _| {
+                let set = Arc::unwrap_or_clone(d.graph_designs[0].art.clone());
+                let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+                let square = Node::path(d.alloc_id(), square, Appearance::default());
+                let text = TextObject::point(Point::new(0.0, 20.0), "%31", Default::default());
+                let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+                text.extras_mut().mask = Some(Box::new(OpacityMask::new(set, true)));
+                d.graph_designs[0].art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(text)]));
+                Ok(())
+            })
+            .unwrap();
+        }
         let densities = |s: &Session| s.doc().unwrap().doc.unknown[Document::SYMBOL_SET_DENSITY_KEY].clone();
         let was = densities(&s);
         assert_eq!(was.as_object().map(serde_json::Map::len), Some(2), "{ty}");
@@ -893,9 +957,9 @@ fn a_graph_drawn_with_a_set_adds_no_densities() {
         s.execute(command, &json!({"id": graph.0, "design": "Row"})).unwrap();
         s.execute("graph.setData", &json!({"id": graph.0, "rows": [[4], [1], [6]]})).unwrap();
         let mut copies = 0;
-        node(&s, graph).walk(&mut |n| copies += usize::from(vectorcraft_engine::cmd::is_symbol_set(n)));
-        assert!(copies >= 3, "{ty}: {copies}");
-        assert_eq!(densities(&s), was, "{ty}");
+        walk_with_masks(&node(&s, graph), &mut |n| copies += usize::from(vectorcraft_engine::cmd::is_symbol_set(n)));
+        assert!(copies >= 3, "{ty}, total {total}: {copies}");
+        assert_eq!(densities(&s), was, "{ty}, total {total}");
     }
 }
 

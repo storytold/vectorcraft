@@ -332,7 +332,7 @@ pub(super) fn column_art(
                 fill_totals(text, value);
                 by = Affine::translate(a * p - p);
             }
-            parts.push(Arc::new(d.reid(&super::placed(n, by))));
+            parts.push(Arc::new(d.reid_redrawn(super::placed(n, by))));
         }
         let mut n = Node::group(d.alloc_id(), parts);
         n.extras_mut().graph_design_art = true;
