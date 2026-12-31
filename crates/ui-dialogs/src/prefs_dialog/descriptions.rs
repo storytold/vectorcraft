@@ -532,6 +532,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "The size of the tool buttons and their icons in the Tools panel, its flyouts and the toolbars you made. The rest of the window keeps its size; UI Scaling changes everything.",
     ),
     ("menuToggleCheckmarks", "Menu toggles such as Show Rulers keep a fixed label and show a checkmark when enabled."),
+    (
+        "linuxGlobalMenu",
+        "Exports the menu bar to the desktop's global menu bar on Linux when a menu host is active; off, menus stay inside the window. --in-window-menus and VECTORCRAFT_IN_WINDOW_MENUS=1 override this.",
+    ),
     ("windowPanelsInOneList", "Show grouped panels, bars, and library menus directly in the Window menu, including Fonts and Retype from Type."),
     (
         "openDocumentsAsTabs",

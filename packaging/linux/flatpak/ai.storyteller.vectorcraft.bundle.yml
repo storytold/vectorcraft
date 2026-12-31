@@ -22,6 +22,18 @@ finish-args:
   # The shared updater inspects and updates this installation via flatpak-spawn --host, and
   # `vectorcraft-cli mcp` opens the closed app through it.
   - --talk-name=org.freedesktop.Flatpak
+  # Linux global menu bar (`linuxGlobalMenu`, off by default): talk to the X11 registrar and
+  # desktop menu hosts in `craft::menu::linux::HOST_BUS_NAMES` so the sandbox exposes their bus
+  # names for `RegisterWindow`, `GetNameOwner`, and `NameOwnerChanged`.
+  - --talk-name=com.canonical.AppMenu.Registrar
+  - --talk-name=org.kde.plasmashell
+  - --talk-name=org.kde.KWin
+  - --talk-name=org.cutefish.MenuBar
+  - --talk-name=org.xfce.Panel
+  - --talk-name=org.mate.panel
+  - --talk-name=org.budgie_desktop.Panel
+  - --talk-name=com.canonical.Unity.Panel.Service
+  - --talk-name=org.ayatana.indicator.appmenu
   - --filesystem=xdg-data/ArtCraft/versions:ro
   # X11 shared memory (MIT-SHM). Without it the X11 fallback is slow or fails.
   - --share=ipc

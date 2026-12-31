@@ -293,8 +293,8 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
             "accesskit": app.spans.accesskit,
         },
         "graphicsAdapter": app.graphics_adapter,
-        // The menus are in the macOS menu bar rather than the window.
-        "nativeMenuBar": app.services.native_menu.is_some(),
+        // The menus are hosted in the desktop's global menu bar rather than inside the window.
+        "nativeMenuBar": app.native_menu_hosted(),
         // Saves and exports still being written in the background (Background Save / Export), then those that wait for them.
         "background": app.background.jobs.iter().map(|j| j.label.as_str()).filter(|l| !l.is_empty()).chain(app.background.queued_labels()).collect::<Vec<_>>(),
         // Current plug-in filter runs, separate from background saves and exports. Reading them

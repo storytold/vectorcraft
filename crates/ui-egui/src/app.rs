@@ -622,6 +622,12 @@ impl VectorcraftApp {
         interface_direction(choice.as_deref().unwrap_or(&self.session.prefs.ui_direction), self.ui_language())
     }
 
+    /// Whether a native menu bar is currently hosted by the desktop (macOS menu bar, or Linux
+    /// global menu bar with a confirmed desktop host). Hide the in-window bar only while `true`.
+    pub(crate) fn native_menu_hosted(&self) -> bool {
+        self.services.native_menu.as_ref().is_some_and(craft::menu::NativeMenu::is_hosted)
+    }
+
     /// A window's raw input, before egui and the keys read it (the host's `raw_input_hook`).
     pub fn raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.raw_input_with_removed_keys(ctx, raw, |_| {});

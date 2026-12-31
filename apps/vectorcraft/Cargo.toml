@@ -138,7 +138,8 @@ x11rb = { version = "0.13", default-features = false, features = ["randr", "xinp
 # `tablet-egui` and `tablet-wayland`: a pen's pressure, tilt, rotation, wheel, eraser end, moves and presses on a
 # native Wayland window, through the compositor's tablet v2 protocol (src/tablet.rs).
 # `window-wayland`: Caps Lock on a native Wayland window (src/caps_lock.rs).
-craft = { workspace = true, features = ["wayland", "tablet-egui", "tablet-wayland", "window-wayland"] }
+# `menu-wayland`: the Linux global menu bar attaches through `org_kde_kwin_appmenu` (`craft::menu::linux`).
+craft = { workspace = true, features = ["wayland", "tablet-egui", "tablet-wayland", "window-wayland", "menu-wayland"] }
 
 # Asks the Wayland compositor which GPU it draws with (linux-dmabuf feedback, src/compositor_gpu.rs),
 # so Automatic draws on that one. Both are already in the build through winit.

@@ -11,7 +11,9 @@
 //! (Windows and Linux; `single_instance`).
 //!
 //! `--in-window-menus` (or `VECTORCRAFT_IN_WINDOW_MENUS=1`) keeps the menus inside the window on
-//! macOS instead of the macOS menu bar.
+//! macOS and Linux instead of the desktop's menu bar. On Linux the menus move to the desktop's
+//! global menu bar only when Preferences › User Interface › Use Desktop Global Menu Bar is on
+//! (off by default), and this option wins over it.
 //!
 //! `--control <port>` (or `VECTORCRAFT_CONTROL_PORT`; a port from 0 to 65535, 0 picking a free
 //! one, or the app doesn't start) starts a localhost JSON-lines control server:
@@ -392,6 +394,12 @@ struct App {
     /// Keeps the canvas told of Caps Lock on native Wayland while the app runs ([`caps_lock::watch`]).
     #[cfg(target_os = "linux")]
     _caps_lock: Option<craft::window::CapsLockWatch>,
+    /// `--in-window-menus` / `VECTORCRAFT_IN_WINDOW_MENUS=1` overrides the Linux global menu preference.
+    #[cfg(target_os = "linux")]
+    in_window_menus: bool,
+    /// Whether the Linux global menu was already tried for the current state of the preference.
+    #[cfg(target_os = "linux")]
+    linux_global_menu_attempted: bool,
     /// wgpu draws the window on Metal layers, which [`mac_color_space::tag`] tags; the OpenGL
     /// renderer of a start with no Metal adapter has none (#11042).
     #[cfg(all(target_os = "macos", feature = "wgpu"))]
@@ -418,7 +426,7 @@ Options:
                                  (may be given more than once)
   --automation-write-root <dir>  Confine the files control requests write to <dir>
                                  (may be given more than once)
-  --in-window-menus              Keep the menus inside the window on macOS
+  --in-window-menus              Keep the menus inside the window on macOS and Linux
                                  (or VECTORCRAFT_IN_WINDOW_MENUS=1)
   --new-instance                 Open the files in a new window even when VectorCraft
                                  already runs (Windows and Linux)
@@ -1417,6 +1425,7 @@ fn main() -> std::process::ExitCode {
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
+                    #[cfg(not(target_os = "linux"))]
                     let _ = in_window_menus;
                     single_instance::set_ui(&cc.egui_ctx);
                 }
@@ -1464,6 +1473,10 @@ fn main() -> std::process::ExitCode {
                     wayland_pen,
                     #[cfg(target_os = "linux")]
                     _caps_lock: caps_lock,
+                    #[cfg(target_os = "linux")]
+                    in_window_menus,
+                    #[cfg(target_os = "linux")]
+                    linux_global_menu_attempted: false,
                     #[cfg(all(target_os = "macos", feature = "wgpu"))]
                     metal_layers: cc.wgpu_render_state.is_some(),
                     #[cfg(all(target_os = "macos", feature = "wgpu"))]

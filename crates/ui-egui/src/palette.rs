@@ -496,11 +496,15 @@ fn menu_homes(bar: &MenuBar) -> HashMap<String, Home> {
 /// About, Settings, Language, Appearance and Quit in its application menu, when the app installed
 /// one, else the in-window bar.
 fn home_bar(app: &VectorcraftApp) -> std::borrow::Cow<'_, MenuBar> {
-    if app.services.native_menu.is_some() {
-        // PLAN: assumed menus-w7 `pub(crate) fn options() -> craft::menu::LayoutOptions<'static>` in a `pub(crate) mod native` of `menus`
-        std::borrow::Cow::Owned(craft::menu::mac_layout(&app.menus.bar, &crate::menus::native::options()).bar)
-    } else {
-        std::borrow::Cow::Borrowed(&app.menus.laid)
+    let Some(menu) = app.services.native_menu.as_ref().filter(|menu| menu.is_hosted()) else {
+        return std::borrow::Cow::Borrowed(&app.menus.laid);
+    };
+    match crate::menus::native::layout_target(menu) {
+        craft::menu::Target::Mac => {
+            // PLAN: assumed menus-w7 `pub(crate) fn options() -> craft::menu::LayoutOptions<'static>` in a `pub(crate) mod native` of `menus`
+            std::borrow::Cow::Owned(craft::menu::mac_layout(&app.menus.bar, &crate::menus::native::options()).bar)
+        }
+        target => std::borrow::Cow::Owned(craft::menu::desktop_layout(&app.menus.bar, target, &crate::menus::native::options()).bar),
     }
 }
 
@@ -754,7 +758,7 @@ impl BuildKey {
         BuildKey {
             catalog: app.menus.catalog_generation(),
             scripts: crate::scripts_menu::revision(),
-            native: app.services.native_menu.is_some(),
+            native: app.native_menu_hosted(),
             settings: app.session.prefs.search_finds_settings.then(|| crate::prefs_dialog::settings_host(app)),
         }
     }

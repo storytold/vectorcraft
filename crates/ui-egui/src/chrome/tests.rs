@@ -1414,3 +1414,37 @@ fn review_8687_menu_row(bar: &Shown, name: &str) -> Target {
     assert_eq!(rows.len(), 1, "one live checked menu row named {name}");
     bar.fixture.target(rows[0]).unwrap()
 }
+
+#[test]
+fn in_window_menu_bar_shows_without_host_hides_when_hosted_and_returns_when_host_leaves() {
+    use craft::menu::{Backend, Dispatch, Event as MenuEvent, MenuBar, NativeMenu};
+
+    struct Hosted(Rc<std::cell::Cell<bool>>);
+    impl Backend for Hosted {
+        fn sync(&mut self, _: &MenuBar) {}
+        fn drain(&mut self) -> Vec<MenuEvent> {
+            Vec::new()
+        }
+        fn hosted(&self) -> bool {
+            self.0.get()
+        }
+        fn attach(&mut self, _: Dispatch) {}
+    }
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let hosted = Rc::new(std::cell::Cell::new(false));
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.services.native_menu = Some(NativeMenu::new(Box::new(Hosted(Rc::clone(&hosted)))));
+
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 600.0), |app, ui| app.ui(ui));
+    bar.frame(Vec::new()).frame(Vec::new());
+    assert!(bar.app_bar_control("File").is_some(), "in-window menu bar stays visible before a desktop host confirms");
+
+    hosted.set(true);
+    bar.frame(Vec::new()).frame(Vec::new());
+    assert!(bar.app_bar_control("File").is_none(), "in-window menu bar hides while the desktop host presents the menus");
+
+    hosted.set(false);
+    bar.frame(Vec::new()).frame(Vec::new());
+    assert!(bar.app_bar_control("File").is_some(), "in-window menu bar returns after the desktop host leaves");
+}

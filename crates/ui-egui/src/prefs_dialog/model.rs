@@ -345,6 +345,7 @@ pub(super) fn on_this_platform(key: &str) -> bool {
         "systemTitleBar" => cfg!(all(not(target_arch = "wasm32"), not(target_os = "macos"))),
         controls::TITLE_BAR_KEY | "appTitleBar" => TITLE_BAR_CHOICE,
         "linuxDisplayServer" => cfg!(target_os = "linux"),
+        "linuxGlobalMenu" => cfg!(target_os = "linux"),
         "explorerAppIcon" => cfg!(windows),
         // The macOS menu bar is the system's, and Alt (Option) does not reach it.
         "altSelectsMenuBar" => !cfg!(target_os = "macos"),
