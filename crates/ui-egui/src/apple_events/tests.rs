@@ -625,26 +625,24 @@ fn a_file_the_window_is_reading_does_not_open_twice() {
 fn a_file_with_a_new_time_and_the_same_contents_is_saved() {
     let mut w = Window::new();
     let uid = w.drawn();
-    // Saves the document to `name`, puts a copy of that file in its place and edits the document.
-    let saved_and_synced = |w: &mut Window, name: &str| {
+    // Saves the document to `name`, puts a copy of that file in its place, edits the document and saves again.
+    let saves_over_a_copy = |w: &mut Window, name: &str| {
         let file = w.file(name);
-        assert_eq!(w.ask(SAVE, vec![(codes::DIRECT, by_id(uid)), (codes::FILE_PARAM, file)]), Ok(None));
+        assert_eq!(w.ask(SAVE, vec![(codes::DIRECT, by_id(uid)), (codes::FILE_PARAM, file)]), Ok(None), "{name}");
         let path = w.folder.path().join(name);
         let before = std::fs::read(&path).unwrap();
         let copy = w.folder.path().join("out/copy");
         std::fs::write(&copy, &before).unwrap();
         std::fs::rename(&copy, &path).unwrap();
         w.draw();
-        (path, before)
+        assert_eq!(w.ask(SAVE, vec![(codes::DIRECT, by_id(uid))]), Ok(None), "{name}");
+        assert_ne!(std::fs::read(&path).unwrap(), before, "{name}");
     };
-    // `out` is no read folder, so the app may compare only the stamps there, and the new one counts as a change.
-    saved_and_synced(&mut w, "out/unread.vectorcraft");
-    assert_eq!(number(w.ask(SAVE, vec![(codes::DIRECT, by_id(uid))])), -10000);
+    // `out` is no read folder; the app compares the contents there all the same.
+    saves_over_a_copy(&mut w, "out/unread.vectorcraft");
     let folder = w.folder.path().to_path_buf();
     w.app = w.app.with_automation_roots(AutomationRoots::new(&[&folder], &[&folder]).unwrap());
-    let (path, before) = saved_and_synced(&mut w, "out/synced.vectorcraft");
-    assert_eq!(w.ask(SAVE, vec![(codes::DIRECT, by_id(uid))]), Ok(None));
-    assert_ne!(std::fs::read(&path).unwrap(), before);
+    saves_over_a_copy(&mut w, "out/synced.vectorcraft");
 }
 
 #[test]
