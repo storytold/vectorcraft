@@ -972,18 +972,22 @@ fn rename_new(from: &Path, path: &Path) -> io::Result<()> {
 /// Apple platforms, `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` on Windows. Any other error
 /// moves nothing: the volume has no such rename, for one.
 #[cfg(unix)]
-fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     rename_no_replace_at(rustix::fs::CWD, from, to)
 }
 
+/// Rename `from` to `to` in one step that fails with `AlreadyExists` when anything is at `to`, a
+/// link included: `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` on Windows, and an error on a
+/// system without such a rename. Any other error moves nothing.
 #[cfg(not(unix))]
-fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(test)]
     before_rename()?;
     #[cfg(windows)]
     {
-        // `MoveFileExW` would take the name to end at a NUL in it.
-        if std::os::windows::ffi::OsStrExt::encode_wide(to.as_os_str()).any(|unit| unit == 0) {
+        use std::os::windows::ffi::OsStrExt as _;
+        // `MoveFileExW` would take a name to end at a NUL in it.
+        if [from, to].iter().any(|path| path.as_os_str().encode_wide().any(|unit| unit == 0)) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let from_verbatim = verbatim_if_long(from);

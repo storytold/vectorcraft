@@ -508,6 +508,41 @@ fn a_discarding_batch_keeps_the_clipboard_and_puts_the_document_back() {
     assert!(entry["preview"]["params"].get("easeEnds").is_some(), "{entry}");
 }
 
+/// Canceling a preview puts back the Caps Lock state from before it, also when the journal plays, unless a
+/// call outside the preview set it since.
+#[test]
+fn a_canceled_preview_puts_back_the_caps_lock_state() {
+    let caps = |on: bool| json!({"commands": [{"command": "view.capsLock", "params": {"on": on}}]});
+    for start in [false, true] {
+        for ending in ["cancel", "commit", "call", "scope"] {
+            let mut s = session();
+            s.execute("view.capsLock", &json!({"on": start})).unwrap();
+            let group = ending == "scope";
+            if group {
+                s.begin_undo_group();
+                rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+            }
+            s.begin_interaction("Caps Lock").unwrap();
+            s.preview("command.batch", &caps(!start)).unwrap();
+            s.preview("command.batch", &caps(!start)).unwrap();
+            assert_eq!(s.caps_lock, !start, "the preview shows its state");
+            match ending {
+                "cancel" => s.cancel_interaction().unwrap(),
+                "commit" => s.commit_interaction().unwrap(),
+                "call" => {
+                    s.execute("view.capsLock", &json!({"on": !start})).unwrap();
+                    s.cancel_interaction().unwrap();
+                }
+                _ => {
+                    s.end_undo_group(true);
+                }
+            }
+            let back = matches!(ending, "cancel" | "scope");
+            assert_eq!(s.caps_lock, if back { start } else { !start }, "{ending} from {start}");
+        }
+    }
+}
+
 /// Scope rollback restores tentative defaults without bringing back the preview's obsolete document.
 #[test]
 fn scope_restoration_cleans_up_tentative_paints() {

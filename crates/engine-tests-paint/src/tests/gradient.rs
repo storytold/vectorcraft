@@ -73,6 +73,21 @@ fn commands_take_contour_gradients_while_the_panels_do_not_offer_them() {
     assert_eq!((fill.contour().map(|c| c.distance), fill.swatch.as_deref()), (Some(14.0), Some("Edge")));
 }
 
+/// A swatch given together with a gradient paints as the swatch alone: the aspect ratio of the gradient is not read.
+#[test]
+fn a_swatch_given_with_a_gradient_takes_no_aspect_from_it() {
+    let mut s = session();
+    let id = rect(&mut s, 60.0, 60.0, 90.0, 40.0);
+    let radial = json!({"kind": "radial", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]});
+    s.execute("swatch.new", &json!({"name": "Ball", "gradient": radial})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"swatch": "Ball"})).unwrap();
+    let alone = fill_gradient(&s, id);
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    s.execute("paint.setFill", &json!({"swatch": "Ball", "gradient": {"aspect": 40}})).unwrap();
+    assert_eq!(fill_gradient(&s, id), alone);
+}
+
 #[test]
 fn contour_gradient_edits_keep_valid_geometry() {
     let mut s = session();

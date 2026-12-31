@@ -3888,3 +3888,51 @@ fn undo_succeeds_after_refused_drag_preview() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().doc, before);
 }
+
+/// A transform that gives one anchor of a path no finite place is refused, also for a path inside a group.
+#[test]
+fn a_transform_that_loses_an_anchor_is_refused() {
+    for grouped in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+        let line = s.execute("path.create", &json!({"d": "M0 0L100 100"})).unwrap()["id"].clone();
+        s.execute("select.set", &json!({"ids": [line]})).unwrap();
+        if grouped {
+            s.execute("object.group", &json!({})).unwrap();
+        }
+        let before = s.doc().unwrap().doc.clone();
+        let refused = s.execute("object.transform", &json!({"matrix": [1e308, 1e308, -1e308, -1e308, 0, 0]}));
+        assert!(refused.is_err(), "grouped {grouped}: {refused:?}");
+        assert_eq!(s.doc().unwrap().doc, before, "grouped {grouped}");
+    }
+}
+
+/// `path.setAnchors` with the geometry a live shape or a plain path has already records no undo step and
+/// changes nothing.
+#[test]
+fn setting_the_anchors_a_path_has_records_no_undo_step() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 50, "height": 40})).unwrap()["id"].clone();
+    let square = [[10, 20], [60, 20], [60, 60], [10, 60]].map(|[x, y]| json!({"x": x, "y": y}));
+    let own = json!({"id": id, "subpaths": [{"anchors": square, "closed": true}]});
+    let mut moved = own.clone();
+    moved["subpaths"][0]["anchors"][0]["x"] = json!(5);
+    let state = |s: &Session| (s.doc().unwrap().history.undo.len(), s.doc().unwrap().doc.clone());
+    let live = state(&s);
+    s.execute("path.setAnchors", &own).unwrap();
+    assert_eq!(state(&s), live, "the live rectangle");
+    s.execute("path.setAnchors", &moved).unwrap();
+    let plain = state(&s);
+    assert_eq!(plain.0, live.0 + 1);
+    s.execute("path.setAnchors", &moved).unwrap();
+    assert_eq!(state(&s), plain, "the plain path");
+    // Selected anchors the path does not have leave the selection all the same, and the path with the last one.
+    for (anchors, objects, left) in [(json!([[0, 1], [0, 99]]), 1, vec![(0, 1)]), (json!([[0, 99]]), 0, vec![])] {
+        s.execute("select.anchors", &json!({"id": id, "anchors": anchors})).unwrap();
+        s.execute("path.setAnchors", &moved).unwrap();
+        let sel = &s.doc().unwrap().selection;
+        assert_eq!((sel.objects.len(), sel.anchors.values().flatten().copied().collect::<Vec<_>>()), (objects, left), "{anchors}");
+        assert_eq!(state(&s), plain, "{anchors}");
+    }
+}

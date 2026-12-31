@@ -366,13 +366,15 @@ fn canon(dst: &Document, parts: &[Arc<Node>]) -> ArtTrees {
     canon_parts(dst, parts, |own, parts| parts.iter().map(|n| own.reid_with_connectors(n)).collect())
 }
 
-/// [`canon`] with the connectors of the art attached to the objects among `parts`
-/// ([`Document::reid_connector_parts`]), as `dst` copies symbol and pattern art in.
+/// [`canon`] with the connectors of the art attached to the objects among `parts`, and with the paragraphs
+/// that go on from another frame ([`Document::reid_stored_parts`]), as `dst` copies the art of symbols and
+/// patterns in.
 fn canon_linked(dst: &Document, parts: &[Arc<Node>]) -> ArtTrees {
-    canon_parts(dst, parts, Document::reid_connector_parts)
+    canon_parts(dst, parts, Document::reid_stored_parts)
 }
 
-/// [`canon`] with the objects of `parts` copied by `copy` into a document of their own.
+/// [`canon`] with the objects of `parts` copied by `copy` into a document of their own, and the art of their
+/// opacity masks by [`Document::reid_stored`].
 fn canon_parts(dst: &Document, parts: &[Arc<Node>], copy: impl Fn(&mut Document, &[Arc<Node>]) -> Vec<Node>) -> ArtTrees {
     let mut own = canon_document(dst, parts.iter().map(|n| &**n));
     let whole = Arc::new(Node::group(NodeId(0), parts.to_vec()));
@@ -381,7 +383,7 @@ fn canon_parts(dst: &Document, parts: &[Arc<Node>], copy: impl Fn(&mut Document,
             let copies = copy(&mut own, tree.children().map_or(&[][..], Vec::as_slice));
             Node::group(NodeId(0), copies.into_iter().map(Arc::new).collect())
         } else {
-            own.reid_with_connectors(&tree)
+            own.reid_stored(&tree)
         };
         clear_layout_caches(&mut copied);
         numbered_by_place(Arc::new(copied))
@@ -551,14 +553,17 @@ fn canon_own_brush_art(dst: &Document, ours: &[Arc<Node>]) -> ArtTrees {
 }
 
 /// Do graph designs `a` and `b` draw the same, with their connectors attached to the same objects of
-/// the art, whatever ids it has ([`canon_linked`]), and with symbol sets of the same densities
-/// ([`same_densities`])? `docs` are the documents that hold `a` and `b`.
+/// the art, whatever ids it has, and with symbol sets of the same densities ([`same_densities`])? `docs` are
+/// the documents that hold `a` and `b`. A graph starts the first paragraph of the type in a design's art, but
+/// not in the opacity masks there ([`Document::reid_connector_parts`]), so only the masks are compared by the
+/// paragraphs that go on from another frame.
 fn same_design(dst: &Document, docs: [&Document; 2], a: &GraphDesign, b: &GraphDesign) -> bool {
     if Arc::ptr_eq(&a.art, &b.art) {
         return same_densities(docs, std::slice::from_ref(&a.art), std::slice::from_ref(&b.art));
     }
     let [a, b] = [a, b].map(|design| [settled_one(&design.art, &mut vectorcraft_doc::live::max_generated())]);
-    canon_linked(dst, &a).same(&canon_linked(dst, &b)) && same_densities(docs, &a, &b)
+    let linked = |art: &[Arc<Node>]| canon_parts(dst, art, Document::reid_connector_parts);
+    linked(&a).same(&linked(&b)) && same_densities(docs, &a, &b)
 }
 
 /// [`settled`] for the one object `art`.
@@ -2106,10 +2111,10 @@ fn check_new_designs(dst: &Document, new_designs: &[(&str, &str)], cmd: &str) ->
     Ok(())
 }
 
-/// The art `art` of a definition of `src` with ids of `dst` and the Symbol Set Densities `src` records, which
-/// [`same_densities`] compares.
-fn own_copy(dst: &mut Document, src: &Document, art: &Node) -> Arc<Node> {
-    let copy = dst.reid_with_connectors(art);
+/// The art `art` of a definition of `src` as `reid` copies it with ids of `dst`, with the Symbol Set Densities
+/// `src` records, which [`same_densities`] compares.
+fn own_copy(dst: &mut Document, src: &Document, art: &Node, reid: impl FnOnce(&mut Document, &Node) -> Node) -> Arc<Node> {
+    let copy = reid(dst, art);
     dst.carry_set_densities(art, &copy, &src.set_densities_in([art]));
     Arc::new(copy)
 }
@@ -2359,7 +2364,7 @@ pub fn adopt_among(
             // The art takes ids of `dst`: those of `src` may name objects of `dst` already.
             random_blend_refused |= super::settle_symbol(&mut def, &mut remaining);
             plain_transforms(Arc::make_mut(&mut def.art));
-            def.art = own_copy(dst, src, &def.art);
+            def.art = own_copy(dst, src, &def.art, Document::reid_stored);
             dst.symbols.push(def);
             SymbolOptions::of(src, old).give(dst, new);
         }
@@ -2382,7 +2387,7 @@ pub fn adopt_among(
                 refs(Arc::make_mut(a), &mut masks, &mut rename);
             }
             random_blend_refused |= super::settle_random_parts(&mut def.art, &mut remaining);
-            let copies = dst.reid_connector_parts(&def.art);
+            let copies = dst.reid_stored_parts(&def.art);
             for (art, copy) in def.art.iter().zip(&copies) {
                 dst.carry_set_densities(art, copy, &src.set_densities_in([&**art]));
             }
@@ -2395,7 +2400,8 @@ pub fn adopt_among(
             def.name = new.to_string();
             refs(Arc::make_mut(&mut def.art), &mut masks, &mut rename);
             random_blend_refused |= super::settle_random_parts(std::slice::from_mut(&mut def.art), &mut remaining);
-            def.art = own_copy(dst, src, &def.art);
+            // A graph starts the first paragraph of the type in a design's art ([`same_design`]).
+            def.art = own_copy(dst, src, &def.art, Document::reid_with_connectors);
             dst.graph_designs.push(def);
         }
     }
@@ -2779,6 +2785,41 @@ mod linked_swatch_tests {
         copy_added(&mut d, &from, &mut art);
         assert_eq!((d.symbols.len(), d.patterns.len(), d.graph_designs.len()), (1, 1, 1));
         assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY], serde_json::json!({"900": 2.0, "910": 3.0, "920": 4.0, "930": 6.0}));
+    }
+
+    /// The symbol and the pattern that come in keep a paragraph that goes on from another frame, a graph design
+    /// starts it, and the symbol sets of all three keep their densities. Placing the file again adds none.
+    #[test]
+    fn placed_definitions_keep_continued_paragraphs_and_densities() {
+        let set = |id: u64| {
+            let mut frame = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Rest", vectorcraft_doc::CharStyle::default());
+            frame.first_para_continues = true;
+            let mut set = Node::group(NodeId(id), vec![Arc::new(Node::new(NodeId(id + 1), NodeKind::Text(Box::new(frame))))]);
+            set.name = Some(vectorcraft_doc::SYMBOL_SET.into());
+            set
+        };
+        let mut file = holding(&[]);
+        file.symbols.push(Symbol { dynamic: false, name: "Badge".into(), art: Arc::new(set(900)) });
+        file.patterns.push(PatternDef::new("Tile", vec![Arc::new(set(910))]));
+        file.graph_designs.push(GraphDesign { name: "Bar".into(), art: Arc::new(set(920)) });
+        file.raise_next_id(1000);
+        file.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"900": 2.0, "910": 3.0, "920": 4.0}));
+
+        let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY });
+        let mut graph = Node::group(NodeId(3), vec![]);
+        graph.extras_mut().graph = Some(Box::new(GraphSpec { series_markers: vec![Some("Bar".into())], ..Default::default() }));
+        let art = Node::group(NodeId(4), [instance, filled(2, pattern_paint("Tile")), graph].map(Arc::new).to_vec());
+        let mut d = holding(&[]);
+        for _ in 0..2 {
+            adopt(&mut d, &file, &mut [art.clone()], "file.place").unwrap();
+            assert_eq!((d.symbols.len(), d.patterns.len(), d.graph_designs.len()), (1, 1, 1));
+        }
+        let state = |art: &Node| {
+            let NodeKind::Text(t) = &art.children().unwrap()[0].kind else { panic!("type") };
+            (t.first_para_continues, d.set_densities_in([art]).get(&art.id).and_then(serde_json::Value::as_f64))
+        };
+        let states = [&d.symbols[0].art, &d.patterns[0].art[0], &d.graph_designs[0].art].map(|art| state(art));
+        assert_eq!(states, [(true, Some(2.0)), (true, Some(3.0)), (false, Some(4.0))]);
     }
 
     /// A symbol, pattern, graph design and brush of the document that have the art of the file's but sets of

@@ -1172,6 +1172,108 @@ fn a_transform_after_rasterize_moves_the_image_of_type_and_images() {
     }
 }
 
+/// Documents whose first object, or for a layer the layer itself, has the effects `fx` and holds a red box
+/// over (10, 10) to (30, 30) and a blue one over (40, 20) to (50, 30): a group, a layer and a blend
+/// without steps.
+fn holder_docs(fx: &[(&str, Value)]) -> [(&'static str, Document); 3] {
+    ["a group", "a layer", "a blend"].map(|what| {
+        let mut d = Document::new(100.0, 100.0);
+        d.raster_effects_ppi = 72.0;
+        let mut members = [((20.0, 20.0), (10.0, 10.0), Color::rgb(1.0, 0.0, 0.0)), ((10.0, 10.0), (40.0, 20.0), Color::rgb(0.0, 0.0, 1.0))]
+            .map(|(size, at, color)| {
+                let mut n = Arc::unwrap_or_clone(filled_box(&mut d, size, color));
+                n.transform(Affine::translate(at), false);
+                Arc::new(n)
+            })
+            .to_vec();
+        let effects: Vec<Effect> = fx.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+        if what != "a layer" {
+            let kind = if what == "a group" {
+                NodeKind::Group { children: members, clip: false }
+            } else {
+                let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(0), ..Default::default() };
+                NodeKind::Blend { children: members, spec: Box::new(spec) }
+            };
+            members = vec![Arc::new(Node::new(d.alloc_id(), kind))];
+            Arc::make_mut(&mut members[0]).appearance.effects = effects.clone();
+        }
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        *layer.children_mut().unwrap() = members;
+        if what == "a layer" {
+            layer.appearance.effects = effects;
+        }
+        (what, d)
+    })
+}
+
+/// A Transform effect after a Rasterize effect of a group, a layer or a blend turns the image that effect
+/// makes, its pixel grid and its white background included, and raster effects after both paint around the
+/// turned image. Use Preview Bounds holds the turned image.
+#[test]
+fn a_transform_after_rasterize_moves_the_image_of_groups_layers_and_blends() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let turn = || ("distort.transform", json!({"rotate": 30}));
+    let shadow = ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 3, "y": 2, "blur": 0, "color": "#0000ff"}));
+    // The members cover (10, 10) to (50, 30).
+    let map = Affine::translate((30.0, 20.0)) * Affine::rotate(-30f64.to_radians()) * Affine::translate((-30.0, -20.0));
+    let before = holder_docs(&[white_raster()]);
+    let listed = holder_docs(&[white_raster(), turn()]);
+    let shadowed = holder_docs(&[white_raster(), turn(), shadow]);
+    for (((what, before), (_, d)), (_, shadowed)) in before.iter().zip(&listed).zip(&shadowed) {
+        let mut renderer = Renderer::new();
+        let want = renderer.render(before, 300, 300, Affine::scale(5.0) * map, &opts);
+        assert_same_picture(&draw(d, 5.0, 300), &want, what);
+
+        let object = if *what == "a layer" { d.layers[0].clone() } else { d.layers[0].children().unwrap()[0].clone() };
+        let b = crate::effects::preview::bounds_of(d, &[object.id], true).unwrap();
+        // The white background reaches a point past the members, as set by Add Around Object.
+        let image = map.transform_rect_bbox(Rect::new(9.0, 9.0, 51.0, 31.0));
+        assert!(b.inflate(0.01, 0.01).contains_rect(image), "{what}: {b:?} {image:?}");
+
+        // The shadow is that of the turned image: 3 pt right of its corner and 2 pt below.
+        let r = draw(shadowed, 5.0, 300);
+        let corner = map * Point::new(51.0, 31.0);
+        let below = pixel(&r, ((corner.x + 0.5) * 5.0) as usize, ((corner.y + 1.0) * 5.0) as usize);
+        assert_eq!(below, [0, 0, 255, 255], "{what}: the shadow past the corner of the image");
+    }
+}
+
+#[test]
+fn export_bounds_include_the_scaled_padding_of_a_rasterized_placed_document() {
+    use vectorcraft_doc::{LinkInfo, NodeKind, PlacedDocument};
+
+    let mut file = Document::new(40.0, 20.0);
+    let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+    let mark = Node::path(file.alloc_id(), shapes::rectangle(frame), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let art = Node::group(file.alloc_id(), vec![Arc::new(mark)]);
+    let placed = PlacedDocument {
+        link: LinkInfo::new("scaled-raster-padding.vectorcraft"),
+        key: "scaled-raster-padding".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: frame.width(),
+        height: frame.height(),
+        xf: Affine::translate((100.0, 100.0)),
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", placed.key.as_bytes().to_vec());
+    vectorcraft_doc::placed_document::prime(&placed, blob.bytes.clone(), (file, art, frame));
+
+    let mut d = Document::new(240.0, 220.0);
+    d.raster_effects_ppi = 72.0;
+    d.images.insert(placed.key.clone(), blob);
+    let mut n = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+    n.appearance.effects =
+        [("rasterize", hard(json!({"background": "white", "addAround": 10}))), ("distort.transform", json!({"scaleH": 300, "scaleV": 300}))]
+            .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+            .to_vec();
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+
+    let expected = Rect::new(30.0, 50.0, 210.0, 170.0);
+    let bounds = crate::export_bounds(&d.symbol_boxes(), &first(&d)).expect("the placed file draws a padded image");
+    assert!(bounds.inflate(0.01, 0.01).contains_rect(expected), "{bounds:?} must contain {expected:?}");
+}
+
 /// A Transform effect after a Rasterize effect of type or an image turns the image about the center of
 /// the letters or of the image's frame, also when a stroke's own effects move or copy the stroke away
 /// from them.
@@ -1329,8 +1431,8 @@ fn first_mut(d: &mut Document) -> &mut Node {
 }
 
 /// The image that a Transform effect after Rasterize turns shows the symbol's art as the instance shows
-/// it: with the parts that a dynamic instance changes, stained by the instance's fill, and with the art
-/// of a symbol nested in it.
+/// it: with the parts that a dynamic instance changes, stained by the instance's fill, also with a
+/// Rasterize effect on that fill, and with the art of a symbol nested in it.
 #[test]
 fn the_turned_image_of_a_symbol_instance_shows_its_changes_and_nested_symbols() {
     let changed_part: Change = |d| {
@@ -1341,9 +1443,16 @@ fn the_turned_image_of_a_symbol_instance_shows_its_changes_and_nested_symbols() 
         let fill = FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0)));
         first_mut(d).appearance.items = vec![AppearanceItem::Fill(fill)];
     };
-    let cases: [(&str, Change, [u8; 4]); 3] = [
+    let rasterized_stain: Change = |d| {
+        let params = hard(json!({"background": "transparent"}));
+        let effects = vec![Effect { id: "rasterize".into(), params, visible: true }];
+        let fill = FillLayer { effects, ..FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0))) };
+        first_mut(d).appearance.items = vec![AppearanceItem::Fill(fill)];
+    };
+    let cases: [(&str, Change, [u8; 4]); _] = [
         ("a changed part", changed_part, [0, 255, 0, 255]),
         ("a stain", stained, [0, 255, 0, 255]),
+        ("a rasterized stain", rasterized_stain, [0, 255, 0, 255]),
         ("a nested symbol", nest_mark, [255, 0, 0, 255]),
     ];
     let map = Affine::translate((20.0, 20.0)) * Affine::rotate(-30f64.to_radians()) * Affine::translate((-20.0, -20.0));
@@ -3089,6 +3198,25 @@ fn preview_bounds_shrink_a_group_members_stroke_with_its_image() {
         // The stroke at its full width would reach 0.5 pt further.
         let off = [b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1].iter().filter(|d| d.abs() > 0.2).count();
         assert_eq!(off, 0, "{what}: {b:?}, not {want:?}");
+    }
+}
+
+#[test]
+fn preview_bounds_shrink_strokes_in_the_image_of_a_group_layer_or_blend() {
+    let raster = ("rasterize", hard(json!({"background": "transparent"})));
+    let shrink = ("distort.transform", json!({"scaleH": 50, "scaleV": 50, "strokes": false}));
+    for (what, mut d) in holder_docs(&[raster, shrink]) {
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        let holder = if layer.appearance.effects.is_empty() { Arc::make_mut(&mut layer.children_mut().unwrap()[0]) } else { layer };
+        let id = holder.id;
+        for child in holder.children_mut().unwrap() {
+            let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+            Arc::make_mut(child).appearance.items.push(AppearanceItem::Stroke(stroke));
+        }
+        let bounds = crate::effects::preview::bounds_of(&d, &[id], true).unwrap();
+        // The image scales the 2 pt strokes to 1 pt.
+        let want = Rect::new(19.5, 14.5, 40.5, 25.5);
+        assert!(bounds.inflate(0.2, 0.2).contains_rect(want) && want.inflate(0.2, 0.2).contains_rect(bounds), "{what}: {bounds:?}");
     }
 }
 

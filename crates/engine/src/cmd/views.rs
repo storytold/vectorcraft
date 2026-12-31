@@ -163,10 +163,12 @@ fn pixel_snap_options(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn caps_lock(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(on) = p.get("on") {
-        s.caps_lock = on.as_bool().ok_or_else(|| bad("view.capsLock", "on must be true or false"))?;
-        // A preview leaves the set flag as it was.
-        if !s.previewing {
-            s.caps_lock_set = true;
+        let on = on.as_bool().ok_or_else(|| bad("view.capsLock", "on must be true or false"))?;
+        let (before, previewing) = (std::mem::replace(&mut s.caps_lock, on), s.previewing);
+        // A preview leaves the set flag as it was, and a cancel puts back the state from before it.
+        s.caps_lock_set |= !previewing;
+        if let Some(it) = s.active_mut().and_then(|st| st.interaction.as_mut()) {
+            it.caps_lock = previewing.then(|| it.caps_lock.unwrap_or(before));
         }
     }
     Ok(json!({ "on": s.caps_lock }))

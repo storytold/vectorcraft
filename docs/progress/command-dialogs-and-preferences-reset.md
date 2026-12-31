@@ -1,0 +1,1 @@
+OK in a command dialog with Preview closes the dialog without a change when another document has become the active one. `ui.paramDialog` opens for the commands of panel menus too. `prefs.reset` run while Preferences is open keeps an Edit Original application chosen in the window, as it keeps the window's other edits.

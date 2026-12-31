@@ -966,6 +966,7 @@ fn a_rebased_dialog_preview_replays_with_its_saves_dates_and_the_caps_lock_flag(
     assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "the replay keeps the save's dates");
     assert_eq!(replayed.doc().unwrap().selection, s.doc().unwrap().selection);
     assert_eq!(replayed.caps_lock_set, s.caps_lock_set, "the preview's Caps Lock step sets no override");
+    assert_eq!(replayed.caps_lock, s.caps_lock, "the canceled preview's Caps Lock state is gone in both");
 }
 
 /// Save As writes the drawing on show during a panel field gesture.

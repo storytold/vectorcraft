@@ -926,6 +926,23 @@ fn reid_gives_fresh_ids() {
     assert!(!ids.contains(&a) && !ids.contains(&b));
 }
 
+/// A copy of a frame whose first paragraph goes on from another frame starts its own, without the character
+/// a repeat mark there stands for. A copy stored as art keeps both.
+#[test]
+fn a_copied_frame_has_a_repeat_mark_character_only_with_its_continued_paragraph() {
+    let (mut d, ..) = doc_with_rects();
+    let mut frame = TextObject::point(craft_geom::Point::ZERO, "\u{3005}", CharStyle::default());
+    (frame.first_para_continues, frame.first_para_lead) = (true, Some('\u{6642}'));
+    let frame = Node::new(d.alloc_id(), NodeKind::Text(Box::new(frame)));
+    let group = Node::group(d.alloc_id(), vec![Arc::new(frame)]);
+    let state = |n: &Node| match &n.children().unwrap()[0].kind {
+        NodeKind::Text(t) => (t.first_para_continues, t.first_para_lead),
+        _ => panic!("type"),
+    };
+    assert_eq!(state(&d.reid(&group)), (false, None));
+    assert_eq!(state(&d.reid_stored(&group)), (true, Some('\u{6642}')));
+}
+
 /// A copy of an Image Trace object records the copies of the objects its trace made, nested ones
 /// included, and not the copy of an object added to it later.
 #[test]
@@ -1387,6 +1404,25 @@ fn carry_set_densities_follows_an_opacity_mask() {
     let art = copy.extras().mask.as_ref().unwrap().art.id;
     assert_ne!(art, set);
     assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(art.0.to_string()), Some(&serde_json::json!(7.0)));
+}
+
+/// The copy of a symbol set in an object's opacity mask takes the density of the set and keeps the paragraph
+/// that goes on from another frame.
+#[test]
+fn a_copied_opacity_mask_keeps_densities_and_continued_paragraphs() {
+    let (mut d, a, _) = doc_with_rects();
+    let mut frame = TextObject::point(craft_geom::Point::ZERO, "Rest", CharStyle::default());
+    frame.first_para_continues = true;
+    let frame = Node::new(d.alloc_id(), NodeKind::Text(Box::new(frame)));
+    let set = d.alloc_id();
+    d.node_mut(a).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(set, vec![Arc::new(frame)]), true)));
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({ set.0.to_string(): 7.0 }));
+    let masked = d.node(a).cloned().unwrap();
+    let copy = d.reid(&masked);
+    let art = &copy.extras().mask.as_ref().unwrap().art;
+    assert_ne!(art.id, set);
+    assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(art.id.0.to_string()), Some(&serde_json::json!(7.0)));
+    assert!(matches!(&art.children().unwrap()[0].kind, NodeKind::Text(t) if t.first_para_continues));
 }
 
 /// A pasted copy and its descendants take the densities recorded at Copy, and none where Copy
