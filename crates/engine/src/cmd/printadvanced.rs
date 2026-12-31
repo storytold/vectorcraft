@@ -550,11 +550,14 @@ impl ClearArt {
 }
 
 /// Does `node` draw from the outlines of the type in it, which its characters paint? A compound shape, a Shaper
-/// group and a group or layer with a fill or stroke of its own do, and one with effects that do not reshape
-/// the faces of its members ([`effects::reshapes_three_d_members`]). So does a symbol instance or live object
-/// with effects, also on its fill or stroke, but not an envelope, which bends such type as one object. An
-/// envelope around `node` (`in_envelope`) bends the type in such an instance or live object so too, and puts
-/// the raster effects and color adjustments of `node` itself on the bent art, so those do not count there.
+/// group and a group or layer with a fill or stroke of its own do, and one with effects that do not reshape the
+/// faces of its members ([`effects::reshapes_three_d_members`]). So does a symbol instance or live object with
+/// effects or a Repeater whose boundary distorts it, but not an envelope, which bends such type as one object. Of
+/// the effects on the fills and strokes of `node`, those count that an instance passes on to its art
+/// ([`effects::passes_row_effects`]), and on the page the color adjustments and 3D effects too, with which the
+/// canvas draws `node` as art. An envelope around `node` (`in_envelope`) bends the type in such an instance or
+/// live object so too, and puts the raster effects and color adjustments of `node` itself on the bent art, so
+/// those do not count there.
 fn takes_outlines(node: &Node, in_envelope: bool) -> bool {
     let shown = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible);
     let on_bent_art = |id: &str| in_envelope && (effects::is_raster(id) || effects::is_adjustment(id));
@@ -566,7 +569,12 @@ fn takes_outlines(node: &Node, in_envelope: bool) -> bool {
                 || node.extras().shaper.is_some()
                 || (shown(&node.appearance.effects) && !effects::reshapes_three_d_members(node))
         }
-        _ => node.appearance.effects.iter().any(|e| e.visible && !on_bent_art(&e.id)) || node.appearance.items.iter().any(|i| shown(i.effects())),
+        _ => {
+            node.appearance.effects.iter().any(|e| e.visible && !on_bent_art(&e.id))
+                || matches!(&node.kind, NodeKind::Repeat(r) if r.distorted())
+                || effects::passes_row_effects(node)
+                || (!in_envelope && (effects::has_adjustment(node) || effects::has_solid(node) || effects::has_revolve(node)))
+        }
     }
 }
 

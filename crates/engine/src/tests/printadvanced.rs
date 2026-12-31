@@ -2915,8 +2915,10 @@ fn simulated_character_outlines_keep_type_with_a_3d_fill_as_it_is_drawn() {
 
 /// Type with a 3D effect on its own fill, which can overprint, beside a chip in the object that `holder`
 /// names, a group, a symbol instance or a repeat with an effect or fill of its own, in an envelope when `bent`.
+/// A "-row" holder has a Transform effect on a fill of its own, which is "hidden", "clear" (at 0% opacity), the
+/// "lower" one of two, or the "top" one.
 fn type_with_a_3d_fill_in(holder: &str, overprints: bool, bent: bool) -> Document {
-    use vectorcraft_doc::{Effect, RepeatKind, RepeatSpec};
+    use vectorcraft_doc::{AppearanceItem, Effect, FillLayer, RepeatKind, RepeatSpec};
 
     let mut doc = Document::new(300.0, 100.0);
     let word = type_with_a_3d_fill(&mut doc, overprints);
@@ -2931,6 +2933,14 @@ fn type_with_a_3d_fill_in(holder: &str, overprints: bool, bent: bool) -> Documen
             (*rows, *cols) = (1, 2);
         }
         Node::new(doc.alloc_id(), NodeKind::Repeat(grid))
+    } else if holder == "distorted Repeater" {
+        let boundary = patch(&mut doc, "Boundary", Color::WHITE, Rect::new(0.0, 0.0, 100.0, 60.0));
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(group)], Arc::new(boundary));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.distorted = true;
+        let effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 3}), visible: true }];
+        grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
+        Node::new(doc.alloc_id(), NodeKind::Repeat(spec))
     } else {
         group
     };
@@ -2942,8 +2952,19 @@ fn type_with_a_3d_fill_in(holder: &str, overprints: bool, bent: bool) -> Documen
         _ => None,
     };
     art.appearance.effects.extend(effect.map(|(id, params)| Effect { id: id.into(), params, visible: true }));
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
     if holder == "filled group" {
-        art.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0).into();
+        art.appearance = Appearance::basic(blue, Paint::None, 0.0).into();
+    } else if let Some((row, _)) = holder.split_once("-row ") {
+        // A repeat draws none of its own fills, and an instance takes the effects of its topmost one.
+        let mut fill = FillLayer::new(if holder.ends_with("repeat") { blue } else { Paint::None });
+        fill.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 3}), visible: true });
+        fill.visible = row != "hidden";
+        fill.opacity = if row == "clear" { 0.0 } else { 1.0 };
+        art.appearance.items = vec![AppearanceItem::Fill(fill)];
+        if row == "lower" {
+            art.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::None)));
+        }
     }
     if bent {
         // The frame holds the box of the instance and its art, so both give the envelope the same bounds.
@@ -2957,10 +2978,12 @@ fn type_with_a_3d_fill_in(holder: &str, overprints: bool, bent: bool) -> Documen
 
 /// Type with a 3D effect on its own fill stays type in a symbol instance and in a group with a Transform
 /// effect too, where print gives the pixels of the canvas. It becomes outlines where an object around it draws
-/// from those: a symbol instance or repeat with an effect, a group with a Pathfinder effect and a group with a
-/// fill of its own. On the page, that includes a raster effect or color adjustment, with which the canvas draws
-/// the type in the symbol or repeat as outlines. An envelope bends that type with its faces and puts such an
-/// effect on the bent art, so the type stays type there.
+/// from those: a symbol instance or repeat with an effect, a Repeater whose boundary distorts it, a group with
+/// a Pathfinder effect and a group with a fill of its own. On the page, that includes a raster effect or color
+/// adjustment, with which the canvas draws the type in the symbol or repeat as outlines. An envelope bends that
+/// type with its faces and puts such an effect on the bent art, so the type stays type there. The Transform
+/// effect of a fill of an instance counts when the art takes it: not when the fill is hidden, at 0% opacity or
+/// below another one. That of a fill of a repeat does not count.
 #[test]
 fn simulated_character_outlines_outline_type_with_a_3d_fill_for_what_takes_its_outlines() {
     let blank = pixels(&Document::new(300.0, 100.0), RenderOptions::default());
@@ -2970,7 +2993,13 @@ fn simulated_character_outlines_outline_type_with_a_3d_fill_for_what_takes_its_o
         ("moved instance", [false, false]),
         ("shadowed instance", [false, true]),
         ("adjusted instance", [false, true]),
+        ("hidden-row instance", [true, true]),
+        ("clear-row instance", [true, true]),
+        ("lower-row instance", [true, true]),
+        ("top-row instance", [false, false]),
         ("shadowed repeat", [false, true]),
+        ("top-row repeat", [true, true]),
+        ("distorted Repeater", [false, false]),
         ("moved group", [true, true]),
         ("filled group", [false, false]),
         ("combined group", [false, false]),

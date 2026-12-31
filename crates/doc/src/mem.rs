@@ -719,7 +719,7 @@ mod tests {
             assert!(doc.node(id).unwrap().held_bytes() > 1 << 20, "layout: {layout}");
             let mut renamed = doc.clone();
             renamed.node_mut(id).unwrap().name = Some("Renamed".into());
-            assert!(doc.retained_bytes(&renamed) < 1 << 20, "layout: {layout}");
+            assert!(doc.retained_bytes(&renamed) < kept.held_bytes(), "layout: {layout}");
         }
     }
 

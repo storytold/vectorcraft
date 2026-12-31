@@ -723,6 +723,14 @@ pub fn has_instance_row_raster(n: &Node) -> bool {
         && (active_fill(n).is_some_and(|f| raster(&f.effects)) || active_stroke(n).is_some_and(|s| raster(&s.effects)))
 }
 
+/// Is `n` a symbol instance whose active fill or stroke has a visible geometry or raster effect, which it
+/// passes on to its art ([`active_fill`], [`active_stroke`], [`add_instance_row_effects`])?
+pub fn passes_row_effects(n: &Node) -> bool {
+    let passes = |fx: &[Effect]| fx.iter().any(is_visible_row_effect);
+    matches!(n.kind, NodeKind::SymbolInstance { .. })
+        && (active_fill(n).is_some_and(|f| passes(&f.effects)) || active_stroke(n).is_some_and(|s| passes(&s.effects)))
+}
+
 /// Is `n` type that has a fill or stroke of its own that draws ([`crate::draws`]) and has a visible
 /// raster effect (a shadow, glow, blur, feather or other painted effect, [`crate::is_raster`])? Its art
 /// carries that fill or stroke, with its effects, on one path of the type's whole outline
@@ -4431,11 +4439,8 @@ pub fn canvas_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -
 /// Does the canvas art of `n` keep type whose own effects place an image of it ([`canvas_art`])? The
 /// members of such a blend, repeat, Intertwine group or symbol instance draw as those of a group do.
 pub fn keeps_canvas_type(n: &Node) -> bool {
-    let passes = |fx: &[Effect]| fx.iter().any(is_visible_row_effect);
     let keeps = match &n.kind {
-        NodeKind::SymbolInstance { .. } => {
-            !active_fill(n).is_some_and(|f| passes(&f.effects)) && !active_stroke(n).is_some_and(|s| passes(&s.effects))
-        }
+        NodeKind::SymbolInstance { .. } => !passes_row_effects(n),
         NodeKind::Blend { .. } | NodeKind::Intertwine { .. } => true,
         NodeKind::Repeat(r) => !r.distorted(),
         _ => false,
