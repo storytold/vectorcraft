@@ -5323,7 +5323,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   document's profile, whatever profile the file embeds. In a CMYK document, `convert` converts the inks of a linked CMYK
   image into the document's CMYK profile. In a document whose RGB profile is not sRGB, the numbers of an RGB file
   without a profile are read in the document's profile under every policy, both when it is linked and when `file.place`
-  or `links.replaceEmbedded` embeds it. A gray image, a bitmap from the clipboard, and a PNG file whose `sRGB` or
+  or `links.replaceEmbedded` embeds it. A gray image (gray samples, or a BMP or PCX palette of only grays; the palette
+  of any other file counts as RGB), a bitmap from the clipboard, and a PNG file whose `sRGB` or
   `cICP` chunk names its color space keep their colors. So do BMP files with `LCS_sRGB` or `LCS_CALIBRATED_RGB` in the
   V4 or V5 header's color-space field, and files of the formats above that are converted to sRGB
   when they are read. The link keeps this choice, the name of the profile the document had then and, for `convert`, the

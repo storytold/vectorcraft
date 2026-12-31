@@ -247,7 +247,16 @@ pub(crate) type StoredLink = (String, Option<String>);
 /// Links as they are stored.
 type StoredLinks = std::collections::HashSet<StoredLink>;
 
+/// What tells the images read from linked files apart: the path of the file, whether the inks show through
+/// its own profile, and how the colors are made. Images that are alike in these share what was read.
+type ReadAs = (String, bool, LinkedPixels);
+
 impl Group {
+    /// What the image is that is read for the group from the file at `path`.
+    fn read_as(&self, path: &str) -> ReadAs {
+        (path.to_owned(), self.own_profile, self.link.pixels.clone())
+    }
+
     /// The objects showing the file, their copies in the art of symbol variants after them.
     fn drawn_ids(&self) -> impl Iterator<Item = NodeId> {
         self.ids.iter().chain(&self.copies).copied()
@@ -4849,7 +4858,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
     // whether its inks show through its own profile and by how its colors are made: images of other keys
     // linking to the same file share them, rather than each reading, decoding and keeping a copy of its
     // own.
-    let mut read_images: BTreeMap<(String, bool, LinkedPixels), (ImageBlob, String, u64)> = BTreeMap::new();
+    let mut read_images: BTreeMap<ReadAs, (ImageBlob, String, u64)> = BTreeMap::new();
     // Each file found away from its path or read again.
     let mut moved: Vec<MovedLink> = vec![];
     let groups = groups_by_file(d, None, base, |_| true);
@@ -4937,7 +4946,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                     leave_unread(&g, &f, was_read, false, row, &mut out, &mut reads.room);
                     continue;
                 }
-                let read_as = (f.path.clone(), g.own_profile, g.link.pixels.clone());
+                let read_as = g.read_as(&f.path);
                 if let Some((blob, hash, size)) = read_images.get(&read_as).filter(|_| preview && !eps_preview).cloned() {
                     let Ok(blob) = apply_plate_names(blob, &g.link) else {
                         out.missing.extend(row);

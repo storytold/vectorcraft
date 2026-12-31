@@ -153,7 +153,8 @@ fn stores_untagged_rgb(format: &str, source: Source<'_>, stores_rgb: Option<bool
         // An image without a profile from these readers may have been converted to sRGB from the
         // colors its file stores.
         "heif" | "avif" | "jpeg2000" | "jxl" => false,
-        // Grays that are read as RGB, and a BMP's profile, which its reader leaves out.
+        // Grays that are read as RGB, and a BMP's profile, which its reader leaves out. Only in a BMP or PCX
+        // file does a palette of grays make a gray image; the palette of any other file counts as RGB.
         "bmp" => !bmp_names_profile(file) && !bmp_is_gray(file).unwrap_or(false),
         "pcx" => !pcxread::is_gray(source)?,
         "pxr" => !pxrread::is_gray(file),
