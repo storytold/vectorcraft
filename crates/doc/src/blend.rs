@@ -2864,9 +2864,10 @@ const MAX_REFINED: usize = contours::MAX_ANCHORS;
 /// Bound the anchors in a step between two open contours for the clipboard budget. Turning or
 /// stretching a key can change which anchor fractions coincide, so count both keys' interior
 /// anchors plus the two shared endpoints. Allow for refinement when either contour curves and
-/// neither has a true corner, even if the keys cannot align as drawn. Equal counts, point keys,
-/// and pairs past the contour budget use the larger key's count.
-fn open_step_anchors(p: &SubPath, q: &SubPath) -> usize {
+/// neither has a true corner, even if the keys cannot align as drawn. An `uneven` stretch can take a
+/// corner below [`TRUE_CORNER`], so a pair that can be stretched so counts as one without a corner.
+/// Equal counts, point keys, and pairs past the contour budget use the larger key's count.
+fn open_step_anchors(p: &SubPath, q: &SubPath, uneven: bool) -> usize {
     let (m, n) = (p.anchors.len(), q.anchors.len());
     let longer = m.max(n);
     // Equal counts never align, and a point or a pair past the contour budget grows or pads to the
@@ -2875,7 +2876,7 @@ fn open_step_anchors(p: &SubPath, q: &SubPath) -> usize {
         return longer;
     }
     let union = m + n - 2;
-    if (has_unstraight_segment(p) || has_unstraight_segment(q)) && refines_aligned(p, q) {
+    if (has_unstraight_segment(p) || has_unstraight_segment(q)) && (uneven || refines_aligned(p, q)) {
         // Each interval can split into at most REFINE_GROWTH smaller intervals.
         return (REFINE_GROWTH * (union - 1) + 1).min(contours::MAX_ANCHORS).max(longer);
     }
@@ -4066,8 +4067,11 @@ struct Matcher<'a> {
     /// The path member IDs for the same traversal when pairing groups.
     members: Vec<[Option<NodeId>; 2]>,
     /// The number of stations added to contours visited so far, or [`MAX_REFINED`] if a pair was
-    /// refused or refinement was disabled.
+    /// refused.
     refined: usize,
+    /// Pair two open contours anchor by anchor, without shared stations: the shorter grows to the
+    /// longer's anchor count.
+    open_by_index: bool,
 }
 
 /// Anchor counts as a [`BlendMatch`] records them.
@@ -4590,7 +4594,8 @@ impl PathPair {
                 contours::split_contour(&mut sb, &m.splits[1]);
             }
             let m = if by_position.is_some() { sa.anchors.len() } else { m };
-            let paired = pair_open_anchors(&mut sa, &mut sb, m, drawn, can_align && by_position.is_none(), given, &mut matcher.refined);
+            let by_station = can_align && by_position.is_none() && !matcher.open_by_index;
+            let paired = pair_open_anchors(&mut sa, &mut sb, m, drawn, by_station, given, &mut matcher.refined);
             let parts = paired.parts;
             let splits = by_position.as_ref().map(|m| &m.splits);
             own_after_growth(&mut own, splits, [&parts.0, &parts.1]);
@@ -5104,9 +5109,9 @@ impl PathPair {
     }
 }
 
-/// Prepare an area type frame pair with the refinement limit already spent.
+/// Prepare an area type frame pair. Two open frames pair anchor by anchor, without shared stations.
 fn area_frame_pair(a: &PathData, b: &PathData) -> PathPair {
-    let mut matcher = Matcher { refined: MAX_REFINED, ..Matcher::default() };
+    let mut matcher = Matcher { open_by_index: true, ..Matcher::default() };
     PathPair::with_open_turns(a, b, (None, None), open_key_turns(a, b, None, None), None, &mut matcher)
 }
 
@@ -11210,8 +11215,9 @@ fn own_profiles_can_cost(a: &Node, b: &Node) -> bool {
 /// The most anchor points that a step between `a` and `b`, paths or compound paths, can have. Two
 /// closed contours each gain at most the anchors of the other ([`contours::fits`]), an open one
 /// closes when it is paired with a closed one ([`paired_with_closed`]), and two open ones are bounded
-/// by [`open_step_anchors`], including any anchors that refinement can add.
-pub fn most_step_anchors(a: &Node, b: &Node) -> usize {
+/// by [`open_step_anchors`], including any anchors that refinement can add. `uneven` when the keys can
+/// be stretched by different amounts along their axes before they are paired.
+pub fn most_step_anchors_at(a: &Node, b: &Node, uneven: bool) -> usize {
     let (a, b) = (contours(a), contours(b));
     let most = |i: usize| match (a.get(i), b.get(i)) {
         (Some(p), Some(q)) => {
@@ -11220,7 +11226,7 @@ pub fn most_step_anchors(a: &Node, b: &Node) -> usize {
                 (true, true) => m.saturating_add(n),
                 (true, false) => paired_with_closed(q, p),
                 (false, true) => paired_with_closed(p, q),
-                (false, false) => open_step_anchors(p, q),
+                (false, false) => open_step_anchors(p, q, uneven),
             }
         }
         (Some(p), None) | (None, Some(p)) => p.anchors.len(),
@@ -11890,6 +11896,34 @@ mod tests {
             let step = lerp.at(t);
             assert_eq!(step.own_anchors(), larger);
             assert_eq!(lerp.step_objects(t < 0.5, true), 1 + step.own_anchors());
+        }
+    }
+
+    /// Two open area type frames blend anchor by anchor also where paths would share stations without
+    /// more anchors: with a true corner, and where both are straight.
+    #[test]
+    fn open_area_type_frames_with_corners_blend_anchor_by_anchor() {
+        let frame = |points: &[(f64, f64)]| {
+            let points: Vec<Point> = points.iter().map(|&(x, y)| Point::new(x, y)).collect();
+            PathData::single(SubPath::polyline(&points, false))
+        };
+        let bent = frame(&[(0.0, 0.0), (20.0, 0.0), (20.0, 80.0)]);
+        let four = frame(&[(0.0, 100.0), (30.0, 100.0), (60.0, 100.0), (100.0, 100.0)]);
+        let line = frame(&[(0.0, 0.0), (100.0, 0.0)]);
+        let three = frame(&[(0.0, 100.0), (20.0, 100.0), (100.0, 100.0)]);
+        // The longer segment of the bent frame, and the line, split in the middle.
+        for (what, a, b, want) in [
+            ("a corner", &bent, &four, vec![(0.0, 50.0), (25.0, 50.0), (40.0, 70.0), (60.0, 90.0)]),
+            ("straight frames", &line, &three, vec![(0.0, 50.0), (35.0, 50.0), (100.0, 50.0)]),
+        ] {
+            for (first, second) in [(a, b), (b, a)] {
+                let step = lerp_path(first, second, 0.5);
+                let points: Vec<Point> = step.subpaths[0].anchors.iter().map(|anchor| anchor.p).collect();
+                assert_eq!(points.len(), want.len(), "{what}: {points:?}");
+                for (p, &(x, y)) in points.iter().zip(&want) {
+                    assert!(p.distance(Point::new(x, y)) < 1e-9, "{what}: {points:?}");
+                }
+            }
         }
     }
 
@@ -15295,6 +15329,11 @@ mod tests {
         }
     }
 
+    /// [`most_step_anchors_at`] for keys as they are drawn.
+    fn most_step_anchors(a: &Node, b: &Node) -> usize {
+        most_step_anchors_at(a, b, false)
+    }
+
     /// Three anchors of a circle, an open half of it, blend to a whole circle through shapes that
     /// lie between the closed half and the circle in area, with no more anchors than counted.
     #[test]
@@ -15416,6 +15455,39 @@ mod tests {
             assert_eq!(step.anchors.len(), 4, "the step at {t} grows to the larger key's count");
             assert!(step.anchors.len() <= most, "the step at {t} exceeds the bound of {most}");
         }
+    }
+
+    /// An uneven stretch can take a corner below the least turn of a true corner, after which the pair
+    /// refines. The bound for keys that can be stretched so allows for it, and the bound for keys as
+    /// drawn stays at the station union.
+    #[test]
+    fn the_anchor_bound_covers_a_corner_that_an_uneven_stretch_flattens() {
+        let at = Point::new;
+        let anc = |p: Point, i: Point, o: Point| Anchor { p, h_in: i, h_out: o, kind: AnchorKind::Corner };
+        // The tangents at the middle anchor are along (1, .011) and (1, -.011).
+        let bent = PathData::single(SubPath::new(
+            vec![
+                anc(at(0.0, 0.0), at(0.0, 0.0), at(30.0, 0.0)),
+                anc(at(100.0, 10.0), at(70.0, 9.67), at(130.0, 9.67)),
+                anc(at(200.0, 0.0), at(170.0, 0.0), at(200.0, 0.0)),
+            ],
+            false,
+        ));
+        let line = PathData::single(SubPath::polyline(&[at(0.0, 100.0), at(60.0, 100.0), at(130.0, 100.0), at(200.0, 100.0)], false));
+        let key = |path: &PathData| Node::path(NodeId(1), path.clone(), Appearance::default_art());
+        let (a, b) = (key(&bent), key(&line));
+        let union = 3 + 4 - 2;
+        assert_eq!(PathPair::new(&bent, &line, (None, None)).at(0.5).anchor_count(), union);
+        assert_eq!(most_step_anchors(&a, &b), union);
+
+        let wide = Affine::scale_non_uniform(1.5, 1.0);
+        let drawn = PathPair::new(&bent.transformed(wide), &line.transformed(wide), (None, None)).at(0.5).anchor_count();
+        let most = most_step_anchors_at(&a, &b, true);
+        assert_eq!(most, REFINE_GROWTH * (union - 1) + 1);
+        assert!(drawn > union && drawn <= most, "the stretched step holds {drawn} anchors, {most} counted");
+        // Straight keys stay straight, so they gain nothing past their union.
+        let angle = PathData::single(SubPath::polyline(&[at(0.0, 0.0), at(20.0, 0.0), at(20.0, 80.0)], false));
+        assert_eq!(most_step_anchors_at(&key(&angle), &b, true), union);
     }
 
     #[test]
