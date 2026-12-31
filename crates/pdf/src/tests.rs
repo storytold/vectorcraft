@@ -1249,17 +1249,25 @@ fn a_mirrored_bitmap_glyph_exports_as_an_image_over_invisible_text() {
 }
 
 /// A glyph whose bitmap is larger than the layout takes, or whose COLR layers don't read, is drawn as
-/// its outline in the text's paint, and stays out of the visible and the invisible text.
+/// its outline in the text's paint, if it has one, and stays out of the visible and the invisible text.
+/// The export warns either way.
 #[test]
 fn a_glyph_whose_colours_are_left_out_exports_as_its_outline() {
-    use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_font_as, colr_loop_font, solid_png};
+    use vectorcraft_text::test_fonts::{
+        COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_font_as, colour_bitmap_font_without_outline, colr_loop_font, solid_png,
+    };
     // One pixel more than the longest side the layout takes.
     let png = solid_png(1025, COLOUR_LARGE);
-    let (sbix, cbdt, colr) = ("Pdfoversized Sbix", "Pdfoversized Cbdt", "Pdflooped Colr");
-    let fonts = [(sbix, colour_bitmap_font_as(sbix, true, &png)), (cbdt, colour_bitmap_font_as(cbdt, false, &png)), (colr, colr_loop_font(colr))];
-    for (family, font) in fonts {
+    let (sbix, cbdt, colr, bare) = ("Pdfoversized Sbix", "Pdfoversized Cbdt", "Pdflooped Colr", "Pdfoversized Bare");
+    let fonts = [
+        (sbix, colour_bitmap_font_as(sbix, true, &png), 1),
+        (cbdt, colour_bitmap_font_as(cbdt, false, &png), 1),
+        (colr, colr_loop_font(colr), 1),
+        (bare, colour_bitmap_font_without_outline(bare, &png), 0),
+    ];
+    for (family, font, filled) in fonts {
         vectorcraft_text::FontDb::global().add_font(font.unwrap());
-        for (fill, outlines) in [(Paint::solid(Color::rgb8(0, 255, 0)), 1), (Paint::None, 0)] {
+        for (fill, outlines) in [(Paint::solid(Color::rgb8(0, 255, 0)), filled), (Paint::None, 0)] {
             let mut d = doc(300.0, 100.0);
             let st = CharStyle { font_family: family.into(), size: 24.0, fill: fill.clone(), ..CharStyle::default() };
             let t = TextObject::point(Point::new(10.0, 50.0), &format!("{COLOUR_CHAR}F"), st);

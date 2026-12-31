@@ -3357,6 +3357,17 @@ pub fn colour_bitmap_font_as(family: &str, sbix: bool, png: &[u8]) -> Option<Vec
     source_sans_with(family, vec![(Tag::new(b"CBLC"), cblc), (Tag::new(b"CBDT"), cbdt)])
 }
 
+/// A face named `family` that maps [`COLOUR_CHAR`] to a glyph with no outline and `png` as its `sbix`
+/// bitmap, the glyph that shapers also put in place of format characters, and `F` to its letter.
+/// `None` when it can't be built.
+pub fn colour_bitmap_font_without_outline(family: &str, png: &[u8]) -> Option<Vec<u8>> {
+    let bitmaps = sbix_font(family, &[(COLOUR_PPEM, &[(' ', SbixRecord::Png(png, (0, 0)))])])?;
+    let sbix = skrifa::FontRef::new(&bitmaps).ok()?.table_data(skrifa::Tag::new(b"sbix"))?.as_bytes().to_vec();
+    let postscript = format!("{}-Regular", family.replace(' ', ""));
+    let mapped = remapped_source_sans(family, &postscript, &[(COLOUR_CHAR, ' '), (' ', ' '), ('F', 'F')])?;
+    with_tables(&mapped, &[(b"sbix", Some(sbix))])
+}
+
 /// A glyph's record in a strike of [`sbix_font`].
 #[derive(Clone, Copy)]
 pub enum SbixRecord<'a> {

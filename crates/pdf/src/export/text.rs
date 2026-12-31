@@ -558,11 +558,9 @@ impl Exporter<'_> {
                 }
             };
             let marker_at = in_marker.map(|m| m.glyphs.start);
-            // Spaces are written too (text extraction needs them); control characters and soft
-            // hyphens draw nothing.
-            let blank = g.outline.elements().is_empty() && !coloured;
             // Characters before the start of an open path are not drawn, spaces included.
-            if g.off_path || (blank && !ch.is_some_and(|c| c.is_whitespace() && !c.is_control())) {
+            let characters = in_marker.map_or(text, |m| m.text.as_str()).get(range.clone()).unwrap_or_default();
+            if g.off_path || draws_nothing(g, characters) {
                 continue;
             }
             let font = ch.and_then(|_| self.text_font(g));
@@ -804,7 +802,7 @@ impl Exporter<'_> {
             && let Some(face) = vectorcraft_text::FontDb::global().face_by_id(g.font_id)
         {
             self.warn(format!(
-                "the font “{} {}” has color glyphs that are too large or can't be used: their characters are left out of the text, and drawn as outlines where they show",
+                "the font “{} {}” has color glyphs that are too large or can't be used: their characters are left out of the text, and any outlines they have are drawn where they show",
                 face.family, face.style
             ));
         }
@@ -885,6 +883,27 @@ fn shows_other_glyph(g: &PositionedGlyph) -> bool {
 fn looks_as_laid_out(g: &PositionedGlyph) -> bool {
     let coloured = g.image.is_some() || g.colour.is_some();
     g.gid != 0 && (coloured || !vectorcraft_text::FontDb::global().has_layers_or_bitmap(g.font_id, g.gid))
+}
+
+/// Is there nothing to write or draw for glyph `g`, which stands for `characters`? So it is for
+/// control and format characters (soft hyphens too) and glyphs with no ink. Not for spaces, which text
+/// extraction needs, nor for a glyph without an outline whose colours the layout leaves out
+/// ([`looks_as_laid_out`]): its characters are missing from what shows.
+fn draws_nothing(g: &PositionedGlyph, characters: &str) -> bool {
+    if g.image.is_some() || g.colour.is_some() || !g.outline.elements().is_empty() {
+        return false;
+    }
+    let Some(first) = characters.chars().next().filter(|c| !c.is_control()) else { return true };
+    if first.is_whitespace() {
+        return false;
+    }
+    if g.gid == 0 || looks_as_laid_out(g) {
+        return true;
+    }
+    // Shapers put the space's glyph in place of a format character, which can follow a letter that has
+    // a glyph of its own.
+    characters.chars().any(vectorcraft_text::is_format_control)
+        && vectorcraft_text::FontDb::global().face_by_id(g.font_id).is_some_and(|face| face.glyph_for(' ') == g.gid)
 }
 
 /// Is `g` drawn beside the text, its characters written as invisible text?
