@@ -11299,7 +11299,11 @@ already walks Image Trace. Short agent entry points:
   - A symbol, pattern or brush that `edit.paste` or `file.place` brings, or a graph design that `file.place` brings, is
     the document's own only when the sets in its art also have the same densities and its random Transform effects draw
     with the same values, which come from the ids of the objects in its art. Otherwise it comes in under a
-    numbered name. In a symbol whose graphs the paste draws again, the values in those graphs do not count. `edit.paste` keeps the document's graph design of a name, with the densities it has. `brush.options`
+    numbered name. The densities of the sets that a graph draws do not count. In a symbol or pattern whose graphs the
+    paste draws again, neither do the random values of the objects in those graphs; the effects and the opacity mask
+    of the graph itself do. `edit.paste` into the document the art was copied from uses the symbol, pattern or brush
+    that has the name there, also when it was changed after the copy, unless the paste converts colors. `edit.paste`
+    keeps the document's graph design of a name, with the densities it has. `brush.options`
     with a pattern as a tile gives the tile the densities of the sets in that pattern.
   - A `method` or an attribute outside these values, a point's third number that isn't a number (in `symbol.spray`
     too, which does not use it), a `from` or `to` of `symbol.setDensity` or a `density` of `symbol.spray` outside
