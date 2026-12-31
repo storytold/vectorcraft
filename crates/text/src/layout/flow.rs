@@ -85,8 +85,10 @@ fn align_art(cx: &Ctx<'_>, sg: &mut [SGlyph]) {
 }
 
 /// Advance removed at the start of the current line. A custom gap can add space instead.
-/// `vertical`: the line is a column of vertical type ([`punct_half`]).
-fn line_start_credit(para: &ParaStyle, glyph: &SGlyph, rtl: bool, vertical: bool) -> f64 {
+/// `before` is the gap between `glyph` and the character before it, when the paragraph's Mojikumi
+/// controls it: a mark that no rule for the line's start applies to gets back the space the gap took
+/// off it. `vertical`: the line is a column of vertical type ([`punct_half`]).
+fn line_start_credit(para: &ParaStyle, glyph: &SGlyph, before: Option<mojikumi::PairSpacing>, rtl: bool, vertical: bool) -> f64 {
     if rtl {
         return 0.0;
     }
@@ -95,7 +97,8 @@ fn line_start_credit(para: &ParaStyle, glyph: &SGlyph, rtl: bool, vertical: bool
     }
     // What is left of the bracket's own space: the character before it can have taken some of it off.
     let half = MojikumiRules::of(para.mojikumi).flush_start.then(|| punct_half(glyph, Punct::Opening, vertical)).flatten();
-    half.map_or(0.0, |half| (half - glyph.lead.max(0.0)).max(0.0))
+    let own_lead = before.and_then(|gap| gap.own_lead);
+    half.map(|half| (half - glyph.lead.max(0.0)).max(0.0)).or_else(|| own_lead.map(|lead| lead - glyph.lead)).unwrap_or(0.0)
 }
 
 /// Every-line composition of paragraph glyphs `sg` if applicable (area text, justified or ragged,
@@ -156,7 +159,8 @@ fn compose_para(
     let total: f64 = sg.iter().map(|g| g.adv).sum();
     // The same rule as the line loop below: an opening bracket starting a wrapped line gives up
     // the space before it.
-    let start_credit = |i: usize| sg.get(i).map_or(0.0, |glyph| line_start_credit(para, glyph, rtl, cx.vertical));
+    let start_credit =
+        |i: usize| sg.get(i).map_or(0.0, |glyph| line_start_credit(para, glyph, mojikumi::pair_before(custom_pairs, i), rtl, cx.vertical));
     let mut sim = pen.clone();
     let mut widths = vec![];
     let mut acc = 0.0;
@@ -292,7 +296,8 @@ pub(super) fn source_breaks(
         }
         let m = Metrics::max(sg.get(from..end)?)?;
         let (ind_l, ind_r) = line_indents(para, from == 0, false);
-        let start_credit = sg.get(from).map_or(0.0, |g| line_start_credit(para, g, false, false));
+        // A paragraph whose Mojikumi controls gaps doesn't keep its file's lines.
+        let start_credit = sg.get(from).map_or(0.0, |g| line_start_credit(para, g, None, false, false));
         let word = word_width(sg, from, line_end, kinsoku, para.burasagari) - start_credit;
         let Some((baseline, x0, x1, _)) = sim.place(m, ind_l, ind_r, word) else {
             placed = false;
@@ -768,7 +773,7 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &mut PlacementC
     // space before it goes), and the line has that much more room. At a paragraph's start
     // that is the first-line indent: JIS X 4051's principle (JLREQ 3.1.5, Figure 71 ①).
     if let Some(glyph) = sg.get_mut(*i) {
-        let credit = line_start_credit(para, glyph, *rtl, cx.vertical);
+        let credit = line_start_credit(para, glyph, mojikumi::pair_before(*custom_pairs, *i), *rtl, cx.vertical);
         glyph.adv -= credit;
         glyph.lead += credit;
     }
@@ -1777,8 +1782,38 @@ fn tab_glyph<'p>(
     ((line.ax1 + line.opt_r - rest - x).max(0.0), leader)
 }
 
-/// Emit `glyph` of a line placed by `transform` at `origin` with `advance` along the line, its
-/// Insert Aki before it `aki` and the glyph scaling a justified line adds to it `scale`. A warichu
+/// How much of the gap after glyph `j`, which `line` changes by `spacing`, comes off the opening
+/// bracket or middle dot after it: what the space after `j` does not cover, up to the space left
+/// before the mark's ink at the glyph scaling the line gives it, and to the advance the line leaves
+/// the mark, which negative tracking can narrow. So `j` keeps its ink in its own advance.
+fn mark_share(
+    paragraph: &ParagraphData<'_, '_>,
+    line: &LineGeometry,
+    justification: &LineJustification,
+    j: usize,
+    spacing: f64,
+    vertical: bool,
+) -> f64 {
+    let next = j + 1;
+    let after = mojikumi::pair_before(paragraph.custom_pairs.as_deref(), next).and_then(|gap| gap.before_mark);
+    let (Some(after), Some(mark)) = (after, paragraph.sg.get(next)) else { return 0.0 };
+    // What else the line takes off the mark: its fitted scaling and letter spacing, the gap after it
+    // and its end trim.
+    let (mut scale, mut changed) = (1.0, line_end_gap(paragraph, line, justification, next).1);
+    if next < line.body && !is_tab_fixed(&justification.fixed, line.index, next) {
+        let custom = justification.custom_gaps.get(next - line.index).copied().flatten();
+        let flex = flow_line_flex(next, &paragraph.flex, &line.held, &line.hung, custom.is_some());
+        scale = justification.fit.glyph_scale(&flex);
+        let gap = custom.unwrap_or_else(|| justified_flow_gap(paragraph, line, justification, mark, next, vertical));
+        changed += justification.fit.glyph(&flex) + justification.fit.letter(&flex).min(0.0) + gap.min(0.0);
+    }
+    let space = (mojikumi::leading_space(mark, vertical) * scale).min(mark.adv + changed);
+    (-spacing - after).min(space).max(0.0)
+}
+
+/// Emit `glyph` of a line placed by `transform` at `origin` with `advance` along the line. `shift`
+/// is how far the line moves it from `origin`: over its Insert Aki, and back into a gap that closes
+/// before it. `scale` is the glyph scaling a justified line adds to it. A warichu
 /// glyph is drawn at its place in its block instead: the block starts where the first of its glyphs
 /// drawn on the line is placed (`blocks` holds the byte naming each block of the line and where it
 /// starts, kept when the bidi order draws another block's glyphs between two of its own), and the
@@ -1790,12 +1825,12 @@ fn emit_line_glyph(
     (transform, origin, advance): (Affine, Point, f64),
     blocks: &mut Vec<(usize, f64)>,
     line_index: usize,
-    (aki, scale): (f64, f64),
+    (shift, scale): (f64, f64),
 ) {
     let Some(w) = glyph.wari else {
         cx.emit(glyph, transform, origin, 0.0, advance, line_index);
         // Its own width starts where the glyph is drawn, with the Aki kept at its width.
-        let own_shift = cx.own_width_shift(glyph, aki);
+        let own_shift = cx.own_width_shift(glyph, shift);
         if let Some(out) = cx.out.glyphs.last_mut() {
             out.scale = scale;
             out.width_start += own_shift;
@@ -1990,13 +2025,16 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
         (custom, flex)
     };
     let mut turned_scale: Option<TurnedScale> = None;
+    // How much of the gap before the next glyph drawn comes off that glyph ([`mark_share`]).
+    let mut off_next = 0.0;
     for (order_index, &offset) in order.iter().enumerate() {
         let glyph_index = index + offset;
         let Some(glyph) = sg.get(glyph_index) else { continue };
         let glyph = if glyph_index == first { repeat.as_ref().unwrap_or(glyph) } else { glyph };
         let (edge_before, edge_after) = line_end_gap(paragraph, line, justification, glyph_index);
         let start_gap = edge_before + if glyph_index == index { justification.custom_start } else { 0.0 };
-        let mut advance = glyph.adv + start_gap + edge_after;
+        let off = std::mem::take(&mut off_next);
+        let mut advance = glyph.adv + start_gap + edge_after - off;
         // Glyph scaling a justified line adds to the glyph (1: none).
         let mut scale = 1.0;
         let mut leader = "";
@@ -2005,7 +2043,8 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
         } else if can_scale(glyph_index) {
             let (custom, flex) = flex_at(glyph_index);
             if let Some(spacing) = custom {
-                advance += spacing + justification.fit.glyph(&flex);
+                off_next = mark_share(paragraph, line, justification, glyph_index, spacing, cx.vertical);
+                advance += spacing + off_next + justification.fit.glyph(&flex);
                 scale = justification.fit.glyph_scale(&flex);
             } else if is_word_space(glyph) {
                 advance += justification.fit.space(&flex) + justification.per_space;
@@ -2045,7 +2084,7 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
         let glyph = widened.as_ref().unwrap_or(glyph);
         // Keep Insert Aki at its own width when stretching a glyph.
         let aki = if scale != 1.0 && glyph.aki_shift.is_finite() { glyph.aki_shift * (1.0 - scale) } else { 0.0 };
-        let mut draw_x = x + start_gap + aki;
+        let mut draw_x = x + start_gap + aki - off;
         if let Some(turn) = glyph.turn.filter(|_| !is_word_space(glyph)) {
             draw_x = turned_start(&mut turned_scale, glyph, turn, scale, draw_x, base_center);
         }
@@ -2058,7 +2097,7 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
             }
         }
         let glyph_scale = paragraph.flex.get(glyph_index).map_or(1.0, |flex| flex.scale) * scale;
-        emit_line_glyph(cx, glyph, (transform, Point::new(x, y), advance), &mut wari_blocks, line_index, (aki, glyph_scale));
+        emit_line_glyph(cx, glyph, (transform, Point::new(x, y), advance), &mut wari_blocks, line_index, (aki - off, glyph_scale));
         if !leader.is_empty() {
             // The leader belongs to the tab's glyph: the gap stays one character for the
             // caret, selection and hit testing.

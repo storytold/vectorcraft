@@ -2037,6 +2037,106 @@ fn mojikumi_presets_take_the_space_before_a_bracket_off_the_bracket() {
     }
 }
 
+/// A custom set's rule takes the space before an opening bracket or a middle dot off the mark, not
+/// off the character before it, which stays whole. A mark that the rule leaves at the start of a line
+/// has its space there again, unless the base preset sets it flush or the set has a rule for it.
+#[test]
+fn a_custom_mojikumi_rule_takes_the_space_off_the_mark_after_the_gap() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Kinsoku, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let spacing = |value| MojikumiSpacing::new(value, value, value, 0).unwrap();
+    // The mark, its advance after 一, and at the start of a line: as the base None sets it, as
+    // GyomatsuYakumonoHankaku does, and with an eighth of an em there.
+    for (mark, class, inside, starts) in
+        [("「", MojikumiClass::OpeningBracket, 10.0, [20.0, 10.0, 12.5]), ("・", MojikumiClass::MiddleDot, 15.0, [20.0, 20.0, 17.5])]
+    {
+        for vertical_type in [false, true] {
+            let lay = |text: &str, set: Option<&MojikumiSet>, measure| {
+                let mut t = full_width_type(text, set.map_or(Mojikumi::None, |set| set.base), vertical_type, measure);
+                t.para.kinsoku = Kinsoku::None;
+                t.para.mojikumi_set = set.map(|set| Arc::new(set.clone()));
+                layout(&db, &t)
+            };
+            let mut plain = MojikumiSet::new("Closed".into(), Mojikumi::None);
+            plain.set_spacing(MojikumiClass::Ideographic, class, spacing(0));
+            let mut flush = MojikumiSet::new("Flush".into(), Mojikumi::GyomatsuYakumonoHankaku);
+            flush.set_spacing(MojikumiClass::Ideographic, class, spacing(0));
+            let mut start = plain.clone();
+            start.set_spacing(MojikumiClass::LineStart, class, spacing(125));
+
+            let text = format!("一{mark}二");
+            let (on, off) = (lay(&text, Some(&plain), None), lay(&text, None, None));
+            assert_eq!(rounded_advances(&on), [20.0, inside, 20.0], "{mark} vertical {vertical_type}");
+            let along = |l: &TextLayout| {
+                let ink = l.glyphs[1].outline.bounding_box();
+                if vertical_type { ink.y0 } else { ink.x0 }
+            };
+            let moved = along(&off) - along(&on);
+            assert!((moved - (20.0 - inside)).abs() < 0.01, "{mark} vertical {vertical_type}: drawn {moved} earlier");
+
+            let text = format!("一一{mark}二");
+            for (set, first) in [&plain, &flush, &start].into_iter().zip(starts) {
+                let l = lay(&text, Some(set), Some(41.0));
+                assert_eq!(l.lines.len(), 2, "{mark} {} vertical {vertical_type}", set.name);
+                assert_eq!(rounded_advances(&l), [20.0, 20.0, first, 20.0], "{mark} {} vertical {vertical_type}", set.name);
+            }
+        }
+    }
+}
+
+/// A justified line that closes the gap between two marks closes the space after the first one, then
+/// the space before the second, each in the mark's own advance.
+#[test]
+fn a_justified_line_closes_a_gap_in_the_marks_beside_it() {
+    use vectorcraft_doc::{Composer, Justify, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let mut set = MojikumiSet::new("Loose".into(), Mojikumi::BetaGumi);
+    set.set_spacing(MojikumiClass::Comma, MojikumiClass::OpeningBracket, MojikumiSpacing::new(0, 1000, 1000, 1).unwrap());
+    let set = std::sync::Arc::new(set);
+    for vertical_type in [false, true] {
+        // The advances and where the bracket is drawn in a frame `measure` long.
+        let lay = |measure| {
+            let mut t = full_width_type("一、「二", Mojikumi::BetaGumi, vertical_type, Some(measure));
+            t.para.mojikumi_set = Some(set.clone());
+            t.para.composer = Composer::EveryLine;
+            t.para.justify = Justify::JustifyAll;
+            let l = layout(&db, &t);
+            assert_eq!(l.lines.len(), 1, "{measure} vertical {vertical_type}");
+            let ink = l.glyphs[2].outline.bounding_box();
+            (rounded_advances(&l), if vertical_type { ink.y0 } else { ink.x0 })
+        };
+        let (natural, drawn) = lay(80.0);
+        assert_eq!(natural, [20.0; 4], "vertical {vertical_type}");
+        for (measure, want) in [(75.0, [20.0, 15.0, 20.0, 20.0]), (65.0, [20.0, 10.0, 15.0, 20.0])] {
+            let (advances, closed) = lay(measure);
+            assert_eq!(advances, want, "{measure} vertical {vertical_type}");
+            assert!((drawn - closed - (80.0 - measure)).abs() < 0.01, "{measure} vertical {vertical_type}: {closed} for {drawn}");
+        }
+    }
+}
+
+/// A gap that closes before a bracket which negative tracking has narrowed takes no more off the
+/// bracket than its advance: the rest comes off the character before the gap.
+#[test]
+fn a_closing_gap_leaves_a_tracked_bracket_no_negative_advance() {
+    use vectorcraft_doc::{Composer, Justify, Mojikumi};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    // The bracket's advance is 5 pt with a tracking of -750, and its gap closes by 8 pt.
+    let mut t = full_width_type("一", Mojikumi::BetaGumi, false, Some(37.0));
+    let plain = t.runs[0].style.clone();
+    t.runs.push(TextRun::new("「", CharStyle { tracking: -750.0, ..plain.clone() }));
+    t.runs.push(TextRun::new("二", plain));
+    t.para.composer = Composer::EveryLine;
+    t.para.justify = Justify::JustifyAll;
+    let l = layout(&db, &t);
+    assert_eq!(l.lines.len(), 1);
+    assert_eq!(rounded_advances(&l), [17.0, 0.0, 20.0]);
+}
+
 /// The every-line composer counts the room a line spreads over its Japanese characters: two lines a
 /// half em short each stay so, instead of a first line four ems short that lets the next one fill.
 #[test]
@@ -2108,7 +2208,7 @@ fn a_justified_line_closes_and_spreads_a_mojikumi_presets_gaps() {
     use vectorcraft_doc::{Composer, Justify, Mojikumi};
     let db = FontDb::with_font_dirs(vec![]);
     db.add_font(crate::test_fonts::full_width_font().expect("test font"));
-    for (measure, want) in [(90.0, [15.0, 20.0, 20.0, 15.0, 20.0]), (120.0, [25.0, 25.0, 25.0, 25.0, 20.0])] {
+    for (measure, want) in [(90.0, [20.0, 15.0, 20.0, 15.0, 20.0]), (120.0, [25.0, 25.0, 25.0, 25.0, 20.0])] {
         let mut t = full_width_type("一「二」三", Mojikumi::BetaGumi, false, Some(measure));
         t.para.composer = Composer::EveryLine;
         t.para.justify = Justify::JustifyAll;

@@ -52,7 +52,9 @@ fn trailing_space(glyph: &SGlyph, lost: bool, vertical: bool) -> f64 {
     if lost { 0.0 } else { punct_half(glyph, Punct::Closing, vertical).or_else(|| dot_quarter(glyph, vertical)).unwrap_or(0.0) }
 }
 
-fn leading_space(glyph: &SGlyph, vertical: bool) -> f64 {
+/// The empty space that an opening bracket or a middle dot still has before its ink, in its own
+/// advance.
+pub(super) fn leading_space(glyph: &SGlyph, vertical: bool) -> f64 {
     let space = punct_half(glyph, Punct::Opening, vertical).or_else(|| dot_quarter(glyph, vertical)).unwrap_or(0.0);
     (space - glyph.lead).max(0.0)
 }
@@ -169,6 +171,18 @@ pub(super) struct PairSpacing {
     /// The preset gives the gap its range: on a justified line it takes its share of the room left
     /// once every gap is at its maximum. A custom set's gap stays at its maximum.
     pub preset: bool,
+    /// The [`SGlyph::lead`] of the mark after the gap without the space that the gap takes off it,
+    /// which it has again at the start of a line. `None` when the gap takes nothing off it.
+    pub own_lead: Option<f64>,
+    /// Before a mark with space of its own left, the space left after the character before the gap:
+    /// a justified line that closes the gap closes this first, then the mark's. `None` before any
+    /// other character.
+    pub before_mark: Option<f64>,
+}
+
+/// The gap before glyph `index` in `pairs`, which holds the gap after each glyph.
+pub(super) fn pair_before(pairs: Option<&[Option<PairSpacing>]>, index: usize) -> Option<PairSpacing> {
+    pairs?.get(index.checked_sub(1)?).copied().flatten()
 }
 
 /// Adjustment ranges for a line boundary already measured at its desired spacing.
@@ -182,6 +196,8 @@ pub(super) fn edge_spacing(set: &MojikumiSet, glyph: &SGlyph, start: bool, advan
         shrink: (desired - minimum).max(0.0).min(advance.max(0.0)),
         priority: rule.priority(),
         preset: false,
+        own_lead: None,
+        before_mark: None,
     })
 }
 
@@ -189,10 +205,9 @@ pub(super) fn edge_spacing(set: &MojikumiSet, glyph: &SGlyph, start: bool, advan
 /// so it can be removed when those characters end up on different lines. `rules` holds whether the
 /// type is vertical ([`punct_half`]).
 ///
-/// In a left-to-right paragraph (`rtl` false) a preset takes the space before an opening bracket off
-/// the bracket itself, once the space after the character before it is used up: each keeps its ink
-/// in its own advance until a justified line closes the gap further. A bracket that starts a line is
-/// flush there with these presets. A middle dot is not, and keeps its own space.
+/// In a left-to-right paragraph (`rtl` false) the space before an opening bracket or a middle dot
+/// comes off that mark, once the space after the character before it is used up: each keeps its ink
+/// in its own advance, where the caret and the selection are.
 pub(super) fn space_pairs(
     rules: PairRules<'_>,
     sg: &mut [SGlyph],
@@ -223,10 +238,11 @@ pub(super) fn space_pairs(
         let [minimum, desired, maximum] = spacing.ems().map(|value| value * em);
         let rtl_pair = left.level.is_rtl();
         let available = if rtl_pair { right.adv.min(left.adv) } else { left.adv }.max(0.0);
-        let own = if preset && !rtl && !rtl_pair && punct(right.ch) == Some(Punct::Opening) { before_right.min(right.adv.max(0.0)) } else { 0.0 };
+        let own = if rtl || rtl_pair { 0.0 } else { before_right.min(right.adv.max(0.0)) };
         let from_right = (existing - desired - after_left).max(0.0).min(own);
         let change = (desired - existing + from_right).max(-available);
         if change.is_finite() && from_right.is_finite() {
+            let own_lead = (from_right > 0.0).then_some(right.lead);
             left.adv += change;
             right.adv -= from_right;
             right.lead += from_right;
@@ -237,6 +253,8 @@ pub(super) fn space_pairs(
                 shrink: (actual - minimum).max(0.0).min((available + change).max(0.0)),
                 priority: spacing.priority(),
                 preset,
+                own_lead,
+                before_mark: (own > from_right).then_some((after_left + change).max(0.0)),
             });
         }
     }
@@ -388,7 +406,9 @@ mod tests {
 
     #[test]
     fn mojikumi_justification_uses_priorities_and_stays_within_each_pairs_range() {
-        let gap = |stretch, shrink, priority| Some(PairSpacing { change: 0.0, stretch, shrink, priority, preset: false });
+        let gap = |stretch, shrink, priority| {
+            Some(PairSpacing { change: 0.0, stretch, shrink, priority, preset: false, own_lead: None, before_mark: None })
+        };
         let pairs = [gap(4.0, 1.0, 2), gap(2.0, 2.0, 1), None, gap(4.0, 4.0, 1), gap(0.0, 0.0, 0)];
         assert_eq!(fit_pairs(&pairs, 3.0), [Some(0.0), Some(1.0), None, Some(2.0), Some(0.0)]);
         assert_eq!(fit_pairs(&pairs, 15.0), [Some(4.0), Some(2.0), None, Some(4.0), Some(0.0)]);
