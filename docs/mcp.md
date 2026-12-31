@@ -23667,11 +23667,11 @@ never replacing a file there: the names `Name.png`, `Name 2.png` up to `Name 99.
 free, which gets the copy (`copied`), or is a file with the same contents, which is used (`kept`). With `copy`, a call
 that includes a placed document fails and relinks nothing; placed documents are relinked without `copy`, where their
 files are. Find in Folder… in the Linked File Not Found dialog and in the Links panel menu (`ui.findLinksInFolder`) runs
-both. Relink to Folder… (`ui.links.relinkToFolder`) relinks the selected Links panel rows, or every missing link
-when no row is selected. With `ids` omitted, `ui.findLinksInFolder` searches for the selected linked files and
-falls back to every missing file when there is no linked selection, while an empty list always searches for
-every missing file.
-The web build has no folder search.
+both. With `ids` left out, `ui.findLinksInFolder` looks for the files of the selected linked objects, or for every
+missing file when none is selected. An empty `ids` looks for every missing file. The web build has no folder search.
+Relink to Folder… (`ui.links.relinkToFolder`) asks for a folder and relinks the selected rows of the Links panel, or
+every missing link when no row is selected, to the files of the same names directly in that folder. A link without such
+a file stays as it is.
 
 Placed documents (a `.vectorcraft` file, a PDF or `.ai` page, or an EPS or PostScript file, placed linked)
 work the same way: the document keeps the file's bytes and a preview (JPEG or PNG, 1 px per point, at most 1024 px

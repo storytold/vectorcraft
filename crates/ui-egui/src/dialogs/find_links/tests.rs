@@ -557,7 +557,7 @@ fn find_in_folder_rejects_malformed_ids_before_asking() {
     let id = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].clone();
     app.run("select.set", json!({"ids": [id]})).unwrap();
 
-    for params in [json!({"ids": 42}), json!({"ids": ["a"]})] {
+    for params in [json!({"ids": null}), json!({"ids": 42}), json!({"ids": ["a"]})] {
         let error = app.run("ui.findLinksInFolder", params).unwrap_err();
         assert!(error.contains("ids"), "{error}");
         assert!(picker.requests().is_empty());
@@ -592,7 +592,10 @@ fn an_empty_list_of_ids_looks_for_the_missing_files() {
     });
     std::fs::remove_file(&gone).unwrap();
     app.run("select.set", json!({"ids": [id]})).unwrap();
-    app.run("ui.findLinksInFolder", json!({"folder": root.join("orig"), "ids": []})).unwrap();
+    let picker = crate::testing::picks::scripted(&mut app);
+    app.run("ui.findLinksInFolder", json!({"ids": []})).unwrap();
+    picker.answer(&[&root.join("orig").to_string_lossy()]);
+    crate::testing::picks::poll(&mut app, &crate::testing::ui_context());
     let f = found(&app);
     let names: Vec<_> = f["missing"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["gone.png"]);

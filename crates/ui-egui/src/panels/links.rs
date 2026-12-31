@@ -606,7 +606,7 @@ fn listed_selection(app: &mut VectorcraftApp) -> Vec<u64> {
 
 /// The params of `ui.findLinksInFolder` for the selected linked rows. The list is empty when no row the panel shows is
 /// one of those, which asks for the missing files; it is left out when the panel has not drawn the document as it is now.
-pub(super) fn find_in_folder_params(app: &VectorcraftApp) -> Value {
+fn find_in_folder_params(app: &VectorcraftApp) -> Value {
     let cache = &app.ui.links.cache;
     if cache.key.is_none() || cache.key != cache_key(app) {
         return json!({});
@@ -872,7 +872,7 @@ pub(crate) fn open_file(app: &mut VectorcraftApp, p: &Value, reveal: bool) -> Re
     let Some(id) = id else {
         return Err(if selected_images(app).is_empty() { "select a linked image" } else { EMBEDDED }.into());
     };
-    let info = app.session.execute("links.info", &json!({ "id": id })).map_err(|e| e.to_string())?;
+    let info = app.session.links_view_info(&json!({ "id": id })).map_err(|e| e.to_string())?;
     if info["status"] == "embedded" {
         return Err(EMBEDDED.into());
     }

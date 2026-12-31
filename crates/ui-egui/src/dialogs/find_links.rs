@@ -374,7 +374,7 @@ fn linked_files(app: &mut VectorcraftApp, ids: Option<&[Value]>) -> Result<Vec<V
 /// selected linked images and placed documents). With none, it looks for the files that are missing.
 pub(crate) fn find_in_folder_command(app: &mut VectorcraftApp, folder: Option<String>, ids: Option<&Value>) -> Result<Value, String> {
     let ids = match ids {
-        None | Some(Value::Null) => selected_linked(app),
+        None => selected_linked(app),
         Some(Value::Array(ids)) => ids.clone(),
         Some(_) => return Err("`ids` must be an array of non-negative integer object ids".into()),
     };
