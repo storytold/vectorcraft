@@ -497,6 +497,24 @@ fn stop_patch_keeps_coincident_stops_in_order_when_location_is_unchanged() {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 }
 
+/// A location given to one stop moves that stop of each selected ramp, past the stops there, and keeps the other stops.
+#[test]
+fn a_stop_location_moves_the_stop_of_each_selected_ramp() {
+    let mut s = session();
+    let ramp = |s: &mut Session, x: f64, middle: f64| {
+        let id = rect(s, x, 0.0, 100.0, 100.0);
+        let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 0.2, "color": "#00ff00"}, {"offset": middle, "color": "#0000ff"}]);
+        s.execute("paint.setFill", &json!({"gradient": {"stops": stops}})).unwrap();
+        id
+    };
+    let ids = [ramp(&mut s, 0.0, 0.4), ramp(&mut s, 200.0, 0.8)];
+    s.execute("select.set", &json!({"ids": ids.map(|id| id.0)})).unwrap();
+    s.execute("paint.editGradient", &json!({"stop": {"index": 1, "offset": 0.6}})).unwrap();
+    let hexes = ids.map(|id| fill_gradient(&s, id).gradient.stops.iter().map(|stop| stop.color.to_hex()).collect::<Vec<_>>());
+    assert_eq!(hexes[0], ["#ff0000", "#0000ff", "#00ff00"], "past the stop at 40 percent");
+    assert_eq!(hexes[1], ["#ff0000", "#00ff00", "#0000ff"], "before the stop at 80 percent");
+}
+
 #[test]
 fn review_11354_art_stop_noop_keeps_defaults_and_remembered_gradient() {
     let mut s = session();

@@ -178,13 +178,11 @@ fn add_to_swatches_requires_a_drawing_even_when_the_default_gradient_remains() {
 }
 
 #[test]
-fn dropped_colours_recolour_or_add_an_opaque_stop() {
+fn a_colour_dropped_beside_the_stops_adds_an_opaque_stop() {
     let mut g = Gradient::default();
     g.stops[1].opacity = 0.5;
     let red = Color::rgb(1.0, 0.0, 0.0);
-    let (v, i) = drop_color(&g, Some(1), 0.3, red, None);
-    assert_eq!((v.len(), i, v[1].color, v[1].opacity), (2, 1, red, 1.0));
-    let (v, i) = drop_color(&g, None, 0.3, red, None);
+    let (v, i) = drop_color(&g, 0.3, red, None);
     assert_eq!((v.len(), i, v[1].color, v[1].offset, v[1].opacity), (3, 1, red, 0.3, 1.0));
 }
 
@@ -2671,6 +2669,129 @@ fn fading_a_stop_keeps_the_other_stops_of_each_selected_ramp() {
     assert_eq!(rig.app().session.selected_stop(), Some(1));
     rig.app().run("edit.undo", json!({})).unwrap();
     assert_eq!(ramps(&rig.app()), original);
+}
+
+/// A Location typed for the selected stop moves that stop of each selected ramp and keeps the other stops, also where
+/// the stop passes a neighbor in one ramp only. One undo restores both.
+#[test]
+fn a_typed_location_moves_the_stop_of_each_selected_ramp() {
+    let (app, ids) = two_ramps();
+    let original = ramps_of(&app, ids);
+    let mut rig = Rig::new(app);
+    rig.type_into("Location", "55");
+    let moved = with_moved_stops(original.clone(), 0.55);
+    assert_ne!(moved[0][1].offset, moved[1][1].offset, "the stop passes a neighbor in one ramp only");
+    assert_eq!(ramps_of(&rig.app(), ids), moved);
+    let shown = fill(&rig.app()).gradient.stops;
+    assert_eq!(rig.app().session.selected_stop(), shown.iter().position(|s| s.offset == 0.55), "the moved stop is selected");
+    rig.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(ramps_of(&rig.app(), ids), original);
+}
+
+/// Each update of a Location scrub moves the stop of each selected ramp from where the scrub began, past neighbors and
+/// back, and a color chosen meanwhile recolors that stop only.
+#[test]
+fn a_location_scrub_moves_and_recolors_the_stop_of_each_selected_ramp() {
+    use crate::panels::color::{apply as apply_color, target_now};
+    let (mut app, ids) = two_ramps();
+    let original = ramps_of(&app, ids);
+    let undo = app.session.doc().unwrap().history.undo.len();
+    let id = GestureId::default();
+    apply_location(&mut app, &location_gesture(40.0, &[55.0]), true);
+    assert_eq!(ramps_of(&app, ids), with_moved_stops(original.clone(), 0.55));
+    for (percent, offset) in [(80.0, 0.8), (10.0, 0.1), (55.0, 0.55)] {
+        let mut update = EditEvents::new();
+        update.push(EditEvent::update(id, Some(percent)));
+        apply_location(&mut app, &update, true);
+        assert_eq!(ramps_of(&app, ids), with_moved_stops(original.clone(), offset), "at {percent} percent");
+    }
+    let mut recolored = original.clone();
+    for (hex, percent, offset) in [("#ff00ff", 70.0, 0.7), ("#00ffff", 30.0, 0.3)] {
+        let color = Color::from_hex(hex).unwrap();
+        for stops in &mut recolored {
+            stops[1].color = color;
+        }
+        let target = target_now(&app);
+        apply_color(&mut app, &target, color, Live::Dragging, false);
+        let mut update = EditEvents::new();
+        update.push(EditEvent::update(id, Some(percent)));
+        apply_location(&mut app, &update, true);
+        assert_eq!(ramps_of(&app, ids), with_moved_stops(recolored.clone(), offset), "{hex} at {percent} percent");
+    }
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(id, Mixed::Same(Some(40.0)), Some(55.0)));
+    apply_location(&mut app, &end, true);
+    assert_eq!(ramps_of(&app, ids), with_moved_stops(recolored, 0.55));
+    assert!(!app.session.in_interaction(), "the scrub's end commits its preview");
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "the scrub is one undo step");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(ramps_of(&app, ids), original);
+}
+
+/// A stop dragged along the slider past its neighbor moves in each selected ramp, which keeps its other stops.
+#[test]
+fn a_slider_drag_moves_the_stop_of_each_selected_ramp() {
+    let (app, ids) = two_ramps();
+    let original = ramps_of(&app, ids);
+    let undo = app.session.doc().unwrap().history.undo.len();
+    let mut rig = Rig::new(app);
+    let (from, next) = (rig.at("Color stop 2 of 4"), rig.at("Color stop 3 of 4"));
+    rig.drag(from, from + (next - from) * 1.25);
+    let shown = fill(&rig.app()).gradient.stops;
+    let selected = rig.app().session.selected_stop();
+    assert_eq!(selected, Some(2), "the dragged stop is selected past its neighbor");
+    assert_eq!(ramps_of(&rig.app(), ids), with_moved_stops(original.clone(), shown[2].offset));
+    assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo + 1, "the drag is one undo step");
+    rig.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(ramps_of(&rig.app(), ids), original);
+}
+
+/// With nothing selected, a Location scrub moves the stop of the default fill from where the scrub began.
+#[test]
+fn a_location_scrub_of_the_default_fill_moves_one_stop() {
+    let mut app = app(json!({"gradient": {}}));
+    app.run("select.none", json!({})).unwrap();
+    app.run("paint.setFill", json!({"gradient": {"stops": four_stops()}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0, 70.0, 30.0, 90.0]), true);
+    let hexes: Vec<String> = fill(&app).gradient.stops.iter().map(|s| s.color.to_hex()).collect();
+    assert_eq!(hexes, ["#ffffff", "#404040", "#808080", "#000000"], "only the scrubbed stop moves");
+}
+
+/// A document color, a hex value and a dropped or applied swatch recolor the selected stop of each selected ramp and
+/// keep its other stops.
+#[test]
+fn a_chosen_color_recolors_the_stop_of_each_selected_ramp() {
+    use crate::panels::color::target_now;
+    use crate::panels::color_wheel::{Used, apply_typed, apply_used};
+    let (mut app, ids) = two_ramps();
+    app.run("swatch.new", json!({"name": "Ink", "color": "#ff8000", "global": true})).unwrap();
+    let mut expected = ramps_of(&app, ids);
+
+    let blue = Color::from_hex("#0080ff").unwrap();
+    let target = target_now(&app);
+    apply_typed(&mut app, &target, blue, None);
+    for stops in &mut expected {
+        stops[1].set_color(blue, None);
+    }
+    assert_eq!(ramps_of(&app, ids), expected, "a typed value keeps each stop's opacity");
+
+    let half = app.session.active().unwrap().doc.tint_paint("Ink", 0.5).unwrap().color().unwrap();
+    let used = Used { color: half, hex: half.to_hex(), count: 1, link: Some(("Ink".into(), 0.5)) };
+    let target = target_now(&app);
+    apply_used(&mut app, &target, &used, false);
+    for stops in &mut expected {
+        stops[1].set_color(half, Some(("Ink".into(), 0.5)));
+    }
+    assert_eq!(ramps_of(&app, ids), expected, "a document color stays linked at its tint");
+
+    let red = Color::from_hex("#c00000").unwrap();
+    assert_eq!(recolor_selected(&mut app, red, &json!({})), Ok(true));
+    for stops in &mut expected {
+        stops[1].set_color(red, None);
+        stops[1].opacity = 1.0;
+    }
+    assert_eq!(ramps_of(&app, ids), expected, "an applied swatch makes each stop opaque");
 }
 
 /// A Color Wheel opacity drag on the stop a Location gesture moved past its neighbor inside another edit's preview
