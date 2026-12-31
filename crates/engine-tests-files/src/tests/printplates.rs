@@ -906,6 +906,277 @@ fn a_flattened_page_keeps_placed_spot_art_in_its_ink() {
     check_composite(&mut s, &[((50, 50), &[("Red Ink", 100)]), ((150, 150), &[("Red Ink", 50)])]);
 }
 
+/// Saves a document of 60 × 60 pt whose art `draw` makes as `file`, places it over 100..160 pt of a new
+/// document, and selects the placed document. `own` adds the document's own spot ink Red Ink and a square
+/// in it over 20..60 pt.
+fn session_with_placed(file: &str, own: bool, draw: impl FnOnce(&mut Session)) -> Session {
+    let ink = json!({"name": "Red Ink", "color": {"c": 0, "m": 90, "y": 80, "k": 0}, "spot": true});
+    let mut linked = Session::new();
+    run(&mut linked, "file.new", json!({"width": 60, "height": 60, "colorMode": "cmyk"}));
+    run(&mut linked, "swatch.new", ink.clone());
+    draw(&mut linked);
+    save(&mut linked, file);
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
+    if own {
+        run(&mut s, "swatch.new", ink);
+        square(&mut s, 20.0, 40.0, red_ink());
+    }
+    run(&mut s, "file.place", json!({"path": file, "at": [130, 130]}));
+    s
+}
+
+/// Puts two see-through gradients over the page, which are flattened to one image with the art below
+/// them. They leave 64% of the ink of that art, and add no cyan and no spot ink.
+fn cross_gradients(s: &mut Session) {
+    for (x, size) in [(10.0, 180.0), (12.0, 176.0)] {
+        let stops = json!([
+            {"offset": 0, "color": {"c": 0, "m": 0, "y": 100, "k": 0}},
+            {"offset": 1, "color": {"c": 0, "m": 0, "y": 0, "k": 100}},
+        ]);
+        square(s, x, size, json!({"gradient": {"kind": "linear", "stops": stops}}));
+        run(s, "transparency.set", json!({"opacity": 20}));
+    }
+}
+
+/// Checks the plates of `inks` on a composite page that is flattened to one image, each at (40, 40), over
+/// the square of [`session_with_placed`], and at (130, 130), over the placed document. No job warns.
+fn check_image_plates(s: &mut Session, what: &str, inks: &[(&str, [i32; 2])]) {
+    for (ink, want) in inks {
+        let (page, answer) = plate(s, "flattened pdf", ink, "medium");
+        for (at, want) in [(40, 40), (130, 130)].into_iter().zip(want) {
+            let got = ink_at(&page, at);
+            assert!((got - want).abs() <= 3, "{what}: {ink} at {at:?}: {got}%, not {want}%");
+        }
+        assert!(!answer["warnings"].to_string().contains(SPOTS_IN_PROCESS), "{what}: {}", answer["warnings"]);
+    }
+    let v = run(s, "document.exportEps", json!({"level": 3, "previewFormat": "none", "thumbnails": false}));
+    assert!(!v["warnings"].to_string().contains(SPOTS_IN_PROCESS), "{what}, EPS: {}", v["warnings"]);
+}
+
+/// The image of see-through art keeps the spot inks of the art under it when a placed document is there
+/// too, in process inks or in a spot ink that the document defines or only the file does.
+#[test]
+fn an_image_keeps_the_spot_inks_beside_and_in_placed_art() {
+    let dir = Folder::new("placed-art-in-an-image");
+    let cyan = || json!({"color": {"c": 100, "m": 0, "y": 0, "k": 0}});
+    for (what, own, fill, spot, process) in [
+        ("process art", true, cyan(), [64, 0], [0, 64]),
+        ("spot art", true, red_ink(), [64, 64], [0, 0]),
+        ("an ink of the file", false, red_ink(), [0, 64], [0, 0]),
+    ] {
+        let mut s = session_with_placed(&dir.file(&format!("{what}.vectorcraft")), own, |s| {
+            square(s, 0.0, 60.0, fill);
+        });
+        cross_gradients(&mut s);
+        check_image_plates(&mut s, what, &[("Red Ink", spot), ("Cyan", process), ("Magenta", [0, 0])]);
+    }
+}
+
+/// Adds a separated image with one spot plate covering the page.
+fn draw_red_ink_image(s: &mut Session) {
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let plates = vec![InkPlate { name: "Red Ink".into(), cmyk: [0.0, 0.9, 0.8, 0.0], data: vec![255] }];
+    doc.images.insert("dcs".into(), ImageBlob::separated_tiff(&Separated::new(1, 1, plates).unwrap(), None, &[]).unwrap());
+    let image =
+        ImageObject { key: "dcs".into(), width: 1, height: 1, xf: Affine::scale(60.0), link: None, placement: Default::default(), pixels: None };
+    let node = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)));
+    doc.insert(doc.default_layer(), 0, node).unwrap();
+}
+
+/// The spot plate of an image in a placed document prints in its ink where the page is flattened to an
+/// image, also in an ink that only the file defines, and for two files that define it in the same way.
+#[test]
+fn an_image_keeps_the_spot_plate_of_an_image_in_a_placed_document() {
+    let dir = Folder::new("placed-image-in-an-image");
+    for own in [true, false] {
+        let mut s = session_with_placed(&dir.file("image.vectorcraft"), own, draw_red_ink_image);
+        cross_gradients(&mut s);
+        let spot = [if own { 64 } else { 0 }, 64];
+        check_image_plates(&mut s, &format!("own ink: {own}"), &[("Red Ink", spot), ("Magenta", [0, 0])]);
+    }
+
+    let art = dir.file("art.vectorcraft");
+    session_with_placed(&art, false, |s| {
+        square(s, 0.0, 60.0, red_ink());
+    });
+    let mut s = session_with_placed(&dir.file("image.vectorcraft"), false, draw_red_ink_image);
+    run(&mut s, "file.place", json!({"path": art, "at": [40, 40]}));
+    cross_gradients(&mut s);
+    check_image_plates(&mut s, "two files", &[("Red Ink", [64, 64]), ("Magenta", [0, 0])]);
+}
+
+/// A placed image's spot plate without a swatch in its file prints in process inks.
+#[test]
+fn a_placed_image_plate_without_a_swatch_prints_in_process() {
+    let dir = Folder::new("placed-image-without-ink-swatch");
+    let mut s = session_with_placed(&dir.file("image.vectorcraft"), true, |s| {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        assert!(doc.remove_swatch("Red Ink").is_some());
+        draw_red_ink_image(s);
+    });
+    cross_gradients(&mut s);
+    // The gradients leave 64% of the image's 90% magenta.
+    check_image_plates(&mut s, "a plate without a swatch in its file", &[("Red Ink", [64, 0]), ("Magenta", [0, 58])]);
+}
+
+/// Spot art of a placed document that a group, clip group, symbol or repeat shows stays in its ink in the
+/// image of see-through art over it.
+#[test]
+fn an_image_keeps_the_spot_inks_of_placed_art_in_other_objects() {
+    let dir = Folder::new("nested-placed-art-in-an-image");
+    let file = dir.file("spot.vectorcraft");
+    for (command, params) in [
+        ("object.group", json!({})),
+        ("object.clippingMask.make", json!({})),
+        ("symbol.new", json!({"name": "Badge"})),
+        ("object.repeat.grid", json!({"rows": 1, "cols": 2, "hSpacing": 0})),
+    ] {
+        let mut s = session_with_placed(&file, false, |s| {
+            square(s, 0.0, 60.0, red_ink());
+        });
+        if command == "object.clippingMask.make" {
+            run(&mut s, "shape.rectangle", json!({"x": 110, "y": 110, "width": 40, "height": 40}));
+            run(&mut s, "select.all", json!({}));
+        }
+        run(&mut s, command, params);
+        cross_gradients(&mut s);
+        check_image_plates(&mut s, command, &[("Red Ink", [0, 64]), ("Magenta", [0, 0])]);
+    }
+}
+
+/// Spot art of a placed document in a pattern tile stays in its ink in the image of see-through art over a
+/// square with that pattern, and over an instance of a symbol with that square.
+#[test]
+fn an_image_keeps_the_spot_inks_of_placed_art_in_a_pattern() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+
+    let dir = Folder::new("patterned-placed-art-in-an-image");
+    let file = dir.file("spot.vectorcraft");
+    for in_symbol in [false, true] {
+        let mut s = session_with_placed(&file, false, |s| {
+            square(s, 0.0, 60.0, red_ink());
+        });
+        let id = square(&mut s, 100.0, 60.0, black());
+        s.edit("Tile", |d, _| {
+            let mut placed = None;
+            d.walk(|n| {
+                if matches!(n.kind, NodeKind::PlacedDocument(_)) {
+                    placed = Some(n.id);
+                }
+            });
+            let tile = d.remove(placed.unwrap())?;
+            d.patterns.push(PatternDef::new("Tile", vec![tile]));
+            Ok(())
+        })
+        .unwrap();
+        fill_with(&mut s, id, pattern_paint("Tile"));
+        if in_symbol {
+            run(&mut s, "symbol.new", json!({"name": "Badge", "ids": [id]}));
+        }
+        cross_gradients(&mut s);
+        check_image_plates(&mut s, &format!("in a symbol: {in_symbol}"), &[("Red Ink", [0, 64]), ("Magenta", [0, 0])]);
+    }
+}
+
+/// A white placed document in an opacity mask shows spot art in its own ink even when the mask root is hidden.
+#[test]
+fn an_image_keeps_the_spot_ink_under_a_placed_opacity_mask() {
+    check_placed_opacity_mask(false);
+}
+
+/// A disabled mask containing a placed document leaves the square's spot plate intact.
+#[test]
+fn an_image_keeps_the_spot_ink_under_a_disabled_placed_opacity_mask() {
+    check_placed_opacity_mask(true);
+}
+
+fn check_placed_opacity_mask(disabled: bool) {
+    let dir = Folder::new("placed-opacity-mask-in-an-image");
+    let file = dir.file("mask.vectorcraft");
+    let mut s = session_with_placed(&file, true, |s| {
+        let k = if disabled { 100 } else { 0 };
+        square(s, 0.0, 60.0, json!({"color": {"c": 0, "m": 0, "y": 0, "k": k}}));
+    });
+    let id = square(&mut s, 100.0, 60.0, red_ink());
+    s.edit("Mask", |d, _| {
+        let mut placed = None;
+        d.walk(|n| {
+            if matches!(n.kind, NodeKind::PlacedDocument(_)) {
+                placed = Some(n.id);
+            }
+        });
+        let mut art = std::sync::Arc::unwrap_or_clone(d.remove(placed.unwrap())?);
+        art.visible = false;
+        let mut mask = vectorcraft_doc::OpacityMask::new(art, true);
+        mask.disabled = disabled;
+        d.node_mut(NodeId(id)).unwrap().extras_mut().mask = Some(Box::new(mask));
+        Ok(())
+    })
+    .unwrap();
+    cross_gradients(&mut s);
+    check_image_plates(&mut s, &format!("placed opacity mask, disabled: {disabled}"), &[("Red Ink", [64, 64]), ("Magenta", [0, 0])]);
+}
+
+/// A disabled mask in a placed file changes no plate and gives no warning, also when it shows a symbol with
+/// a raster effect and the placed document is scaled.
+#[test]
+fn a_disabled_mask_in_a_placed_file_prints_as_no_mask_does() {
+    let dir = Folder::new("disabled-mask-in-a-placed-file");
+    for (what, masked) in [("disabled", true), ("removed", false)] {
+        let mut s = session_with_placed(&dir.file(&format!("{what}.vectorcraft")), true, |s| {
+            let id = square(s, 0.0, 60.0, red_ink());
+            let blurred = square(s, 10.0, 20.0, black());
+            run(s, "effect.apply", json!({"effect": "blur.gaussian", "params": {"radius": 4}, "ids": [blurred]}));
+            run(s, "symbol.new", json!({"name": "Badge", "ids": [blurred]}));
+            s.edit("Mask", |d, _| {
+                let mut instance = None;
+                d.walk(|n| {
+                    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+                        instance = Some(n.id);
+                    }
+                });
+                let art = std::sync::Arc::unwrap_or_clone(d.remove(instance.unwrap())?);
+                if masked {
+                    let mask = vectorcraft_doc::OpacityMask { disabled: true, ..vectorcraft_doc::OpacityMask::new(art, true) };
+                    d.node_mut(NodeId(id)).unwrap().extras_mut().mask = Some(Box::new(mask));
+                }
+                Ok(())
+            })
+            .unwrap();
+        });
+        s.edit("Scale", |d, _| {
+            let mut placed = None;
+            d.walk(|n| {
+                if matches!(n.kind, NodeKind::PlacedDocument(_)) {
+                    placed = Some(n.id);
+                }
+            });
+            let NodeKind::PlacedDocument(p) = &mut d.node_mut(placed.unwrap()).unwrap().kind else { panic!("expected a placed document") };
+            (p.width, p.height) = (p.width * 1.5, p.height * 1.5);
+            Ok(())
+        })
+        .unwrap();
+        cross_gradients(&mut s);
+        check_image_plates(&mut s, &format!("mask {what}"), &[("Red Ink", [64, 64]), ("Magenta", [0, 0])]);
+    }
+}
+
+/// A placed document whose file is missing from the document draws nothing, and the other art in the image
+/// keeps its spot ink.
+#[test]
+fn an_image_keeps_its_spot_inks_beside_a_placed_document_without_a_file() {
+    let dir = Folder::new("missing-placed-art-in-an-image");
+    let file = dir.file("spot.vectorcraft");
+    let mut s = session_with_placed(&file, true, |s| {
+        square(s, 0.0, 60.0, red_ink());
+    });
+    std::fs::remove_file(&file).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).images.clear();
+    cross_gradients(&mut s);
+    check_image_plates(&mut s, "a missing file", &[("Red Ink", [64, 0]), ("Magenta", [0, 0])]);
+}
+
 /// The solid fills of `d`: the swatch and tint percentage of each.
 fn tints(d: &Document) -> Vec<(Option<String>, i32)> {
     let mut found = vec![];

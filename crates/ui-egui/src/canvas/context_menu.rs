@@ -122,7 +122,7 @@ fn prepare(app: &mut VectorcraftApp, space: &CanvasSpace, at: Pos2) {
         .session
         .active()
         .filter(|_| app.session.tool_id() == "intertwine")
-        .and_then(|st| vectorcraft_tools::intertwine::menu_target(&st.doc, &st.selection.objects, p).map(|(g, m)| (st.uid, g, p, m)));
+        .and_then(|st| Some((st.uid, vectorcraft_tools::intertwine::menu_target(&st.doc, &st.selection.objects, p, app.outline_view())?)));
     // Auto Spell Check: the underlined word right-clicked, for its suggestions.
     app.ui.context_spelling = if app.ui.view.auto_spell_check { marks::misspelled_word_at(app, p) } else { None };
     let on_artboards = app.session.tool_id() == "artboard";
