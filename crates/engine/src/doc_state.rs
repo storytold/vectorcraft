@@ -304,6 +304,8 @@ pub struct DocState {
     pub show_missing_links: bool,
     /// Last worker scan, tied to the exact document snapshot it inspected.
     pub missing_link_markers: Option<(Arc<Document>, Vec<NodeId>)>,
+    /// What the link watch's worker last found of the contents of the linked files, for the desktop views.
+    pub(crate) link_contents: Arc<crate::cmd::links::LinkContents>,
     /// The format Save writes ([`cmd::fileio::SAVE_FORMATS`]): the one the document was opened
     /// from or last saved as.
     pub format: &'static str,
@@ -951,6 +953,7 @@ impl DocState {
             transparency_grid,
             show_missing_links: false,
             missing_link_markers: None,
+            link_contents: Default::default(),
             format: "vectorcraft",
             svg_open_sizing: vectorcraft_svg::ImportSizing::Legacy,
             svg_open_restored: false,
