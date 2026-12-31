@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(unix)]
 use crate::folder_flush::flush_folder;
+use crate::unfinished::host_hash;
 #[cfg(windows)]
 pub use crate::windows_replace::keep_permissions;
 #[cfg(windows)]
@@ -147,7 +148,7 @@ pub fn write_atomic_with(path: &Path, fill: impl FnOnce(&mut File) -> io::Result
 }
 
 /// [`write_atomic_staged`] with a temporary file that has the replaced file's access control list,
-/// attributes and streams from the start ([`create_like`]).
+/// attributes and streams from the start. [`create_like`] clears the zone mark until replacement.
 #[cfg(windows)]
 fn write_keeping(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>, check: impl Fn() -> io::Result<()>) -> io::Result<()> {
     let target = resolve_link(path)?.target;
@@ -724,11 +725,21 @@ fn write_over(tmp: &Path, target: &Path, refused: io::Error, check: &dyn Fn() ->
     write_over_in(&over, refused)
 }
 
-/// Renames `tmp`, which holds whole content, to the extension `new`: [`Over::keep_tmp`].
+/// Renames `tmp`, which holds whole content, to the extension `new` ([`Over::keep_tmp`]), or copies it
+/// where the folder takes a new file and refuses the rename.
 pub(crate) fn keep_whole(tmp: &Path) -> PathBuf {
     let whole = tmp.with_extension("new");
-    let free = std::fs::symlink_metadata(&whole).is_err();
-    if free && std::fs::rename(tmp, &whole).is_ok() { whole } else { tmp.to_path_buf() }
+    if std::fs::symlink_metadata(&whole).is_ok() {
+        return tmp.to_path_buf();
+    }
+    if std::fs::rename(tmp, &whole).is_ok() {
+        return whole;
+    }
+    let copied = std::fs::copy(tmp, &whole).and_then(|_| OpenOptions::new().write(true).open(&whole)).and_then(|file| sync_file(&file));
+    // Best effort: one whole copy is enough, and a partial one is of no use.
+    let (kept, extra) = if copied.is_ok() { (whole.as_path(), tmp) } else { (tmp, whole.as_path()) };
+    let _ = std::fs::remove_file(extra);
+    kept.to_path_buf()
 }
 
 /// How [`write_over_in`] reaches its files: by their paths, or through a folder opened once
@@ -1396,7 +1407,7 @@ fn still_leads_to(path: &Path, began: &Resolved) -> io::Result<()> {
 }
 
 /// A fresh hidden name beside `target` (the same folder, so the rename stays on one volume).
-/// The `w` after the counter marks a temporary file that cleanup can consider for removal.
+/// A `w` and the host hash follow the counter so cleanup can identify this computer's saves.
 pub(crate) fn temp_path(target: &Path) -> io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     if target.file_name().is_none() {
@@ -1404,23 +1415,22 @@ pub(crate) fn temp_path(target: &Path) -> io::Result<PathBuf> {
     }
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = temp_stem(target).unwrap_or_else(|| SHORT_STEM.to_owned());
-    Ok(target.with_file_name(format!(".{name}.{}-{n}w.tmp", std::process::id())))
+    Ok(target.with_file_name(format!(".{name}.{}-{n}w{}.tmp", std::process::id(), host_hash())))
 }
 
 /// What [`temp_path`] writes for the name of a file whose own name is too long.
 const SHORT_STEM: &str = "vectorcraft";
 
 /// The part of [`temp_path`]'s name that says which file it is for. `None` for a file whose name leaves
-/// no room for the process id and counter at their maximum lengths, and for the name that stands for
-/// all of those.
+/// no room for the process ID, counter, and host hash, and for the name that stands for all of those.
 pub(crate) fn temp_stem(target: &Path) -> Option<String> {
     let name = target.file_name()?.to_string_lossy();
     (name.len() <= 180 && name != SHORT_STEM).then(|| name.into_owned())
 }
 
-/// The file that a save of `path` writes: where a link at `path` leads.
+/// The file that a save of `path` writes, including the name a dangling link gives it.
 pub(crate) fn file_there(path: &Path) -> io::Result<PathBuf> {
-    Ok(resolve_link(path)?.target)
+    resolve_link(path).map(|resolved| resolved.target).or_else(|_| linked_name(path))
 }
 
 /// The replacement keeps the replaced file's permissions, group and (Linux) access ACL: the same
@@ -1504,6 +1514,16 @@ mod tests {
                 2
             }
         }
+    }
+
+    #[test]
+    fn a_temporary_name_includes_the_host_hash() {
+        let path = temp_path(Path::new("doc.vectorcraft")).unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let prefix = format!(".doc.vectorcraft.{}-", std::process::id());
+        let suffix = format!("w{}.tmp", host_hash());
+        let counter = name.strip_prefix(&prefix).unwrap().strip_suffix(&suffix).unwrap();
+        assert!(!counter.is_empty() && counter.bytes().all(|b| b.is_ascii_digit()), "{name}");
     }
 
     #[test]
@@ -2798,7 +2818,7 @@ mod tests {
         let mut left = leftovers(&d, "doc.vectorcraft");
         left.sort();
         let [tmp, old] = left.as_slice() else { panic!("the new content and the old: {left:?}") };
-        assert!(old.ends_with("w.old") && tmp.ends_with("w.new"), "{left:?}");
+        assert!(old.ends_with(".old") && tmp.ends_with(".new"), "{left:?}");
         assert!(message.contains(tmp.as_str()) && message.contains(old.as_str()), "{message}");
         assert_eq!((std::fs::read(d.join(old)).unwrap(), std::fs::read(d.join(tmp)).unwrap()), (b"original".to_vec(), b"new".to_vec()));
         // A new file has nothing to keep, and a save that works leaves neither copy.

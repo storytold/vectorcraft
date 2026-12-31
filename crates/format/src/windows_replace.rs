@@ -10,12 +10,12 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use winsafe::co;
 
-use crate::atomic::{RecoveryError, create_private, held_by_other, keep_whole, temp_path, verbatim_if_long};
+use crate::atomic::{RecoveryError, create_private, held_by_other, keep_whole, sync_file, temp_path, verbatim_if_long};
 
 /// How often [`replace_file`] tries a file that another program holds open. A virus scanner opens a
 /// new file for a moment, and `ReplaceFileW` shares the replacement with nobody.
@@ -33,7 +33,8 @@ pub(crate) fn writable(target: &Path) -> io::Result<()> {
 
 /// Give the closed file `tmp` the access control list, attributes, creation time and named streams of
 /// `target`, which stays as it is. Nothing to keep when `target` isn't there. An error when `target`
-/// denies writing or any of them can't be kept; `tmp` may then have some of them, or be gone.
+/// denies writing or any of them can't be kept. `tmp` keeps its content when the copy back succeeds.
+/// If the copy back fails, the second name holds the content.
 pub fn keep_permissions(target: &Path, tmp: &Path) -> io::Result<()> {
     if let Err(e) = std::fs::symlink_metadata(target) {
         return if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) };
@@ -47,12 +48,18 @@ pub fn keep_permissions(target: &Path, tmp: &Path) -> io::Result<()> {
     }
     let other = temp_path(target)?;
     std::fs::hard_link(target, &other)?;
-    let kept = replace_file(&other, tmp, None).and_then(|()| std::fs::rename(&other, tmp)).and_then(|()| set_attributes(tmp));
-    if kept.is_err() {
-        // Best effort: the second name of a file that is whole under its own name.
+    if let Err(error) = replace_file(&other, tmp, None) {
         let _ = std::fs::remove_file(&other);
+        return Err(error);
     }
-    kept
+    if let Err(error) = std::fs::rename(&other, tmp) {
+        let copied = std::fs::copy(&other, tmp).and_then(|_| OpenOptions::new().write(true).open(tmp)).and_then(|file| sync_file(&file));
+        if copied.is_ok() {
+            let _ = std::fs::remove_file(&other);
+        }
+        return Err(error);
+    }
+    set_attributes(tmp)
 }
 
 /// A new file `tmp` that is about to replace `target`, with what [`keep_permissions`] keeps, so that
@@ -60,14 +67,22 @@ pub fn keep_permissions(target: &Path, tmp: &Path) -> io::Result<()> {
 /// is a plain new file, with the permissions its folder gives it until [`put`].
 pub(crate) fn create_like(tmp: &Path, target: &Path) -> io::Result<File> {
     drop(create_private(tmp)?);
-    if keep_permissions(target, tmp).is_ok()
-        && let Ok(file) = OpenOptions::new().write(true).open(tmp)
-    {
-        return Ok(file);
+    if keep_permissions(target, tmp).is_ok() {
+        // The save takes the zone mark that the document has at replacement time.
+        let _ = std::fs::remove_file(zone_mark(tmp));
+        if let Ok(file) = OpenOptions::new().write(true).open(tmp) {
+            return Ok(file);
+        }
     }
     // Best effort: `create_private` reports a file that is still there.
     let _ = std::fs::remove_file(tmp);
     create_private(tmp)
+}
+
+fn zone_mark(file: &Path) -> PathBuf {
+    let mut path = file.as_os_str().to_owned();
+    path.push(":Zone.Identifier");
+    path.into()
 }
 
 /// Put the closed file `tmp` in place of `target`, with what [`keep_permissions`] keeps as `target` has
@@ -146,7 +161,6 @@ fn os_error(e: co::ERROR) -> io::Error {
 mod tests {
     use std::io::Write as _;
     use std::os::windows::fs::MetadataExt as _;
-    use std::path::PathBuf;
     use std::process::Command;
 
     use super::*;
@@ -175,12 +189,6 @@ mod tests {
 
     fn me() -> String {
         std::env::var("USERNAME").unwrap()
-    }
-
-    fn zone_mark(file: &Path) -> PathBuf {
-        let mut path = file.as_os_str().to_owned();
-        path.push(":Zone.Identifier");
-        path.into()
     }
 
     fn names(folder: &Path) -> Vec<String> {
@@ -233,6 +241,24 @@ mod tests {
         })
         .unwrap();
         assert_eq!((std::fs::read(&path).unwrap(), access(&path)), (b"new".to_vec(), own));
+    }
+
+    /// The saved document stays unmarked when its zone mark is removed during the save.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
+    #[test]
+    fn a_zone_mark_removed_during_the_save_stays_removed() {
+        let dir = vectorcraft_testkit::TempDir::new("windows-zone-removed");
+        let path = dir.join("doc.vectorcraft");
+        let mark = zone_mark(&path);
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::write(&mark, ZONE).unwrap();
+        write_atomic_with(&path, |f| {
+            std::fs::remove_file(&mark)?;
+            f.write_all(b"new")
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read(&mark).unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 
     /// The temporary file has the private list of the document while the document is written.

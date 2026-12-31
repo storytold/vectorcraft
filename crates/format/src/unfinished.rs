@@ -1,14 +1,36 @@
-//! A save uses the stem `.{name}.{process}-{n}w` for its temporary and recovery files. The extension
+//! A save uses the stem `.{name}.{process}-{n}w{host}` for its temporary and recovery files. The extension
 //! is `tmp` for new content, `old` for a copy of the original content, or `new` for whole new content
-//! kept for recovery. The `w` marks a work in progress. Legacy stems omit it, and a legacy `.tmp`
-//! file can hold the only whole copy of the new content named in an error message.
+//! kept for recovery. The host hash identifies which computer can clean up a `.tmp` file.
+//! Legacy stems omit the hash, and some omit the `w` too. Cleanup keeps both forms.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use crate::atomic::{file_there, temp_stem};
+
+/// The eight-digit FNV-1a hash of this computer's name.
+pub(crate) fn host_hash() -> &'static str {
+    static HOST_HASH: OnceLock<String> = OnceLock::new();
+    HOST_HASH.get_or_init(|| {
+        #[cfg(windows)]
+        let computer = std::env::var_os("COMPUTERNAME").unwrap_or_default();
+        #[cfg(windows)]
+        let name = computer.to_string_lossy();
+        #[cfg(windows)]
+        let bytes = name.as_bytes();
+        #[cfg(unix)]
+        let computer = rustix::system::uname();
+        #[cfg(unix)]
+        let bytes = computer.nodename().to_bytes();
+        #[cfg(not(any(windows, unix)))]
+        let bytes = b"";
+
+        let hash = bytes.iter().fold(0x811c_9dc5_u32, |hash, &byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193));
+        format!("{hash:08x}")
+    })
+}
 
 /// How much older than the saved file a temporary file is before it is removed.
 const MIN_AGE: Duration = Duration::from_secs(60 * 60);
@@ -23,8 +45,9 @@ struct Left {
     save: String,
     process: u32,
     ext: Ext,
-    /// Whether the counter ends in `w`. Only marked `.tmp` files qualify for cleanup.
+    /// Whether the name marks this computer's save.
     disposable: bool,
+    legacy_unmarked: bool,
     modified: Option<SystemTime>,
 }
 
@@ -35,19 +58,22 @@ enum Ext {
     Old,
 }
 
-/// Returns the process ID, extension, and whether the counter ends in `w` for a save file of `stem`.
-fn parts(name: &str, stem: &str) -> Option<(u32, Ext, bool)> {
+/// Returns the process ID, extension, and whether the name is local or unmarked.
+fn parts(name: &str, stem: &str) -> Option<(u32, Ext, bool, bool)> {
     let (id, ext) = name.strip_prefix('.')?.strip_prefix(stem)?.strip_prefix('.')?.split_once('.')?;
     let (process, n) = id.split_once('-')?;
-    let counter = n.strip_suffix('w');
-    counter.unwrap_or(n).parse::<u64>().ok()?;
+    let (counter, host) = n.split_once('w').map_or((n, None), |(counter, host)| (counter, Some(host)));
+    counter.parse::<u64>().ok()?;
+    if host.is_some_and(|host| !host.is_empty() && (host.len() != 8 || !host.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))) {
+        return None;
+    }
     let ext = match ext {
         "tmp" => Ext::Tmp,
         "new" => Ext::New,
         "old" => Ext::Old,
         _ => return None,
     };
-    Some((process.parse().ok()?, ext, counter.is_some()))
+    Some((process.parse().ok()?, ext, host == Some(host_hash()), host.is_none()))
 }
 
 fn folder_of(target: &Path) -> &Path {
@@ -63,22 +89,22 @@ fn left_in(folder: &Path, stem: &str, may_read: &dyn Fn(&Path) -> bool) -> Vec<L
     let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
     let left = entries.take(MAX_ENTRIES).flatten().filter_map(|entry| {
         let name = entry.file_name().into_string().ok()?;
-        let (process, ext, disposable) = parts(&name, stem)?;
+        let (process, ext, disposable, legacy_unmarked) = parts(&name, stem)?;
         if !may_read(&entry.path()) {
             return None;
         }
         let about = entry.metadata().ok().filter(std::fs::Metadata::is_file)?;
         let save = Path::new(&name).file_stem()?.to_str()?.to_owned();
-        Some(Left { path: entry.path(), save, process, ext, disposable, modified: about.modified().ok() })
+        Some(Left { path: entry.path(), save, process, ext, disposable, legacy_unmarked, modified: about.modified().ok() })
     });
     left.collect()
 }
 
 /// Whole or partial copies of the file at `path` that a save left when it was cut short, newest first:
 /// beside the file, and in the system's temporary folder, where the name alone says which file they
-/// are of. A temporary file counts when the old content was copied aside too, or when its process no
-/// longer runs. This applies to both marked and legacy names. Only folders and files that `may_read`
-/// allows are looked at.
+/// are of. A temporary file counts when it has an `.old` partner. If its process no longer runs,
+/// it also counts if its name has this computer's hash or no `w`. Only folders and files that
+/// `may_read` allows are looked at.
 pub fn copies_left_by_a_save(path: &Path, may_read: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let target = file_there(path).unwrap_or_else(|_| path.to_path_buf());
     let Some(stem) = temp_stem(&target) else { return Vec::new() };
@@ -89,15 +115,13 @@ pub fn copies_left_by_a_save(path: &Path, may_read: impl Fn(&Path) -> bool) -> V
         left.extend(left_in(&elsewhere, &stem, &may_read));
     }
     let copied: HashSet<_> = left.iter().filter(|l| l.ext == Ext::Old).map(|l| l.save.clone()).collect();
-    left.retain(|l| l.ext != Ext::Tmp || copied.contains(&l.save) || !process_runs(l.process));
+    left.retain(|l| l.ext != Ext::Tmp || copied.contains(&l.save) || ((l.disposable || l.legacy_unmarked) && !process_runs(l.process)));
     left.sort_by_key(|l| std::cmp::Reverse(l.modified));
     left.into_iter().map(|l| l.path).collect()
 }
 
-/// Removes marked `.tmp` files beside `path` if the save process has ended and no `.old` copy exists.
-/// Cleanup keeps legacy `.tmp` files and recovery files with the `.old` or `.new` extension.
-/// A shared folder can receive writes from another computer, so a candidate must be more than an
-/// hour older than the saved file.
+/// Removes this computer's `.tmp` files beside `path` if the process has ended and no `.old` copy exists.
+/// A candidate must be more than an hour older than the saved file.
 /// The first call for a file in this process looks at its folder. Nothing is removed unless `may_read`
 /// allows the file itself and the system's temporary folder, where the old content can be, and
 /// `may_write` is asked about each file. Best effort.
@@ -160,15 +184,22 @@ mod tests {
         child.id()
     }
 
+    fn foreign_hash() -> &'static str {
+        if host_hash() == "00000000" { "00000001" } else { "00000000" }
+    }
+
     #[test]
     fn only_the_names_a_save_gives_are_its_files() {
         let of_doc = |name: &str| parts(name, "doc.vectorcraft");
-        assert_eq!(of_doc(".doc.vectorcraft.41-7.tmp"), Some((41, Ext::Tmp, false)));
-        assert_eq!(of_doc(".doc.vectorcraft.41-7.old"), Some((41, Ext::Old, false)));
-        assert_eq!(of_doc(".doc.vectorcraft.41-7.new"), Some((41, Ext::New, false)));
-        assert_eq!(of_doc(".doc.vectorcraft.41-7w.tmp"), Some((41, Ext::Tmp, true)));
-        assert_eq!(of_doc(".doc.vectorcraft.41-7w.old"), Some((41, Ext::Old, true)));
-        assert_eq!(of_doc(".doc.vectorcraft.41-7w.new"), Some((41, Ext::New, true)));
+        let host = host_hash();
+        assert_eq!(of_doc(".doc.vectorcraft.41-7.tmp"), Some((41, Ext::Tmp, false, true)));
+        assert_eq!(of_doc(".doc.vectorcraft.41-7.old"), Some((41, Ext::Old, false, true)));
+        assert_eq!(of_doc(".doc.vectorcraft.41-7.new"), Some((41, Ext::New, false, true)));
+        assert_eq!(of_doc(".doc.vectorcraft.41-7w.tmp"), Some((41, Ext::Tmp, false, false)));
+        assert_eq!(of_doc(&format!(".doc.vectorcraft.41-7w{host}.tmp")), Some((41, Ext::Tmp, true, false)));
+        assert_eq!(of_doc(&format!(".doc.vectorcraft.41-7w{host}.old")), Some((41, Ext::Old, true, false)));
+        assert_eq!(of_doc(&format!(".doc.vectorcraft.41-7w{host}.new")), Some((41, Ext::New, true, false)));
+        assert_eq!(of_doc(&format!(".doc.vectorcraft.41-7w{}.tmp", foreign_hash())), Some((41, Ext::Tmp, false, false)));
         for name in [
             "doc.vectorcraft",
             "doc.vectorcraft.41-7.tmp",
@@ -198,21 +229,24 @@ mod tests {
             name
         };
         let old = MIN_AGE * 2;
-        let removed = leave(format!(".doc.vectorcraft.{gone}-1w.tmp"), old);
-        let refused = leave(format!(".doc.vectorcraft.{gone}-2w.tmp"), old);
+        let host = host_hash();
+        let removed = leave(format!(".doc.vectorcraft.{gone}-1w{host}.tmp"), old);
+        let refused = leave(format!(".doc.vectorcraft.{gone}-2w{host}.tmp"), old);
         let mut kept = vec![
-            leave(format!(".doc.vectorcraft.{me}-3w.tmp"), old),
-            leave(format!(".doc.vectorcraft.{gone}-4w.tmp"), MIN_AGE / 2),
-            leave(format!(".doc.vectorcraft.{gone}-5w.tmp"), old),
-            leave(format!(".doc.vectorcraft.{gone}-5w.old"), old),
-            leave(format!(".doc.vectorcraft.{gone}-6w.new"), old),
-            leave(format!(".other.vectorcraft.{gone}-7w.tmp"), old),
+            leave(format!(".doc.vectorcraft.{me}-3w{host}.tmp"), old),
+            leave(format!(".doc.vectorcraft.{gone}-4w{host}.tmp"), MIN_AGE / 2),
+            leave(format!(".doc.vectorcraft.{gone}-5w{host}.tmp"), old),
+            leave(format!(".doc.vectorcraft.{gone}-5w{host}.old"), old),
+            leave(format!(".doc.vectorcraft.{gone}-6w{host}.new"), old),
+            leave(format!(".other.vectorcraft.{gone}-7w{host}.tmp"), old),
             leave(format!(".doc.vectorcraft.{gone}-9.tmp"), old),
+            leave(format!(".doc.vectorcraft.{gone}-10w{}.tmp", foreign_hash()), old),
+            leave(format!(".doc.vectorcraft.{gone}-11w.tmp"), old),
             "doc.vectorcraft".to_owned(),
         ];
         kept.push(refused.clone());
-        // One whose old content is in the system's temporary folder.
-        let name = format!(".doc.vectorcraft.{gone}-8w");
+        // This save keeps its old content in the system's temporary folder.
+        let name = format!(".doc.vectorcraft.{gone}-8w{host}");
         kept.push(leave(format!("{name}.tmp"), old));
         let elsewhere = std::env::temp_dir().join(format!("{name}.old"));
         std::fs::write(&elsewhere, b"old").unwrap();
@@ -232,16 +266,41 @@ mod tests {
         let path = dir.join("copies-of-a-cut-save.vectorcraft");
         let file = |rest: String| dir.join(format!(".copies-of-a-cut-save.vectorcraft.{rest}"));
         let (me, gone) = (std::process::id(), ended());
-        // A save of this process that is under way, with nothing copied aside.
-        std::fs::write(file(format!("{me}-0w.tmp")), b"writing").unwrap();
+        let (host, foreign) = (host_hash(), foreign_hash());
+        std::fs::write(file(format!("{me}-0w{host}.tmp")), b"writing").unwrap();
+        std::fs::write(file(format!("{gone}-0w{foreign}.tmp")), b"foreign").unwrap();
+        std::fs::write(file(format!("{gone}-0w.tmp")), b"legacy").unwrap();
         std::fs::write(dir.join(format!(".other.vectorcraft.{gone}-0.tmp")), b"another file").unwrap();
         let copies = || copies_left_by_a_save(&path, |file| file.starts_with(&*dir));
         assert_eq!(copies(), Vec::<PathBuf>::new());
-        let left = [format!("{me}-1w.tmp"), format!("{me}-1w.old"), format!("{gone}-2.tmp"), format!("{gone}-3w.new")].map(file);
+        let left = [
+            format!("{me}-1w{host}.tmp"),
+            format!("{me}-1w{host}.old"),
+            format!("{gone}-2.tmp"),
+            format!("{gone}-3w{host}.new"),
+            format!("{gone}-4w{host}.tmp"),
+            format!("{gone}-5w{foreign}.tmp"),
+            format!("{gone}-5w{foreign}.old"),
+        ]
+        .map(file);
         for copy in &left {
             std::fs::write(copy, b"whole").unwrap();
         }
         let found: HashSet<_> = copies().into_iter().map(|p| p.file_name().unwrap().to_owned()).collect();
         assert_eq!(found, left.iter().map(|p| p.file_name().unwrap().to_owned()).collect());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_finds_copies_beside_its_target() {
+        let dir = vectorcraft_testkit::TempDir::new("copies-of-dangling-link");
+        let folder = dir.join("documents");
+        std::fs::create_dir(&folder).unwrap();
+        let link = dir.join("link.vectorcraft");
+        std::os::unix::fs::symlink("documents/doc.vectorcraft", &link).unwrap();
+        let folder = folder.canonicalize().unwrap();
+        let copy = folder.join(format!(".doc.vectorcraft.{}-1w{}.old", std::process::id(), host_hash()));
+        std::fs::write(&copy, b"old").unwrap();
+        assert_eq!(copies_left_by_a_save(&link, |path| path.starts_with(&folder)), [copy]);
     }
 }

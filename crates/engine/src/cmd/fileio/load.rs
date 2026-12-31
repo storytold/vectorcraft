@@ -3372,10 +3372,10 @@ fn read_source_for_open(
     ask: bool,
 ) -> Result<ReadFile> {
     let path = from.path.clone();
-    read_source(name, input, from, p, update_links, low_res_proxy_eps, ask).map_err(|e| super::naming_kept_copies(path.as_deref(), e))
+    read_opened_source(name, input, from, p, update_links, low_res_proxy_eps, ask).map_err(|e| super::naming_kept_copies(path.as_deref(), e))
 }
 
-fn read_source(
+fn read_opened_source(
     name: &str,
     input: FileSource<'_>,
     from: ReadFrom,
