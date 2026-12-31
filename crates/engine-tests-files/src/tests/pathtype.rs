@@ -520,6 +520,63 @@ fn type_on_a_path_made_with_the_type_tool_has_brackets_at_once() {
     }
 }
 
+/// Arabic starts at the right end of an open span, while Latin starts at the left end.
+/// On a circle the first Arabic letter ends at the start bracket.
+#[test]
+fn arabic_type_on_a_path_starts_at_the_right_to_left_end() {
+    const FAMILY: &str = "Path Direction Test";
+    const LETTER_WIDTH: f64 = 12.0;
+    const TOLERANCE: f64 = 0.01;
+    let db = vectorcraft_text::FontDb::global();
+    let info = vectorcraft_text::FileFontInfo {
+        family: FAMILY.into(),
+        style: "Regular".into(),
+        postscript: "PathDirectionTest-Regular".into(),
+        ascent: 800.0,
+        descent: -200.0,
+        fs_type: None,
+    };
+    let outline = Rect::new(0.0, 0.0, 500.0, 250.0).to_path(0.1);
+    let glyphs: Vec<_> = "سكةLatin".chars().map(|ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 500.0 }).collect();
+    assert_eq!(db.add_font(vectorcraft_text::build_file_font(&info, &glyphs).unwrap()), 1);
+
+    let make = |s: &mut Session, d: &str, at: [f64; 2], text: &str| {
+        let pid = s.execute("path.create", &json!({ "d": d })).unwrap()["id"].as_u64().unwrap();
+        let r = s.execute("text.createInPath", &json!({"path": pid, "mode": "onPath", "text": text, "size": 24, "at": at, "font": FAMILY})).unwrap();
+        NodeId(r["id"].as_u64().unwrap())
+    };
+    let mut s = session();
+    let line = "M100 300 L500 300";
+    let id = make(&mut s, line, [100.0, 300.0], "سكة");
+    let b = ink(&s, id);
+    assert!((b.x1 - 500.0).abs() < TOLERANCE && (b.x0 - (500.0 - 3.0 * LETTER_WIDTH)).abs() < TOLERANCE, "{b:?}");
+    let id = make(&mut s, line, [100.0, 300.0], "Latin");
+    let b = ink(&s, id);
+    assert!((b.x0 - 100.0).abs() < TOLERANCE && (b.x1 - (100.0 + 5.0 * LETTER_WIDTH)).abs() < TOLERANCE, "{b:?}");
+    let id = make(
+        &mut s,
+        "M300 100 C355 100 400 145 400 200 C400 255 355 300 300 300 C245 300 200 255 200 200 C200 145 245 100 300 100 Z",
+        [300.0, 100.0],
+        "سكة",
+    );
+    let t = text(&s, id);
+    let l = vectorcraft_text::layout(db, &t);
+    assert_eq!(l.glyphs.len(), 3);
+    let start = Point::new(300.0, 100.0);
+    let nearest = l
+        .glyphs
+        .iter()
+        .filter(|g| !g.outline.elements().is_empty())
+        .min_by(|a, b| {
+            let d = |g: &vectorcraft_text::PositionedGlyph| (t.xf * g.outline.bounding_box().center()).distance(start);
+            d(a).total_cmp(&d(b))
+        })
+        .expect("the letters have ink");
+    assert_eq!(nearest.byte, 0, "the first letter sits by the start bracket");
+    let gap = nearest.outline.elements().iter().filter_map(|el| el.end_point()).map(|p| (t.xf * p).distance(start)).fold(f64::INFINITY, f64::min);
+    assert!(gap < TOLERANCE, "the first letter ends {gap} pt from the start bracket");
+}
+
 /// Press and release `tool` at `p`.
 fn click(s: &mut Session, tool: &str, p: Point) {
     let v = ViewInfo::default();

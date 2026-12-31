@@ -6,13 +6,16 @@
 //! block, placed by an INSERT.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, Point, Rect, Shape, Vec2};
 use kurbo::{ParamCurveArclen, PathEl};
 use vectorcraft_color::{GradientPaint, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::inks::shown_rgb8;
-use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, Node, NodeKind, StrokeLayer, SymbolBoxes, TextKind, TextObject, Unit};
+use vectorcraft_doc::{
+    AppearanceItem, Dash, Document, ImageObject, Node, NodeKind, RepeatKind, StrokeLayer, SymbolBoxes, TextKind, TextObject, Unit,
+};
 use vectorcraft_effects::preview::encloses_area;
 use vectorcraft_effects::stroke;
 
@@ -486,6 +489,15 @@ const MAX_POINTS: usize = if cfg!(test) { 100_000 } else { 4_000_000 };
 const MAX_FLATTEN_SEGMENTS: usize = 4 * MAX_POINTS;
 
 const SYMBOLS_LEFT_OUT: &str = "symbols placed inside symbols hold too many objects for DXF: the instances past that were left out";
+/// The warning for symbol instances past [`MAX_NEST`].
+pub(crate) const NESTED: &str = "symbols nested more than 8 deep in symbols and brush art are left out";
+/// The warning for brush art past [`MAX_NEST`] that [`DEEP_BRUSH_WORK`] ends the check of.
+pub(crate) const NESTED_UNCHECKED: &str =
+    "symbols nested more than 8 deep in brush art may have been left out: the brush art is too large to check in full";
+
+/// The most objects, anchors and bytes of type an export makes of brush art past [`MAX_NEST`] to find
+/// the symbols in it, the evaluated art of the live objects in it included.
+const DEEP_BRUSH_WORK: usize = 100_000;
 
 /// Do the dashes of `d` start at the start of their pattern, as a linetype's do? A pattern of
 /// odd length repeats twice in its linetype.
@@ -661,6 +673,11 @@ pub(crate) struct Scene<'a> {
     /// Objects the symbol instances written held, together
     /// ([`vectorcraft_doc::MAX_SYMBOL_NODES`]).
     symbol_nodes: u64,
+    /// What is left of [`DEEP_BRUSH_WORK`].
+    deep_brush_left: usize,
+    /// Whether the own art of each brush met past [`MAX_NEST`] shows a symbol, by the address of the
+    /// brush, which is kept with it ([`Self::brush_shows_symbol`]).
+    deep_brushes: HashMap<*const vectorcraft_brush::Brush, (Arc<vectorcraft_brush::Brush>, bool)>,
 }
 
 impl<'a> Scene<'a> {
@@ -703,6 +720,8 @@ impl<'a> Scene<'a> {
             symbol_nodes: crate::expansion_test::initial_used(),
             #[cfg(not(test))]
             symbol_nodes: 0,
+            deep_brush_left: DEEP_BRUSH_WORK,
+            deep_brushes: HashMap::new(),
         }
     }
 
@@ -870,7 +889,7 @@ impl<'a> Scene<'a> {
                     // Spent: no more instances are looked at, so what's left costs nothing.
                     self.warn(SYMBOLS_LEFT_OUT);
                 } else if let Some(sym) = doc.symbols.iter().find(|s| &s.name == symbol)
-                    && self.nest < MAX_NEST
+                    && self.fits_nesting()
                 {
                     // Symbols holding instances of symbols are written in full for each instance,
                     // empty or not: every instance's art counts against one budget for the export.
@@ -927,6 +946,16 @@ impl<'a> Scene<'a> {
         if off && !written && self.cropped == cropped {
             self.count_cropped(n);
         }
+    }
+
+    /// Whether the art of one more symbol can be written inside the art being written: not past
+    /// [`MAX_NEST`], with a warning.
+    fn fits_nesting(&mut self) -> bool {
+        let fits = self.nest < MAX_NEST;
+        if !fits {
+            self.warn(NESTED);
+        }
+        fits
     }
 
     /// The art that live object `n` is written as, with the fills and strokes of the groups in it as
@@ -1341,9 +1370,14 @@ impl<'a> Scene<'a> {
     }
 
     /// Write stroke `st` along `bp` as its brush art, piece by piece. `false`: it is not written as
-    /// brush art (no brush the document has, [`Preserve::Editability`], art nested too deep).
+    /// brush art (no brush the document has, [`Preserve::Editability`], art nested too deep, with a
+    /// warning when that art holds symbols).
     fn brush_stroke(&mut self, bp: &BezPath, st: &StrokeLayer) -> bool {
-        if self.o.preserve != Preserve::Appearance || st.brush.is_none() || self.nest >= MAX_NEST {
+        if self.o.preserve != Preserve::Appearance || st.brush.is_none() {
+            return false;
+        }
+        if self.nest >= MAX_NEST {
+            self.warn_deep_brush_symbols(bp, st);
             return false;
         }
         let Some(art) = self.brush_art(bp, st) else { return false };
@@ -1360,6 +1394,123 @@ impl<'a> Scene<'a> {
         let doc = self.doc;
         let b = self.brushes.stroke(doc, st)?;
         Some(vectorcraft_brush::stroke_pieces(doc, &b, bp, st))
+    }
+
+    /// Warn when the brush art of stroke `st` along `bp`, left out past [`MAX_NEST`], would write a
+    /// symbol. The pieces are made only for a brush whose own art shows an instance of a symbol the
+    /// document has. When [`DEEP_BRUSH_WORK`] is spent before a symbol is found, the warning is
+    /// [`NESTED_UNCHECKED`], and later strokes are not checked.
+    fn warn_deep_brush_symbols(&mut self, bp: &BezPath, st: &StrokeLayer) {
+        let opacity = st.opacity.clamp(0.0, 1.0);
+        if self.warned(NESTED) || self.deep_brush_left == 0 || self.left_out(opacity) {
+            return;
+        }
+        let doc = self.doc;
+        let Some(brush) = self.brushes.stroke(doc, st) else { return };
+        let found = self.brush_shows_symbol(&brush) && {
+            let pieces = vectorcraft_brush::stroke_pieces_within(doc, &brush, bp, st, &mut self.deep_brush_left);
+            pieces.iter().any(|piece| self.shows_symbol(piece, self.opacity * opacity, true, true))
+        };
+        if found {
+            self.warn(NESTED);
+        } else if self.deep_brush_left == 0 {
+            self.warn(NESTED_UNCHECKED);
+        }
+    }
+
+    /// Whether the own art of `brush` shows a symbol ([`Self::shows_symbol`]), looked at once for all
+    /// the strokes that draw with it.
+    fn brush_shows_symbol(&mut self, brush: &Arc<vectorcraft_brush::Brush>) -> bool {
+        let key = Arc::as_ptr(brush);
+        if let Some((_, shows)) = self.deep_brushes.get(&key) {
+            return *shows;
+        }
+        let shows = brush.art().into_iter().any(|art| self.shows_symbol(art, 1.0, true, false));
+        self.deep_brushes.insert(key, (brush.clone(), shows));
+        shows
+    }
+
+    /// Whether `n`, brush art in containers at `opacity`, shows an instance of a symbol the document
+    /// has. `force` as in [`Self::node`]. `placed`: `n` is a piece along a stroke, so clipping paths and
+    /// the region of a cropped drawing can hide the instance. They are not tested in the brush's own art.
+    fn shows_symbol(&mut self, n: &Node, opacity: f32, force: bool, placed: bool) -> bool {
+        #[cfg(test)]
+        crate::expansion_test::look_at();
+        let opacity = opacity * n.opacity.clamp(0.0, 1.0);
+        // As in [`Self::left_out`], and hidden layers are written, switched off.
+        let clear = !self.o.version.true_color() && opacity <= 0.0;
+        if (!force && !n.visible && !n.is_layer()) || n.is_template() || clear {
+            return false;
+        }
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => self.doc.symbols.iter().any(|s| &s.name == symbol) && !(placed && self.off_region(n)),
+            _ if vectorcraft_doc::live::is_live(n) => self.live_shows_symbol(n, opacity, placed),
+            _ => {
+                let children = n.children().map_or(&[][..], |c| c);
+                let region = self.o.crop.then_some(self.o.region);
+                let shows = |c: &Arc<Node>| self.shows_symbol(c, opacity, false, placed);
+                match (placed && n.clips()).then(|| vectorcraft_doc::split_clipping_path(children)).flatten() {
+                    Some((clip, mut rest)) => rest.any(shows) && clip_shows(region, || vectorcraft_effects::clip_outline(clip)),
+                    None => children.iter().any(shows),
+                }
+            }
+        }
+    }
+
+    /// [`Self::shows_symbol`] for live object `n`, whose members are at `opacity`. It is written as its
+    /// evaluated art, which is made within [`DEEP_BRUSH_WORK`] where the members do not tell: copies and
+    /// steps can lie on the region when the members do not, a blend's steps show its hidden members, a
+    /// Repeater does not draw every member, an envelope holds its symbols as bent paths, and a placed
+    /// file has no members here.
+    fn live_shows_symbol(&mut self, n: &Node, opacity: f32, placed: bool) -> bool {
+        let mut holds = false;
+        n.walk(&mut |c| holds |= matches!(c.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_)));
+        if !holds || (placed && self.off_region(n)) {
+            return false;
+        }
+        let draws_members = match &n.kind {
+            NodeKind::Envelope { .. } => false,
+            NodeKind::Repeat(r) => !matches!(r.kind, RepeatKind::Repeater(_)),
+            _ => true,
+        };
+        if draws_members && !(placed && self.o.crop) {
+            if n.children().into_iter().flatten().any(|c| self.shows_symbol(c, opacity, false, placed)) {
+                return true;
+            }
+            if !matches!(n.kind, NodeKind::Blend { .. } | NodeKind::PlacedDocument(_)) {
+                return false;
+            }
+        }
+        let Some(art) = self.deep_live_art(n) else { return false };
+        art.children().into_iter().flatten().any(|c| self.shows_symbol(c, opacity, false, placed))
+    }
+
+    /// The evaluated art of live object `n` in brush art past [`MAX_NEST`], taken off what is left of
+    /// [`DEEP_BRUSH_WORK`]. `None`, with nothing left, when it does not fit.
+    fn deep_live_art(&mut self, n: &Node) -> Option<Node> {
+        /// The bytes of the type in `n`, and those of the longest type object.
+        fn type_bytes(n: &Node) -> (usize, usize) {
+            let (mut all, mut longest) = (0usize, 0usize);
+            n.walk(&mut |c| {
+                if let NodeKind::Text(t) = &c.kind {
+                    let size = vectorcraft_brush::type_size(t);
+                    all = all.saturating_add(size);
+                    longest = longest.max(size);
+                }
+            });
+            (all, longest)
+        }
+        // The evaluation counts objects and anchors, and any object it makes can be the longest type.
+        let each = type_bytes(n).1.saturating_add(1);
+        let room = self.deep_brush_left / each;
+        let mut left = room;
+        let art = vectorcraft_effects::expand_live_deep_to_check(self.doc, n, &mut left);
+        self.deep_brush_left = art.as_ref().map_or(0, |art| {
+            // The type of placed files is known once their art is made.
+            let spent = ((room - left) * each).max(type_bytes(art).0);
+            self.deep_brush_left.saturating_sub(spent)
+        });
+        art
     }
 
     /// A filled area as its outlines followed by a solid hatch (R12, or with hatches left out: the
@@ -1967,6 +2118,28 @@ fn testing_a_clip_against_the_region_reports_no_lobes() {
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+    use vectorcraft_doc::{CharStyle, NodeId, RepeatSpec};
+
+    /// The copies of type in brush art past the nesting limit come off the work limit of the check with
+    /// their bytes. Copies that do not fit are not made, and leave nothing for later strokes.
+    #[test]
+    fn copies_of_type_in_deep_brush_art_come_off_the_work_limit() {
+        let (doc, options) = (Document::new(100.0, 100.0), DxfOptions::default());
+        let made = |bytes: usize, rows: u32| {
+            let text = TextObject::point(Point::ZERO, &"a".repeat(bytes), CharStyle::default());
+            let source = vec![Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(text))))];
+            let (h_spacing, v_spacing, cols) = (0.0, 0.0, 1);
+            let kind = RepeatKind::Grid { h_spacing, v_spacing, rows, cols, grid_type: Default::default(), flip_rows: false, flip_cols: false };
+            let repeat = Node::new(NodeId(2), NodeKind::Repeat(RepeatSpec { kind, source }));
+            let mut scene = Scene::new(&doc, &options);
+            let copies = scene.deep_live_art(&repeat).map(|art| art.children().map_or(0, Vec::len));
+            (copies, DEEP_BRUSH_WORK - scene.deep_brush_left)
+        };
+        let (copies, spent) = made(1000, 10);
+        assert_eq!(copies, Some(10));
+        assert!((10_000..DEEP_BRUSH_WORK).contains(&spent), "{spent} spent on 10 copies of 1000 bytes");
+        assert_eq!(made(1000, 200), (None, DEEP_BRUSH_WORK));
+    }
 
     #[test]
     fn flattening_a_path_of_huge_curves_stops_at_its_budget() {

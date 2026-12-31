@@ -228,6 +228,18 @@ impl Document {
             && self.same_replaced_placed_art(other)
     }
 
+    /// Is this document, which an edit made from `before`, the same as `before`? Besides what `==`
+    /// compares, an ID taken for a new object, a link given to an object again
+    /// ([`crate::links::LinksGiven::new_since`]) and art given to a placed file ([`Self::set_placed_art`])
+    /// count as changes. Objects and resources that the two versions share are not read, and the first
+    /// part that differs ends the comparison.
+    pub fn unchanged_since(&self, before: &Self) -> bool {
+        self.next_id == before.next_id
+            && self.link_given.new_since(&before.link_given).is_empty()
+            && self.same_replaced_placed_art(before)
+            && *self == *before
+    }
+
     /// The retained ID for this node while its name or custom ID still yields `base`.
     pub fn svg_source_id(&self, node: NodeId, base: &str) -> Option<&str> {
         let index = self.svg_source_ids.binary_search_by_key(&node, |entry| entry.node).ok()?;

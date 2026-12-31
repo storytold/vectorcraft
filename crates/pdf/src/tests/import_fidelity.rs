@@ -3530,6 +3530,17 @@ fn text_becomes_point_type() {
     assert!(all(&r.document).iter().any(|n| n.name.as_deref() == Some("<Text Outlines>")));
 }
 
+/// Type kept as outlines is one path, also with round letters that its font draws with few long curves.
+#[test]
+fn a_line_with_round_letters_is_one_path_of_outlines() {
+    for text in ["Notice", "SOS @ 8&"] {
+        let content = format!("BT /F1 12 Tf 10 30 Td ({text}) Tj ET");
+        let r = open_with(&one_page(&content, HELVETICA, &[]), |o| o.text_as = TextAs::Outlines);
+        let paths = all(&r.document).iter().filter(|n| n.name.as_deref() == Some("<Text Outlines>")).count();
+        assert_eq!(paths, 1, "{text}");
+    }
+}
+
 #[test]
 fn character_spacing_does_not_become_spaces() {
     for size in [12.0, 13.0, 14.0, 15.0] {
@@ -4688,6 +4699,226 @@ fn a_form_drawn_over_and_over_stops_at_the_import_s_objects() {
     let cut = open_within(1000);
     assert_eq!(paths(&cut), 1000);
     assert!(left_out(&cut), "{:?}", cut.warnings);
+}
+
+/// An open path of 321 points in a box of 20 × 20 pt, which counts as 20 objects besides its own.
+fn long_path() -> String {
+    let lines: String = (1..=320).map(|i| format!("{} {} l ", i % 20, i / 20)).collect();
+    format!("0 0 m {lines}")
+}
+
+/// How many paths other than clipping paths the import of `bytes` makes within `limit` objects, how many
+/// of them have a stroke, and whether it says that it left the rest out.
+fn paths_within(limit: usize, bytes: &[u8]) -> (usize, usize, bool) {
+    let r = read_within(limit, bytes);
+    let mut paths = all(&r.document);
+    paths.retain(|n| matches!(n.kind, NodeKind::Path { clipping: false, .. }));
+    let stroked = paths.iter().filter(|n| n.appearance.stroke().is_some()).count();
+    (paths.len(), stroked, r.warnings.iter().any(|w| w == crate::import::TOO_MANY_OBJECTS))
+}
+
+/// A long path drawn over and over counts for its points at each drawing, also as a clip round other
+/// art and as a path that the file only clips to. The drawings past the limit are left out.
+#[test]
+fn a_long_path_drawn_over_and_over_is_charged_for_its_points() {
+    let long = long_path();
+    let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", &format!("{long}f"));
+    let filled = one_page(&"/F Do ".repeat(100), &format!("/XObject << /F {} 0 R >>", first_extra(1)), &[&form]);
+    let clipping = one_page(&format!("q {long}W n 1 0 0 rg 0 0 20 20 re f Q ").repeat(100), "", &[]);
+    let unpainted = one_page(&format!("q {long}W n q {long}W n Q Q ").repeat(100), "", &[]);
+    for (case, bytes) in [("filled", filled), ("clipping", clipping), ("unpainted", unpainted)] {
+        assert_eq!(paths_within(10_000, &bytes), (100, 0, false), "{case}");
+        // Each drawing takes 21 objects.
+        assert_eq!(paths_within(500, &bytes), (23, 0, true), "{case}");
+    }
+}
+
+/// The points of a path count once when its fill and its stroke become one object, and those of a clip
+/// with nothing in it don't count.
+#[test]
+fn the_points_of_a_path_the_art_does_not_keep_are_not_charged() {
+    let long = long_path();
+    let both = one_page(&format!("{long}B ").repeat(10), "", &[]);
+    assert_eq!(paths_within(210, &both), (10, 10, false));
+    // With room for one of the clips at a time, and for none of them.
+    let empty_clips = one_page(&format!("{}0 0 5 5 re f", format!("q {long}W n Q ").repeat(100)), "", &[]);
+    for limit in [50, 1] {
+        assert_eq!(paths_within(limit, &empty_clips), (1, 0, false), "{limit}");
+    }
+    let followed_by_short = one_page(&format!("{long}f 0 0 5 5 re f"), "", &[]);
+    assert_eq!(paths_within(20, &followed_by_short), (1, 0, true));
+}
+
+/// A dashed mesh stroke counts the points of its clip even when its centerline is short.
+#[test]
+fn a_dashed_mesh_stroke_is_charged_for_its_outline() {
+    let s = first_extra(1);
+    let sh = stream(COONS_MESH, &hex(&coons_patch()));
+    let resources = format!("/Pattern << /P0 << /PatternType 2 /Shading {s} 0 R >> >>");
+    let bytes = one_page("/Pattern CS /P0 SCN 2 w [0.5 0.5] 0 d 10 50 m 90 50 l S", &resources, &[&sh]);
+    let report = open_with(&bytes, |_| {});
+    assert!(!report.warnings.iter().any(|w| w == crate::import::TOO_MANY_OBJECTS));
+    assert!(all(&report.document).iter().any(|n| match &n.kind {
+        NodeKind::Group { children, clip: true } => match children.as_slice() {
+            [clip, mesh] if matches!(mesh.kind, NodeKind::Mesh(_)) => {
+                clip.path_data().is_some_and(|path| path.to_bezpath().elements().len() >= 200)
+            }
+            _ => false,
+        },
+        _ => false,
+    }));
+
+    let report = read_within(5, &bytes);
+    assert!(report.warnings.iter().any(|w| w == crate::import::TOO_MANY_OBJECTS));
+    assert!(!all(&report.document).iter().any(|n| matches!(n.kind, NodeKind::Mesh(_))));
+}
+
+/// Without room for a long clip the art in it is left out, and art after it that fits still comes in.
+#[test]
+fn art_in_a_clip_without_room_is_left_out() {
+    let bytes = one_page(&format!("q {}W n 0 0 20 20 re f Q 0 0 5 5 re f", long_path()), "", &[]);
+    assert_eq!(paths_within(1, &bytes), (1, 0, true));
+    assert_eq!(paths_within(5, &bytes), (1, 0, true));
+    assert_eq!(paths_within(22, &bytes), (2, 0, false));
+}
+
+/// All that the art left out with its clip took is free again: the points of its paths, and the objects in
+/// a clip group of its own.
+#[test]
+fn art_left_out_with_its_clip_gives_back_all_it_took() {
+    let long = long_path();
+    let after = "0 0 5 5 re f ".repeat(5);
+    // A path of 33 points counts as two objects besides its own.
+    let points: String = (1..=32).map(|i| format!("{i} {} l ", i % 2 * 5)).collect();
+    for inside in [format!("0 0 m {points}f"), "0 0 m 20 0 l 0 20 l h W n 0 0 9 9 re f 1 1 9 9 re f".to_string()] {
+        let bytes = one_page(&format!("q {long}W n {inside} Q {after}"), "", &[]);
+        assert_eq!(paths_within(5, &bytes), (5, 0, true), "{inside}");
+    }
+}
+
+/// The swatch of a pattern first drawn in art left out with its clip stays in the document, and counts.
+#[test]
+fn a_swatch_read_in_art_left_out_with_its_clip_stays_counted() {
+    let content = format!("q {}W n /Pattern cs /P0 scn 0 0 20 20 re f Q {}", long_path(), "0 0 5 5 re f ".repeat(5));
+    let bytes = pattern_page(&content, 20, &["1 0 0 rg 0 0 5 5 re f"]);
+    assert_eq!(paths_within(5, &bytes), (4, 0, true));
+}
+
+/// A letter of a Type 3 font drawn again after such a clip, in the span that began in it, is read before the
+/// clip ends. Its art is kept, and counts.
+#[test]
+fn a_letter_read_before_a_clip_without_room_ends_stays_counted() {
+    let t3 = first_extra(1);
+    let [font, glyph, to_unicode] = super::textstroke::type3_font(t3, 'B', 600.0, "0 0 100 100 re f 200 0 100 100 re f 400 0 100 100 re f");
+    let letter = |color: &str| format!("BT /T3 20 Tf 1 0 0 1 20 50 Tm {color} rg (B) Tj ET");
+    let content =
+        format!("q {}W n /Span << /ActualText (XY) >> BDC {} Q {} EMC {}", long_path(), letter("1 0 0"), letter("0 0 1"), "0 0 5 5 re f ".repeat(10));
+    let bytes = one_page(&content, &format!("/Font << /T3 {t3} 0 R >>"), &[&font, &glyph, &to_unicode]);
+    // The letter's art takes four objects, a group of three paths, and leaves four.
+    assert_eq!(paths_within(8, &bytes), (7, 0, true));
+}
+
+/// How many of 20 short paths, drawn after `drawn`, come in within 15 objects. `drawn` has a Type 3 font
+/// `/T3`, whose `B` is three squares, and a pattern `/P0`, whose cell is one path.
+fn short_paths_after(drawn: &str) -> usize {
+    let t3 = first_extra(1);
+    let [font, glyph, to_unicode] = super::textstroke::type3_font(t3, 'B', 600.0, "0 0 100 100 re f 200 0 100 100 re f 400 0 100 100 re f");
+    let cells = tilings(t3 + 3, 20, &["1 0 0 rg 0 0 5 5 re f"]);
+    let resources = format!("/Font << /T3 {t3} 0 R >> {}", pattern_resources(t3 + 3, 1));
+    let content = format!("{drawn} 0 g {}", "0 0 5 5 re f ".repeat(20));
+    let (paths, _, full) = paths_within(15, &one_page(&content, &resources, &[&font, &glyph, &to_unicode, &cells[0]]));
+    assert!(full);
+    paths
+}
+
+/// A letter drawn again in a span that ends in such a clip is left out with the clip, and all that its art
+/// took is free again. The cells of the pattern it is painted with stay counted: one is read for the type
+/// and one for each square.
+#[test]
+fn a_letter_placed_in_a_clip_without_room_gives_back_its_art() {
+    let letter = |color: &str| format!("BT /T3 20 Tf 1 0 0 1 20 50 Tm {color} (B) Tj ET");
+    for (color, fit) in [("0 0 1 rg", 15), ("/Pattern cs /P0 scn", 11)] {
+        let drawn = format!("q {}W n /Span << /ActualText (XY) >> BDC {} {} EMC Q", long_path(), letter("1 0 0 rg"), letter(color));
+        assert_eq!(short_paths_after(&drawn), fit, "{color}");
+    }
+}
+
+/// The art of a letter that only repeats the one before it in its text object isn't placed, and is free
+/// again. The cells of its pattern stay counted: one is read for the type of each letter and one for each
+/// square.
+#[test]
+fn a_letter_that_repeats_another_gives_back_its_art_but_not_its_cells() {
+    let letter = "1 0 0 1 20 50 Tm (B) Tj";
+    // The type takes one object.
+    for (color, fit) in [("1 0 0 rg", 14), ("/Pattern cs /P0 scn", 9)] {
+        let drawn = format!("/Span << /ActualText (XY) >> BDC BT /T3 20 Tf {color} {letter} {letter} ET EMC");
+        assert_eq!(short_paths_after(&drawn), fit, "{color}");
+    }
+}
+
+/// The points of a path that paints nothing don't count: a stroke in a gap of its dashes whose pen is
+/// stretched, and a fill or a stroke with a mesh without triangles.
+#[test]
+fn the_points_of_a_path_that_paints_nothing_are_free_again() {
+    let long = long_path();
+    let short = "0 0 5 5 re f ";
+    let in_gap = one_page(&format!("2 0 0 1 0 0 cm [1 10000] 100 d {long}S {short}{short}"), "", &[]);
+    assert_eq!(paths_within(21, &in_gap), (2, 0, false));
+    let resources = format!("/Pattern << /P0 << /PatternType 2 /Shading {} 0 R >> >>", first_extra(1));
+    let mesh = stream(TRIANGLE_MESH, ">");
+    for paint in ["/Pattern cs /P0 scn", "/Pattern CS /P0 SCN"] {
+        let operator = if paint.ends_with("scn") { "f" } else { "S" };
+        let bytes = one_page(&format!("{paint} {long}{operator} 0 g {short}{short}"), &resources, &[&mesh]);
+        assert_eq!(paths_within(21, &bytes), (2, 0, false), "{paint}");
+    }
+}
+
+/// A long path left out because the cell of its pattern took the last object gives back its points.
+#[test]
+fn a_path_whose_cell_takes_its_room_gives_back_its_points() {
+    let content = format!("/Pattern cs /P0 scn {}f 0 g {}", long_path(), "0 0 5 5 re f ".repeat(25));
+    let bytes = pattern_page(&content, 20, &["1 0 0 rg 0 0 5 5 re f"]);
+    // The path counts as 20 objects besides its own, for which the cell leaves no room.
+    assert_eq!(paths_within(21, &bytes), (20, 0, true));
+}
+
+/// A stroke that joins the fill of its path leaves the room for the cell of its pattern. One that stays apart
+/// from the fill counts for its points.
+#[test]
+fn a_stroke_along_a_long_fill_counts_only_where_it_stays_apart() {
+    let long = long_path();
+    let cell = "1 0 0 rg 0 0 5 5 re f";
+    let tiled = |state: &str, cell: &str| pattern_page(&format!("{long}f {state} /Pattern CS /P0 SCN {long}S"), 20, &[cell]);
+    let joined = tiled("", cell);
+    assert_eq!(paths_within(22, &joined), (1, 1, false));
+    let drawn: Vec<usize> = read_within(22, &joined).document.patterns.iter().map(|p| p.art.len()).collect();
+    assert_eq!(drawn, [1]);
+    // The fill takes 21 objects, as the stroke does, and the cell one.
+    let apart = tiled("/HalfStroke gs", cell);
+    assert_eq!(paths_within(43, &apart), (2, 1, false));
+    assert_eq!(paths_within(42, &apart), (1, 0, true));
+    // A see-through stroke has its room before the long path of its cell. One in a cell that blends is known
+    // to stay apart once the cell is read.
+    assert_eq!(paths_within(43, &tiled("/HalfStroke gs", &format!("{cell} {long}f"))), (2, 1, true));
+    let blended = tiled("", &format!("/Multiply gs {cell}"));
+    assert_eq!(paths_within(43, &blended), (2, 1, false));
+    assert_eq!(paths_within(42, &blended), (1, 0, true));
+    // The pen of this one is stretched, so the stroke is an outline over the fill.
+    let outlined = one_page(&format!("1 0 0 2 0 0 cm {long}f {long}S"), "", &[]);
+    assert_eq!(paths_within(42, &outlined).0, 2);
+    assert_eq!(paths_within(41, &outlined), (1, 0, true));
+}
+
+/// A stroke after a fill that is left out does not go to an earlier fill of the same outline.
+#[test]
+fn a_stroke_after_a_fill_left_out_is_not_joined_to_an_earlier_fill() {
+    // Closed, the path has 16 elements and counts as an object more. A stroke of the open one is still of
+    // the same outline.
+    let lines: String = (1..15).map(|i| format!("{} {} l ", i * 5, i % 2 * 20 + 10)).collect();
+    let open = format!("0 0 m {lines}");
+    let bytes = one_page(&format!("1 0 0 rg 0 0 1 RG {open}f {open}h f {open}S"), "", &[]);
+    assert_eq!(paths_within(1, &bytes), (1, 0, true));
+    assert_eq!(paths_within(3, &bytes), (2, 1, false));
 }
 
 /// A colour that changes in step with the sampling grid along y only (one colour at every grid

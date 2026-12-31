@@ -1132,12 +1132,13 @@ const NEEDS_A_PARAM: [&str; 91] = [
     "variable.highlight",
 ];
 
-/// UI commands with no default key, no menu bar item and a params doc whose fields are all optional
-/// that a key press can run with no params: each opens its dialog for the selection, the current
+/// UI commands with no default key and no menu bar item that runs them without params, which a key
+/// press can run with none: each opens its dialog for the selection, the current
 /// item or the panel's selection, or reports in the status bar why it cannot. Rename names the
 /// selection, Color Picker… opens for the proxy in front, Brush Options… for the selected path's
-/// brush, and Layer Options for the highlighted rows.
-pub(crate) const KEY_ONLY_UI: [&str; 15] = [
+/// brush, Layer Options for the highlighted rows, and Rotate View asks for the angle that its menu
+/// items give.
+pub(crate) const KEY_ONLY_UI: [&str; 16] = [
     "ui.rename",
     "ui.colorPicker",
     "ui.newSwatch",
@@ -1153,6 +1154,7 @@ pub(crate) const KEY_ONLY_UI: [&str; 15] = [
     "ui.bulletsAndNumbering",
     "ui.missingFontsDialog",
     "ui.findFontsInFolder",
+    "view.rotate",
 ];
 
 /// UI commands that only answer when they run with no params, so a click or a key press, which drops
@@ -3732,6 +3734,8 @@ mod tests {
             ("{index?: n | indices?: [n…]}", false),
             ("{…as document.save} {path?}", false),
             ("{find, replace?: \"\"}", true),
+            ("{first?, last?: numbers of lines, both or neither}", false),
+            ("{fill?: a color, or empty for white, name}", true),
             ("same as file.save", false),
         ] {
             assert_eq!(names_a_required_field(doc), required, "{doc}");

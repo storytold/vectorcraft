@@ -444,6 +444,146 @@ try {
     # An empty condition evaluates to 3 (none), which runs the action.
     if (($session.EvaluateCondition($removal[0]) -ne 0) -ne $case[1]) { throw "RemoveShortcuts must run in an uninstall and not in an update (condition: '$($removal[0])')." }
   }
+  # The desktop shortcut. INSTALLDESKTOPSHORTCUT has no value in the package: with one, every update puts a deleted shortcut back.
+  $choice = 'CraftDesktopShortcutChoice'; $box = 'CraftDesktopShortcutBox'
+  if ($properties.ContainsKey('INSTALLDESKTOPSHORTCUT')) { throw 'INSTALLDESKTOPSHORTCUT must have no default value: an update would put a deleted desktop shortcut back.' }
+  if ('INSTALLDESKTOPSHORTCUT' -notin $secureProperties) { throw "The wizard's desktop shortcut choice must survive elevation (secure INSTALLDESKTOPSHORTCUT)." }
+  # Locator type 0 finds the shortcut in a folder. Type 2 reads the old registry value.
+  $fileNames = @{}
+  foreach ($row in (Read-Rows $database 'SELECT `Signature`, `FileName` FROM `Signature`' 2)) { $fileNames[$row[0]] = $row[1] }
+  $searches = @(Read-Rows $database 'SELECT `Property`, `Signature_` FROM `AppSearch`' 2)
+  $desktopKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders'
+  $appKey = "Software\$($policy.name)"
+  $linkName = "$($policy.name).lnk"
+  foreach ($search in @(
+    @('EXISTINGDESKTOPSHORTCUT_USER', '1', 'Desktop', 1, $desktopKey, 0, $linkName),
+    @('EXISTINGDESKTOPSHORTCUT_MACHINE', '2', 'Common Desktop', 2, $desktopKey, 0, $linkName),
+    @('OLDUSERDESKTOPSHORTCUT', '1', 'DesktopShortcut', 1, $appKey, 2, ''),
+    @('OLDMACHINEDESKTOPSHORTCUT', '2', 'DesktopShortcut', 2, $appKey, 2, '')
+  )) {
+    $signatures = @($searches | Where-Object { $_[0] -eq $search[0] } | ForEach-Object { $_[1] })
+    if ($signatures.Count -ne $search[3]) { throw "Expected $($search[3]) search(es) for $($search[0]), found $($signatures.Count)." }
+    foreach ($signature in $signatures) {
+      $locator = $locators[$signature]
+      if ($null -eq $locator -or $locator[1] -ne $search[1] -or $locator[2] -ne $search[4] -or
+          $locator[3] -ne $search[2] -or ([int]$locator[4] -band 3) -ne $search[5] -or [string]$fileNames[$signature] -ne $search[6]) {
+        $target = if ($search[5] -eq 0) { "$linkName on the desktop of its scope" } else { "the raw DesktopShortcut value under $appKey" }
+        throw "The search $signature for $($search[0]) must look for $target."
+      }
+    }
+    # 16 (msidbLocatorType64bit) reads the 64-bit view of HKLM\Software. HKCU\Software has one view.
+    $views = @($signatures | ForEach-Object { [int]$locators[$_][4] -band 16 } | Sort-Object -Unique)
+    if ($views.Count -ne $search[3]) { throw "The searches for $($search[0]) must read the 32-bit and the 64-bit view of the registry." }
+  }
+  $uiConditions = @{}; $executeConditions = @{}
+  foreach ($row in (Read-Rows $database 'SELECT `Action`, `Condition` FROM `InstallUISequence`' 2)) { $uiConditions[$row[0]] = $row[1] }
+  foreach ($row in (Read-Rows $database 'SELECT `Action`, `Condition` FROM `InstallExecuteSequence`' 2)) { $executeConditions[$row[0]] = $row[1] }
+  # Run the searches and launch checks in both sequences.
+  foreach ($conditions in @($uiConditions, $executeConditions)) {
+    foreach ($action in @('AppSearch', 'FindRelatedProducts', 'LaunchConditions')) {
+      if (-not $conditions.ContainsKey($action) -or $conditions[$action]) { throw "The desktop shortcut needs the action $action in both sequences with no condition on the action." }
+    }
+  }
+  foreach ($order in @($ui, $execute)) {
+    if (-not ($order['AppSearch'] -lt $order[$choice] -and $order['FindRelatedProducts'] -lt $order[$choice] -and
+        $order['LaunchConditions'] -lt $order[$choice] -and $order[$choice] -lt $order['CostFinalize'])) {
+      throw 'The desktop shortcut must be decided after the searches and launch checks and before the component conditions are read.'
+    }
+  }
+  if (-not ($ui['CraftScopeDlg'] -lt $ui[$choice] -and $ui[$choice] -lt $ui[$box] -and $ui[$box] -lt $ui['WelcomeDlg']) -or $execute.ContainsKey($box)) {
+    throw 'The wizard, and only the wizard, must clear a 0 in INSTALLDESKTOPSHORTCUT before its first page.'
+  }
+  $boxes = @(Read-Rows $database 'SELECT `Dialog_`, `Type`, `Property` FROM `Control`' 3 | Where-Object { $_[2] -eq 'INSTALLDESKTOPSHORTCUT' })
+  $boxValue = @(Read-Rows $database 'SELECT `Value` FROM `CheckBox` WHERE `Property` = ''INSTALLDESKTOPSHORTCUT''' 1)
+  if ($boxes.Count -ne 1 -or $boxes[0][0] -ne 'ShortcutsDlg' -or $boxes[0][1] -ne 'CheckBox' -or $boxValue.Count -ne 1 -or $boxValue[0][0] -ne '1') {
+    throw 'ShortcutsDlg must have one check box for INSTALLDESKTOPSHORTCUT, with the value 1.'
+  }
+  # Type 51 sets a property. 256 (msidbCustomActionTypeFirstSequence) keeps the execute sequence from repeating the choice after the wizard.
+  foreach ($type in @(@($choice, 307), @($box, 51))) {
+    $row = @($actions | Where-Object { $_[0] -eq $type[0] })
+    if ($row.Count -ne 1 -or [int]$row[0][3] -ne $type[1] -or $row[0][1] -ne 'INSTALLDESKTOPSHORTCUT') { throw "$($type[0]) must be a property action of type $($type[1])." }
+  }
+  # The old shortcut goes when OLDDESKTOPSHORTCUT is the desktop folder. A file name can have a short name before the "|".
+  $folderAction = @($actions | Where-Object { $_[0] -eq 'SetOLDDESKTOPSHORTCUT' -and $_[1] -eq 'OLDDESKTOPSHORTCUT' -and $_[2] -eq '[DesktopFolder]' -and $_[3] -eq '51' })
+  # The row is in the component of the program, because Windows Installer skips the rows of a component that it does not install.
+  $removedLinks = @(Read-Rows $database 'SELECT `DirProperty`, `FileName`, `InstallMode`, `Component_` FROM `RemoveFile`' 4 |
+    Where-Object { $_[0] -eq 'OLDDESKTOPSHORTCUT' -and ($_[1] -split '\|')[-1] -eq "$($policy.name).lnk" -and $_[2] -eq '1' -and $_[3] -eq 'VectorcraftApp' })
+  if ($folderAction.Count -ne 1 -or $removedLinks.Count -ne 1 -or $executeConditions['RemoveFiles'] -or
+      -not ($execute['CostFinalize'] -lt $execute['SetOLDDESKTOPSHORTCUT'] -and $execute['SetOLDDESKTOPSHORTCUT'] -lt $execute['RemoveFiles'])) {
+    throw 'An update without a desktop shortcut must delete the one of the old version from the desktop folder.'
+  }
+  $owner = @(Read-Rows $database 'SELECT `Component_` FROM `Shortcut` WHERE `Shortcut` = ''DesktopShortcut''' 1)
+  if ($owner.Count -ne 1 -or $owner[0][0] -ne 'DesktopShortcut') { throw 'The desktop shortcut must be in the component that INSTALLDESKTOPSHORTCUT controls.' }
+  $component = @(Read-Rows $database 'SELECT `Condition` FROM `Component` WHERE `Component` = ''DesktopShortcut''' 1)[0]
+  $userLink = 'D:\User desktop\VectorCraft.lnk'; $machineLink = 'E:\Common desktop\VectorCraft.lnk'
+  # user and machine: the shortcut that the search found on each desktop. given: INSTALLDESKTOPSHORTCUT on the command line.
+  # installs: the package installs a shortcut. deletes: it deletes the one of the old version.
+  $shortcutCases = @(
+    @{ name = 'first install';                             scope = '';  update = $false; user = '';        machine = '';           given = '';  installs = $true;  deletes = $false },
+    @{ name = 'first install for everyone';                scope = '1'; update = $false; user = '';        machine = '';           given = '';  installs = $true;  deletes = $false },
+    @{ name = 'first install with 0';                      scope = '2'; update = $false; user = '';        machine = '';           given = '0'; installs = $false; deletes = $false },
+    @{ name = 'update, shortcut kept';                     scope = '2'; update = $true;  user = $userLink; machine = '';           given = '';  installs = $true;  deletes = $false },
+    @{ name = 'update, shortcut deleted';                  scope = '2'; update = $true;  user = '';        machine = '';           given = '';  installs = $false; deletes = $true },
+    @{ name = 'update, only the other desktop has one';    scope = '';  update = $true;  user = '';        machine = $machineLink; given = '';  installs = $false; deletes = $true },
+    @{ name = 'update for everyone, shortcut kept';        scope = '1'; update = $true;  user = '';        machine = $machineLink; given = '';  installs = $true;  deletes = $false },
+    @{ name = 'update for everyone, shortcut deleted';     scope = '1'; update = $true;  user = '';        machine = '';           given = '';  installs = $false; deletes = $true },
+    @{ name = 'update for everyone, only the user has one'; scope = '1'; update = $true; user = $userLink; machine = '';           given = '';  installs = $false; deletes = $true },
+    @{ name = 'update with 0, shortcut kept';              scope = '2'; update = $true;  user = $userLink; machine = '';           given = '0'; installs = $false; deletes = $true },
+    @{ name = 'update with 1, shortcut deleted';           scope = '2'; update = $true;  user = '';        machine = '';           given = '1'; installs = $true;  deletes = $false },
+    @{ name = 'update for everyone with 0, shortcut kept'; scope = '1'; update = $true;  user = '';        machine = $machineLink; given = '0'; installs = $false; deletes = $true },
+    @{ name = 'update for everyone with 1, shortcut deleted'; scope = '1'; update = $true; user = '';      machine = '';           given = '1'; installs = $true;  deletes = $false })
+  foreach ($wizard in @($false, $true)) {
+    foreach ($case in $shortcutCases) {
+      $label = "$($case.name)$(if ($wizard) { ', wizard' })"
+      Set-SessionProperty $session 'ALLUSERS' $case.scope
+      Set-SessionProperty $session 'WIX_UPGRADE_DETECTED' $(if ($case.update) { '{00000000-0000-0000-0000-000000000001}' } else { '' })
+      Set-SessionProperty $session 'EXISTINGDESKTOPSHORTCUT_USER' $case.user
+      Set-SessionProperty $session 'EXISTINGDESKTOPSHORTCUT_MACHINE' $case.machine
+      Set-SessionProperty $session 'INSTALLDESKTOPSHORTCUT' $case.given
+      # The old version of the same scope installed a shortcut.
+      Set-SessionProperty $session 'OLDUSERDESKTOPSHORTCUT' $(if ($case.update -and $case.scope -ne '1') { '#1' } else { '' })
+      Set-SessionProperty $session 'OLDMACHINEDESKTOPSHORTCUT' $(if ($case.update -and $case.scope -eq '1') { '#1' } else { '' })
+      $conditions = if ($wizard) { $uiConditions } else { $executeConditions }
+      foreach ($action in @($choice) + @(if ($wizard) { $box })) {
+        if ($session.EvaluateCondition($conditions[$action]) -eq 1 -and $session.DoAction($action) -ne 1) { throw "$action failed." }
+      }
+      # The box is ticked while the property has any value.
+      if ($wizard -and [bool](Get-SessionProperty $session 'INSTALLDESKTOPSHORTCUT') -ne $case.installs) { throw "The desktop shortcut box is wrong for the case '$label'." }
+      if (($session.EvaluateCondition($component[0]) -eq 1) -ne $case.installs) { throw "The desktop shortcut component is wrong for the case '$label' (condition: '$($component[0])')." }
+      if (($session.EvaluateCondition($executeConditions['SetOLDDESKTOPSHORTCUT']) -eq 1) -ne $case.deletes) { throw "The removal of the old desktop shortcut is wrong for the case '$label'." }
+      if ($wizard) {
+        $checked = -not $case.installs
+        Set-SessionProperty $session 'INSTALLDESKTOPSHORTCUT' $(if ($checked) { '1' } else { '' })
+        if (($session.EvaluateCondition($component[0]) -eq 1) -ne $checked) { throw "The desktop shortcut component must follow the changed box for the case '$label'." }
+        if (($session.EvaluateCondition($executeConditions['SetOLDDESKTOPSHORTCUT']) -eq 1) -ne ($case.update -and -not $checked)) {
+          throw "The removal of the old desktop shortcut must follow the changed box for the case '$label'."
+        }
+      }
+    }
+  }
+  # An update deletes no shortcut when the old version of its scope has none on record.
+  Set-SessionProperty $session 'WIX_UPGRADE_DETECTED' '{00000000-0000-0000-0000-000000000001}'
+  Set-SessionProperty $session 'INSTALLDESKTOPSHORTCUT' '0'
+  foreach ($case in @(@('2', '', ''), @('2', '', '#1'), @('1', '', ''), @('1', '#1', ''))) {
+    Set-SessionProperty $session 'ALLUSERS' $case[0]
+    Set-SessionProperty $session 'OLDUSERDESKTOPSHORTCUT' $case[1]
+    Set-SessionProperty $session 'OLDMACHINEDESKTOPSHORTCUT' $case[2]
+    if ($session.EvaluateCondition($executeConditions['SetOLDDESKTOPSHORTCUT']) -ne 0) { throw "An update must not delete a desktop shortcut that the old version of its scope did not install (ALLUSERS='$($case[0])')." }
+  }
+  # Refuse other values than 0 and 1, except in an uninstall.
+  $valueGuard = @(Read-Rows $database 'SELECT `Condition`, `Description` FROM `LaunchCondition`' 2 | Where-Object { $_[0] -match 'INSTALLDESKTOPSHORTCUT' })
+  if ($valueGuard.Count -ne 1) { throw 'Expected one launch condition for the values of INSTALLDESKTOPSHORTCUT.' }
+  foreach ($case in @(
+    @('', '', '', 1), @('0', '', '', 1), @('1', '', '', 1),
+    @('01', '', '', 0), @('2', '', '', 0), @('no', '', '', 0),
+    @('no', '1', '', 0), @('no', '', 'ALL', 0), @('no', '1', 'ALL', 1)
+  )) {
+    Set-SessionProperty $session 'INSTALLDESKTOPSHORTCUT' $case[0]
+    Set-SessionProperty $session 'Installed' $case[1]
+    Set-SessionProperty $session 'REMOVE' $case[2]
+    if ($session.EvaluateCondition($valueGuard[0][0]) -ne $case[3]) { throw "The launch condition is wrong for INSTALLDESKTOPSHORTCUT='$($case[0])', Installed='$($case[1])', REMOVE='$($case[2])'." }
+  }
+  Set-SessionProperty $session 'REMOVE' ''
   Write-Output "PASS $($policy.name): $cases scope cases, folder preservation, action sequencing, registry and shortcut contract. No installation performed."
 } finally {
   foreach ($com in @($session, $database, $installer)) {

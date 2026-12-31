@@ -125,6 +125,25 @@ fn file_open_of_a_script_checks_it_with_what_it_includes() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The report lists 1,000 includes, and says when a limit kept a later one from being followed.
+#[test]
+fn an_include_line_past_the_full_list_is_reported() {
+    let dir = std::env::temp_dir().join(format!("vc-ui-script-includes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("main.jsx");
+    let limit = dialogs::script_check::status_label("limit").unwrap();
+    let mut app = app();
+    for (lines, limited) in [(1000, 0), (1001, 1)] {
+        std::fs::write(&path, "#include 'none.jsxinc'\n".repeat(lines)).unwrap();
+        let r = menus::run_ui_command(&mut app, "ui.checkScript", &json!({"path": path.to_string_lossy()})).unwrap().unwrap();
+        assert_eq!(r["includes"].as_array().map(Vec::len), Some(1000));
+        assert_eq!(r["includesLimited"], json!(limited), "{lines} lines");
+        assert_eq!(fields(&app)["groups"].to_string().contains(limit), limited > 0, "{lines} lines");
+        close_all(&app);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Where a document opens off the UI thread (File › Open, Open Recent and drops on the desktop), a
 /// script shows its report at once, and the app's reader isn't asked for it.
 #[test]

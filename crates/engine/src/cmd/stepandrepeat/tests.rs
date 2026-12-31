@@ -82,7 +82,7 @@ fn a_single_unchanged_cell_keeps_undo_and_redo() {
 }
 
 #[test]
-fn a_single_unchanged_cell_clears_the_layer_target_in_one_undo_step() {
+fn a_single_unchanged_cell_clears_the_layer_target_without_an_undo_step() {
     for fill in [false, true] {
         let (mut s, id) = setup();
         let layer = s.doc().unwrap().doc.layers[0].id;
@@ -98,13 +98,7 @@ fn a_single_unchanged_cell_clears_the_layer_target_in_one_undo_step() {
         expected.set([NodeId(id)]);
         assert_eq!(s.doc().unwrap().selection, expected);
         assert_eq!(bounds(&s, id), (0.0, 0.0, 50.0, 30.0));
-        assert_eq!(undo_steps(&s), steps + 1);
-        s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(s.doc().unwrap().selection, before);
         assert_eq!(undo_steps(&s), steps);
-        s.execute("edit.redo", &json!({})).unwrap();
-        assert_eq!(s.doc().unwrap().selection, expected);
-        assert_eq!(undo_steps(&s), steps + 1);
     }
 }
 
@@ -138,7 +132,7 @@ fn a_single_unchanged_cell_records_the_resolved_patterns_setting() {
 }
 
 #[test]
-fn a_single_unchanged_cell_selects_the_compound_in_one_undo_step() {
+fn a_single_unchanged_cell_selects_the_compound_without_an_undo_step() {
     for fill in [false, true] {
         let (mut s, member) = setup();
         let inner_params = json!({"x": 10, "y": 5, "width": 20, "height": 10});
@@ -158,21 +152,12 @@ fn a_single_unchanged_cell_selects_the_compound_in_one_undo_step() {
         assert_eq!(r, json!({"ids": [compound], "rows": 1, "columns": 1, "count": 1}));
         assert_eq!(s.doc().unwrap().selection.objects, [NodeId(compound)]);
         assert_eq!(bounds(&s, compound), before);
-        assert_eq!(undo_steps(&s), steps + 1);
-        assert!(s.doc().unwrap().history.redo.is_empty());
-        s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(s.doc().unwrap().selection.objects, [NodeId(member)]);
-        assert_eq!(bounds(&s, compound), before);
-        assert_eq!(undo_steps(&s), steps);
-        s.execute("edit.redo", &json!({})).unwrap();
-        assert_eq!(s.doc().unwrap().selection.objects, [NodeId(compound)]);
-        assert_eq!(bounds(&s, compound), before);
-        assert_eq!(undo_steps(&s), steps + 1);
+        assert_eq!((undo_steps(&s), s.doc().unwrap().history.redo.len()), (steps, redo));
     }
 }
 
 #[test]
-fn a_single_unchanged_cell_selects_the_whole_path_in_one_undo_step() {
+fn a_single_unchanged_cell_selects_the_whole_path_without_an_undo_step() {
     for fill in [false, true] {
         let (mut s, id) = setup();
         let id = NodeId(id);
@@ -181,7 +166,6 @@ fn a_single_unchanged_cell_selects_the_whole_path_in_one_undo_step() {
             sel.anchors.insert(id, [(0, 0), (0, 1)].into_iter().collect());
         })
         .unwrap();
-        let before = s.doc().unwrap().selection.clone();
         let steps = undo_steps(&s);
         let sheet = json!({"x": 0, "y": 0, "width": 50, "height": 30});
         let r = s.execute(CMD, &json!({"fill": fill, "sheet": sheet})).unwrap();
@@ -190,14 +174,7 @@ fn a_single_unchanged_cell_selects_the_whole_path_in_one_undo_step() {
         assert!(s.doc().unwrap().selection.anchors.is_empty());
         assert!(s.doc().unwrap().selection.segments.is_empty());
         assert_eq!(bounds(&s, id.0), (0.0, 0.0, 50.0, 30.0));
-        assert_eq!(undo_steps(&s), steps + 1);
-        s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(s.doc().unwrap().selection, before);
         assert_eq!(undo_steps(&s), steps);
-        s.execute("edit.redo", &json!({})).unwrap();
-        assert_eq!(s.doc().unwrap().selection.objects, [id]);
-        assert!(s.doc().unwrap().selection.anchors.is_empty());
-        assert_eq!(undo_steps(&s), steps + 1);
     }
 }
 
