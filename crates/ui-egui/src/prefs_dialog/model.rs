@@ -1117,7 +1117,7 @@ impl Live<'_> {
             (!path.is_empty()).then_some((key, given))
         });
         let (given, personal): (Vec<_>, Vec<_>) = folders.partition(|(_, given)| *given);
-        let roots = self.app.automation_roots.clone().filter(|_| !given.is_empty());
+        let roots = self.app.dialog_roots().filter(|_| !given.is_empty());
         let params = json!({ "values": values, "documentUnits": document_units });
         let run = || self.app.run("prefs.set", params);
         if let Some(roots) = roots.as_ref()

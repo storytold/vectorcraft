@@ -338,6 +338,64 @@ fn turning_the_setting_off_keeps_files_blocked_until_preferences_close() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+// A folder that a session without folders left in Preferences stays refused after the setting was turned off, also when a
+// request with folders or an Apple event comes in between: that one runs without waiting, in the agent folders. The
+// refusal ends when Preferences closes, and not when the person lets agents in again before that.
+#[test]
+fn another_request_gives_an_open_dialog_no_access_back() {
+    use crate::testing::synthetic::key_frame;
+
+    for between in ["a request", "an Apple event", "agents let in again"] {
+        let base = folders("any-file-left-open");
+        let (mut app, ctx, tx) = app_with_control_queue(&base);
+        super::set_files_outside_folders(&mut app, true).unwrap();
+        key_frame(&mut app, &ctx, vec![]);
+        crate::prefs_dialog::open(&mut app, Some("File Handling"));
+        let before = app.session.prefs.to_json()["templatesFolder"].clone();
+        // The answer to a request, which comes within a few frames while Preferences stays open.
+        let ask = |app: &mut VectorcraftApp, method: &str, params: Value| {
+            let (request, reply) = ControlRequest::new(method, params);
+            tx.send(request).unwrap();
+            let answer = (0..8).find_map(|_| {
+                key_frame(app, &ctx, vec![]);
+                reply.try_recv().ok()
+            });
+            answer.unwrap_or_else(|| panic!("{between}: {method} was not answered"))
+        };
+        let folder = json!({"dialog": "preferences", "field": "templatesFolder", "value": s(base.join("out"))});
+        let set = ask(&mut app, file_access::ANY_FILE_METHOD, json!({"method": "ui.dialog.set", "params": folder}));
+        assert_eq!(set["ok"], true, "{between}: {set}");
+        key_frame(&mut app, &ctx, vec![]);
+        super::set_files_outside_folders(&mut app, false).unwrap();
+
+        let path = s(base.join("in/a.svg"));
+        let read = |roots: Option<Arc<AutomationRoots>>| roots.unwrap().check(&path, file_access::Access::Read);
+        match between {
+            "a request" => {
+                let opened = ask(&mut app, "app.open", json!({"path": path}));
+                assert_eq!(opened["ok"], true, "{opened}");
+            }
+            "an Apple event" => app.use_agent_folders(),
+            _ => {
+                let own = app.agent_folders();
+                app.set_agent_folders(None);
+                app.set_agent_folders(own);
+            }
+        }
+        let off = || Err(file_access::ANY_FILE_TURNED_OFF.to_string());
+        assert_eq!(read(app.agent_folders()), Ok(()), "{between}");
+        assert_eq!(read(app.dialog_roots()), off(), "{between}");
+        let applied = crate::prefs_dialog::apply(&mut app);
+        assert!(applied.as_ref().is_err_and(|e| e.contains(file_access::ANY_FILE_TURNED_OFF)), "{between}: {applied:?}");
+        assert_eq!(app.session.prefs.to_json()["templatesFolder"], before, "{between}");
+
+        crate::prefs_dialog::cancel(&mut app);
+        app.run_control(&ctx);
+        assert_eq!(read(app.dialog_roots()), Ok(()), "{between}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
 // The access ends as soon as another window has saved the setting as off, before this window's next pass reads it, and
 // when turning it off here couldn't be saved. The setting then still shows as on, so it can be turned off again.
 #[test]

@@ -70,8 +70,10 @@ does: open VectorCraft and wait for it (the default), run the call in a session 
 error that asks to open VectorCraft. `--when-closed
 launch|headless|error` overrides the choice for one server. A session that went headless stays headless, so
 documents don't move under the agent. While agents may not use VectorCraft, plain `mcp` runs headless.
-A session without a window opens and saves files only in the folders on the command line, also when the window was
-closed, or the person stopped letting agents in, after `mcp` started. It has no stores for PDF presets, installed scripts,
+A session without a window that was started with folders opens and saves files only in those, also when the window was
+closed, or the person stopped letting agents in, after `mcp` started. One started without folders can use any file while
+*Let agents use files outside their folders* is on (see
+[Files outside the agent folders](#files-outside-the-agent-folders)). A session without a window has no stores for PDF presets, installed scripts,
 plug-ins, workspaces, color profiles, or the custom dictionary. It reads VectorCraft's own `Fonts` folder and uses the
 CLI's saved font list.
 
@@ -117,6 +119,9 @@ and replace any file that the person can, in the open window and in a session wi
   when the value is `true`: any other value and a file that can't be read count as off.
 - While a dialog, Preferences or a typed field is open in the window after a request of an agent with folders, the calls
   of a session without folders are refused until the person closes it.
+- When the setting is turned off while a dialog, Preferences or a typed field from a session without folders is still
+  open, what automation left in it can use no file until it closes. Requests of agents with folders and AppleScript
+  commands still run in the agent folders meanwhile, but a dialog that they answer is refused its files too.
 
 ### Command catalogue (headless vs remote)
 
@@ -1417,7 +1422,8 @@ claude mcp add vectorcraft -- flatpak run --filesystem=/work/project --command=v
 For any other install, give the absolute path of its `vectorcraft-cli`.
 
 The Flatpak sees only the folders it is granted: Pictures, and a few folders read-only, not your home folder.
-`--filesystem` in the commands above grants a folder to the tool. Grant the agent folders (also the default one in
+`--filesystem` in the commands above grants a folder, with the folders in it, to the tool. When your folder to save to is
+not inside the one to open from, add a second `--filesystem=<folder>` for it before `--command`. Grant the agent folders (also the default one in
 Documents) to the window before agents use them, for example with
 `flatpak override --user --filesystem=/work/project ai.storyteller.vectorcraft`
 (with the Nightly's id for the Nightly).
@@ -1736,7 +1742,7 @@ the suite) keep the agent to the folders you give it:
   output folder and a scratch folder, without widening a root to their common parent. A folder given twice
   counts once.
 - Read and write access are separate. Give the same folder to both flags for both. `mcp` does not start without a
-  folder of each kind. In the desktop app, a kind left out grants none
+  folder of each kind, except as [Files outside the agent folders](#files-outside-the-agent-folders) says. In the desktop app, a kind left out grants none
   of its access (with only `--automation-read-root`, nothing can be written to disk, though `export` and
   the save commands without a path still return the bytes).
 - A path is made absolute against the server's working directory, then its links are followed: a file
@@ -1790,9 +1796,9 @@ the suite) keep the agent to the folders you give it:
 - The roots must be existing folders; a missing one stops the server with an error. Each flag takes one
   folder per use (`--flag <dir>` or `--flag=<dir>`) and may be used again for more.
 
-The flags confine every session that runs without a window. The open window has its own agent folders (see [Agents in
-the open window](#agents-in-the-open-window)). An app reached with `--connect` may omit one root flag and
-have no access of that kind. Every folder the app has must lie inside a folder of the same kind given to
+The flags, when given, confine every session that runs without a window. The open window has its own agent folders (see
+[Agents in the open window](#agents-in-the-open-window)). An app reached with `--connect` needs both root flags, except as
+[Files outside the agent folders](#files-outside-the-agent-folders) says. Every folder the app has must lie inside a folder of the same kind given to
 `mcp`, or be that folder (see [Control protocol](control-protocol.md#confining-file-access)). With a window or `--connect`, the
 server then writes nothing itself: `screenshot {path}` asks the app to write the file.
 

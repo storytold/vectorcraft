@@ -267,7 +267,7 @@ pub(crate) fn poll(app: &mut VectorcraftApp, ctx: &egui::Context) {
         // Events keep to the agent folders, also after a request that may use any file.
         app.use_agent_folders();
         // One event's steps run together, so no other work changes the front document between them.
-        let answer = match app.with_control_origin(|app| run(app, ctx, &request.event)) {
+        let answer = match app.with_request_origin(|app| run(app, ctx, &request.event)) {
             Ok(Ok(Outcome::Done(value))) => Ok(value),
             Ok(Ok(Outcome::Script)) => {
                 app.apple_events.script = Some(ScriptWait { reply: request.reply, run: app.session.script_run_count() });

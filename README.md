@@ -221,8 +221,9 @@ Cargo's `bin` folder with its fonts compiled in, and release packages ship it be
 
 To let the agent work in the open VectorCraft window, turn on agents in *Edit › Preferences › AI Integrations*
 (*Let AI agents use this window* and Allow Agent Control on) and register `mcp` with a folder to open files from
-and one to save them to, both existing absolute paths. `mcp` does not start without them. **Copy Setup Command** on
-that page copies this command with your install's path and your agent folders in it:
+and one to save them to, both existing absolute paths. `mcp` does not start with only one of them, and it starts with
+neither only while *Let agents use files outside their folders* is on in that page, which is off by default. **Copy Setup
+Command** on that page copies this command with your install's path and your agent folders in it:
 
 ```sh
 claude mcp add --scope user vectorcraft -- /absolute/path/to/vectorcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out

@@ -911,6 +911,27 @@ fn a_window_with_the_commands_folders_answers_without_a_note() {
     assert_eq!(b.call(FOLDERS_METHOD, json!({})).unwrap(), same);
 }
 
+// A session with folders never asks the window for any file, also while the window's setting would grant it: each of its
+// requests goes out as it is, and the window answers it in the agent folders.
+#[test]
+fn a_session_with_folders_never_asks_the_window_for_any_file() {
+    AGENTS_IN.set(true);
+    let dir = TempFolder::new("agents-folders-setting-on");
+    let mut b = live_with_folder(&dir, "given");
+    let (port, served) = fake_window_answering(TOKEN, |method, params| Ok(json!({"method": method, "params": params})));
+    publish(&dir, port);
+    let calls = [
+        ("app.open", json!({"path": "/elsewhere/b.svg"})),
+        ("engine.execute", json!({"command": "edit.undoGroup.end", "params": {}})),
+        ("document.inspect", json!({})),
+    ];
+    for (method, params) in calls {
+        assert_eq!(b.call(method, params.clone()), Ok(json!({"method": method, "params": params})));
+    }
+    assert_eq!(b.call(FOLDERS_METHOD, json!({})).unwrap()["method"], FOLDERS_METHOD);
+    assert_eq!(served.load(Ordering::SeqCst), 4);
+}
+
 // `--connect` keeps to an app whose own folders lie inside the command's.
 #[test]
 fn a_remote_app_needs_folders_inside_the_commands() {

@@ -499,7 +499,7 @@ impl VectorcraftApp {
     /// input the control channel injected, or while the drag session still holds files the OS
     /// dropped in such a pass; anywhere otherwise.
     pub(crate) fn automation_scope(&self, ctx: &egui::Context) -> Option<Arc<AutomationRoots>> {
-        (WindowHost::of(ctx).injected_pass() || self.confined_drop.is_some()).then(|| self.automation_roots.clone()).flatten()
+        (WindowHost::of(ctx).injected_pass() || self.confined_drop.is_some()).then(|| self.dialog_roots()).flatten()
     }
 
     /// Keeps the files the OS dropped in a pass that carries injected input until the drag session

@@ -365,9 +365,10 @@ impl AutomationRoots {
         self.contains_kind(other, Access::Read) && self.contains_kind(other, Access::Write)
     }
 
-    /// [`AutomationRoots::contains`] for one kind of access. Roots whose setting is off grant nothing.
+    /// [`AutomationRoots::contains`] for one kind of access. Roots without a folder of that kind, and those whose setting
+    /// is off, grant nothing, which any roots contain.
     fn contains_kind(&self, other: &Self, access: Access) -> bool {
-        if !other.is_on() {
+        if !other.is_on() || (!other.any_file && other.of(access).folders.is_empty()) {
             return true;
         }
         self.is_on() && (self.any_file || (!other.any_file && self.of(access).contains(other.of(access))))
@@ -1849,6 +1850,13 @@ mod tests {
         assert_eq!(both.check(&s(base.join("in/a.svg")), Access::Read), refused());
         assert!(any.is_any_file());
         assert_eq!((any.grants_any_file(), any.contains(&folders), folders.contains(&any)), (false, false, true));
+        // Neither grants anything, so each contains the other. One kind of folder is not contained in none.
+        let none = AutomationRoots::none();
+        assert_eq!((any.contains(&none), none.contains(&any), any.same_reads(&none), none.same_reads(&any)), (true, true, true, true));
+        assert_eq!((none.contains(&folders), none.same_reads(&folders), any.same_reads(&folders)), (false, false, false));
+        on.store(true, Ordering::SeqCst);
+        assert_eq!((any.contains(&none), none.contains(&any), any.same_reads(&none)), (true, false, false));
+        on.store(false, Ordering::SeqCst);
         assert_eq!(any.locate_saved(Path::new(&secret), Access::Read), None);
         let _ = std::fs::remove_dir_all(base);
     }

@@ -53,7 +53,8 @@ fn cancels_reading(req: &craft::automation::ControlRequest) -> bool {
 
 /// Which files automation may use in the window now: the agent folders, or any file for a session that was started without
 /// folders while “Let agents use files outside their folders” is on. One of the two holds for the whole window at a time,
-/// so input, captures and dialogs that run in later passes have the access of the request they come from.
+/// so input, captures and dialogs that run in later passes have the access of the request they come from. A dialog that
+/// is still open when the window goes back to the agent folders depends on the setting until it closes ([`Self::left_open`]).
 #[derive(Default)]
 pub(crate) struct OutsideFolders {
     /// The request taken from the queue last came in [`control::ANY_FILE_METHOD`].
@@ -64,12 +65,18 @@ pub(crate) struct OutsideFolders {
     folders: Option<std::sync::Arc<AutomationRoots>>,
     /// A request kept to the agent folders ran, and what it opened or typed may still be there.
     folder_agent_asked: bool,
+    /// The roots for any file that a dialog, Preferences or a typed field had, while it stays open after the window went
+    /// back to the agent folders ([`VectorcraftApp::dialog_roots`]).
+    left_open: Option<std::sync::Arc<AutomationRoots>>,
 }
 
 impl OutsideFolders {
-    /// Forgets the requests kept to the agent folders once the window holds nothing of theirs (`held`).
+    /// Forgets the requests of before once the window holds nothing of theirs (`held`).
     fn settle(&mut self, held: bool) {
         self.folder_agent_asked &= held;
+        if !held {
+            self.left_open = None;
+        }
     }
 }
 
@@ -326,7 +333,11 @@ impl VectorcraftApp {
             let automated = self.automation_is_acting();
             self.note_dialog_paths(automated, &Value::Null, false);
             // Guarded per request: a panic must not stop the requests behind it.
-            let answer = self.with_control_origin(|app| control::handle(app, ctx, &req));
+            let answer = if on_dialog {
+                self.with_control_origin(|app| control::handle(app, ctx, &req))
+            } else {
+                self.with_request_origin(|app| control::handle(app, ctx, &req))
+            };
             handled += 1;
             self.note_dialog_paths(true, &req.params, false);
             if on_dialog {
@@ -483,6 +494,7 @@ impl VectorcraftApp {
         self.outside.folders = self.automation_roots.replace(roots);
         self.outside.active = true;
         self.outside.folder_agent_asked = false;
+        self.outside.left_open = None;
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -491,11 +503,32 @@ impl VectorcraftApp {
     /// Keeps automation, with what it left to later passes, to the agent folders again, or to what the launch options
     /// of `--control` grant.
     pub(crate) fn use_agent_folders(&mut self) {
-        if std::mem::take(&mut self.outside.active) {
-            let folders = self.outside.folders.take();
+        if self.outside.active {
+            let folders = self.leave_any_file();
             self.automation_roots = if self.started_with_control() { folders } else { Some(folders.unwrap_or_else(AutomationRoots::none)) };
         }
         self.outside.folder_agent_asked = true;
+    }
+
+    /// Ends the time in which automation may use any file → the agent folders. What a request of that time left open
+    /// keeps depending on the setting ([`Self::dialog_roots`]), except in an app started with `--control`, where every
+    /// client has the same folders.
+    fn leave_any_file(&mut self) -> Option<std::sync::Arc<AutomationRoots>> {
+        if std::mem::take(&mut self.outside.active) && !self.started_with_control() && self.holds_automations_work() {
+            self.outside.left_open = self.automation_roots.clone();
+        }
+        self.outside.folders.take()
+    }
+
+    /// The roots of automation's work in a dialog, Preferences or a typed field, and of the input it injects: those of
+    /// the requests. While something is still open from a request that could use any file, they grant the agent folders
+    /// only as long as the setting is on, and nothing once it is off, whichever request or Apple event came in between.
+    pub(crate) fn dialog_roots(&self) -> Option<std::sync::Arc<AutomationRoots>> {
+        match (&self.outside.left_open, &self.automation_roots) {
+            (Some(left_open), Some(roots)) => Some(left_open.intersect(roots)),
+            (Some(only), None) | (None, Some(only)) => Some(only.clone()),
+            (None, None) => None,
+        }
     }
 
     /// Restore the agent folders after pending work finishes and UI that may hold work closes.
@@ -515,11 +548,13 @@ impl VectorcraftApp {
 
     /// The roots of everything but a request that may use any file: the agent folders, or what the launch options of
     /// `--control` grant.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn agent_folders(&self) -> Option<std::sync::Arc<AutomationRoots>> {
         if self.outside.active { self.outside.folders.clone() } else { self.automation_roots.clone() }
     }
 
     /// Whether a request that may use any file left work to a later pass, which an Apple event waits for.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn any_file_work_waits(&self, ctx: &egui::Context) -> bool {
         let host = WindowHost::of(ctx);
         let waits = self.outside.active && self.automation_work_waits(&host);
@@ -537,8 +572,7 @@ impl VectorcraftApp {
             self.outside.folders = folders;
             return;
         }
-        self.outside.active = false;
-        self.outside.folders = None;
+        self.leave_any_file();
         self.automation_roots = Some(folders.unwrap_or_else(AutomationRoots::none));
     }
 
@@ -569,9 +603,18 @@ impl VectorcraftApp {
         }
     }
 
-    /// Runs a control request or its deferred action within the configured automation roots.
+    /// Runs a control request on a dialog, or a request's deferred action, within the roots of automation's dialogs
+    /// ([`Self::dialog_roots`]).
     pub(crate) fn with_control_origin<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> Result<T, String> {
-        let roots = self.automation_roots.clone();
+        self.with_origin(self.dialog_roots(), run)
+    }
+
+    /// Runs any other control request, or an Apple event, within the configured automation roots, whatever is open.
+    pub(crate) fn with_request_origin<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> Result<T, String> {
+        self.with_origin(self.automation_roots.clone(), run)
+    }
+
+    fn with_origin<T>(&mut self, roots: Option<std::sync::Arc<AutomationRoots>>, run: impl FnOnce(&mut Self) -> T) -> Result<T, String> {
         let answering_control = std::mem::replace(&mut self.ui.answering_control, true);
         let pumping = std::mem::take(&mut self.dialog_work.pumping);
         let answer = file_access::confine(roots.as_ref(), || vectorcraft_engine::guard::catch_panic(|| run(self)));
@@ -598,7 +641,7 @@ impl VectorcraftApp {
         self.note_dialog_paths(automated || typed, &Value::Null, false);
         let request_pump = self.dialog_work.is_automated();
         let confined = request_pump || self.dialog_work.confines_answers();
-        let roots = self.automation_roots.clone().filter(|_| confined);
+        let roots = self.dialog_roots().filter(|_| confined);
         let pumped = catch_unwind(AssertUnwindSafe(|| {
             if request_pump {
                 self.with_control_origin(|app| {
@@ -667,7 +710,7 @@ impl VectorcraftApp {
             // What asked keeps its own access: a dialog that holds a path of automation's does not confine another answer.
             return (self.dialog_work.person_access.clone().unwrap_or_else(ScopeHandle::capture), self.automation_asked());
         }
-        (file_access::confine(self.automation_roots.as_ref(), ScopeHandle::capture), true)
+        (file_access::confine(self.dialog_roots().as_ref(), ScopeHandle::capture), true)
     }
 
     /// Runs `f` as automation's when a request gave the answer it goes on from (`automated`), and tells the user of what
