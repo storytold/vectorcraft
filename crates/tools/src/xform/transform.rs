@@ -560,6 +560,19 @@ impl TransformTool {
         self.drag.take()
     }
 
+    fn start_drag_snap(&mut self, cx: &ToolContext) {
+        // The selection moves, so only the other objects are targets. The Scale tool's
+        // drag scales; the others move the art about the reference point.
+        let targets = || Targets::collect(cx.snap_art(), &cx.selection.objects, None);
+        self.snap = Some(if self.kind == TransformKind::Scale {
+            PointSnap::scaling(cx, targets)
+        } else {
+            // Alt can go down or up after the art starts moving. Gather both sets now.
+            self.copy_snap = cx.snaps_to_stroke_edges().then(|| PointSnap::moving_without_stroke_edges(cx, targets));
+            PointSnap::moving(cx, targets)
+        });
+    }
+
     fn snap_drag(&self, cx: &ToolContext, p: Point, copy: bool) -> (Point, Vec<Overlay>, bool) {
         let snap = if copy { self.copy_snap.as_ref().or(self.snap.as_ref()) } else { self.snap.as_ref() };
         snap.map_or((p, vec![], false), |s| s.snap_hit(cx, p))
@@ -706,16 +719,7 @@ impl Tool for TransformTool {
                     d.began = true;
                     d.origin = if d.draws_axis { d.point } else { d.origin };
                     if !d.pivot {
-                        // The selection moves, so only the other objects are targets. The Scale tool's
-                        // drag scales; the others move the art about the reference point.
-                        let targets = || Targets::collect(cx.snap_art(), &cx.selection.objects, None);
-                        self.snap = Some(if self.kind == TransformKind::Scale {
-                            PointSnap::scaling(cx, targets)
-                        } else {
-                            // Alt can go down or up after the art starts moving. Gather both sets now.
-                            self.copy_snap = cx.snaps_to_stroke_edges().then(|| PointSnap::moving_without_stroke_edges(cx, targets));
-                            PointSnap::moving(cx, targets)
-                        });
+                        self.start_drag_snap(cx);
                         let rotate = self.kind == TransformKind::Rotate;
                         self.level = if rotate { LevelSnap::begin(cx, true) } else { None };
                         self.copy_level = if rotate && d.axes.anchors { LevelSnap::begin(cx, false) } else { None };
