@@ -11,9 +11,10 @@
 //!
 //! It misses a call on another name of the same context, such as `ctx` inside `ui.data_mut`, a function that
 //! gets the context, and the other methods of the context. It leaves out a closure that has the name without a
-//! `.` before the call, which can be a parameter or a local of its own, and a call in a `move` closure
-//! inside it, which can run later. It also leaves out a call in a closure or an `async` block that is itself
-//! the value the closure returns.
+//! `.` before the call, which can be a parameter or a local of its own, and a call in a `move` closure or an
+//! `async move` block inside it, which can run later. The rule does not check whether that one runs at once.
+//! The closure that the context itself runs can be a `move` one. The rule also leaves out a call in a closure
+//! or an `async` block that is itself the value the closure returns.
 //!
 //! It does not follow another closure without `move`, such as one that a local or a `Box::new(…)` takes out of
 //! the closure, and reports a call in it.
@@ -127,7 +128,7 @@ fn is_rebound(m: &[u8], name: &[u8], from: usize, to: usize) -> bool {
 /// Whether the code at `at` is in a closure or an `async` block that the closure returns, whose parameters end at
 /// `params_end` and which ends at `to`: `|_| || ctx.request_repaint()`. The lock is released before it runs.
 fn is_returned(m: &[u8], params_end: usize, to: usize, at: usize) -> bool {
-    let mut value = closure_body_start(m, params_end, to);
+    let (mut value, mut value_end) = (closure_body_start(m, params_end, to), to);
     if m.get(value) == Some(&b'{')
         && let Some(close) = matching(&m[..to], value).filter(|&close| m[close + 1..to].trim_ascii().is_empty())
     {
@@ -137,12 +138,14 @@ fn is_returned(m: &[u8], params_end: usize, to: usize, at: usize) -> bool {
             value = end + 1;
             end = statement_end(&m[..close], value);
         }
-        value = skip_ws(m, value);
+        (value, value_end) = (skip_ws(m, value), close);
     }
     let inner = if is_word(m, value, b"async") { skip_ws(m, value + "async".len()) } else { value };
+    // A method after the block, as in `async { … }.poll_once()`, can run it at once.
+    let is_whole = |close: usize| at < close && m[close + 1..value_end].trim_ascii().is_empty();
     match m.get(inner) {
         Some(b'|') => inner < at,
-        Some(b'{') if inner > value => inner < at && matching(m, inner).is_some_and(|close| at < close),
+        Some(b'{') if inner > value => inner < at && matching(&m[..value_end], inner).is_some_and(is_whole),
         _ => false,
     }
 }
@@ -192,6 +195,8 @@ mod tests {
             "ctx.data_mut(|d| d.keys().for_each(|_| ctx.request_repaint()));",
             "ctx.data_mut(|d| { d.keys().for_each(|_| ctx.request_repaint()); || 0 });",
             "ctx.data_mut(|_| (|| ctx.request_repaint())());",
+            "ctx.data_mut(|_| async { ctx.request_repaint(); }.poll_once());",
+            "ctx.data_mut(|d| { d.clear(); async { ctx.request_repaint(); }.poll_once() });",
             "app.ctx.memory_mut(|m| { app.ctx.request_repaint(); });",
             "ui.data_mut(|d| d.insert_temp(id, ui.input(|i| i.time)));",
             "ui.ctx().data_mut(|d| d.insert_temp(id, ui.input(|i| i.time)));",

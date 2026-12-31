@@ -16,7 +16,9 @@
 //! - A list whose length an assertion of the file compares with the same number (`assert_eq!(CASES.len(), 12)`).
 //!   The assertion has to name this list: `Other::CASES`, `other::CASES` and a `CASES` declared in a block
 //!   closer to the assertion are other lists. A name that different test builds import from different places
-//!   can be any of them, and a file that a `#[path]` or an `include!` loads can be a module of any name.
+//!   can be any of them, except an import under `cfg(x)` when the assertion is under `cfg(not(x))`, or the other
+//!   way around. The rule compares no other pair of `cfg`s, such as `unix` and `windows`. A file
+//!   that a `#[path]` or an `include!` loads can be a module of any name.
 //!
 //! A file whose `mod` declaration holds only in test builds (`#[cfg(test)] mod cases;`) is test code.
 
@@ -171,6 +173,14 @@ fn is_there(file: &File, at: usize, pos: usize) -> bool {
     cfgs_at(&file.cfgs, at).iter().all(|gate| here.contains(gate))
 }
 
+/// Whether no build has both the declaration at `at` and the code at `pos`, because one of them has a `cfg` of `x`
+/// and the other one of `not(x)`.
+fn is_opposed(file: &File, at: usize, pos: usize) -> bool {
+    let (there, here) = (cfgs_at(&file.cfgs, at), cfgs_at(&file.cfgs, pos));
+    let denies = |a: &str, b: &str| a.strip_prefix("not(").and_then(|a| a.strip_suffix(')')) == Some(b);
+    there.iter().any(|(a, ..)| here.iter().any(|(b, ..)| denies(a, b) || denies(b, a)))
+}
+
 /// Whether `name` at `pos` is the local whose list ends at `end`: no later binding of the name is in scope
 /// there, and no function starts in between, which could not read the local.
 fn local_named(file: &File, name: &[u8], end: usize, pos: usize) -> bool {
@@ -209,7 +219,8 @@ fn item_named(file: &File, name: &[u8], at: usize, pos: usize) -> bool {
 /// The names of the modules or types that `alias` can stand for at `pos`: the one that the closest import
 /// in force there renames (`use a::cases as alias;`), or `alias` itself without one, and the ones of the
 /// imports that only some builds have (`#[cfg(feature = "x")] use a::cases as alias;`). An import that no test
-/// build has does not count, nor does one in a block further out than the import in force.
+/// build has does not count, nor does one in a block further out than the import in force, or one whose `cfg` is
+/// the opposite of a `cfg` around `pos`.
 fn names_of(file: &File, alias: &str, pos: usize) -> Vec<String> {
     let m = &file.m;
     let module = inline_module_blocks(m, pos);
@@ -225,7 +236,7 @@ fn names_of(file: &File, alias: &str, pos: usize) -> Vec<String> {
             })?;
             let scope = enclosing_block(m, at).map_or(0, |(open, _)| open + 1);
             let visible = scope <= pos && pos < block_close(m, at) && inline_module_blocks(m, at) == module;
-            visible.then(|| (scope, name, is_there(file, at, pos)))
+            (visible && !is_opposed(file, at, pos)).then(|| (scope, name, is_there(file, at, pos)))
         })
         .partition(|&(.., is_there)| is_there);
     let (closest, name, _) = in_force.into_iter().max_by_key(|&(scope, ..)| scope).unwrap_or_else(|| (0, alias.to_owned(), true));
@@ -562,6 +573,13 @@ mod tests {
             found(&format!("{outer}fn t() {{\n{inner}use super::Other as K;\nassert_eq!(K::NAMES.len(), 9);\n}}\n"))
         };
         assert_eq!((hidden(""), hidden("#[cfg(unix)]\n")), (1, 0));
+        // The assertion is in the builds of one of the two imports.
+        let under = |cfg: &str, own: &str, other: &str| {
+            let imports = format!("#[cfg(feature = \"x\")]\nuse super::{own} as K;\n#[cfg(not(feature = \"x\"))]\nuse super::{other} as K;\n");
+            found(&format!("impl Kind {{\nLIST}}\n{imports}#[cfg({cfg})]\nfn t() {{\nassert_eq!(K::NAMES.len(), 9);\n}}\n"))
+        };
+        assert_eq!((under("not(feature = \"x\")", "Kind", "Other"), under("feature = \"x\"", "Kind", "Other")), (1, 0));
+        assert_eq!((under("not(feature = \"x\")", "Other", "Kind"), under("feature = \"x\"", "Other", "Kind")), (0, 1));
         // `Self` is the type of the block around it.
         let own = |name: &str| found(&format!("impl Kind {{\nLIST}}\nimpl {name} {{\nfn t() {{\nassert_eq!(Self::NAMES.len(), 9);\n}}\n}}\n"));
         assert_eq!((own("Kind"), own("Other")), (0, 1));

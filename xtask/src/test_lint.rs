@@ -1771,12 +1771,12 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let present: Vec<String> = changed.keys().filter(|p| root.join(p).is_file()).cloned().collect();
     // Files that load a module through `#[path]`, found with `git grep` (untracked files included)
     // instead of reading the tree, and the target roots beside a shared `tests/<dir>/mod.rs`.
-    let overrides = with_root_routes(discover_path_overrides(root, None, &read_work), files);
+    let overrides = with_root_routes(discover_path_overrides(root, None, &read_work)?, files);
     let read_base = cached_read(|p| read_base_blob(root, base, p, MAX_FILE, base_sizes.as_ref()));
     // The base's target roots come from the base tree: a root the change deleted still loaded the
     // shared module beside it.
     let base_overrides =
-        with_root_routes(discover_path_overrides(root, Some(base), &read_base), &base_files(root, base).unwrap_or_else(|| files.to_vec()));
+        with_root_routes(discover_path_overrides(root, Some(base), &read_base)?, &base_files(root, base).unwrap_or_else(|| files.to_vec()));
     // Files a changed file loads, directly or through other modules: an edit to a `cfg` on their
     // `mod` declaration can turn their tests on or off without a change to them.
     // Deleted files seed the walk too: a module they loaded at the base may have lost its only CI route.
@@ -1806,7 +1806,7 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
     let messages = copied_message::messages(&beside, &self::module_cfgs(&copied_message::holders(&beside), &read_work, &overrides));
     let short_crates = plugin_time::short_crates(&gated.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
-    let alternate_modules = discover_alternate_modules(root, None, &read_work, &overrides);
+    let alternate_modules = discover_alternate_modules(root, None, &read_work, &overrides)?;
     let (helpers, lints_off) = (asserting_helpers(&beside), lints_off.clone());
     let manifests = undeclared_read::Manifests::of(files, &read_work);
     let limits = short_limit::limits(&beside);
@@ -1823,7 +1823,7 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         helpers: ctx.helpers.clone(),
         ci_env: ctx.ci_env.clone(),
         module_cfgs: base_cfgs,
-        alternate_modules: discover_alternate_modules(root, Some(base), &read_base, &base_overrides),
+        alternate_modules: discover_alternate_modules(root, Some(base), &read_base, &base_overrides)?,
         short_crates: plugin_time::short_crates(&base_crates, &read_base),
         // As they are now, so a read that moved is not a new one.
         manifests: ctx.manifests.clone(),
@@ -17115,14 +17115,18 @@ fn path_children(src: &str, parent: &str) -> Vec<(String, Vec<String>)> {
 /// as `graphics.rs` loading `tests_graphics.rs` is not among the files [`module_parent`] names.
 type Overrides = HashMap<String, Vec<(String, Vec<String>)>>;
 
-fn discover_alternate_modules(root: &Path, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>, overrides: &Overrides) -> HashSet<String> {
+fn discover_alternate_modules(
+    root: &Path,
+    base: Option<&str>,
+    read: &dyn Fn(&str) -> Option<String>,
+    overrides: &Overrides,
+) -> Result<HashSet<String>, String> {
     let listing = match base {
-        Some(base) => git(root, &["grep", "-z", "-l", "-w", "include", base, "--", "*.rs"]),
-        None => git(root, &["grep", "-z", "--untracked", "-l", "-w", "include", "--", "*.rs"]),
-    }
-    .unwrap_or_default();
+        Some(base) => git_search(root, &["grep", "-z", "-l", "-w", "include", base, "--", "*.rs"]),
+        None => git_search(root, &["grep", "-z", "--untracked", "-l", "-w", "include", "--", "*.rs"]),
+    }?;
     let sources = listed_sources(&listing, base, read);
-    alternate_modules(overrides, sources.iter().map(|(path, src)| (path.as_str(), src.as_str())))
+    Ok(alternate_modules(overrides, sources.iter().map(|(path, src)| (path.as_str(), src.as_str()))))
 }
 
 fn alternate_modules<'a>(overrides: &Overrides, sources: impl IntoIterator<Item = (&'a str, &'a str)>) -> HashSet<String> {
@@ -17150,14 +17154,13 @@ fn alternate_modules<'a>(overrides: &Overrides, sources: impl IntoIterator<Item 
 }
 
 /// Find the files carrying `#[path]` in the work tree or at `base`, then read that tree's sources.
-fn discover_path_overrides(root: &Path, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>) -> Overrides {
+fn discover_path_overrides(root: &Path, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>) -> Result<Overrides, String> {
     let with_path = match base {
         // `-z` lists each path verbatim, NUL-terminated: without it Git quotes a non-ASCII path.
-        Some(base) => git(root, &["grep", "-z", "-l", "-w", "path", base, "--", "*.rs"]),
-        None => git(root, &["grep", "-z", "--untracked", "-l", "-w", "path", "--", "*.rs"]),
-    }
-    .unwrap_or_default();
-    listed_path_overrides(&with_path, base, read)
+        Some(base) => git_search(root, &["grep", "-z", "-l", "-w", "path", base, "--", "*.rs"]),
+        None => git_search(root, &["grep", "-z", "--untracked", "-l", "-w", "path", "--", "*.rs"]),
+    }?;
+    Ok(listed_path_overrides(&with_path, base, read))
 }
 
 /// Read paths from `git grep -z -l` (NUL-separated), removing the revision prefix for a base-tree listing.
@@ -23940,7 +23943,7 @@ mod tests {
                 Some(base) => git(&root, &["show", &format!("{base}:{p}")]).ok(),
                 None => read_small(&root, p),
             };
-            let overrides = discover_path_overrides(&root, revision, &read);
+            let overrides = discover_path_overrides(&root, revision, &read).unwrap();
             let child = "crates/x/src/shared.rs";
             let parents: BTreeSet<&str> = overrides.get(child).into_iter().flatten().map(|(p, _)| p.as_str()).collect();
             assert_eq!(parents, [files[0].0, files[1].0].into_iter().collect(), "both whitespace forms: {revision:?}");
@@ -23948,6 +23951,12 @@ mod tests {
             let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
             assert_eq!(hits_in(child, test, &ctx), [(2, "never-run")], "the discovered gates apply: {revision:?}");
         }
+        // A search that cannot run is an error, and one that finds nothing is not.
+        let failed = discover_path_overrides(&root, Some("no-such-tree"), &|_| None).unwrap_err();
+        assert!(failed.starts_with("git grep "), "{failed}");
+        let failed = discover_alternate_modules(&root, Some("no-such-tree"), &|_| None, &Overrides::new()).unwrap_err();
+        assert!(failed.starts_with("git grep "), "{failed}");
+        assert_eq!(discover_alternate_modules(&root, None, &|_| None, &Overrides::new()), Ok(HashSet::new()));
     }
 
     #[test]

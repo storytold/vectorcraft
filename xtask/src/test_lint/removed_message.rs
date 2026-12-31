@@ -5,7 +5,8 @@
 //! whatever the code does.
 //!
 //! The rule takes the string literals of at least [`WORDS`] words that the change takes out of code that ships.
-//! A file that only a `#[cfg(test)] mod support;` loads does not ship.
+//! A file that only a `#[cfg(test)] mod support;` loads does not ship, nor does an example, a fuzz target or a
+//! build script.
 //!
 //! It reports a literal with exactly one of these texts that a test compares: an operand of `==`, `!=`,
 //! `assert_eq!` or `assert_ne!`, also in `Some(…)`, `Ok(…)`, `Err(…)` or parentheses, or the argument of
@@ -61,8 +62,8 @@ pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit
     }
     let read = cached_read(|path| read_small(root, path));
     let read_old = cached_read(|path| if changed.contains(path) { before.get(path).cloned() } else { read(path) });
-    let overrides = with_root_routes(discover_path_overrides(root, None, &read), files);
-    let mut old_overrides = with_root_routes(discover_path_overrides(root, None, &read_old), files);
+    let overrides = with_root_routes(discover_path_overrides(root, None, &read)?, files);
+    let mut old_overrides = with_root_routes(discover_path_overrides(root, None, &read_old)?, files);
     // The search in the work tree does not find a file that the change deletes.
     for (child, routes) in path_overrides(before.iter().map(|(path, src)| (path.as_str(), src.as_str()))) {
         old_overrides.entry(child).or_default().extend(routes);
@@ -77,7 +78,9 @@ pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit
     let mut hits = vec![];
     let mut kept = BTreeSet::new();
     let named: Vec<String> = files_with(root, &removed)?.into_iter().collect();
-    for (tested, given) in parallel::map(&named, |path| read_small(root, path).map(|text| uses(path, &text, &removed)).unwrap_or_default()) {
+    let of_tests = kept_to_tests(&named, &read, &overrides);
+    let uses_in = |path: &String| read_small(root, path).map(|text| uses(path, &text, &removed, of_tests.contains(path))).unwrap_or_default();
+    for (tested, given) in parallel::map(&named, uses_in) {
         hits.extend(tested);
         kept.extend(given);
     }
@@ -104,8 +107,14 @@ fn that_ship(
     overrides: &Overrides,
 ) -> impl Iterator<Item = (String, Vec<String>)> {
     let paths: Vec<String> = found.iter().map(|(path, _)| path.clone()).collect();
-    let cfgs = module_cfgs(&paths, read, overrides);
-    found.into_iter().filter(move |(path, _)| !cfgs.get(path).is_some_and(|preds| preds.iter().any(|pred| loops::test_only(pred))))
+    let of_tests = kept_to_tests(&paths, read, overrides);
+    found.into_iter().filter(move |(path, _)| !of_tests.contains(path))
+}
+
+/// Those of `paths` that a `cfg` on a `mod` declaration above them keeps to test builds.
+fn kept_to_tests(paths: &[String], read: &dyn Fn(&str) -> Option<String>, overrides: &Overrides) -> HashSet<String> {
+    let is_kept = |preds: &[String]| preds.iter().any(|pred| loops::test_only(pred));
+    module_cfgs(paths, read, overrides).into_iter().filter(|(_, preds)| is_kept(preds)).map(|(path, _)| path).collect()
 }
 
 /// Whether `new` has a line that names a crate of craft-libs and that `old` does not have.
@@ -147,8 +156,8 @@ fn files_with(root: &Path, removed: &Removed) -> Result<BTreeSet<String>, String
 }
 
 /// The hits of `src` when nothing gives its messages, each with its message, and the messages of `removed`
-/// that `src` can give.
-fn uses(path: &str, src: &str, removed: &Removed) -> (Vec<(String, Hit)>, Vec<String>) {
+/// that `src` can give. All of `src` is test code when `of_tests` is true.
+fn uses(path: &str, src: &str, removed: &Removed, of_tests: bool) -> (Vec<(String, Hit)>, Vec<String>) {
     let has = |text: &str| -> Vec<String> { removed.keys().filter(|message| text.contains(message.as_str())).cloned().collect() };
     if path.ends_with(".tsv") && path.contains("/i18n/") {
         return (vec![], src.lines().flat_map(|line| line.split('\t').skip(2)).flat_map(has).collect());
@@ -164,7 +173,7 @@ fn uses(path: &str, src: &str, removed: &Removed) -> (Vec<(String, Hit)>, Vec<St
         if held.is_empty() {
             continue;
         }
-        if !in_regions(&file.regions, open) || !is_compared(&file.m, open, close + 1) {
+        if !(of_tests || in_regions(&file.regions, open)) || !is_compared(&file.m, open, close + 1) {
             given.extend(held);
             continue;
         }
@@ -222,20 +231,22 @@ fn is_compared(m: &[u8], from: usize, to: usize) -> bool {
     }
 }
 
-/// Whether the `(` at `open`, with no name just before it, starts an expression. After `>`, `)` or `]` it starts
-/// the arguments of a call.
+/// Whether the `(` at `open` starts an expression. After a name, `>`, `)` or `]`, also with a comment in between,
+/// it starts the arguments of a call. A keyword counts as a name.
 fn groups(m: &[u8], open: usize) -> bool {
-    !matches!(m[..open].trim_ascii_end().last(), Some(b'>' | b')' | b']'))
+    m[..open].trim_ascii_end().last().is_none_or(|&c| !matches!(c, b'>' | b')' | b']') && !is_ident(c) && c < 0x80)
 }
 
-/// The messages of `removed` that a literal of the code of `src` that ships can write or be a part of.
+/// The messages of `removed` that a literal of the code of `src` that ships when its module does can write or be
+/// a part of.
 fn made_by(path: &str, src: &str, removed: &Removed) -> Vec<String> {
     let mut made = vec![];
-    // Only a file with such a literal needs its tests told apart.
-    let mut regions = None;
+    // Only a file with such a literal needs the code that ships told apart. An example has none.
+    let mut shipped = None;
     for (open, _, text) in literals(src, &mask(src)) {
         let found: Vec<&String> = removed.keys().filter(|message| can_give(&text, message)).collect();
-        if !found.is_empty() && !in_regions(regions.get_or_insert_with(|| File::new(path, src).regions), open) {
+        if !found.is_empty() && shipped.get_or_insert_with(|| loops::shipped(&File::new(path, src), &[]).unwrap_or_default()).get(open) == Some(&b'"')
+        {
             made.extend(found.into_iter().cloned());
         }
     }
@@ -345,7 +356,7 @@ mod tests {
         let compared = format!("assert_eq!(export().unwrap_err(), \"{OLD}\");");
         let given = test(&format!("let given = \"{OLD}\";\n    {compared}"));
         assert_eq!(after_change(&given), NONE, "a text of the test");
-        for call in ["parse::<Status>", "handlers[0]", "handler()", "show"] {
+        for call in ["parse::<Status>", "handlers[0]", "handler()", "show", "show /* the text */ "] {
             let called = test(&format!("assert_eq!({call}(\"{OLD}\"), 1);\n    {compared}"));
             assert_eq!(after_change(&called), NONE, "the argument of {call}");
         }
@@ -368,6 +379,9 @@ mod tests {
         );
         assert_eq!(other("crates/app/src/other.rs", "const END: &str = \"no artboard to export\";\n"), NONE, "a part");
         assert_eq!(other("crates/app/src/other.rs", "#[test]\nfn f() { g(\"no artboard to export\"); }\n"), [3], "a part in a test");
+        for path in ["crates/app/examples/show.rs", "crates/app/fuzz/show.rs", "crates/app/build.rs"] {
+            assert_eq!(other(path, "fn main() { show(\"no artboard to export\"); }\n"), [3], "a part in {path}");
+        }
         assert_eq!(other("crates/app/plugin.js", &format!("throw '{OLD}'")), NONE, "a script");
         assert_eq!(other("docs/errors.md", OLD), [3], "a page");
         assert_eq!(other("crates/app/src/i18n/cs.tsv", &format!("@msg\t{OLD}\tnelze")), [3], "the source of a translation");
@@ -399,6 +413,14 @@ mod tests {
             hits(&[(APP, &old), (TESTS, &tests)], &[(APP, app), (SUPPORT, part), (TESTS, &tests)])
         };
         assert_eq!((given(shipped), given(gated)), (vec![], vec![3]));
+        // The module compares with the message, outside a test function.
+        let reason = "// test-lint: allow removed-message the old text misled";
+        let check = format!("pub fn check(s: &str) {{\n    {reason}\n    assert_ne!(s, \"{OLD}\");\n}}\n");
+        let compared = |app: &str| {
+            let old = format!("{app}fn e() -> &'static str {{ \"{OLD}\" }}\n");
+            hits(&[(APP, &old), (TESTS, &tests)], &[(APP, app), (SUPPORT, &check), (TESTS, &tests)])
+        };
+        assert_eq!((compared(shipped), compared(gated)), (vec![], vec![3]));
     }
 
     #[test]

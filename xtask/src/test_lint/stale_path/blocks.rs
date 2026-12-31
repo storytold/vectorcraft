@@ -53,6 +53,10 @@ impl Blocks {
             self.paragraph = false;
         }
         while let Some((container, text)) = opened(rest) {
+            // A mark alone goes on with a paragraph.
+            if self.paragraph && text.is_empty() && matches!(container, Container::Item(_)) {
+                break;
+            }
             self.containers.push(container);
             self.paragraph = false;
             rest = text;
@@ -63,10 +67,12 @@ impl Blocks {
             self.paragraph = false;
             return true;
         }
-        if indent(rest) >= CODE_INDENT && !self.paragraph {
-            return !rest.trim().is_empty();
+        if indent(rest) >= CODE_INDENT {
+            return !self.paragraph && !rest.trim().is_empty();
         }
-        self.paragraph = !rest.trim().is_empty() && !is_whole_block(rest);
+        // The line under a heading is one only after a paragraph.
+        let is_underline = self.paragraph && ['-', '='].iter().any(|&mark| rest.trim().chars().all(|c| c == mark));
+        self.paragraph = !rest.trim().is_empty() && !is_underline && !is_whole_block(rest);
         false
     }
 
@@ -125,7 +131,7 @@ fn item(line: &str) -> Option<(Container, &str)> {
         1..=9 => text[digits..].starts_with(['.', ')']),
         _ => false,
     };
-    if before >= CODE_INDENT || !is_mark {
+    if before >= CODE_INDENT || !is_mark || is_break(line) {
         return None;
     }
     let text = &text[digits + 1..];
@@ -144,12 +150,18 @@ fn starts_block(line: &str) -> bool {
     opened(line).is_some() || !fence(line).is_empty() || (indent(line) < CODE_INDENT && is_whole_block(line))
 }
 
-/// Whether `line` is a heading, the line under one or a line across the page.
+/// Whether `line` is a line across the page: three or more of one of these marks, also with spaces in between.
+fn is_break(line: &str) -> bool {
+    let marks = line.bytes().filter(|&c| c != b' ').count();
+    marks >= 3 && ['-', '*', '_'].iter().any(|&mark| line.chars().all(|c| c == mark || c == ' '))
+}
+
+/// Whether `line` is a heading or a line across the page.
 fn is_whole_block(line: &str) -> bool {
     let text = line.trim();
     let after = text.trim_start_matches('#');
     let is_heading = (1..=6).contains(&(text.len() - after.len())) && (after.is_empty() || after.starts_with(' '));
-    is_heading || ['-', '=', '*', '_'].iter().any(|&mark| text.chars().all(|c| c == mark || c == ' '))
+    is_heading || is_break(text)
 }
 
 /// The three or more `` ` `` or `~` that `line` starts with, or an empty text.
@@ -200,6 +212,15 @@ mod tests {
             (">     a\n> b", vec![1]),
             ("- a\n\n      b\n\n  c", vec![3]),
             ("-     a\n  b", vec![1]),
+            ("A\n-\n    b", vec![3]),
+            ("___\n    b", vec![2]),
+            ("_ _ _\n    b", vec![2]),
+            ("- - -\n    b", vec![2]),
+            ("a\n    ---\n    b", vec![]),
+            ("_\n    b", vec![]),
+            ("__\n    b", vec![]),
+            ("===\n    b", vec![]),
+            ("a\n*\n    b", vec![]),
             ("a\n    b", vec![]),
             ("- a\n\n    b", vec![]),
             ("- a\n    - b\n\n        c", vec![]),

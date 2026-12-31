@@ -111,8 +111,8 @@ fn sets_other_format(m: &[u8], start: usize, at: usize) -> bool {
     setters.iter().any(|&call| enclosing_open(m, call) == Some(block)) && setters.iter().all(|&call| other(call)) && !used_before
 }
 
-/// Whether the name `reader` at `at` can read the image: it is no field of another value, no name that a `let`
-/// declares again, and no receiver of a method of [`SETS`].
+/// Whether the name `reader` at `at` can read the image: it is no field of another value, no label of a field, no
+/// name that a `let` declares again, and no receiver of a method of [`SETS`].
 fn can_read(m: &[u8], reader: &str, at: usize) -> bool {
     let before = m[..at].trim_ascii_end();
     let is_field = before.ends_with(b".") && !before.ends_with(b"..");
@@ -121,7 +121,9 @@ fn can_read(m: &[u8], reader: &str, at: usize) -> bool {
     let dot = skip_ws(m, at + reader.len());
     let (from, to) = name_at(m, dot + 1);
     let is_setting = m.get(dot) == Some(&b'.') && SETS.iter().any(|name| name.as_bytes() == &m[from..to]);
-    !is_field && !is_declared_again && !is_setting
+    // `Size { reader: 1 }`, and not `Size { reader }`.
+    let is_label = m[dot..].starts_with(b":") && !m[dot..].starts_with(b"::");
+    !is_field && !is_label && !is_declared_again && !is_setting
 }
 
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
@@ -261,6 +263,8 @@ mod tests {
         for code in [
             "    if !png_only {\n        return img.decode();\n    }\n",
             "    show(&mut img);\n",
+            "    let size = Size { img };\n",
+            "    let size = Size { img: img };\n",
             "    if png_only {\n        img.set_format(ImageFormat::Png);\n    }\n    show(&mut img);\n",
         ] {
             assert_eq!(before(code), 1, "{code}");
@@ -270,6 +274,7 @@ mod tests {
             "    if jpeg {\n        img.set_format(ImageFormat::Jpeg);\n        return img.decode();\n    }\n",
             "    {\n        let mut img = ImageReader::open(path)?;\n        img.decode()?;\n    }\n",
             "    self.img.decode()?;\n",
+            "    let size = Size { img: 1 };\n",
         ] {
             assert_eq!(before(code), 0, "{code}");
         }
