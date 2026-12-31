@@ -396,11 +396,11 @@ fn shaper_selection_highlights_only_the_visible_result() {
     let st = s.active().unwrap();
     let g = st.doc.node(st.selection.objects[0]).unwrap();
     assert!(g.extras().shaper.is_some());
-    let symbols = st.doc.symbol_boxes();
-    let bounds = node_outline(g, &symbols, ViewHides::default()).bounding_box();
+    let boxes = st.doc.node_boxes();
+    let bounds = node_outline(g, &boxes, ViewHides::default()).bounding_box();
     assert!((bounds.x0 - 100.0).abs() < 0.01 && (bounds.x1 - 200.0).abs() < 0.01, "{bounds:?}");
     assert_eq!(
-        node_outline(st.doc.node(line).unwrap(), &symbols, ViewHides::default()).bounding_box().x0,
+        node_outline(st.doc.node(line).unwrap(), &boxes, ViewHides::default()).bounding_box().x0,
         50.0,
         "an isolated original still shows its full outline"
     );
@@ -420,7 +420,7 @@ fn a_symbol_instance_is_outlined_around_its_art() {
             inst = Some(n);
         }
     });
-    assert_eq!(node_outline(inst.unwrap(), &st.doc.symbol_boxes(), ViewHides::default()).bounding_box(), Rect::new(20.0, 30.0, 40.0, 50.0));
+    assert_eq!(node_outline(inst.unwrap(), &st.doc.node_boxes(), ViewHides::default()).bounding_box(), Rect::new(20.0, 30.0, 40.0, 50.0));
 }
 
 /// The points of `bp`'s move and line elements, in order.
@@ -466,7 +466,7 @@ fn a_turned_or_skewed_symbol_instance_is_outlined_along_its_frame() {
         }
     });
     let inst = inst.unwrap();
-    let symbols = st.doc.symbol_boxes();
+    let boxes = st.doc.node_boxes();
     let square = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)].map(|(x, y)| Point::new(x, y));
     let placed = |a: Affine| {
         let mut n = inst.clone();
@@ -481,7 +481,7 @@ fn a_turned_or_skewed_symbol_instance_is_outlined_along_its_frame() {
         ("skewed", Affine::skew(0.5, 0.0)),
     ] {
         let (n, frame) = placed(a);
-        let got = outline_points(&node_outline(&n, &symbols, ViewHides::default()));
+        let got = outline_points(&node_outline(&n, &boxes, ViewHides::default()));
         assert!(same_points(&got, &frame), "{case}: {got:?} is not the frame {frame:?}");
     }
     // In perspective, the frame's corners go through the projection.
@@ -490,7 +490,7 @@ fn a_turned_or_skewed_symbol_instance_is_outlined_along_its_frame() {
     in_perspective(&mut n, h);
     let (_, flat) = placed(Affine::IDENTITY);
     let drawn = flat.map(|p| h.apply(p).unwrap());
-    let got = outline_points(&node_outline(&n, &symbols, ViewHides::default()));
+    let got = outline_points(&node_outline(&n, &boxes, ViewHides::default()));
     assert!(same_points(&got, &drawn), "in perspective: {got:?} is not the projected frame {drawn:?}");
 }
 
@@ -507,10 +507,10 @@ fn type_in_perspective_is_outlined_by_its_projected_box() {
     let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.1, 1.0, 0.0], [0.002, 0.0, 1.0]]);
     in_perspective(&mut n, h);
     let drawn = [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(|(x, y)| h.apply(Point::new(x, y)).unwrap());
-    let got = outline_points(&node_outline(&n, &st.doc.symbol_boxes(), ViewHides::default()));
+    let got = outline_points(&node_outline(&n, &st.doc.node_boxes(), ViewHides::default()));
     assert!(same_points(&got, &drawn), "{got:?} is not the projected box {drawn:?}");
     // With its baselines, the line the letters stand on follows, through the projection too. The type stands at y = 150.
-    let got = outline_points(&node_outline_with_baselines(&n, &st.doc.symbol_boxes(), ViewHides::default()));
+    let got = outline_points(&node_outline_with_baselines(&n, &st.doc.node_boxes(), ViewHides::default()));
     let (outline, baseline) = got.split_at(4);
     assert!(same_points(outline, &drawn), "{outline:?} is not the projected box {drawn:?}");
     assert_eq!(baseline.len(), 2, "one line: {baseline:?}");
@@ -532,7 +532,7 @@ fn baselines_past_the_horizon_or_the_point_limit_are_left_out() {
         t.cached_baselines = baselines;
         n
     };
-    let points = |n: &Node| outline_points(&node_outline_with_baselines(n, &st.doc.symbol_boxes(), ViewHides::default())).len();
+    let points = |n: &Node| outline_points(&node_outline_with_baselines(n, &st.doc.node_boxes(), ViewHides::default())).len();
     let frame = points(&with_baselines(vec![]));
     let line = |length: f64| (Point::ZERO, Point::new(length, 0.0));
     assert_eq!(points(&with_baselines(vec![line(50.0), line(900.0)])), frame + 4, "both lines");
@@ -567,7 +567,7 @@ fn turned_type_in_perspective_is_outlined_along_its_own_box() {
     let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.1, 1.0, 0.0], [0.002, 0.0, 1.0]]);
     in_perspective(&mut n, h);
     let drawn = [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(|(x, y)| h.apply(turn * Point::new(x, y)).unwrap());
-    let got = outline_points(&node_outline(&n, &st.doc.symbol_boxes(), ViewHides::default()));
+    let got = outline_points(&node_outline(&n, &st.doc.node_boxes(), ViewHides::default()));
     assert!(same_points(&got, &drawn), "{got:?} is not the projected box {drawn:?}");
 }
 
@@ -3503,18 +3503,18 @@ fn live_trace_selection_highlight_excludes_the_retained_source_rectangle() {
     let art = Node::path(NodeId(3), craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0)), Appearance::default());
     let mut group = Node::group(NodeId(1), vec![Arc::new(source), Arc::new(art)]);
     let doc = vectorcraft_doc::Document::new(300.0, 300.0);
-    let symbols = doc.symbol_boxes();
+    let boxes = doc.node_boxes();
     for view in TraceView::ALL {
         group.extras_mut().trace = Some(Box::new(json!({"view":view.id()})));
         let mut visited = vec![];
         walk_drawn(&group, ViewHides::default(), &mut |n| visited.push(n.id));
         assert_eq!(visited.contains(&NodeId(2)), view.shows_source());
         let want = if view.shows_source() { craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0) } else { craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0) };
-        assert_eq!(node_outline(&group, &symbols, ViewHides::default()).bounding_box(), want);
+        assert_eq!(node_outline(&group, &boxes, ViewHides::default()).bounding_box(), want);
     }
     // Without a trace the image is an ordinary hidden member, which the canvas does not draw.
     group.extras_mut().trace = None;
-    assert_eq!(node_outline(&group, &symbols, ViewHides::default()).bounding_box(), craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0));
+    assert_eq!(node_outline(&group, &boxes, ViewHides::default()).bounding_box(), craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0));
     // A hidden path sent to the back of a trace is not its source image, in any view.
     let mut path = Node::path(NodeId(4), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default());
     path.visible = false;
@@ -3522,7 +3522,7 @@ fn live_trace_selection_highlight_excludes_the_retained_source_rectangle() {
     let mut group = Node::group(NodeId(1), vec![Arc::new(path), Arc::new(art)]);
     for view in TraceView::ALL {
         group.extras_mut().trace = Some(Box::new(json!({"view":view.id()})));
-        assert_eq!(node_outline(&group, &symbols, ViewHides::default()).bounding_box(), craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0), "{view:?}");
+        assert_eq!(node_outline(&group, &boxes, ViewHides::default()).bounding_box(), craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0), "{view:?}");
     }
 }
 
@@ -3543,8 +3543,8 @@ fn a_compound_path_outlines_its_hidden_paths_and_a_group_does_not() {
     let children =
         || vec![rect(2, craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), true), rect(3, craft_geom::Rect::new(30.0, 30.0, 70.0, 70.0), false)];
     let doc = vectorcraft_doc::Document::new(300.0, 300.0);
-    let symbols = doc.symbol_boxes();
-    let contours = |n: &Node| node_outline(n, &symbols, ViewHides::default()).elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
+    let boxes = doc.node_boxes();
+    let contours = |n: &Node| node_outline(n, &boxes, ViewHides::default()).elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
     assert_eq!(contours(&Node::new(NodeId(1), NodeKind::Compound { children: children(), rule: FillRule::EvenOdd })), 2, "a compound path");
     assert_eq!(contours(&Node::new(NodeId(1), NodeKind::Blend { children: children(), spec: Default::default() })), 1, "a blend");
     assert_eq!(contours(&Node::group(NodeId(1), children())), 1, "a group");

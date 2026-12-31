@@ -710,7 +710,7 @@ fn the_key_object_has_its_own_outline() {
     let ids = app.session.active().unwrap().selection.objects.clone();
     app.run("select.key", json!({"id": curve.0})).unwrap();
     let st = app.session.active().unwrap();
-    let want = node_outline(st.doc.node(curve).unwrap(), &st.doc.symbol_boxes(), ViewHides::default());
+    let want = node_outline(st.doc.node(curve).unwrap(), &st.doc.node_boxes(), ViewHides::default());
     let color = c32(st.doc.layer_color(curve));
     let out = outlines(&app, st);
     let key = out.iter().find(|o| o.color == color).and_then(|o| o.key.as_ref()).unwrap();
@@ -949,15 +949,15 @@ fn the_marks_leave_out_template_layers_and_guides_the_view_hides() {
     }
     let group = Node::group(NodeId(6), vec![Arc::new(many), path.clone()]);
     let doc = vectorcraft_doc::Document::new(300.0, 300.0);
-    let symbols = doc.symbol_boxes();
-    let alone = node_outline(&path, &symbols, ViewHides::default()).bounding_box();
+    let boxes = doc.node_boxes();
+    let alone = node_outline(&path, &boxes, ViewHides::default()).bounding_box();
     let mut wrong = vec![];
     for (n, what, hides) in [
         (&layer, "a layer with a template sublayer", ViewHides { templates: true, guides: false }),
         (&group, "a group with a guide", ViewHides { templates: false, guides: true }),
     ] {
         for (hides, hidden) in [(ViewHides::default(), false), (hides, true)] {
-            let outline = node_outline(n, &symbols, hides).bounding_box();
+            let outline = node_outline(n, &boxes, hides).bounding_box();
             if (outline == alone) != hidden || too_many_anchors([n], hides) == hidden || too_many_marks([n], hides) == hidden {
                 wrong.push(format!("{what}, hidden by the view: {hidden}"));
             }
@@ -982,7 +982,7 @@ fn the_marks_leave_out_template_layers_and_guides_the_view_hides() {
             rule: craft_geom::FillRule::EvenOdd,
         },
     );
-    let contours = |hides| node_outline(&compound, &symbols, hides).elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
+    let contours = |hides| node_outline(&compound, &boxes, hides).elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
     assert_eq!(contours(ViewHides { templates: false, guides: true }), contours(ViewHides::default()), "a compound path keeps its guide paths");
 }
 

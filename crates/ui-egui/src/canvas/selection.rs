@@ -321,7 +321,7 @@ pub(super) fn outlines(app: &VectorcraftApp, st: &DocState) -> Vec<Outlined> {
         for id in &sel.objects {
             let Some(node) = drawn_object(&st.doc, *id) else { continue };
             // Linked images and placed documents are also crossed from corner to corner.
-            for path in [node_outline(&node, boxes.of(&node), hides), linked_crosses(&node, hides)] {
+            for path in [node_outline(&node, &boxes, hides), linked_crosses(&node, hides)] {
                 if !path.elements().is_empty() {
                     group(&mut out, color_of(*id)).paths.push(path);
                 }
@@ -335,7 +335,7 @@ pub(super) fn outlines(app: &VectorcraftApp, st: &DocState) -> Vec<Outlined> {
         let path = if too_many_anchors([&*node], hides) {
             node.geometric_bounds_with(boxes.of(&node)).map(bounds_path)
         } else {
-            Some(node_outline(&node, boxes.of(&node), hides))
+            Some(node_outline(&node, &boxes, hides))
         };
         if let Some(path) = path {
             group(&mut out, color_of(key)).key = Some(path);
@@ -659,7 +659,7 @@ fn outline_of(cache: &HoverOutlineCache, st: &DocState, id: NodeId, hides: ViewH
         st.doc.node(id).filter(|n| !too_many_anchors([*n], hides))?;
         let node = drawn_object(&st.doc, id)?;
         let outline = if baselines { node_outline_with_baselines } else { node_outline };
-        Some(Hovered { path: outline(&node, &st.doc.symbol_boxes(), hides), color: c32(st.doc.layer_color(id)) })
+        Some(Hovered { path: outline(&node, &st.doc.node_boxes(), hides), color: c32(st.doc.layer_color(id)) })
     })
 }
 
@@ -1688,7 +1688,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
             }
         } else {
             for node in &resolved {
-                combined.extend(node_outline(node, boxes.of(node), hides));
+                combined.extend(node_outline(node, &boxes, hides));
             }
         }
         if !combined.elements().is_empty() {
