@@ -5191,7 +5191,7 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   link updates name each linked file they warn about. Under `preserveEmbedded`, a profile whose header doesn't say that it is one of CMYK colors, such
   as an RGB profile in a CMYK TIFF, leaves the document's in use too, without a warning. So do `off` and
   `preserveNumbers`, whatever the image embeds. `convert` converts the inks into the document's profile (below), and warns of a profile that
-  can't be used, an RGB one in a CMYK TIFF included. A linked image keeps its inks: under `convert` an RGB document shows
+  can't be used, an RGB one in a CMYK TIFF included. In an RGB document a linked image keeps its inks: under `convert` the document shows
   them through the profile its file embeds, as under `preserveEmbedded`, until `links.embed` converts them. A CMYK image with transparency becomes RGB when it is read (below): it keeps
   neither its inks nor its profile, and has no warning when that profile can't be used. A CMYK document shows every
   image's inks through its own profile. A raster image file that `document.open` or `file.newFromTemplate` reads follows the
@@ -5269,7 +5269,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   16 bits, resolution, transparency and clipping path the image has. `preserveEmbedded` keeps the image as its
   file has it. In a document whose RGB profile is not sRGB, an RGB image that a policy changed is tagged with that
   profile. `convert` keeps the colors of an image whose profile is unusable (damaged, or of other colors than the
-  image's), which show as those of an image without a profile. Each policy leaves an image that is too large to
+  image's), which show as those of an image without a profile: in a document whose RGB profile is not sRGB, an RGB
+  image is given that profile with its numbers kept (below). Each policy leaves an image that is too large to
   change as it is. The reply's `warnings` name both cases, with two exceptions. An unusable profile in a
   PSD or PSB file is left out when the file is read, with one warning under every policy, for the file opened or placed
   with its layers or as its merged image; images that keep their inks also keep a well-formed
@@ -5280,7 +5281,7 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   pixels, as it is for a PSD or PSB file, an RGB TIFF and an image that its EXIF orientation turns. They also say when inks converted without the black point compensation asked for, because a profile's black
   point can't be measured. RGB pixels take no compensation in a document whose RGB profile converts through lookup
   tables. The status bar shows the warnings of `links.embed` and `links.replaceEmbedded`; of a batch, it shows the
-  warnings of the first step that has any. Images without a profile, gray images, DCS plates and images with spot plates, such as that of a CMYK PSD file with
+  warnings of the first step that has any. RGB image files without a profile take the document's (below). CMYK images without a profile, gray images, DCS plates and images with spot plates, such as that of a CMYK PSD file with
   spot channels, stay as they are, also under `convert`. The opaque layers of a
   CMYK PSD or PSB file placed with `layers: true` follow the policies too, unless they are merged. Its other layers,
   and a CMYK PSD, PSB or TIFF image with transparency, are stored as RGB without a profile when they are read, their
@@ -5315,11 +5316,25 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   numbers are read as sRGB, and inks are converted through the color settings. An AVIF file is converted to sRGB when it
   is read, through its RGB ICC profile or else its `nclx` color description, and stored without a profile.
   A PQ or HLG AVIF file is converted through its color description, also when it has an ICC profile, and clipped to
-  the SDR range. The policies leave all the images stored without a profile as they are, and also the images inside a
+  the SDR range. The policies leave the images that these readers store without a profile as they are, and also the images inside a
   vector file or a Word document that is opened or placed. A bitmap `clipboard.importImage` loaded follows them for the document it
-  is pasted into. A linked image
-  keeps its file's pixels: `links.embed` applies the policy in force, and `file.place` warns when that can change the colors
-  the image shows. The policy applies also to the colors its color mask hides. The mask's `tolerance` stays, so a pixel that is near a hidden
+  is pasted into. The policies in force also decide the colors of an image that `file.place`, `links.relink` or a data
+  set links, so that it shows the colors an embedded one would. Under `rgbPolicy` `off` its RGB numbers show through the
+  document's profile, whatever profile the file embeds. In a CMYK document, `convert` converts the inks of a linked CMYK
+  image into the document's CMYK profile. In a document whose RGB profile is not sRGB, the numbers of an RGB file
+  without a profile are read in the document's profile under every policy, both when it is linked and when `file.place`
+  or `links.replaceEmbedded` embeds it. A gray image, a bitmap from the clipboard, and a PNG file whose `sRGB` or
+  `cICP` chunk names its color space keep their colors, and so do files of the formats above that are converted to sRGB
+  when they are read. The link keeps this choice, the name of the profile the document had then and, for `convert`, the
+  intent and black point compensation, and the document saves them. Each read of the file, as by `links.update` or on opening, makes the colors again, also after the policies
+  or the document's profile change. When a profile of that name is not loaded any more, the working space takes its
+  place, with a warning. The canvas, print and every export use the same colors, and an SVG
+  export with linked images writes the pixels of an image whose colors were made this way instead of a link to its
+  file, or its saved preview, with a warning, while the file can't be read. A `.ai` file keeps the
+  link without the choice. That is VectorCraft's own rule. When `convert` applies to a linked RGB image, or in an RGB
+  document to a linked CMYK one, the image
+  keeps its file's pixels and shows the colors of the file's profile: `links.embed` applies the policy in force, and
+  `file.place` warns that this can change the colors the image shows. The policy applies also to the colors its color mask hides. The mask's `tolerance` stays, so a pixel that is near a hidden
   color without being it can show after the conversion. In a CMYK document's normal view, with or
   without transparency, ink composition uses the active CMYK profile, or the proof profile when proofing preserves
   numbers, instead of the image's embedded profile.

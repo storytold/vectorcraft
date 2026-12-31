@@ -44,8 +44,8 @@ use vectorcraft_doc::source::{Source, SourceError};
 use vectorcraft_doc::source_icc::{InkSource, watch_inks_within};
 use vectorcraft_doc::swatches::{colorizes_transparency_with, is_process_black};
 use vectorcraft_doc::{
-    Appearance, ChangedMasks, ColorMode, DataValue, Document, GraySource, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox,
-    PlacedDocument, PlacementOptions, StoredPlace, StoredRoot,
+    Appearance, ChangedMasks, ColorMode, DataValue, Document, GraySource, ImageBlob, ImageObject, LinkInfo, LinkedPixels, Node, NodeId, NodeKind,
+    PageBox, PlacedDocument, PlacementOptions, StoredPlace, StoredRoot,
 };
 pub use vectorcraft_flatten::plates::with_brush_art;
 pub(super) use vectorcraft_flatten::plates::{document_plate_usage, mapped_plate_names, rename_image_plates, visit_plate_images};
@@ -202,8 +202,9 @@ impl Status {
     }
 }
 
-/// The image objects that show one linked file as one content (same path, same image), or the
-/// placed documents that show one artboard or page of it.
+/// The image objects that show one linked file as one content (same path, same image) and make their
+/// colors from it alike ([`LinkInfo::pixels`]), or the placed documents that show one artboard or page
+/// of it.
 #[derive(Clone)]
 struct Group {
     link: LinkInfo,
@@ -260,12 +261,18 @@ impl Group {
 
     /// The read-ahead key for this link, independent of other objects.
     fn file_read(&self) -> FileOf {
-        (self.link.path.clone(), self.key.clone(), self.link.relative.clone())
+        (self.link.path.clone(), self.key.clone(), self.link.relative.clone(), self.link.pixels.clone())
     }
 
     /// What the group's objects show.
     fn showing(&self) -> Showing {
-        Showing { path: self.link.path.clone(), key: self.key.clone(), relatives: self.relatives.clone(), left_out: self.left_out.clone() }
+        Showing {
+            path: self.link.path.clone(),
+            key: self.key.clone(),
+            pixels: self.link.pixels.clone(),
+            relatives: self.relatives.clone(),
+            left_out: self.left_out.clone(),
+        }
     }
 }
 
@@ -275,6 +282,8 @@ struct Showing {
     path: String,
     /// The content key.
     key: String,
+    /// How the links make the colors.
+    pixels: LinkedPixels,
     /// The links' stored relative paths. `None` when the file is the same one for every relative path.
     relatives: Option<Arc<BTreeSet<Option<String>>>>,
     /// The ids of objects that do not count, as their file was read later.
@@ -543,7 +552,8 @@ fn groups_where(
     let view = with_brush_art(d);
     let d = &*view;
     let mut out: Vec<Group> = vec![];
-    let mut index: BTreeMap<(String, String, bool, Option<String>), usize> = BTreeMap::new();
+    // The groups by path, content key, whether they show placed documents, place and colors.
+    let mut index: BTreeMap<(String, String, bool, Option<String>, LinkedPixels), usize> = BTreeMap::new();
     let place_of = |link: &LinkInfo| {
         if places.is_empty() { None } else { places.get(&(link.path.clone(), link.relative.clone())).cloned().flatten() }
     };
@@ -551,7 +561,7 @@ fn groups_where(
     let wanted: Option<std::collections::HashSet<NodeId>> = ids.map(|ids| ids.iter().copied().collect());
     let mut add = |n: &Node, (link, key, document): (&LinkInfo, &str, Option<Shown>), id: Option<NodeId>, copy: bool| {
         let place = place_of(link);
-        let i = *index.entry((link.path.clone(), key.to_string(), document.is_some(), place.clone())).or_insert_with(|| {
+        let i = *index.entry((link.path.clone(), key.to_string(), document.is_some(), place.clone(), link.pixels.clone())).or_insert_with(|| {
             let plate_files = match document {
                 None => d.images.get(key).map(ImageBlob::plate_files).unwrap_or_default(),
                 Some(_) => vec![],
@@ -1785,6 +1795,15 @@ struct RecoveredImage {
     image: RasterImage,
     link: LinkInfo,
     unread: bool,
+    color_note: Option<String>,
+}
+
+impl RecoveredImage {
+    fn report_color(&self, notes: &mut ProfileNotes, included: bool, loss: Option<&str>) {
+        if included && let Some(note) = joined_image_notes(self.color_note.as_deref(), loss) {
+            notes.add(&self.link.path, note);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1869,7 +1888,8 @@ impl SvgLinkChecks {
 type SvgHrefCandidates = BTreeMap<NodeId, (String, Arc<Vec<PlateFile>>)>;
 
 /// The linked images of `d` show the files in `sources`, by the key of their preview. `refused`
-/// collects what those files leave off ([`LinkColors::settle`]) of the images `included` in the output.
+/// collects color policy notes and what those files leave off ([`LinkColors::settle`]) of the
+/// images `included` in the output.
 fn use_raster_sources(
     d: &mut Document,
     (sources, included): (&BTreeMap<String, RecoveredImage>, &BTreeSet<NodeId>),
@@ -1959,13 +1979,15 @@ fn use_raster_sources(
         }
         record(link);
         // Only a source never read has its colors here.
-        let Some(colors) = colors.get(im.key.as_str()) else { return (out, ClipTo::Keep) };
+        let Some(colors) = colors.get(im.key.as_str()) else {
+            source.report_color(refused, included.contains(&n.id), None);
+            return (out, ClipTo::Keep);
+        };
         let img = &source.image;
         // A hidden image takes the pixels too, but its color is not missing from a print.
         let mut settle = |out: &mut Node| {
-            if let Some(loss) = colors.settle(out, awaits_file_color(n)).filter(|_| included.contains(&n.id)) {
-                refused.add(&source.link.path, loss.to_owned());
-            }
+            let loss = colors.settle(out, awaits_file_color(n));
+            source.report_color(refused, included.contains(&n.id), loss);
         };
         if n.is_distorted_image() {
             let link = im.link.clone();
@@ -2235,6 +2257,15 @@ fn recover_output_image(
             return None;
         }
     }
+    // The colors the document shows: those its link makes from the file's.
+    let (made, color_note) = match &link.pixels {
+        LinkedPixels::File => (None, None),
+        pixels => {
+            let (made, note) = fileio::linked_colors(RasterImage { blob: blob.clone(), ..img.clone() }, pixels).ok()?;
+            (Some(made.blob), note)
+        }
+    };
+    let blob = made.as_ref().unwrap_or(blob);
     // A file read as it is keeps its own type; one turned upright keeps its converted type.
     let mime = match fileio::format_for_name(link.name()) {
         Some(f) if blob.bytes.as_slice() == decoded.bytes.as_slice() => f.mime.to_string(),
@@ -2243,7 +2274,7 @@ fn recover_output_image(
     img.blob = ImageBlob { mime, bytes: blob.bytes.clone(), proxy: proxy.cloned(), file_font: Default::default() };
     img.key = key.to_string();
     let link = file.link_hashed(hash.clone(), decoded.bytes.len() as u64, link);
-    Some(RecoveredImage { image: img, link, unread: unread_original })
+    Some(RecoveredImage { image: img, link, unread: unread_original, color_note })
 }
 
 /// A paste can retain the source key after rewriting the TIFF. New previews record the
@@ -2579,20 +2610,50 @@ fn with_image_previews_apart(d: &Document) -> Cow<'_, Document> {
 }
 
 /// The linked image file `bytes` (read from `path`, when there is one): a DCS file's plates, else its
-/// image ([`super::place::dcs::raster`]); an error when its pixels can't be read ([`readable`]). With
-/// `inks`, it has its preview, a CMYK image's in the colors they show ([`ShownInks::preview`]); an
-/// image read to be embedded needs none. A PNG or TIFF that Unembed wrote from a PSD or PSB file's
-/// image is read with the clipping path it keeps ([`fileio::raster_image`]). An image that keeps its
-/// file's bytes holds `bytes` itself.
-fn linked_image(bytes: &Arc<Vec<u8>>, path: Option<&str>, inks: Option<&ShownInks>) -> Result<RasterImage> {
-    let mut img = super::place::dcs::raster(bytes, path)?;
+/// image ([`super::place::dcs::raster`]), its colors made as `pixels` says ([`fileio::linked_colors`]);
+/// an error when its pixels can't be read ([`readable`]). With `inks`, it has its preview, a CMYK
+/// image's in the colors they show ([`ShownInks::preview`]); an image read to be embedded needs none.
+/// A PNG or TIFF that Unembed wrote from a PSD or PSB file's image is read with the clipping path it
+/// keeps ([`fileio::raster_image`]). An image that keeps its file's bytes holds `bytes` itself.
+fn linked_image(bytes: &Arc<Vec<u8>>, path: Option<&str>, pixels: &LinkedPixels, inks: Option<&ShownInks>) -> Result<RasterImage> {
+    colored_image(bytes, super::place::dcs::raster(bytes, path)?, pixels, inks)
+}
+
+/// The image file `bytes` (read from `path`), linked in a document that takes it in by `policies`, as
+/// [`linked_image`] gives it, with what its link says of its colors and the note about the CMYK profile
+/// it embeds ([`fileio::ImagePolicies::choose_linked_profile`]).
+fn newly_linked_image(bytes: &Arc<Vec<u8>>, path: &str, policies: &fileio::ImagePolicies) -> Result<(RasterImage, LinkedPixels, Option<String>)> {
+    let mut img = super::place::dcs::raster(bytes, Some(path))?;
+    let pixels = policies.link_pixels(&img);
+    let note = policies.choose_linked_profile(&mut img);
+    let img = colored_image(bytes, img, &pixels, Some(&ShownInks::taken_in(policies)))?;
+    Ok((img, pixels, note))
+}
+
+/// `img`, read from the file `bytes`, as [`linked_image`] gives it.
+fn colored_image(bytes: &[u8], img: RasterImage, pixels: &LinkedPixels, inks: Option<&ShownInks>) -> Result<RasterImage> {
+    let own_key = img.key.clone();
+    let (mut img, note) = fileio::linked_colors(img, pixels)?;
+    let note = note.filter(|note| fileio::keep_policy_note(note, img.note.as_slice()));
+    if let Some(note) = &note {
+        img.note = joined_image_notes(img.note.as_deref(), Some(note));
+    }
     if let Some(inks) = inks {
         img.blob = inks.preview(img.blob);
     }
-    let unread = img.blob.proxy.is_none() && kept_unread(bytes);
+    // Pixels that were made again are known to be readable. A JPEG can get another profile without that.
+    let made_again = img.key != own_key && img.blob.mime != "image/jpeg";
+    let unread = img.blob.proxy.is_none() && !made_again && kept_unread(bytes);
     img.blob = readable(img.blob, unread, inks.is_some())?;
     img.gray = vectorcraft_import::freehand::is_gray(bytes);
     Ok(img)
+}
+
+fn joined_image_notes(first: Option<&str>, second: Option<&str>) -> Option<String> {
+    match (first, second) {
+        (Some(first), Some(second)) if first != second => Some(format!("{first}. {second}")),
+        _ => first.or(second).map(str::to_owned),
+    }
 }
 
 fn apply_plate_names(blob: ImageBlob, link: &LinkInfo) -> Result<ImageBlob> {
@@ -2616,22 +2677,22 @@ fn rename_link_image((mut link, mut img): FileRead) -> Result<FileRead> {
 /// The file read for a link: the link to it and its image.
 type FileRead = (LinkInfo, RasterImage);
 
-/// The images read in one operation, by the path of the file, its content hash and the profile its
-/// inks show through in the preview ([`ShownInks::own`], `None` without a preview made so): groups
-/// whose image keys differ but whose file is the same share one decoded image (and its encoded
-/// bytes) instead of each keeping a copy.
-type ImageReads = BTreeMap<(String, Option<bool>), (String, RasterImage)>;
+/// The images read in one operation, by the path of the file, the profile its inks show through in the
+/// preview ([`ShownInks::own`], `None` without a preview made so) and how its colors are made, each with
+/// the content hash of its file: groups whose image keys differ but whose file is the same share one
+/// decoded image (and its encoded bytes) instead of each keeping a copy.
+type ImageReads = BTreeMap<(String, Option<bool>, LinkedPixels), (String, RasterImage)>;
 
 /// The file at `f` read for a link like `base` (its image decoded, or the one `reads` holds for
 /// the same file content), its preview made as `inks` shows it ([`linked_image`]).
 fn read_image(f: &mut Found, base: &LinkInfo, inks: Option<&ShownInks>, reads: &mut ImageReads) -> Result<FileRead> {
     let bytes = f.read()?;
     let hash = hash_bytes(&bytes);
-    let read_as = (f.path.clone(), inks.map(|inks| inks.own));
+    let read_as = (f.path.clone(), inks.map(|inks| inks.own), base.pixels.clone());
     let img = match reads.get(&read_as) {
         Some((h, img)) if *h == hash => img.clone(),
         _ => {
-            let img = linked_image(&bytes, Some(&f.path), inks)?;
+            let img = linked_image(&bytes, Some(&f.path), &base.pixels, inks)?;
             reads.insert(read_as, (hash.clone(), img.clone()));
             img
         }
@@ -2775,6 +2836,7 @@ fn shows(n: &Node, what: &Showing, document: bool) -> bool {
             && !what.left_out.contains(&n.id.0)
             && key == what.key
             && link.path == what.path
+            && link.pixels == what.pixels
             && what.relatives.as_ref().is_none_or(|relatives| relatives.contains(&link.relative))
     })
 }
@@ -3397,9 +3459,8 @@ fn new_clip_group(d: &mut Document, id: NodeId, (path, rule): FileClip) -> Resul
 /// image variable does on `dataset.select`): an image file as a linked image, and an EPS file, a PDF,
 /// a `.ai` file or a VectorCraft document as a placed document ([`placed_page_of`]). A missing or
 /// unreadable path is an error so the dataset application can skip that binding. `notes` gets the
-/// file whose embedded CMYK profile can't be used ([`fileio::ImagePolicies::choose_linked_profile`]),
-/// which leaves off the image's color or see-through white ([`LinkColors::loss`]), or whose document
-/// doesn't show as it is. `refused` records why a document file could not be read or shown,
+/// reader and color policy notes, what the file leaves off ([`LinkColors::loss`]), and notes about
+/// placed documents that do not show as they are. `refused` records why a document file cannot be read or shown,
 /// including when the object can show only image files ([`stays_image`]).
 pub(crate) fn set_image_from_path(
     d: &mut Document,
@@ -3456,10 +3517,13 @@ pub(crate) fn set_image_from_path(
         return Ok(());
     }
     let policies = fileio::ImagePolicies::of(d);
-    let mut img = linked_image(&bytes, Some(&path), Some(&ShownInks::taken_in(&policies)))?;
-    let note = policies.choose_linked_profile(&mut img);
-    let note = note.or_else(|| LinkColors::of(&img, &spot_names(d)).first_loss(d, &[id]).map(str::to_owned));
-    install_read(d, &[id], Read::Image((link_info(&path, &bytes), img)), Some(Preserve::Bounds), None)?;
+    let (img, pixels, note) = newly_linked_image(&bytes, &path, &policies)?;
+    let note = note
+        .filter(|note| fileio::keep_policy_note(note, img.note.as_slice()))
+        .or_else(|| LinkColors::of(&img, &spot_names(d)).first_loss(d, &[id]).map(str::to_owned));
+    let note = joined_image_notes(img.note.as_deref(), note.as_deref());
+    let link = LinkInfo { pixels, ..link_info(&path, &bytes) };
+    install_read(d, &[id], Read::Image((link, img)), Some(Preserve::Bounds), None)?;
     if let Some(note) = note {
         notes.add(&path, note);
     }
@@ -4729,10 +4793,11 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
     let mut out = Resolved::default();
     let first_groups = first.map(|doc| groups(doc, None).into_iter().filter(|g| !stale(doc, g)).collect::<Vec<_>>());
     let first_links: BTreeMap<_, _> = first_groups.iter().flatten().flat_map(|g| g.ids.iter().map(move |id| (*id, g))).collect();
-    // The image (with its preview), hash and size of each file read for a preview here, by path and by
-    // whether its inks show through its own profile: images of other keys linking to the same file
-    // share them, rather than each reading, decoding and keeping a copy of its own.
-    let mut read_images: BTreeMap<(String, bool), (ImageBlob, String, u64)> = BTreeMap::new();
+    // The image (with its preview), hash and size of each file read for a preview here, by path, by
+    // whether its inks show through its own profile and by how its colors are made: images of other keys
+    // linking to the same file share them, rather than each reading, decoding and keeping a copy of its
+    // own.
+    let mut read_images: BTreeMap<(String, bool, LinkedPixels), (ImageBlob, String, u64)> = BTreeMap::new();
     // Each file found away from its path or read again.
     let mut moved: Vec<MovedLink> = vec![];
     let groups = groups_by_file(d, None, base, |_| true);
@@ -4818,7 +4883,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                     leave_unread(&g, &f, was_read, false, row, &mut out, &mut reads.room);
                     continue;
                 }
-                let read_as = (f.path.clone(), g.own_profile);
+                let read_as = (f.path.clone(), g.own_profile, g.link.pixels.clone());
                 if let Some((blob, hash, size)) = read_images.get(&read_as).filter(|_| preview && !eps_preview).cloned() {
                     let Ok(blob) = apply_plate_names(blob, &g.link) else {
                         out.missing.extend(row);
@@ -4836,7 +4901,8 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 let bytes = if (preview && !eps_preview) || f.bytes.is_some() { f.read().ok() } else { None };
                 if preview && !eps_preview {
                     let inks = ShownInks::in_document(d, g.own_profile);
-                    let mut read = |b: &Arc<Vec<u8>>| noting_inks(&mut out.inks, &f.path, || linked_image(b, Some(&f.path), Some(&inks)));
+                    let mut read =
+                        |b: &Arc<Vec<u8>>| noting_inks(&mut out.inks, &f.path, || linked_image(b, Some(&f.path), &g.link.pixels, Some(&inks)));
                     let Some((b, img)) = bytes.as_ref().and_then(|b| Some((b, read(b).ok()?))) else {
                         out.missing.extend(row);
                         continue;
@@ -5051,6 +5117,7 @@ fn show_again(d: &mut Document, g: &Group, first: &Document, was: &Node, laid_ou
                 clip: file_clip(&blob),
                 note: None,
                 icc_left_out: false,
+                untagged: false,
                 embedded_profile: None,
                 gray: false,
                 blob,
@@ -5081,7 +5148,7 @@ fn link_mut(n: &mut Node) -> Option<&mut LinkInfo> {
 
 /// The DCS file `bytes` that a placed document links, read for output as an image of its plates.
 pub(super) fn read_placed_plates(bytes: &Arc<Vec<u8>>, link: LinkInfo) -> Result<FileRead> {
-    let img = linked_image(bytes, Some(&link.path), None)?;
+    let img = linked_image(bytes, Some(&link.path), &link.pixels, None)?;
     rename_link_image((link, img))
 }
 
@@ -5982,8 +6049,8 @@ fn relink_with(s: &mut Session, p: &Value, ahead: Option<&RelinkRead>) -> Result
     let st = s.doc()?;
     let doc = with_brush_art(&st.doc);
     let RelinkPlan { preserve, copy_to, files, mut not_found, .. } = relink_plan(st, &doc, p, ahead)?;
-    // Every file is read and checked before any is copied. A linked image keeps its file's pixels;
-    // the CMYK policy says which profile its inks show through.
+    // Every file is read and checked before any is copied. The policies say how a linked
+    // image makes its colors from its file's pixels, and which profile its inks show through.
     let policies = fileio::ImagePolicies::of(&st.doc);
     let ahead = ahead.filter(|read| read.follows(&policies));
     let mut profile_notes = ProfileNotes::default();
@@ -6034,7 +6101,7 @@ fn relink_with(s: &mut Session, p: &Value, ahead: Option<&RelinkRead>) -> Result
             _ => link,
         };
         for (ids, (mapped, img)) in images {
-            let link = LinkInfo { plate_names: mapped.plate_names, absent_plates: mapped.absent_plates, ..link.clone() };
+            let link = LinkInfo { plate_names: mapped.plate_names, absent_plates: mapped.absent_plates, pixels: mapped.pixels, ..link.clone() };
             reads.push((ids, Read::Image((link, img))));
         }
         for (page, ids, src) in sources {
@@ -6805,8 +6872,8 @@ type MadeImages = BTreeMap<String, Vec<(RasterImage, EmbeddedImage)>>;
 /// Read attempts for images that show their preview, keyed by [`Group::file_read`].
 type FileReads = BTreeMap<FileOf, std::result::Result<ReadAhead, ()>>;
 
-/// The stored link path, content key, and optional stored relative path.
-type FileOf = (String, String, Option<String>);
+/// The stored link path, content key, optional stored relative path, and how the link makes the colors.
+type FileOf = (String, String, Option<String>, LinkedPixels);
 
 /// A file read ahead of the command that embeds its image.
 struct ReadAhead {
@@ -7043,6 +7110,7 @@ fn shown_image(d: &Document, doc: &Document, g: &Group) -> Option<RasterImage> {
         clip,
         note: None,
         icc_left_out: false,
+        untagged: false,
         embedded_profile: None,
         gray: false,
     })
@@ -7419,7 +7487,7 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
     let path = absolute_path(&with_unembed_extension(path, &ext));
     // Read before writing: pixels that can't be read leave no file behind.
     let inks = ShownInks::in_document(&st.doc, n.extras().embedded_profile);
-    let img = linked_image(&bytes, Some(&path), Some(&inks))?;
+    let img = linked_image(&bytes, Some(&path), &LinkedPixels::File, Some(&inks))?;
     write_file(&path, &bytes)?;
     let link = link_info(&path, &bytes);
     // The colors the image's mask hides, in the numbers of the file's pixels. A colorized image
@@ -7508,7 +7576,8 @@ fn unembed_to_folder(s: &mut Session, p: &Value, ids: Option<Vec<NodeId>>) -> Re
             made
         };
         let name = format!("{}.{ext}", unembed_stem(name));
-        let img = linked_image(&bytes, Some(Path::new(&dir).join(&name).to_string_lossy().as_ref()), Some(inks))?;
+        let to = Path::new(&dir).join(&name);
+        let img = linked_image(&bytes, Some(to.to_string_lossy().as_ref()), &LinkedPixels::File, Some(inks))?;
         let path = write_numbered(&dir, &name, &bytes)?;
         written.push(path.clone());
         reads.push((*id, (link_info(&path, &bytes), img)));

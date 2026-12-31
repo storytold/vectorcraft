@@ -723,13 +723,23 @@ impl<'a> Writer<'a> {
         if let Some(observe) = self.observe_image {
             observe(self.doc, &im.key, super::ImageSource::Pixels(blob));
         }
+        if self.opts.images == ImageMode::Link && im.link.is_some() && blob.is_proxy() {
+            self.warn("SVG holds the saved preview of a linked image whose file is missing, unreadable or changed (relink or update it)");
+        }
     }
 
     /// The link the file names for image `im`: its own with [`ImageMode::Link`], or when its pixels
-    /// are missing. `None` when the file holds its pixels.
+    /// are missing. `None` when the file holds its pixels, as it does with [`ImageMode::Link`] for an
+    /// image whose link makes its colors from the file's ([`vectorcraft_doc::LinkedPixels`]) and whose
+    /// key is not that of the file's own bytes. SVG Source names the file of every linked image.
     pub(super) fn external_image_link<'i>(&self, im: &'i vectorcraft_doc::ImageObject) -> Option<&'i vectorcraft_doc::LinkInfo> {
         let link = im.link.as_ref()?;
-        let external = self.opts.images == ImageMode::Link || self.doc.image_blob(im).is_none_or(|blob| blob.bytes.is_empty());
+        let as_file = || {
+            self.opts.editor_markers
+                || link.pixels == vectorcraft_doc::LinkedPixels::File
+                || link.hash.as_deref().is_some_and(|hash| im.key.split(' ').next() == Some(hash))
+        };
+        let external = self.doc.image_blob(im).is_none_or(|blob| blob.bytes.is_empty()) || (self.opts.images == ImageMode::Link && as_file());
         external.then_some(link)
     }
 
