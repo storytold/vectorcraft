@@ -234,7 +234,7 @@ fn named_fonts_set_the_letters_of_the_glyph_list() {
 
 /// A program that sets a copy of Helvetica, 20 points, whose encoding has the names `names` (`dup 200 /ccaron
 /// put …`), and runs `body`.
-fn helvetica_with(names: &str, body: &str) -> crate::Imported {
+pub(super) fn helvetica_with(names: &str, body: &str) -> crate::Imported {
     let setup = named_font_setup("Helvetica", names);
     read(&format!("{setup} {body}"))
 }

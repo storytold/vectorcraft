@@ -20,9 +20,9 @@ pub struct GlyphNeeds {
     clusters: HashSet<String>,
     /// Clusters across run boundaries that can still compose during shaping.
     split_clusters: HashSet<String>,
-    /// The brackets set right to left, each of which needs its own glyph or that of the one that mirrors
-    /// it ([`MirroredBytes`]).
-    mirrored: HashSet<char>,
+    /// The clusters with a bracket set right to left, which needs its own glyph or that of the one that
+    /// mirrors it ([`MirroredBytes`]), and whether one run holds all of the cluster.
+    mirrored: HashSet<(String, bool)>,
 }
 
 impl GlyphNeeds {
@@ -36,13 +36,9 @@ impl GlyphNeeds {
     fn of(piece: &Piece<'_>, mirrored: &MirroredBytes) -> Self {
         let mut needs = Self::default();
         for (cluster, whole, at) in piece.clusters() {
-            // A bracket, with or without a variation selector or a joiner.
-            let mut drawn = cluster_chars(cluster, piece.st);
-            if mirrored.holds(at)
-                && let (Some(c), None) = (drawn.next(), drawn.next())
-                && crate::mirrored_char(c).is_some()
-            {
-                needs.mirrored.insert(c);
+            // A bracket, alone or with marks, a variation selector or a joiner.
+            if mirrored.holds(at) && cluster_chars(cluster, piece.st).any(|c| crate::mirrored_char(c).is_some()) {
+                needs.mirrored.insert((piece.cased_cluster(cluster), whole));
                 continue;
             }
             // A single letter can have capitals of several characters.
@@ -73,12 +69,12 @@ impl GlyphNeeds {
     /// Does `face` have the needed glyphs? A letter and its marks can share a composed glyph within
     /// one run. Across runs, the letter and each mark need their own glyph. White space can come
     /// from a fallback font, even under a mark. A bracket set right to left can be drawn with the one that
-    /// mirrors it.
+    /// mirrors it, also under a mark.
     pub fn met_by(&self, face: &FontFace) -> bool {
         let map = face.character_map();
         let has = |c| map.as_ref().is_some_and(|m| m.map(c).is_some());
         self.chars.iter().all(|&c| has(c) || crate::coverage::hides(c, has))
-            && self.mirrored.iter().all(|&c| face.draws_char(c, true))
+            && self.mirrored.iter().all(|(c, whole)| face.undrawn_in_cluster(c, *whole, true).iter().all(|c| c.is_whitespace()))
             && self.clusters.iter().all(|c| crate::coverage::undrawn(c, true, Some(face), has).iter().all(|c| c.is_whitespace()))
     }
 
@@ -139,7 +135,13 @@ impl GlyphNeeds {
     fn drawn_in<'a>(&'a self, face: &'a FontFace) -> impl Iterator<Item = char> + 'a {
         let clusters = self.clusters.iter().flat_map(move |c| visible_chars(c).chain(face.composed_in_cluster(c)));
         let split_compositions = self.split_clusters.iter().flat_map(move |c| face.composed_in_cluster(c));
-        let mirrored = self.mirrored.iter().map(move |&c| crate::mirrored_char(c).filter(|&mirror| face.covers(mirror)).unwrap_or(c));
+        let mirrored = self.mirrored.iter().flat_map(move |(cluster, _)| {
+            // The marks compose with the bracket that is drawn.
+            let drawn: String = cluster.chars().map(|c| crate::mirrored_char(c).filter(|&mirror| face.covers(mirror)).unwrap_or(c)).collect();
+            let mut chars = face.composed_in_cluster(&drawn);
+            chars.extend(visible_chars(&drawn));
+            chars
+        });
         self.chars.iter().copied().chain(mirrored).chain(clusters).chain(split_compositions)
     }
 }
@@ -193,6 +195,46 @@ mod tests {
         let mut both = needs("א)");
         both.extend(needs("a)"));
         assert!(!both.met_by(&face));
+    }
+
+    /// A bracket under a mark is mirrored as one alone is, in one run and with its mark in another run. The
+    /// layout sets such type whole in a font that meets its needs, and the mark composes with the bracket drawn.
+    #[test]
+    fn a_mirrored_bracket_with_a_mark_meets_the_needs_as_the_layout_draws_it() {
+        let db = FontDb::with_font_dirs(vec![]);
+        let map = [('א', 'A'), ('a', 'a'), ('(', '('), ('>', '>'), ('\u{301}', '\''), ('\u{338}', '/'), ('≯', '=')];
+        let font = crate::test_fonts::remapped_source_sans("Needs Marked Bracket", "NeedsMarkedBracket-Regular", &map);
+        assert_eq!(db.add_font(font.expect("the test font builds")), 1);
+        let face = db.face("Needs Marked Bracket", "Regular").expect("the test font is registered");
+        let style = CharStyle { font_family: "Needs Marked Bracket".into(), font_style: "Regular".into(), ..Default::default() };
+        let red = CharStyle { fill: Paint::solid(Color::rgb8(200, 30, 30)), ..style.clone() };
+        for (text, mark, met) in [
+            ("א)", "\u{301}", true),
+            ("א(", "\u{301}", true),
+            ("a)", "\u{301}", false),
+            // The font has neither bracket of the pair, or not the mark.
+            ("א]", "\u{301}", false),
+            ("א)", "\u{302}", false),
+        ] {
+            let whole = TextRun::new(format!("{text}{mark}"), style.clone());
+            let split = [TextRun::new(text, style.clone()), TextRun::new(mark, red.clone())];
+            for runs in [vec![whole], split.to_vec()] {
+                assert_eq!(needs(&runs).met_by(&face), met, "{text:?} and {mark:?} in {} runs", runs.len());
+                let mut t = TextObject::point(kurbo::Point::ORIGIN, "", style.clone());
+                t.runs = runs;
+                let laid = crate::layout(&db, &t);
+                let own = laid.glyphs.iter().filter(|g| g.font_id == face.id()).count();
+                assert_eq!(own == laid.glyphs.len(), met, "the layout of {text:?} and {mark:?}");
+            }
+        }
+        let drawn = |text: &str| {
+            let mut chars: Vec<char> = needs(&[TextRun::new(text, style.clone())]).drawn_in(&face).collect();
+            chars.sort_unstable();
+            chars
+        };
+        assert_eq!(drawn("א)\u{301}"), ['(', '\u{301}', 'א']);
+        // The slash composes with the mirrored sign, not with the one typed.
+        assert_eq!(drawn("א<\u{338}"), ['>', '\u{338}', 'א', '≯']);
     }
 
     #[test]

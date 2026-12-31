@@ -1471,16 +1471,73 @@ impl Interp<'_> {
         let natural = MeasuredCodes::new(&typed, &layout, widths, size);
         // Not held while `kshow`'s procedure runs.
         drop(layout);
+        // What `kshow`'s procedure draws goes after the type.
+        let start = self.out.drawn.len();
+        // The type stays while the procedure runs, which can show more type in the same way: its runs and
+        // their copies of the paint count until then. Placing the type counts what it keeps of them.
+        let held = if spacing.runs_between(codes) { size_of_val(t.runs.as_slice()) + run_paint_bytes(&t) } else { 0 };
+        self.keep(held)?;
+        let moved = self.code_moves(codes, widths, spacing, kern, &natural, &CodeStart { at, f1, size, vertical });
+        self.unalloc(held);
+        let (moves, appearances) = moved?;
+        let total: Vec2 = moves.iter().map(|m| m.0).sum();
+        if !(total.x.is_finite() && total.y.is_finite()) {
+            return ps_err("undefinedresult", "a show");
+        }
+        let across = moves.iter().any(|m| m.2.abs() > size * 1e-3);
+        // Nothing shows on the null device (`nulldevice`, a Type 3 glyph only measured);
+        // `charpath` adds the outlines there too.
+        let mut painted = draw == Draw::Path || paints || (!self.g.paint.is_none() && !self.g.null);
+        let line = CodeLine { at, vertical, widths, moves: &moves, xf };
+        let pushed = if across {
+            // Each code is set as type of its own.
+            drop(t);
+            self.place_codes_across(codes, line, appearances, Made { draw, shown }, &mut painted)?
+        } else {
+            let visible = appearances.into_visibility(draw);
+            // Codes without a character, and unread names read as spaces, count where they have paint. The
+            // other codes count once the type they are in is made.
+            let mut chars = text.chars();
+            for (i, &(_, n)) in codes.codes.iter().enumerate() {
+                let blank = take_chars(&mut chars, n).trim().is_empty();
+                if (n == 0 || (blank && codes.is_unread(i))) && visible.get(i).copied().unwrap_or(painted) {
+                    shown.push(i..i + 1);
+                }
+            }
+            if painted && !text.trim().is_empty() {
+                self.place_code_stretches(line, (t, natural, typed), shading, &visible, Made { draw, shown })?
+            } else {
+                0
+            }
+        };
+        if let Some(after) = self.out.drawn.get_mut(start..) {
+            after.rotate_right(pushed);
+        }
+        self.g.cur = Some(self.xf() * (at + total));
+        Ok(painted)
+    }
+
+    /// How far each of `codes` moves the point from `start`, spaced as `spacing` says, with the state each
+    /// letter is drawn in when `kshow`'s procedure runs between them. `widths` and `kern` are those of
+    /// [`Self::show_codes`], and `natural` has the advances of the characters.
+    fn code_moves<C: Copy + Into<i64>>(
+        &mut self,
+        codes: &Decoded,
+        widths: Option<Widths>,
+        spacing: &Spacing,
+        kern: &[C],
+        natural: &MeasuredCodes,
+        start: &CodeStart,
+    ) -> Res<(Vec<Move>, KernAppearances)> {
+        let &CodeStart { at, f1, size, vertical } = start;
         // Each code's move (user space) and that move in text space, along the baseline (down the
         // column) and across.
         let em = |x: f64| f1 * if vertical { Point::new(0.0, -x) } else { Point::new(x, 0.0) } - f1 * Point::ZERO;
         let inv = f1.inverse();
         let mut moves = Vec::with_capacity(codes.codes.len());
         let mut appearances = KernAppearances::new();
-        let kerned = matches!(spacing, Spacing::Kern(_)) && codes.codes.len() > 1;
+        let kerned = spacing.runs_between(codes);
         let mut k = 0;
-        // What `kshow`'s procedure draws goes after the type.
-        let start = self.out.drawn.len();
         let mut pen = at;
         for (i, &(code, n)) in codes.codes.iter().enumerate() {
             let own = match widths.and_then(|w| w.of.get(i).copied().flatten()) {
@@ -1501,36 +1558,7 @@ impl Interp<'_> {
             }
             moves.push((d, along, across));
         }
-        let total: Vec2 = moves.iter().map(|m| m.0).sum();
-        if !(total.x.is_finite() && total.y.is_finite()) {
-            return ps_err("undefinedresult", "a show");
-        }
-        let across = moves.iter().any(|m| m.2.abs() > size * 1e-3);
-        // Nothing shows on the null device (`nulldevice`, a Type 3 glyph only measured);
-        // `charpath` adds the outlines there too.
-        let mut painted = draw == Draw::Path || paints || (!self.g.paint.is_none() && !self.g.null);
-        let line = CodeLine { at, vertical, widths, moves: &moves, xf };
-        let pushed = if across {
-            self.place_codes_across(codes, line, appearances, Made { draw, shown }, &mut painted)?
-        } else {
-            let visible = appearances.into_visibility(draw);
-            // Codes without a character, and unread names read as spaces, count where they have paint.
-            for (i, &(_, n)) in codes.codes.iter().enumerate() {
-                if (n == 0 || codes.is_unread(i)) && visible.get(i).copied().unwrap_or(painted) {
-                    shown.push(i..i + 1);
-                }
-            }
-            if painted && !text.trim().is_empty() {
-                self.place_code_stretches(line, (t, natural, typed), shading, &visible, Made { draw, shown })?
-            } else {
-                0
-            }
-        };
-        if let Some(after) = self.out.drawn.get_mut(start..) {
-            after.rotate_right(pushed);
-        }
-        self.g.cur = Some(self.xf() * (at + total));
-        Ok(painted)
+        Ok((moves, appearances))
     }
 
     /// Place codes whose moves cross the baseline.
@@ -2169,6 +2197,11 @@ enum Glyph {
 }
 
 impl Spacing {
+    /// Does `kshow`'s procedure run between two of `codes`?
+    fn runs_between(&self, codes: &Decoded) -> bool {
+        matches!(self, Self::Kern(_)) && codes.codes.len() > 1
+    }
+
     /// How far glyph `i` (character code `code`, width `w`) moves the current point.
     fn advance(&self, i: usize, code: i64, w: Vec2) -> Vec2 {
         match self {
@@ -3336,7 +3369,7 @@ impl Widths<'_> {
 
 /// What [`Interp::show_codes`] makes of codes: it draws them as `draw` says and adds to `shown` the
 /// codes of each text object or outline once it is made, so they are known also when it fails later,
-/// and each code that would show and has no character or a glyph name that says none.
+/// and each code that would show and has no character, or a space for a glyph name that says none.
 struct Made<'a> {
     draw: Draw,
     shown: &'a mut Vec<Range<usize>>,
@@ -3345,6 +3378,15 @@ struct Made<'a> {
 /// How far a code [`Interp::show_codes`] shows moves the point: in user space, and in text space
 /// along the baseline and across it.
 type Move = (Vec2, f64, f64);
+
+/// Where the codes of a show operator start, and how they are set from there.
+struct CodeStart {
+    at: Point,
+    /// The font's matrix for a font of one unit (user space).
+    f1: Affine,
+    size: f64,
+    vertical: bool,
+}
 
 /// The geometry of a show operator after its code moves are known.
 struct CodeLine<'a> {
@@ -4028,11 +4070,12 @@ pub(super) fn glyph_char(name: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::{
-        COPY_KEYS, Dict, DictRef, Key, Obj, Op, Point, PsError, SHOWN_BYTES, Typed, copied, extra_char_bytes, font_bytes, glyph_char, paint_bytes,
+        COPY_KEYS, Dict, DictRef, Key, Obj, Op, Point, PsError, SHOWN_BYTES, Typed, UNREAD_NAMES, copied, extra_char_bytes, font_bytes, glyph_char,
+        paint_bytes,
     };
     use crate::import::tests_memory::GRADIENT;
     use crate::import::tests_strings::after;
-    use crate::import::tests_type1::required_ligature_setup;
+    use crate::import::tests_type1::{helvetica_with, required_ligature_setup};
 
     /// The runs made to split ligatures count their copies of a gradient before each is made: type that would
     /// need too much memory ends the program before they are, and what was counted is released, also when a
@@ -4062,6 +4105,53 @@ mod tests {
             assert_eq!(end, Err(PsError::Limit("the program uses too much memory")), "{text}");
             assert_eq!(it.allocated(), before, "{text}");
             it.release();
+        }
+    }
+
+    /// The runs of split ligatures count with their copies of a gradient while the procedure of `kshow` runs,
+    /// so type shown from inside it needs memory for both. What was counted is released when that runs out.
+    #[test]
+    fn runs_that_split_ligatures_count_while_the_procedure_of_kshow_runs() {
+        // Each string has 8 runs. The inner one is not painted, so only the outer one stays.
+        let program = format!(
+            "{GRADIENT} /SourceSerif4-Regular 20 selectfont 10 20 moveto \
+             {{ pop pop gsave nulldevice 10 20 moveto {{ pop pop }} (fi fi fi fi ) kshow grestore }} (fi fi fi fi )"
+        );
+        let mut it = after(program.as_bytes());
+        let paint = paint_bytes(&it.g.paint);
+        assert!(paint > 100_000, "{paint}");
+        let before = it.allocated();
+        it.peak = before;
+        assert_eq!(it.op(Op::KShow), Ok(()));
+        // To whole copies: the strings and the runs themselves take less than one.
+        assert_eq!(((it.peak - before) / paint, (it.allocated() - before) / paint), (16, 8));
+        it.release();
+
+        let mut it = after(program.as_bytes());
+        it.alloc((1 << 30) - it.allocated() - 15 * paint - paint / 2).unwrap();
+        let before = it.allocated();
+        assert_eq!(it.op(Op::KShow), Err(PsError::Limit("the program uses too much memory")));
+        // The path of the state that the procedure saved still counts, and no copy of the paint.
+        assert_eq!((it.allocated() - before) / paint, 0);
+        it.release();
+    }
+
+    /// A letter whose glyph name says no character is noted once its type is added: type past the ends of a
+    /// gradient that paints from 0 to 100 is left out, and gives no warning for its letters.
+    #[test]
+    fn glyph_names_that_say_no_character_are_not_noted_for_type_left_out() {
+        let cases = [
+            ("10 20 moveto (\\310) show", 1),
+            ("1000 20 moveto (\\310) show", 0),
+            ("1000 20 moveto {pop pop} (A\\310) kshow", 0),
+            ("1000 20 moveto (A\\310) [0 20 0 20] xyshow", 0),
+            // Two pieces of type, one of them past the end.
+            ("10 20 moveto (\\310A) [990 20] xshow", 1),
+            ("10 20 moveto (A\\310) [990 20] xshow", 0),
+        ];
+        for (shown, notes) in cases {
+            let r = helvetica_with("dup 200 /nosuchglyph put", &format!("{GRADIENT} {shown} 0 0 5 5 rectfill"));
+            assert_eq!(r.warnings.iter().filter(|w| w.as_str() == UNREAD_NAMES).count(), notes, "{shown}: {:?}", r.warnings);
         }
     }
 
