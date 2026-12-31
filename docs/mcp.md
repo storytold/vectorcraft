@@ -24956,9 +24956,10 @@ periods or spaces, and a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`
 is the whole name or comes before its first period gets a `-` after it (`CON-.png`). When a row's file would take a
 name another row's file already has, compared without case (two PNG rows with different backgrounds and no suffix, or
 with sizes that round to one suffix, such as `1.2341x` and `1.2344x`),
-the later file is written as `-2`, `-3`… (`Artboard-1-2.png`) and listed under that name in `files`; two identical
-rows, or a scale and the resolution equal to it (`2x` and `144ppi`), write one file, and row folders that differ only in case (`Print`, `print`) are one folder, spelled as the first
-row spells it. The document remembers the last params: `document.exportSettings`. As in `document.export`,
+the later file is written as `-2`, `-3`… (`Artboard-1-2.png`) and listed under that name in `files`. Two rows
+with the same format, suffix, and options write one file if they are identical or specify a scale and its
+equivalent resolution (`2x` and `144ppi`). Row folders that differ only in case (`Print`, `print`) are one folder,
+spelled as the first row spells it. The document remembers the last params: `document.exportSettings`. As in `document.export`,
 the reply's `warnings` lists the notes of every file exported (an image that couldn't be decoded, type written in the
 fallback font…), each note once, what any of the files loses before the notes on the options; the export still
 writes or returns every file. The note on type written in the fallback font counts only the type a file writes

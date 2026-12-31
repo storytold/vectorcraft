@@ -800,6 +800,7 @@ fn equivalent_scale_and_ppi_rows_still_export_one_file() {
     // The export refuses a scale over 64 but writes such a resolution at 64: they are two rows.
     let p = json!({"formats": [{"format": "png", "scale": "7200ppi"}, {"format": "png", "scale": "100x"}]});
     assert_eq!(super::screen_file_names(&s, &p).unwrap(), ["Artboard-1@100x.png", "Artboard-1@100x-2.png"]);
+    assert!(s.execute("document.exportForScreens", &p).is_err());
 }
 
 /// Names and folders that differ only in case match when a letter's lower case depends on where
