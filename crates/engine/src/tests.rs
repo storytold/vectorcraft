@@ -144,6 +144,7 @@ mod textedit;
 pub(super) mod textimport;
 mod toolsettings;
 mod transform_again_history;
+mod transform_each_key;
 mod trap_groups;
 mod turn_direction;
 mod turnedkeys;

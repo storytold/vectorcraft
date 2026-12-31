@@ -80,6 +80,67 @@ fn type_is_written_as_text_in_embedded_subset_fonts() {
     assert!(!String::from_utf8_lossy(&pdf(&d, true).bytes).contains("/Font"));
 }
 
+/// Independent character fill alpha is written with both live text and glyph outlines.
+#[test]
+fn character_fill_opacity_survives_pdf_export() {
+    let mut st = style(24.0);
+    st.fill_opacity = 0.375;
+    let d = doc(vec![TextObject::point(Point::new(20.0, 60.0), "Translucent label", st)]);
+    for outline in [false, true] {
+        let r = pdf(&d, outline);
+        let bytes = String::from_utf8_lossy(&r.bytes);
+        assert!(bytes.contains("/ca 0.375"), "missing character fill alpha (outline={outline})");
+        if !outline {
+            assert_eq!(texts(&import_as(&r.bytes, TextAs::Text)), ["Translucent label"]);
+        }
+    }
+}
+
+/// A see-through fill paints a run's glyphs and bars as one path, under invisible text. An opaque one
+/// paints the glyphs as text.
+#[test]
+fn see_through_decorated_type_paints_one_fill_with_invisible_text() {
+    for (underline, strikethrough) in [(true, false), (false, true)] {
+        for fill_opacity in [0.5, 1.0] {
+            let st = CharStyle { fill_opacity, underline, strikethrough, ..style(40.0) };
+            let d = doc(vec![TextObject::point(Point::new(20.0, 60.0), "Hg", st)]);
+            assert_eq!(ops(&d).contains("3 Tr"), fill_opacity < 1.0, "{underline}, {strikethrough}, {fill_opacity}");
+        }
+    }
+}
+
+/// A see-through run stays live when overlapping glyphs share one PDF text object.
+#[test]
+fn see_through_run_outlines_only_overlaps_across_text_objects() {
+    for (text, tracking, leading, fill_opacity, outlined) in
+        [("HHH", -500.0, 60.0, 0.5, false), ("H\nH", 0.0, 60.0, 0.5, false), ("H\nH", 0.0, 1.0, 0.5, true), ("H\nH", 0.0, 1.0, 1.0, false)]
+    {
+        let st = CharStyle { fill_opacity, tracking, leading: Some(leading), ..style(48.0) };
+        let t = TextObject::point(Point::new(20.0, 80.0), text, st);
+        let written = ops(&doc(vec![t]));
+        assert!(written.contains(" BT "), "{text:?} at {leading}: expected text");
+        assert_eq!(written.contains(" 3 Tr "), outlined, "{text:?} at {leading}, opacity {fill_opacity}");
+    }
+}
+
+/// Gradient alpha counts when glyphs meet across text objects or with decoration bars.
+#[test]
+fn gradient_fill_outlines_only_visible_translucent_overlaps() {
+    for (text, underline) in [("Hg", true), ("H\nH", false)] {
+        for (stop_opacity, fill_opacity, outlined) in [(0.0, 1.0, false), (0.0, 0.5, false), (0.5, 1.0, true), (1.0, 1.0, false)] {
+            let mut gradient = Gradient::default();
+            for stop in &mut gradient.stops {
+                stop.opacity = stop_opacity;
+            }
+            let fill = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+            let st = CharStyle { fill, fill_opacity, underline, leading: Some(1.0), ..style(48.0) };
+            let t = TextObject::point(Point::new(20.0, 80.0), text, st);
+            let written = ops(&doc(vec![t]));
+            assert_eq!(written.contains(" 3 Tr "), outlined, "{text:?}, stop opacity {stop_opacity}, fill opacity {fill_opacity}");
+        }
+    }
+}
+
 /// Type that a Transform effect only moves and copies, on the type or on its group, is written as
 /// text, the copies too.
 #[test]
@@ -1119,13 +1180,18 @@ fn japanese_and_arabic_type_is_written_in_the_craft_fonts_faces() {
 
 /// Exact craft-fonts face: a substituted Arabic font would miss Noto's dot decomposition.
 fn mark_text(text: &str) -> Option<TextObject> {
+    mark_text_in("Noto Sans Arabic", text)
+}
+
+/// Type `text` in the Regular face of `family` that craft-fonts holds.
+fn mark_text_in(family: &str, text: &str) -> Option<TextObject> {
     // The craft-fonts build of the face: a system font of the same family (Linux distributions
     // install one) can lack the Latin and digit glyphs these fixtures shape with it.
-    let bundled = vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.family == "Noto Sans Arabic" && f.style == "Regular");
-    let face = FontDb::global().face("Noto Sans Arabic", "Regular").filter(|f| bundled && f.family == "Noto Sans Arabic");
+    let bundled = vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.family == family && f.style == "Regular");
+    let face = FontDb::global().face(family, "Regular").filter(|f| bundled && f.family == family);
     let Some(face) = face else {
-        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Noto Sans Arabic is required");
-        eprintln!("SKIPPED: PDF mark-text regression needs craft-fonts Noto Sans Arabic");
+        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "{family} is required");
+        eprintln!("SKIPPED: PDF mark-text regression needs craft-fonts {family}");
         return None;
     };
     Some(TextObject::point(Point::new(30.0, 100.0), text, CharStyle { font_family: face.family.clone(), ..style(32.0) }))
@@ -1348,39 +1414,45 @@ fn mark_text_columns_and_rotations_keep_their_boundaries() {
 }
 
 /// Type `text` with clusters of several glyphs along an arc, its glyphs turned or slanted by `effect`.
-fn mark_text_on_an_arc(text: &str, effect: PathEffect) -> Option<TextObject> {
+fn mark_text_on_an_arc(family: &str, text: &str, effect: PathEffect) -> Option<TextObject> {
     let mut arc = BezPath::new();
     arc.move_to((40.0, 200.0));
     arc.curve_to((100.0, 80.0), (260.0, 80.0), (320.0, 200.0));
-    let mut t = mark_text(text)?;
+    let mut t = mark_text_in(family, text)?;
     t.kind = TextKind::OnPath { path: PathData::from_bezpath(&arc), start: 0.0, end: None };
     t.path_effect = effect;
     Some(t)
+}
+
+/// Type `text` on an arc is read once and stands where its outlines do; `bends` tells whether the arc
+/// bends its glyphs.
+fn check_mark_text_on_an_arc(family: &str, text: &str, effect: PathEffect, bends: bool) {
+    let Some(t) = mark_text_on_an_arc(family, text, effect) else { return };
+    let layout = vectorcraft_text::layout(FontDb::global(), &t);
+    assert_eq!(layout.glyphs.iter().any(|g| g.bend.is_some()), bends, "{family}, {effect:?}");
+    let apart = |w: &[vectorcraft_text::PositionedGlyph]| (w[0].byte, w[0].len) == (w[1].byte, w[1].len) && (w[0].angle - w[1].angle).abs() > 1e-4;
+    assert!(layout.glyphs.windows(2).any(apart), "a mark is turned otherwise than its letter: {family}, {effect:?}");
+    let clusters: std::collections::BTreeSet<_> = layout.glyphs.iter().map(|g| (g.byte, g.len)).collect();
+    let mut want: Vec<_> = clusters.into_iter().map(|(byte, len)| text[byte..byte + len].to_string()).collect();
+    let d = doc(vec![t]);
+    let r = pdf(&d, false);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let (_, _, mut read) = mark_stream(&r.bytes);
+    want.sort();
+    read.sort();
+    assert_eq!(read, want, "{family}, {effect:?}");
+    mark_placement(&r.bytes, &pdf(&d, true).bytes);
 }
 
 /// The glyphs of a cluster are turned by their own angles on a curved path, so they aren't written in
 /// one line of text; the cluster is still read once.
 #[test]
 fn mark_text_on_a_curved_path_is_read_once() {
-    let text = "مُحَمَّد";
-    // The arc bends the glyphs of joining letters (Rainbow), whose text is written unseen.
-    for (effect, bends) in [(PathEffect::Skew, false), (PathEffect::Rainbow, true)] {
-        let Some(t) = mark_text_on_an_arc(text, effect) else { return };
-        let layout = vectorcraft_text::layout(FontDb::global(), &t);
-        assert_eq!(layout.glyphs.iter().any(|g| g.bend.is_some()), bends);
-        let apart =
-            |w: &[vectorcraft_text::PositionedGlyph]| (w[0].byte, w[0].len) == (w[1].byte, w[1].len) && (w[0].angle - w[1].angle).abs() > 1e-4;
-        assert!(layout.glyphs.windows(2).any(apart), "a mark is turned otherwise than its letter");
-        let clusters: std::collections::BTreeSet<_> = layout.glyphs.iter().map(|g| (g.byte, g.len)).collect();
-        let mut want: Vec<_> = clusters.into_iter().map(|(byte, len)| text[byte..byte + len].to_string()).collect();
-        let d = doc(vec![t]);
-        let r = pdf(&d, false);
-        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
-        let (_, _, mut read) = mark_stream(&r.bytes);
-        want.sort();
-        read.sort();
-        assert_eq!(read, want, "{effect:?}");
-        mark_placement(&r.bytes, &pdf(&d, true).bytes);
+    for effect in [PathEffect::Skew, PathEffect::Rainbow] {
+        // The arc bends the glyphs of letters that join, whose text is written unseen.
+        check_mark_text_on_an_arc("Noto Sans Arabic", "مُحَمَّد", effect, true);
+        // It turns or slants the glyphs of other letters.
+        check_mark_text_on_an_arc("Noto Sans Hebrew", "שָׁלוֹם", effect, false);
     }
 }
 

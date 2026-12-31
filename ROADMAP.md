@@ -105,7 +105,7 @@ The dimension hours overlap (feature rows hold some UI, format and AI work), so 
 | Automation (Actions, Variables, scripting) | 97% | 12–24 |
 | UI chrome (panels, Properties, preferences) | 97% | 11–17 |
 | Libraries, Links, Package | 99% | 5–9 |
-| Generative AI | 0% | not estimated |
+| Generative AI | 50% | not estimated |
 
 Weights, evidence and the missing items per area: [target-app-parity.md](docs/target-app-parity.md#feature-areas).
 

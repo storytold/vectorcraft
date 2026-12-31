@@ -163,8 +163,8 @@ pub use passes::{beside_pixels, draws_art_again, inner_glow_over_soft_paint, las
 pub use piece_boxes::PieceBoxes;
 pub use pixel::{ArtBounds, PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
 pub use placed::{
-    TileSlices, draw_mask_art, draw_rendered_mask_art, drop_stale_around, effect_reach, inline_art_moves, place_as_objects, place_from_file,
-    plain_transforms,
+    SymbolLook, TileSlices, draw_mask_art, draw_rendered_mask_art, drop_stale_around, effect_reach, inline_art_moves, place_as_objects,
+    place_from_file, place_symbol_effects, placed_symbol_effects, plain_transforms, symbol_looks,
 };
 pub use placed_image::PlacedImage;
 pub use placement::pinned_gradient_item;
@@ -237,7 +237,7 @@ pub use tile_work::{
 pub use touching::{TooManyEdges, WIDEST_CLOSED_GAP, close_gaps, close_shape_gaps, joining_precision};
 pub use trap::TRAP;
 pub use type_combine::{combined_type_outline, combined_type_pieces, has_letters};
-pub use type_overlap::glyphs_overlap;
+pub use type_overlap::{glyphs_overlap, run_fills_overlap, run_strokes_overlap, split_run_fills_overlap};
 pub use type_paths::{TypeOnOnePath, TypePaths, outlines_as_one_path, pieces_of_rows};
 pub use type_reach::{
     ProjectedBounds, blend_instance_reach, blend_type_reach, clipping_type, clipping_type_in, glyphs_box, has_bars, paints_beside_letters, past_box,

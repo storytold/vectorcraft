@@ -7,10 +7,13 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
+
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
+use vectorcraft_doc::random_transform::settle_appearance;
 use vectorcraft_doc::text::TypeStyles;
-use vectorcraft_doc::{CharStyle, Document, Justify, Node, NodeId, NodeKind, ParaStyle, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{Appearance, CharStyle, Document, Justify, Node, NodeId, NodeKind, ParaStyle, Shared, TextKind, TextObject, TextRun};
 use vectorcraft_text::{FontDb, FontMatch, edit};
 
 use crate::cmd::fonts::{art_texts_of, edit_art_texts_of, font_unavailable};
@@ -257,9 +260,22 @@ fn cleanup_pieces(d: &Document, ids: Vec<NodeId>) -> (Vec<(Piece, &Node)>, Conto
     (pieces, skipped)
 }
 
-/// Whether two objects look alike apart from their text (paint, opacity, blending, effects).
-fn same_look(a: &Node, b: &Node) -> bool {
-    a.appearance == b.appearance
+/// Settle each point text object's own appearance once for comparison.
+fn settled_pieces(pieces: &[(Piece, &Node)]) -> HashMap<NodeId, Shared<Appearance>> {
+    let mut settled = HashMap::new();
+    for (_, node) in pieces {
+        settled.entry(node.id).or_insert_with(|| {
+            let mut appearance = node.appearance.clone();
+            settle_appearance(&mut appearance, node.id.0);
+            appearance
+        });
+    }
+    settled
+}
+
+/// Whether two point text objects have the same settled appearance and compositing settings.
+fn same_look(a: &Node, b: &Node, settled: &HashMap<NodeId, Shared<Appearance>>) -> bool {
+    settled.get(&a.id).unwrap_or(&a.appearance) == settled.get(&b.id).unwrap_or(&b.appearance)
         && a.opacity == b.opacity
         && a.blend == b.blend
         && a.isolate == b.isolate
@@ -271,13 +287,16 @@ fn combine_text(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.cleanup.combineText";
     let d = &s.doc()?.doc;
     let (mut pieces, skipped) = cleanup_pieces(d, target_texts(s, p, C)?);
+    let settled = settled_pieces(&pieces);
     // Lines: pieces turned alike, as visible and as locked and looking alike, by baseline, then left
     // to right.
     pieces.sort_by(|x, y| x.0.at.y.total_cmp(&y.0.at.y).then(x.0.at.x.total_cmp(&y.0.at.x)));
     let mut lines: Vec<Vec<(&Piece, &Node)>> = vec![];
     for (piece, node) in &pieces {
         let fits = |l: &Vec<(&Piece, &Node)>| {
-            l.first().is_some_and(|(f, n)| f.joins(piece) && same_look(n, node) && (f.at.y - piece.at.y).abs() <= SAME_LINE * f.size.min(piece.size))
+            l.first().is_some_and(|(f, n)| {
+                f.joins(piece) && same_look(n, node, &settled) && (f.at.y - piece.at.y).abs() <= SAME_LINE * f.size.min(piece.size)
+            })
         };
         match lines.iter_mut().find(|l| fits(l)) {
             Some(l) => l.push((piece, node)),

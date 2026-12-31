@@ -144,7 +144,7 @@ impl Model {
             }
             Ok(Finished::Download { drawing, id, variant, prepared, keep }) => {
                 if !drawing.matches(app) {
-                    app.status(tl!("The drawing changed while downloading the material. Please add it again to the current drawing."));
+                    app.status("The drawing changed while downloading the material. Please add it again to the current drawing.");
                     return;
                 }
                 super::finish(app);
@@ -159,13 +159,14 @@ impl Model {
                                 match app.run("material.library.save", json!({"name":name})) {
                                     Ok(_) => {
                                         super::material_library::refresh(app);
-                                        app.status(tl!("Material added to the drawing and User Library."));
+                                        app.status("Material added to the drawing and User Library.");
                                     }
-                                    Err(error) => app
-                                        .status(format!("{} {error}", tl!("Material added to the drawing. Could not save it to the User Library."))),
+                                    Err(error) => {
+                                        app.status(format!("Material added to the drawing. Could not save it to the User Library. {error}"));
+                                    }
                                 }
                             } else {
-                                app.status(tl!("Material added to the drawing. Use Add to Library to keep it for other drawings."));
+                                app.status("Material added to the drawing. Use Add to Library to keep it for other drawings.");
                             }
                         }
                         if let Some(warnings) = result["warnings"].as_array().filter(|warnings| !warnings.is_empty()) {

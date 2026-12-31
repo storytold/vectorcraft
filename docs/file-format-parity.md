@@ -496,7 +496,7 @@ private editing data. VectorCraft:
   move it without copies), mirrored type, turned or unevenly scaled area type and type on a path, area type in an open frame,
   type on an open path whose ends meet, area type whose wrap cannot be reconstructed from plain saved paths, compound paths or groups, point type of only white space, other type of only white space that has a painted frame or path, an underline, a strikethrough, a tab leader or a list marker, threads of
   type on a path, threads whose frames differ in orientation, type, stories and gradients of type past the sizes VectorCraft's reader reads, and
-  type with inline graphics or ruby, gradient-painted type in a symbol's definition or an envelope's contents, type painted with a pattern or a gradient in a pattern's tile, type painted
+  type with inline graphics, ruby or a character fill or stroke opacity below 100%, gradient-painted type in a symbol's definition or an envelope's contents, type painted with a pattern or a gradient in a pattern's tile, type painted
   with a pattern that isn't written as a pattern or a gradient that isn't
   written as a gradient (a freeform one, for example, or a radial one so narrow that the numbers written, to four decimals, don't keep its width), type with fills, strokes or effects of its own that
   is in perspective, a blend, an opacity mask or a pattern's tile, that is threaded or in an instance's art in a graph, that is in an instance's art on a large canvas, that is in the

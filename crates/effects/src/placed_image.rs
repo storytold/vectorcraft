@@ -81,14 +81,15 @@ impl PlacedImage {
     }
 
     /// `art`, what a command made of [`Self::art`] with the effects of it that make the image, as the
-    /// Transform effects place the image of it.
+    /// Transform effects place the image of it. The command made the objects in `art` with ids from `first` on
+    /// ([`Document::reid_made`]).
     ///
     /// A path keeps the Transform effects live, each with the move that gives it the reference point it had
     /// on the object. Other art is transformed once for each place the canvas draws, with the room and
     /// pixel size of its Rasterize effects scaled by the mean scale. Returns `None` when no place draws
     /// an image. If the transformed art exceeds the object limit or a Rasterize option falls outside
     /// its range, reports an incomplete effect and returns `None`.
-    pub fn placed(&self, d: &mut Document, mut art: Node, limit: usize) -> Option<Node> {
+    pub fn placed(&self, d: &mut Document, mut art: Node, first: u64, limit: usize) -> Option<Node> {
         clear_image_marks(&mut art);
         let maps: Vec<_> = self
             .maps
@@ -113,7 +114,7 @@ impl PlacedImage {
         let ppi = d.raster_effects_ppi;
         let mut places = Vec::with_capacity(maps.len());
         for map in maps {
-            let mut place = d.reid_drawn(art.clone());
+            let mut place = d.reid_made(first, art.clone(), Document::reid_drawn);
             if scale_pixels(&mut place, map.determinant().abs().sqrt(), ppi).is_none() {
                 crate::note_incomplete_effect();
                 return None;

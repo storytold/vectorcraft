@@ -79,6 +79,45 @@ fn installed_fonts_not_fully_compared_are_counted_until_a_complete_search() {
     assert!(!panel.shows(three), "a reset clears it with the list");
 }
 
+/// The panel counts the images its list leaves out: those of the selection, or those the marquee reaches.
+#[test]
+fn selected_images_not_read_are_counted_for_the_search_listed() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 900.0));
+    let (one, two) = ("1 selected image was not read.", "2 selected images were not read.");
+    // After a search in Japanese no similar fonts are looked for, so the announcements are of this search alone.
+    let search = |panel: &mut Panel, area: Value, not_read: Value| {
+        let fonts = json!([{"family": "Inter", "style": "Regular", "matched": 2}]);
+        let groups = json!([{"areas": [[10, 10, 60, 40]], "shapes": 2, "members": [0, 1], "fonts": fonts}]);
+        let r = json!({"groups": groups, "shapes": 2, "imagesNotRead": not_read, "truncated": false, "installed": {"read": 0, "skipped": 0}});
+        super::found(&mut panel.app(), &json!({"script": "japanese", "area": area}), &r);
+        panel.frame();
+        list(&mut panel.app())["imagesNotRead"].clone()
+    };
+
+    assert_eq!(search(&mut panel, Value::Null, json!([7, 9])), json!([7, 9]));
+    assert!(panel.shows(two));
+    assert_eq!(panel.take_said(), ["Word area 1 of 1, Inter Regular", two], "assistive technology hears it when the search ends");
+    assert_eq!(search(&mut panel, json!([10, 10, 60, 40]), json!([9])), json!([9]));
+    assert!(panel.shows(one) && !panel.shows(two));
+    panel.take_said();
+
+    // A word picked after the marquee lists what the search of the selection found.
+    let picked = panel.app().run("retype.pick", json!({"at": [20, 20]})).unwrap();
+    panel.frame();
+    assert_eq!(picked["imagesNotRead"], json!([7, 9]));
+    assert!(panel.shows(two) && !panel.shows(one));
+    assert_eq!(panel.take_said().iter().filter(|text| *text == two).count(), 1);
+
+    let reset = panel.app().run("retype.reset", json!({})).unwrap();
+    panel.frame();
+    assert_eq!(reset["imagesNotRead"], json!([]));
+    assert!(!panel.shows(two), "a reset clears it with the list");
+}
+
 /// A marquee has a search of its own; a word picked after it lists what the search of the selection found.
 #[test]
 fn a_word_picked_after_a_marquee_has_the_count_of_the_first_search() {

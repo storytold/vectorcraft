@@ -1248,8 +1248,12 @@ fn blending_in_a_placed_file_or_brush_art_is_reported() {
     use vectorcraft_color::Paint;
     use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, NodeKind, PlacedDocument, Symbol, placed_document};
 
-    /// A 100 × 60 file with `art`, placed over the page.
+    /// A 100 × 60 file with `art`, placed over the page. The file holds the images and brushes that `b` holds
+    /// so far.
     fn placed(b: &mut DocBuilder, key: &str, art: Node) -> Node {
+        let mut file = Document::new(100.0, 60.0);
+        file.images = b.doc.images.clone();
+        file.unknown = b.doc.unknown.clone();
         let p = PlacedDocument {
             link: LinkInfo::new("/art/card.vectorcraft"),
             key: key.into(),
@@ -1261,7 +1265,7 @@ fn blending_in_a_placed_file_or_brush_art_is_reported() {
             placement: Default::default(),
         };
         let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
-        placed_document::prime(&p, blob.bytes.clone(), (Document::new(100.0, 60.0), art, Rect::new(0.0, 0.0, 100.0, 60.0)));
+        placed_document::prime(&p, blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 100.0, 60.0)));
         b.doc.images.insert(key.into(), blob);
         Node::new(b.alloc(), NodeKind::PlacedDocument(Box::new(p)))
     }
@@ -1308,29 +1312,46 @@ fn blending_in_a_placed_file_or_brush_art_is_reported() {
     });
     assert!(export_lost(&unpainted, PsdOptions::default()).1.is_empty(), "a stroke of None draws no brush art");
     let preview = first_artboard_png(&doc(), 32).unwrap().unwrap();
-    for in_brush in [false, true] {
-        let build = |missing: bool| {
+    // Whether the file is in a brush, in another file, and that file in a brush.
+    for how in [[false; 3], [true, false, false], [false, true, false], [true, true, false], [false, true, true]] {
+        let [in_brush, in_file, file_in_brush] = how;
+        let build = |state: &str| {
             shaded(|b| {
                 let art = multiply(grey(b, "Shade"));
                 let art = Node::group(b.alloc(), vec![Arc::new(art)]);
                 let mut n = placed(b, "psd-blending preview", art);
-                if missing {
-                    // A linked file that has not been read: the document holds only its preview.
+                if state != "read" {
                     let NodeKind::PlacedDocument(mut p) = n.kind else { panic!("a placed document") };
-                    p.key = "psd-blending missing".into();
+                    p.key = format!("psd-blending {state}");
                     assert!(p.preview_image(&preview).is_some(), "the preview is a picture");
                     let mut blob = ImageBlob::new("image/png", preview.clone());
                     blob.proxy = Some(blob.bytes.clone());
+                    // The document holds only the preview of a linked file that has not been read, and an embedded
+                    // file that cannot be read beside its preview.
+                    if state == "embedded" {
+                        blob.mime = "application/json".into();
+                        blob.bytes = Arc::new(b"not a document".to_vec());
+                    }
                     b.doc.images.insert(p.key.clone(), blob);
                     n = Node::new(b.alloc(), NodeKind::PlacedDocument(p));
                 }
-                let n = if in_brush { brushed(b, n, black.clone()) } else { n };
+                if in_brush {
+                    n = brushed(b, n, black.clone());
+                }
+                if in_file {
+                    n = placed(b, &format!("psd-blending around, {how:?}, {state}"), n);
+                }
+                if file_in_brush {
+                    n = brushed(b, n, black.clone());
+                }
                 b.add(n);
             })
         };
-        let lost = |missing: bool| export_lost(&build(missing), PsdOptions::default()).1;
-        assert_eq!(lost(false), ["Shading"], "a file that is read, in a brush: {in_brush}");
-        assert!(lost(true).is_empty(), "a file that is not read draws no blend mode, in a brush: {in_brush}");
+        let lost = |state: &str| export_lost(&build(state), PsdOptions::default()).1;
+        assert_eq!(lost("read"), ["Shading"], "a file that is read, {how:?}");
+        for state in ["linked", "embedded"] {
+            assert!(lost(state).is_empty(), "a file that is not read draws no blend mode, {state}, {how:?}");
+        }
     }
 }
 

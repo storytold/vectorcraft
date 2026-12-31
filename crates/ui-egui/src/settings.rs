@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use vectorcraft_engine::cmd::prefscmds::CONFINED_FOLDERS;
 
-use crate::panels::actions::scribble;
+use crate::panels::actions::effect_values;
 use crate::{UiState, VectorcraftApp};
 
 /// What VectorCraft saves between runs.
@@ -42,7 +42,7 @@ pub fn parse_legacy(bytes: &[u8]) -> Result<(AppSettings, Vec<SectionError>), St
     name_current_action_set(&mut raw);
     let bytes = serde_json::to_vec(&raw).map_err(|e| e.to_string())?;
     let mut read = UiState::read_preferences(&bytes).ok_or_else(|| "the preferences are not readable".to_string())?;
-    scribble::convert_read_list(&mut read.ui.actions);
+    effect_values::convert_read_list(&mut read.ui.actions);
     // The report is logged, so it has the names of the settings and none of the saved values.
     let reset = |section| SectionError { section, message: "a saved value could not be read and was reset".into() };
     let mut errors: Vec<SectionError> = read.unread.into_iter().map(reset).collect();
@@ -180,8 +180,8 @@ pub fn from_app(app: &VectorcraftApp) -> AppSettings {
 
 /// The UI state as the preferences file holds it. TOML has no null, so the action steps are
 /// rewritten without one ([`crate::panels::actions::prefs::without_nulls`]) and every other null is
-/// removed ([`keeps`]). The Scribble angles in the steps are converted as in an action set file
-/// ([`scribble`]). The records of who chose a folder ([`CONFINED_FOLDERS`])
+/// removed ([`keeps`]). The Scribble angles and Pucker & Bloat amounts in the steps are
+/// converted as in an action set file ([`effect_values`]). The records of who chose a folder ([`CONFINED_FOLDERS`])
 /// are kept beside the UI state: a version that doesn't know them leaves them in the file when it saves, and would
 /// remove them from the engine preferences.
 impl Serialize for AppSettings {
@@ -194,7 +194,7 @@ impl Serialize for AppSettings {
         }
         let mut ui = serde_json::to_value(&self.ui).map_err(serde::ser::Error::custom)?;
         if let Some(sets) = ui.get_mut("action_sets") {
-            scribble::convert_saved_sets(sets);
+            effect_values::convert_saved_sets(sets);
             crate::panels::actions::prefs::without_nulls(sets);
         }
         keeps(&mut ui);
@@ -222,7 +222,7 @@ impl<'de> Deserialize<'de> for AppSettings {
             plugins: Option<Value>,
         }
         let Saved { mut ui, fonts, plugins } = Saved::deserialize(d)?;
-        scribble::convert_read_list(&mut ui.actions);
+        effect_values::convert_read_list(&mut ui.actions);
         if let Some(prefs) = ui.engine_prefs.as_object_mut() {
             for (key, record) in CONFINED_FOLDERS.into_iter().zip([fonts, plugins]) {
                 prefs.extend(record.map(|record| (key.to_string(), record)));
