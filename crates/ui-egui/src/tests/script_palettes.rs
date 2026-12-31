@@ -263,7 +263,7 @@ fn a_palette_does_not_save_to_a_file_that_another_document_is_being_saved_to() {
         "save.js",
         b"#targetengine tools\nvar p = new Window('palette', 'Tools'); var go = p.add('button', undefined, 'Go'); \
           var f = new File(Folder.userData.fsName + '/same.vectorcraft'); vc.log(f.fsName); \
-          go.onClick = function () { try { app.activeDocument.saveAs(f); vc.log('saved'); } catch (e) { vc.log(String(e)); } }; p.show();",
+          go.onClick = function () { Folder.userData; try { app.activeDocument.saveAs(f); vc.log('saved'); } catch (e) { vc.log(String(e)); } }; p.show();",
     );
     let mut app = app();
     app.session.attach_script_data(folder.join("Script Data"));
