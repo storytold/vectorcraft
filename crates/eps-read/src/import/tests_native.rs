@@ -9400,6 +9400,61 @@ fn page_type_without_outlines_or_beside_unread_art_keeps_the_pdf_part() {
     }
 }
 
+/// The page of a file whose pattern Words draws "Point" from (30, 60), as text, beside the lines `lines`
+/// of [`pdf_part_with_lines`].
+fn pdf_part_with_a_tiles_text(lines: &[f64]) -> Document {
+    let mut page = pdf_part_with_lines(lines);
+    let layer = page.layers[0].id;
+    let style = vectorcraft_doc::CharStyle { size: 8.0, ..Default::default() };
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(30.0, 60.0), "Point", style);
+    let id = page.alloc_id();
+    page.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+    page
+}
+
+/// A box from (20, 30) to (70, 50) filled with the pattern Words.
+const WORDS_BOX: &str = "(Words) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n20 30 m\n70 30 L\n70 50 L\n20 50 L\nf\n";
+
+/// A file whose page has text that a painted pattern draws from its tile opens from its layers, also
+/// beside type that the layers have as outlines. Only the outlines are counted in the note.
+#[test]
+fn page_text_that_a_patterns_tile_draws_opens_from_the_layers() {
+    let doc = document_of(&[point_frame(30.0, 40.0)], &[story("Point\\r", &[0], "/0 0", "/1 8.0")]);
+    for (what, words, lines) in [("alone", String::new(), &[][..]), ("beside outlines", two_outlined_lines(), &[30.0, 40.0][..])] {
+        let body = square(10, 10) + "\n" + WORDS_BOX + &words;
+        let art = native_with_text(&(typed_tile(&text_object(0)) + &layer("Art", true, &body)), &doc);
+        let (d, notes, read) = crate::layered_ai(&private(&art), pdf_part_with_a_tiles_text(lines), vec![], false, false, 1.0).unwrap();
+        assert!(read, "{what}: {notes:?}");
+        assert_eq!((names(&d), all_texts(&d).len()), (vec!["Art".into()], 0), "{what}: {notes:?}");
+        assert_eq!(tile_texts(&d).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Point"], "{what}: {notes:?}");
+        let counted: Vec<&String> = notes.iter().filter(|n| n.ends_with(PAGE_TYPE_AS_OUTLINES)).collect();
+        assert_eq!(counted.len(), usize::from(!lines.is_empty()), "{what}: {notes:?}");
+        assert!(counted.iter().all(|n| n.starts_with("2 ")), "{what}: {notes:?}");
+    }
+}
+
+/// Page text keeps the file's PDF part where no pattern with its words paints an object that shows
+/// there, and beside art that wasn't read.
+#[test]
+fn page_text_that_no_shown_tile_draws_keeps_the_pdf_part() {
+    let shown = |art: &str| layer("Art", true, &(square(10, 10) + "\n" + art));
+    let unread = os1_group(&(square(50, 10) + "\nZZ"));
+    for (what, word, layers) in [
+        ("another word in the tile", "Points", shown(WORDS_BOX)),
+        ("the pattern paints nothing", "Point", shown("")),
+        ("the object is hidden", "Point", shown("") + &layer("Spare", false, WORDS_BOX)),
+        ("the object is elsewhere", "Point", shown(&words_square(70, 70))),
+        ("an object isn't read", "Point", shown(WORDS_BOX) + &layer("Notes", false, &unread)),
+    ] {
+        let doc = document_of(&[point_frame(30.0, 40.0)], &[story(&format!("{word}\\r"), &[0], "/0 0", "/1 8.0")]);
+        let art = native_with_text(&(typed_tile(&text_object(0)) + &layers), &doc);
+        let (d, notes, read) = crate::layered_ai(&private(&art), pdf_part_with_a_tiles_text(&[]), vec![], false, false, 1.0).unwrap();
+        assert!(!read, "{what}: {notes:?}");
+        assert_eq!((names(&d), all_texts(&d)), (vec!["Layer 1".into()], vec!["Point".to_string()]), "{what}: {notes:?}");
+        assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && n.contains(PAGE_TYPE_ALONE)), "{what}: {notes:?}");
+    }
+}
+
 /// Layers with the outlines of the page's type are still compared with the page away from that type:
 /// art that only the page has keeps the PDF part.
 #[test]

@@ -21,6 +21,7 @@ use super::symbol_type::{
     symbol_type_made, take_symbol_type, without_instance_type,
 };
 use super::symbols_left_out::{TYPE_AS_OUTLINES, Waiting, why};
+use super::tile_words::take_tile_words;
 use super::{
     Affine, Arc, BTreeSet, Document, Imported, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
 };
@@ -863,11 +864,10 @@ pub(super) fn build_weighing(
     // object (see [`replace_unread`]), not in a text object.
     let unread_type = take_unread_type(&doc, frame.as_ref(), &unread, &unread_elsewhere, &mut shown);
     // The page's type that needs no text object of the layers: the layers' own legacy text, or
-    // placed files that show it.
+    // placed files, patterns' tiles or outlines that show it.
     let mut page_type_outlined = OutlinedType::default();
-    let outlined_in = |others: &[Vec<Arc<Node>>]| outlined_type(others, &doc, frame.as_ref().filter(|_| complete)?);
-    let type_shown = (no_slots, none_shown);
-    let as_outlines = page_type_elsewhere(type_shown, &mut shown, &mut hidden, &doc, &placed_elsewhere, (outlined_in, &mut page_type_outlined))?;
+    let (type_shown, compared_with) = ((no_slots, none_shown), (frame.as_ref(), complete));
+    let as_outlines = page_type_elsewhere(type_shown, &mut shown, &mut hidden, &doc, &placed_elsewhere, compared_with, &mut page_type_outlined)?;
     take_type_proportions(&mut doc.setup, texts);
     let template = center;
     let mut notes = warnings;
@@ -1557,7 +1557,7 @@ fn plain_type_note(
 /// `Some(false)` when every fill and stroke is hidden or fully transparent, or in an object that is.
 /// The paints of type are its object's, its frame's and its characters'. An object other than type, a
 /// path, a compound path or a group shows. `n`'s own visibility and opacity don't count.
-fn paint_shows(n: &Node) -> Option<bool> {
+pub(super) fn paint_shows(n: &Node) -> Option<bool> {
     let shows = |a: &Appearance| a.items.iter().filter(|i| !i.paint().is_none()).map(|i| i.visible() && i.opacity() > 0.0).max();
     let inside = match (&n.kind, n.children()) {
         (NodeKind::Text(t), _) => {
@@ -3882,7 +3882,8 @@ struct Placements<'a> {
 /// page with only the envelopes the page holds put back is used as it is, as one with all the live
 /// envelopes' drawn art put back would have been ([`drawn_or_trusted`]): nothing in it differs to
 /// come in as the page's art. `free` is set to the places of those the page doesn't hold against
-/// the layers as read. `shown` includes page type drawn by symbol instances or matched to outlines.
+/// the layers as read. `shown` includes page type drawn by symbol instances or patterns' tiles, or
+/// matched to outlines.
 #[allow(clippy::too_many_arguments)]
 fn keep_differing_typed(
     frame: &Frame<'_>,
@@ -4560,32 +4561,39 @@ impl PlacedMoves {
 /// page's text objects that show and that don't): how many of them the layers have as outlines.
 /// Type in the legacy format (`To` … `TO`, as files saved for Illustrator 10 and earlier keep it)
 /// is read as text objects of the layers' own, with no slot (`no_slots`) for the page's type; the
-/// page's type that their words don't hold is outlines on the layers, and the comparison with the
-/// page says whether they draw it. Without such text and with no slot that shows (`none_shown`),
-/// the page's type must all lie inside placed files, which show it, or where the layers have the
-/// outlines of type: `find` gives those of the type outside placed files ([`outlined_type`]), if it can
-/// be outlines, and they are put in `outlined`.
+/// page's type that neither their words nor patterns' tiles ([`take_tile_words`]) hold is outlines on
+/// the layers, and the comparison with the page says whether they draw it. Without such text and with
+/// no slot that shows (`none_shown`), the page's type must all lie inside placed files, which show it,
+/// or, on layers that are read completely (`complete`), where patterns draw it from their tiles or the
+/// layers have the outlines of type ([`outlined_type`]). The type outside placed files is then put in
+/// `outlined`.
 fn page_type_elsewhere(
     (no_slots, none_shown): (bool, bool),
     shown: &mut Vec<Vec<Arc<Node>>>,
     hidden: &mut Vec<Vec<Arc<Node>>>,
     doc: &Document,
     placed: &[(NodeId, Affine)],
-    (find, outlined): (impl FnOnce(&[Vec<Arc<Node>>]) -> Option<OutlinedType>, &mut OutlinedType),
+    (frame, complete): (Option<&Frame<'_>>, bool),
+    outlined: &mut OutlinedType,
 ) -> Result<usize, String> {
     let mut own = vec![];
     own_text(&doc.layers, &mut own);
     let mut as_outlines = 0;
     if no_slots && !own.is_empty() {
-        as_outlines = shown.iter().filter(|o| !in_own_text(o, &own)).count();
-        shown.clear();
+        let mut others = std::mem::take(shown);
+        take_tile_words(&mut others, doc, frame.is_some_and(|f| f.non_printing));
+        as_outlines = others.iter().filter(|o| !in_own_text(o, &own)).count();
         hidden.clear();
     }
     if none_shown && !shown.is_empty() && own.is_empty() {
         // Type inside placed files is theirs, which their previews show, and needs no text object.
         if !in_placed_files(shown, doc, placed) {
-            *outlined = find(&outside_placed_files(shown, doc, placed)).ok_or(PAGE_TYPE_ALONE)?;
+            let frame = frame.filter(|_| complete).ok_or(PAGE_TYPE_ALONE)?;
+            let mut others = outside_placed_files(shown, doc, placed);
+            let in_tiles = take_tile_words(&mut others, doc, frame.non_printing);
+            *outlined = outlined_type(&others, doc, frame).ok_or(PAGE_TYPE_ALONE)?;
             as_outlines = outlined.objects.len();
+            outlined.objects.extend(in_tiles);
             outlined.areas.extend(shown.iter().filter_map(|object| extent(object)).map(|r| r.inflate(OUTLINE_REACH, OUTLINE_REACH)));
         }
         shown.clear();
@@ -4616,10 +4624,11 @@ const MAX_CONTOUR_EMS: f64 = 1.5;
 /// Extra vertical search distance above and below a text object, in multiples of its font size.
 const OUTLINES_APART_EMS: f64 = 3.0;
 
-/// Type of the page that the layers have as outlines ([`outlined_type`]).
+/// Type of the page that the layers have as outlines ([`outlined_type`]) or draw from patterns' tiles
+/// ([`take_tile_words`]).
 #[derive(Default)]
 struct OutlinedType {
-    /// The page text objects matched to outlines.
+    /// The page text objects matched to outlines, and then those that tiles draw.
     objects: Vec<Vec<Arc<Node>>>,
     /// Bounds of nearby outlines and, after matching, of all shown page text with a margin.
     areas: Vec<Rect>,
@@ -4757,7 +4766,7 @@ fn make_room(object: usize, candidates: &[Vec<usize>], owners: &mut [Option<usiz
 /// or warps, on the object, or on each fill and stroke that shows of a path or a compound path? The fills
 /// and strokes of a group or a layer are drawn apart from its contents, which stay. A Transform that leaves
 /// the geometry in place doesn't move it.
-fn moved_by_effects(n: &Node) -> bool {
+pub(super) fn moved_by_effects(n: &Node) -> bool {
     let stays = |e: &vectorcraft_doc::Effect| {
         if e.id != "distort.transform" {
             return false;
@@ -6287,6 +6296,32 @@ mod candidate_tests {
             assert_eq!(outlined_in(&[words(100.0), words(120.0)], &doc), found, "{apart} apart");
             assert_eq!(outlined_in(&[words(120.0), words(100.0)], &doc), found, "{apart} apart, the second line first");
         }
+    }
+
+    /// Beside text objects of the layers' own, the page's text that a tile draws isn't counted as
+    /// outlines on the layers.
+    #[test]
+    fn a_tiles_words_beside_the_layers_own_text_are_not_counted_as_outlines() {
+        let typed = |spelled: &str, y: f64| {
+            let style = vectorcraft_doc::CharStyle { size: 8.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+            let text = TextObject::point(craft_geom::Point::new(10.0, y), spelled, style);
+            Arc::new(Node::new(NodeId(900), NodeKind::Text(Box::new(text))))
+        };
+        let mut doc = Document::new(200.0, 200.0);
+        // What is at the height 40 in the tile is drawn at 100 on the box.
+        let mut def = PatternDef::new("Words", vec![typed("Words", 40.0)]);
+        def.tile = Rect::new(0.0, 0.0, 200.0, 60.0);
+        doc.patterns.push(def);
+        let (layer, id) = (doc.layers[0].id, doc.alloc_id());
+        let square = craft_geom::shapes::rectangle(Rect::new(5.0, 85.0, 155.0, 105.0));
+        doc.insert(Some(layer), usize::MAX, Node::path(id, square, Appearance::basic(pattern_paint("Words"), Paint::None, 0.0))).unwrap();
+        doc.insert(Some(layer), usize::MAX, Node::clone(&typed("Own", 40.0))).unwrap();
+        let mut shown = vec![vec![typed("Own", 40.0)], vec![typed("Words", 100.0)], vec![typed("Else", 160.0)]];
+        let empty = Document::new(200.0, 200.0);
+        let frame = Frame::alone(&empty, empty.artboards[0].rect);
+        let mut outlined = OutlinedType::default();
+        let counted = page_type_elsewhere((true, true), &mut shown, &mut vec![], &doc, &[], (Some(&frame), true), &mut outlined);
+        assert_eq!((counted, shown.len()), (Ok(1), 0));
     }
 
     /// Contours that live effects can move away from their paths stand for no type, also where the

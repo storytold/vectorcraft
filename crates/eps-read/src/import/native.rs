@@ -53,6 +53,7 @@ mod slots;
 mod stored_wrap;
 mod symbol_type;
 mod symbols_left_out;
+mod tile_words;
 
 #[cfg(test)]
 pub(super) use build::placed_documents;
