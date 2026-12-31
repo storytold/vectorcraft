@@ -160,7 +160,18 @@ fn example(exe: &Path, env: impl Fn(&str) -> Option<OsString>, given: &Given, sa
     let flatpak = env("FLATPAK_ID").filter(|_| exe.starts_with("/app")).and_then(|id| id.into_string().ok());
     let image = env("APPIMAGE").filter(|_| env("APPDIR").is_some_and(|mount| resolved(exe).starts_with(resolved(Path::new(&mount)))));
     let default = [default.to_str().unwrap_or("agent-files").to_owned()];
-    let [read, write] = [&given.read_roots, &given.write_roots].map(|roots| if roots.is_empty() { default.as_slice() } else { roots.as_slice() });
+    let folders = [&given.read_roots, &given.write_roots].map(|roots| if roots.is_empty() { default.as_slice() } else { roots.as_slice() });
+    let flatpak_folders = flatpak.as_ref().map(|_| {
+        folders.map(|roots| {
+            roots
+                .iter()
+                .map(|folder| {
+                    std::path::absolute(folder).ok().and_then(|path| path.into_os_string().into_string().ok()).unwrap_or_else(|| folder.clone())
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let [read, write] = flatpak_folders.as_ref().map_or(folders, |roots| roots.each_ref().map(Vec::as_slice));
     let mut words: Vec<String> = match (flatpak, image) {
         (Some(id), _) => {
             let mut words = vec!["flatpak".into(), "run".into()];
@@ -273,11 +284,28 @@ mod tests {
         let folders = "mcp --automation-read-root /work/in --automation-write-root /work/out";
         assert_eq!(line("/usr/bin/vectorcraft-cli", &[]), format!("/usr/bin/vectorcraft-cli {folders}"));
         let flatpak = [("FLATPAK_ID", "ai.storyteller.vectorcraft")];
-        let sandboxed = "flatpak run --filesystem=/work/in:create --filesystem=/work/out:create --command=vectorcraft-cli ai.storyteller.vectorcraft";
-        assert_eq!(line("/app/bin/vectorcraft-cli", &flatpak), format!("{sandboxed} {folders}"));
+        #[cfg(unix)]
+        {
+            let sandboxed =
+                "flatpak run --filesystem=/work/in:create --filesystem=/work/out:create --command=vectorcraft-cli ai.storyteller.vectorcraft";
+            assert_eq!(line("/app/bin/vectorcraft-cli", &flatpak), format!("{sandboxed} {folders}"));
+        }
         let image = [("APPIMAGE", "/home/ann/VectorCraft.AppImage"), ("APPDIR", "/tmp/.mount_Vector")];
         assert_eq!(line("/tmp/.mount_Vector/usr/bin/vectorcraft-cli", &image), format!("/home/ann/VectorCraft.AppImage --cli {folders}"));
         assert_eq!(line("/usr/bin/vectorcraft-cli", &[flatpak[0], image[0], image[1]]), format!("/usr/bin/vectorcraft-cli {folders}"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_flatpak_example_uses_absolute_folders() {
+        let given = Given { read_roots: words(&["project"]), ..Given::default() };
+        let env = |key: &str| (key == "FLATPAK_ID").then(|| "ai.storyteller.vectorcraft".into());
+        let hint = example(Path::new("/app/bin/vectorcraft-cli"), env, &given, false, Path::new("/work/out"));
+        let read = std::env::current_dir().unwrap().join("project");
+        let read = read.to_str().unwrap();
+        let grant = flatpak_folder(read).unwrap();
+        assert!(hint.contains(&Shell::HERE.quoted(&grant)));
+        assert!(hint.contains(&format!("{READ_ROOT} {}", Shell::HERE.quoted(read))));
     }
 
     #[test]

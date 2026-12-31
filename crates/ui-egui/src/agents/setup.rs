@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
+use vectorcraft_engine::cmd::findfiles::plain;
 use vectorcraft_engine::shell::{Shell, flatpak_folder};
 
 /// The name the server is registered under, as `docs/mcp.md` has it.
@@ -69,12 +70,7 @@ impl SetupProblem {
 
 /// `path` as the command and the JSON write it.
 fn text(path: PathBuf) -> Result<String, SetupProblem> {
-    let path = path.into_os_string().into_string().map_err(|_| SetupProblem::NotText)?;
-    // A path Windows resolved has a prefix that shells and other apps don't all take.
-    Ok(match path.strip_prefix(r"\\?\") {
-        Some(plain) if plain.as_bytes().get(1) == Some(&b':') => plain.to_owned(),
-        _ => path,
-    })
+    plain(path).into_os_string().into_string().map_err(|_| SetupProblem::NotText)
 }
 
 impl AgentSetup {

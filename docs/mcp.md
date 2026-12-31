@@ -68,8 +68,9 @@ error that asks to open VectorCraft. `--when-closed
 launch|headless|error` overrides the choice for one server. A session that went headless stays headless, so
 documents don't move under the agent. While agents may not use VectorCraft, plain `mcp` runs headless.
 A session without a window opens and saves files only in the folders on the command line, also when the window was
-closed, or the person stopped letting agents in, after `mcp` started. It has no stores for the user's fonts, PDF presets,
-installed scripts, plug-ins, workspaces, color profiles, or custom dictionary.
+closed, or the person stopped letting agents in, after `mcp` started. It has no stores for PDF presets, installed scripts,
+plug-ins, workspaces, color profiles, or the custom dictionary. It reads VectorCraft's own `Fonts` folder and uses the
+CLI's saved font list.
 
 A UI-only tool returns the window-required message when the session is headless. This includes when the
 closed-app policy selects headless mode, such as `--when-closed headless` with a stale connection file
@@ -31434,16 +31435,16 @@ folders; Linux and BSD: `/usr/share/fonts`,
 Flatpak sandbox the host's fonts, and the folders fontconfig's configuration lists (`<dir>` in `/etc/fonts/fonts.conf`
 and the files it includes: where packages add theirs, such as TeX fonts under `/usr/share/texmf/fonts`)). Faces without outlines VectorCraft draws (no `glyf`, `CFF`, `CFF2` or `VARC` table, such
 as bitmap-only fonts) are left out. The scan also reads the folder the `fontsFolder` preference names (Preferences › Type ›
-Additional Fonts Folder) with its subfolders. The desktop app and `vectorcraft-cli run` also read VectorCraft's own `Fonts` folder
+Additional Fonts Folder) with its subfolders. The desktop app and `vectorcraft-cli` (including `mcp`) also read VectorCraft's own `Fonts` folder
 next to the preferences: `~/Library/Application Support/VectorCraft/Fonts` on macOS, `%APPDATA%\VectorCraft\Fonts` on
 Windows, and `$XDG_CONFIG_HOME/vectorcraft/Fonts` or `~/.config/vectorcraft/Fonts` on Linux and BSD. `text.addFontFiles`
 copies fonts into that folder. The installed fonts are cataloged once per session (in the background when the app starts, else on the first lookup
 by family name), so opening, placing, pasting and importing files find them whatever ran before. The desktop app and
-`vectorcraft-cli run` each save a list of the fonts found, so the first scan of the next launch reads only new and changed font
+`vectorcraft-cli` each save a list of the fonts found, so the first scan of the next launch reads only new and changed font
 files, and those that gave no fonts. The first launch of another build reads every file. The lists are in the folder `Font List` in `~/Library/Caches/VectorCraft` on macOS, `%LOCALAPPDATA%\VectorCraft` on
 Windows, and `$XDG_CACHE_HOME/vectorcraft` or `~/.cache/vectorcraft` on Linux and BSD, or next to the preferences in a
 portable copy, a nightly build or with `VECTORCRAFT_CONFIG_DIR`. They can be deleted: the next launch reads every font
-file and saves the list again. With `VECTORCRAFT_NO_PREFS` or in an `mcp` session without a window, no list is read or saved. `text.fontList`
+file and saves the list again. With `VECTORCRAFT_NO_PREFS`, no list is read or saved. `text.fontList`
 lists the active document's composite fonts first, then
 every other family available, the installed ones included, each by its English (canonical) name — the same string
 `text.setStyle {font}` and documents use — without the system's hidden families, whose names start with "."

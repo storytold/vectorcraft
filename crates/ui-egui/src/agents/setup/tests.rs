@@ -68,6 +68,11 @@ fn the_setup_names_the_agent_folders() {
     let words = |setup: AgentSetup, read: &str, write: &str| server(&setup.with_folders(Path::new(read), Path::new(write)).unwrap())["args"].take();
     let roots = ["--automation-read-root", "/work/my files", "--automation-write-root", "/work/out"];
     assert_eq!(words(running("/usr/bin/vectorcraft-cli"), roots[1], roots[3]), json!([&["mcp"][..], &roots].concat()));
+    let folder = r"\\?\C:\Documents\project.";
+    assert_eq!(
+        words(running("/usr/bin/vectorcraft-cli"), folder, roots[3]),
+        json!(["mcp", "--automation-read-root", folder, "--automation-write-root", roots[3]])
+    );
 
     let image = [("APPIMAGE", "/home/ann/VectorCraft.AppImage"), ("APPDIR", "/tmp/.mount_Vector")];
     let found = setup("/tmp/.mount_Vector/usr/bin/vectorcraft", &image).unwrap();
