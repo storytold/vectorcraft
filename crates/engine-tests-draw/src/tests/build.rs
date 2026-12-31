@@ -10070,6 +10070,22 @@ fn tracing_an_image_in_an_envelope_keeps_the_box_of_the_envelope() {
     check(&s, "tracing again in the split view", true);
     s.execute("imageTrace.setView", &json!({"id": tracing.0, "view": "tracingResult"})).unwrap();
     check(&s, "tracing result", false);
+    // A trace that makes no paths leaves the hidden image alone in the envelope.
+    let without_paths = |s: &mut Session, id: NodeId| {
+        let made = s.execute("imageTrace.make", &json!({"id": id.0, "params": {"keepColors": ["#00ff00"]}})).unwrap();
+        assert_eq!(made["paths"], json!(0));
+        NodeId(made["id"].as_u64().unwrap())
+    };
+    let tracing = without_paths(&mut s, tracing);
+    check(&s, "tracing without paths", true);
+    let tracing = traced(&mut s, "imageTrace.make", tracing);
+    check(&s, "paths after a tracing without paths", false);
+    let tracing = without_paths(&mut s, tracing);
+    check(&s, "tracing without paths again", true);
+    s.execute("imageTrace.setView", &json!({"id": tracing.0, "view": "sourceImage"})).unwrap();
+    check(&s, "source image of a tracing without paths", true);
+    s.execute("imageTrace.setView", &json!({"id": tracing.0, "view": "tracingResult"})).unwrap();
+    check(&s, "result of a tracing without paths", true);
     assert_eq!(ids(&s.execute("imageTrace.release", &json!({"id": tracing.0})).unwrap()), [img]);
     check(&s, "released image", true);
     traced(&mut s, "imageTrace.makeAndExpand", img);
