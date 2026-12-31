@@ -576,11 +576,10 @@ fn a_long_fill_that_shows_through_is_painted_once_through_a_mask() {
     assert_eq!(outlines.fills.len(), outlines.clips.len() + 1, "the parts of the mask and the paint: {outlines:?}");
 }
 
-/// The mask of a long clipping path is on a group, which a stroke with a blend mode blends as a whole: a
-/// gradient overprints the art below it in the group. In a short path each paint blends by itself. An
-/// object with a blend mode is a group in both.
+/// A stroke or an object with a blend mode is a group, in which a gradient overprints the art below it,
+/// whether the clipping path in it is short or so long that it is written as a mask.
 #[test]
-fn a_gradient_overprints_in_the_group_of_a_long_path_or_a_screen_object() {
+fn a_gradient_overprints_in_the_group_of_a_screen_stroke_or_object() {
     use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
     let [cyan, magenta] = [[1.0, 0.0], [0.0, 1.0]].map(|[c, m]| Color::Cmyk { c, m, y: 0.0, k: 0.0 });
     let ramp = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, cyan), GradientStop::new(1.0, magenta)]);
@@ -607,17 +606,32 @@ fn a_gradient_overprints_in_the_group_of_a_long_path_or_a_screen_object() {
         let id = tiled.layers[0].children().unwrap()[0].id;
         tiled.node_mut(id).unwrap().blend = BlendMode::Screen;
 
-        for (case, mut d, grouped, masks) in [("brush art", brushed, long, 0), ("tiles", tiled, true, 1)] {
+        for (case, mut d, masks) in [("brush art", brushed, 0), ("tiles", tiled, 1)] {
             d.color_mode = ColorMode::Cmyk;
             // The group of a page that blends with the paper has a mask of its own.
             d.page_isolate = true;
             let pdf = pdf(&d);
             // The mask of the long path, and that of the object's group, which does not isolate.
             assert_eq!(pdf.replace(' ', "").matches("/S/Alpha").count(), masks + usize::from(long), "{case}, {n}");
-            assert_eq!(pdf.contains("[/DeviceN[/Cyan/Magenta]/DeviceCMYK"), grouped, "{case}, {n}");
-            assert!(pdf.contains("/ShadingType 2"), "{case}, {n}");
+            assert!(pdf.contains("[/DeviceN[/Cyan/Magenta]/DeviceCMYK") && pdf.contains("/ShadingType 2"), "{case}, {n}");
         }
     }
+}
+
+/// The tiles of a blending fill, drawn one by one, are in an isolated group in a long path too, whose mask
+/// is on a group that does not isolate.
+#[test]
+fn the_tiles_of_a_blending_fill_are_isolated_in_a_long_path() {
+    let counts = [2, 120].map(|n| {
+        let far = Paint::Pattern { pattern: "Tile".into(), xf: Affine::translate((2e9, 0.0)) };
+        let mut d = painted(grid(n), fill(far, |f| f.blend = BlendMode::Screen));
+        d.patterns[0].tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let pdf = pdf(&d).replace(' ', "");
+        ["/Itrue", "/S/Alpha"].map(|key| pdf.matches(key).count())
+    });
+    let [[isolated, masks], long] = counts;
+    assert_eq!(long, [isolated, masks + 1], "the long path adds its mask alone");
+    assert!(isolated > 0, "{counts:?}");
 }
 
 /// A soft mask leaves an element of a PDF knockout group its whole shape, so what the mask hides would
@@ -647,6 +661,7 @@ fn a_long_clipping_path_fill_that_is_knocked_out_is_drawn_in_parts() {
         ("a gradient", fill(gradient(1.0), |_| {}), true),
         ("opacity", fill(Paint::solid(Color::BLACK), |f| f.opacity = 0.5), false),
         ("a see-through gradient", fill(gradient(0.5), |_| {}), false),
+        ("overprint", fill(Paint::solid(Color::BLACK), |f| f.overprint = true), false),
     ];
     for (name, appearance, knockout) in cases {
         let mut d = squares(300, 255, |clip, _| clip.appearance = appearance.into());
@@ -659,6 +674,21 @@ fn a_long_clipping_path_fill_that_is_knocked_out_is_drawn_in_parts() {
         assert_eq!(pdf.replace(' ', "").contains("/Ktrue"), knockout, "{name}");
         let outlines = outlines(&pdf);
         assert_eq!(outlines.too_long(), 0, "{name}: {outlines:?}");
+    }
+}
+
+/// A long opaque path that knocks out the fill of a clipping path is drawn in the PDF knockout group,
+/// unless its fill overprints or the object has a blend mode: then it is drawn through soft masks.
+#[test]
+fn a_long_path_that_overprints_or_blends_over_a_clipping_path_fill_is_drawn_through_soft_masks() {
+    for (overprint, blend, knockout) in [(false, BlendMode::Normal, true), (true, BlendMode::Normal, false), (false, BlendMode::Multiply, false)] {
+        let mut d = painted(grid(300), fill(Paint::solid(Color::BLACK), |f| f.overprint = overprint));
+        in_filled_knockout_clip(&mut d, |n| (n.opacity, n.blend) = (0.5, blend));
+        let pdf = pdf(&d);
+        assert_eq!(pdf.replace(' ', "").contains("/Ktrue"), knockout, "overprint {overprint}, {blend:?}");
+        if !knockout {
+            assert_eq!(outlines(&pdf).too_long(), 0, "overprint {overprint}, {blend:?}");
+        }
     }
 }
 

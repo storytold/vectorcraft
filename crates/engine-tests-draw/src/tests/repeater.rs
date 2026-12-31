@@ -330,7 +330,7 @@ fn backdrop_gradient_controls_copy_size_rotation_and_paint_after_reopen() {
         &s.execute(
             "object.repeater.make",
             &json!({
-                "scaling": "backdropContent", "scaleMin": -5, "scaleMax": 100,
+                "scaling": "backdropContent", "scaleMin": 0, "scaleMax": 100,
                 "rotateByTone": true, "toneRotation": 90, "colorizer": "backdropContent"
             }),
         )
@@ -1108,6 +1108,21 @@ fn a_replayed_release_selects_what_the_recorded_one_did() {
     select(&mut s, &[r]);
     s.replay("object.repeat.release", &json!({"selectShapesOnly": null})).unwrap();
     assert_eq!(selected(&s), [square, boundary]);
+}
+
+/// Reverse Order does not put a Repeater's source in the place of its boundary: with the two rows it is refused,
+/// and the panel does not offer it.
+#[test]
+fn reverse_order_keeps_the_boundary_of_a_repeater_in_its_place() {
+    let mut s = session();
+    let (boundary, square) = shapes(&mut s);
+    let r = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+    let before = s.doc().unwrap().doc.clone();
+    let rows: Vec<NodeId> = before.node(r).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+    assert_eq!(rows, [square, boundary]);
+    assert!(!crate::cmd::rows_taken(&before, &rows).reverse);
+    assert!(s.execute("layer.reverse", &json!({"ids": [square.0, boundary.0]})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
 }
 
 /// Release refuses a bad `selectShapesOnly` value in a live call and in a saved step.

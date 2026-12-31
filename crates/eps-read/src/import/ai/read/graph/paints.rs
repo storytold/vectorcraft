@@ -248,7 +248,8 @@ impl Painted {
             return;
         }
         let stroke = match (lines, bands, connected) {
-            (true, true, _) => marks.as_ref().filter(|style| style.strokes),
+            // A thin line shows the stroke that the series has.
+            (true, true, _) => marks.as_ref().filter(|style| style.strokes && !parts.thin_line),
             (true, false, false) => default_line.or(marks.as_ref().filter(|style| style.strokes || whole.is_some())).or(whole.as_ref()),
             _ => whole.as_ref(),
         };
@@ -356,8 +357,12 @@ impl Painted {
     }
 
     /// Give the outline of the bands of `slot` the overprint of the whole-series style: the series' own, or one apart from
-    /// it when the marks or a thin line (`thin_line`) have a stroke with another.
+    /// it when the marks or a thin line (`thin_line`) have a stroke with another. An overprint that the art shows on the
+    /// outline alone stays.
     fn keep_outline_overprint(&self, thin_line: bool, slot: &mut SeriesPaint) {
+        if slot.band_overprint.is_some() {
+            return;
+        }
         let Some(on) = self.whole.as_deref().filter(|style| style.strokes).map(|style| style.stroke_overprint) else { return };
         let stroked = slot.stroke.as_ref().map_or(thin_line, |paint| !paint.is_none() && (thin_line || slot.stroke_width.is_some()));
         if stroked {
@@ -368,14 +373,15 @@ impl Painted {
     }
 
     /// [`Self::keep`] for a series with bands whose art shows paint of its own on its bands alone or on its marks alone: the
-    /// part it doesn't show takes its paint from these styles, where the graph can keep it beside the paint that shows.
+    /// part it doesn't show takes its paint from these styles, where the graph can keep it beside the paint that shows. A
+    /// thin line shows the stroke of the series, also in its default paint, so the marks then give it no other.
     fn keep_undrawn(&self, of: Drawing, slot: &mut SeriesPaint, inks: &mut FileInks) {
         let Drawing { series, kind, parts, cmyk, .. } = of;
         let is_default = |paint: &Paint| default_series_fill(series, paint, cmyk);
         match (parts.band, parts.mark, self.marks.as_deref(), self.whole.as_deref()) {
             (true, false, Some(marks), _) => {
-                let outline = slot.stroke_overprint;
-                if marks.strokes && slot.stroke.is_none() {
+                let outline = slot.band_overprint.unwrap_or(slot.stroke_overprint);
+                if marks.strokes && slot.stroke.is_none() && !parts.thin_line {
                     marks.keep_stroke(slot, kind, None, inks);
                     slot.band_overprint = (slot.stroke_overprint != outline).then_some(outline);
                 }

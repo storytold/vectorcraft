@@ -1,0 +1,3 @@
+# White overprints in placed files follow the Discard White Overprint setting of the document that shows them
+
+Overprint Preview and Separations Preview draw white overprints in a placed file by Discard White Overprint (Document Setup) of the document that shows the file, as PDF export and print already did. The setting takes the overprint off white objects [while a document is printed or saved](https://helpx.adobe.com/illustrator/desktop/manage-colors/apply-transparency-and-blending/white-overprint.html). The file's own setting applies when that file is opened. In a file placed in another placed file, the setting of the outermost document counts.

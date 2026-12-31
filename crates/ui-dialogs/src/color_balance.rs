@@ -13,7 +13,7 @@
 use craft::color_ui::ui::{ChannelRow, ChannelUnit};
 use craft::theme::Srgba;
 use craft::ui::contract::{Bind, ShowContainer as _};
-use craft::ui::dialog::DialogId;
+use craft::ui::dialog::{DialogId, FieldRefusal};
 use craft::ui::form::FieldGroup;
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::Label;
@@ -23,8 +23,12 @@ use vectorcraft_color::Color;
 use super::color_context::OwnerProfiles;
 use super::host;
 use super::preview::LivePreview;
+use super::set_rules::set_number_in;
 use crate::VectorcraftApp;
 use crate::panels::c32;
+
+/// The percentages a channel and Saturate's Intensity take.
+pub(crate) const PERCENT_RANGE: (f64, f64) = (-100.0, 100.0);
 
 /// The dialog kind of Adjust Color Balance.
 pub const KIND: &str = "colorBalance";
@@ -159,7 +163,7 @@ impl Adjust {
 pub(crate) fn percent_row(ui: &mut egui::Ui, fields: &mut DialogFields, key: &str, label: &'static str, track: impl Fn(f32) -> Srgba) {
     const RAIL_STOPS: usize = 5;
     let rail = (0..RAIL_STOPS).map(|i| track(i as f32 / (RAIL_STOPS - 1) as f32)).collect();
-    let rule = crate::panels::whole_steps(-100.0..=100.0);
+    let rule = crate::panels::whole_steps(PERCENT_RANGE.0..=PERCENT_RANGE.1);
     let value = fields.number(key).unwrap_or(0.0);
     let edit = ChannelRow::new(label, Bind::given(value), rule).unit(ChannelUnit::Percent).track(rail).show(ui);
     if let Some(value) = edit.as_ref().and_then(|edit| edit.value()) {
@@ -240,6 +244,14 @@ fn channels(ui: &mut egui::Ui, fields: &mut DialogFields) -> egui::Response {
     })
 }
 
+/// Sets a channel from outside its row: a number in [`PERCENT_RANGE`]. The row's own key holds no value.
+fn set_channel(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    if !channel_keys().any(|channel| channel == key) {
+        return Err(FieldRefusal::Unknown.message(key));
+    }
+    set_number_in(fields, key, &value, PERCENT_RANGE)
+}
+
 fn rows(profiles: &OwnerProfiles) -> Vec<Param> {
     let profiles = profiles.clone();
     let modes = MODES.iter().map(|m| (m.id.to_owned(), Label::from(tl!(m.label)))).collect();
@@ -251,6 +263,7 @@ fn rows(profiles: &OwnerProfiles) -> Vec<Param> {
         Param::section(tl!("Channels")),
         Param::custom("channels", tl!("Channels"), move |ui, fields, _| profiles.scoped(|| channels(ui, fields)))
             .companions(channel_keys())
+            .on_set(set_channel)
             .full_width(),
         Param::section(tl!("Adjust Options:").trim_end_matches([':', '：', ' ', '\u{a0}'])),
         Param::new("fill", tl!("Fill"), ParamKind::bool(true)),

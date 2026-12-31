@@ -13,6 +13,59 @@ use crate::VectorcraftApp;
 
 include!("../../../ui-egui/src/tests/support/dialogs/tests_plugin_export.rs");
 
+/// Export As waits for a loading exporter when its format is requested or remembered.
+/// A built-in format opens while the exporter loads.
+#[test]
+fn export_as_waits_for_a_loading_exporter_when_its_format_is_requested_or_remembered() {
+    let id = "test.ui.exportloading";
+    let dir = vectorcraft_testkit::TempDir::new("export-as-loading");
+    let module = tpl::echo_exporter(&tpl::exporter(id, r#"["tul"]"#, "{}"), Echo::Params);
+    std::fs::write(dir.join(format!("{id}.wasm")), wat::parse_str(&module).unwrap()).unwrap();
+    let plugin_format = format!("plugin.{id}");
+    // Record whether the exporter is loading before and after opening, and which format opens.
+    let open = |params: Value, remember_exporter: bool| {
+        let (mut app, written) = app(1);
+        if remember_exporter {
+            app.session.prefs.background_export = false;
+            install(&mut app, &module);
+            app.run("file.exportAs", json!({"format": plugin_format})).unwrap();
+            try_confirm(&mut app).unwrap();
+            assert_eq!(names(&written), ["/out/Untitled-1.tul"]);
+            app.run("plugin.remove", json!({"id": id})).unwrap();
+            app.run("file.exportAs", json!({})).unwrap();
+            assert_eq!(fields(&app)["format"], "png");
+            super::tests_export::cancel(&mut app);
+        }
+        app.session.load_plugins_in_background(true);
+        app.session.attach_plugin_store(dir.to_path_buf());
+        let before = app.session.plugins_loading();
+        let opened = app.run("file.exportAs", params);
+        let after = app.session.plugins_loading();
+        app.session.finish_plugin_loads();
+        vectorcraft_plugins::registry::remove(id);
+        opened.map(|_| (before, after, fields(&app)["format"].clone()))
+    };
+    assert_eq!(open(json!({"format": "tul"}), false).unwrap(), (true, false, json!(plugin_format)));
+    assert_eq!(open(json!({"format": "svg"}), false).unwrap(), (true, true, json!("svg")));
+    assert_eq!(open(json!({}), true).unwrap(), (true, false, json!(plugin_format)));
+}
+
+/// If the chosen exporter is removed, confirming keeps Export As open so another format can be chosen.
+#[test]
+fn export_as_refuses_to_confirm_after_the_chosen_exporter_is_removed() {
+    let (mut app, written) = app_saving(1, |_| panic!("a removed format must not open the save dialog"));
+    let id = "test.ui.exportremoved";
+    let format = format!("plugin.{id}");
+    install(&mut app, &tpl::echo_exporter(&tpl::exporter(id, r#"["tur"]"#, "{}"), Echo::Params));
+    app.run("file.exportAs", json!({"format": format})).unwrap();
+    assert_eq!(fields(&app)["format"], format);
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+
+    assert_eq!(try_confirm(&mut app).unwrap_err(), "This plug-in is no longer installed.");
+    assert_eq!(kind(&app).as_deref(), Some("exportAs"));
+    assert!(names(&written).is_empty());
+}
+
 /// An exporter with parameters asks for them once the file is picked, and writes with them.
 #[test]
 fn an_exporter_with_parameters_asks_for_them_once_the_file_is_picked() {

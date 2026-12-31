@@ -1,0 +1,62 @@
+# Decides whether a pull request's tests start. Every workflow that builds or tests a pull request
+# calls this first, in a job called `start`, and its other jobs need the output `run`.
+#
+# Opening a pull request, pushing to it or reopening it starts no tests. A person with triage access
+# adds the label `run-ci` (the crates the changes reach) or `full-ci` (every crate) once the review is
+# done. The check then fails while a review thread is unresolved, outdated threads included. After a
+# new push, remove the label and add it again.
+#
+# On every other event, and for every other label, the job is skipped and `run` is empty.
+# packaging/check-app-specific.sh fails when a workflow with a `pull_request` trigger does not use this
+# and is not on its list of the short checks that run on every push.
+name: Start CI
+
+on:
+  workflow_call:
+    inputs:
+      labels:
+        description: "JSON array of the labels that start the calling workflow"
+        type: string
+        required: false
+        default: '["run-ci","full-ci"]'
+    outputs:
+      run:
+        description: "'true' when one of the labels was added and every review thread is resolved; otherwise empty"
+        value: ${{ jobs.threads.outputs.run }}
+
+permissions: {}
+
+jobs:
+  threads:
+    # A skipped job has another name, so it does not hide the check that failed.
+    name: >-
+      ${{ github.event_name == 'pull_request' && github.event.action == 'labeled'
+      && contains(fromJSON(inputs.labels), github.event.label.name) && 'review threads' || 'review threads (not read)' }}
+    if: >-
+      github.event_name == 'pull_request' && github.event.action == 'labeled'
+      && contains(fromJSON(inputs.labels), github.event.label.name)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # A pull request from a fork has a token that can only read, and this needs no more.
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.threads.outputs.run }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Every review thread is resolved
+        id: threads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
+          LABEL: ${{ github.event.label.name }}
+        run: python3 .github/scripts/review_threads.py

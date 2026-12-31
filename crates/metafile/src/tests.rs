@@ -749,6 +749,25 @@ fn what_a_path_without_an_outline_clips_is_left_out() {
     }
 }
 
+/// The strokes of two rectangles that clip by their overlap draw when they overlap. Apart they clip to
+/// nothing, and their strokes are left out, with clips and without.
+#[test]
+fn strokes_of_clipping_pieces_apart_are_left_out() {
+    for (second, overlap) in [(20.0, true), (50.0, false)] {
+        let part = |x: f64| Arc::new(path(shapes::rectangle(Rect::new(x, 40.0, x + 20.0, 60.0)), Paint::None, blue(), 2.0));
+        let mut clip = Node::group(NodeId(0), vec![part(10.0), part(second)]);
+        clip.extras_mut().clip_pieces = true;
+        clip.extras_mut().clip_intersect = true;
+        let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip)], clip: true });
+        let d = doc_with(200.0, 100.0, vec![group]);
+        for clipping in [true, false] {
+            let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+            let strokes = ops.iter().filter(|op| matches!(op, crate::scene::Op::Stroke { .. })).count();
+            assert_eq!(strokes, if overlap { 2 } else { 0 }, "second from {second}, clipping={clipping}: {ops:?}");
+        }
+    }
+}
+
 /// An open clipping path of three points on the region clips a rectangle. With the points on one
 /// line the path encloses no area, and the rectangle is left out, with clips and without, as is the
 /// note about clipping masks. With a bend it is written.
@@ -1623,6 +1642,38 @@ fn an_image_colored_with_a_fill_is_written_in_that_color() {
     }
 }
 
+/// An image with an EXIF orientation is written with its pixels as stored, as the canvas draws it,
+/// in its own colors as when a fill colors it.
+#[test]
+fn an_image_with_an_orientation_is_written_as_stored() {
+    use image::ImageEncoder as _;
+    // A little-endian EXIF block with one entry: Orientation 6, a quarter turn.
+    let exif = [b"II".as_slice(), &[0x2a, 0, 8, 0, 0, 0, 1, 0], &[0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0], &[0; 4]].concat();
+    let mut file = Vec::new();
+    let mut enc = image::codecs::png::PngEncoder::new(&mut file);
+    enc.set_exif_metadata(exif).unwrap();
+    enc.write_image(&[[0, 0, 0, 255], [255, 255, 255, 255]].concat(), 2, 1, image::ExtendedColorType::Rgba8).unwrap();
+    for kind in [Kind::Emf, Kind::Wmf, Kind::Pict] {
+        let mut d = doc_with(100.0, 100.0, vec![]);
+        let plain = image_node(&mut d, file.clone(), 2, 1, Affine::translate((20.0, 20.0)));
+        for n in [plain.clone(), colored(plain, red(), true)] {
+            add(&mut d, n);
+        }
+        let (ops, _) = scene_for(&d, d.artboards[0].rect, kind).run();
+        let images: Vec<_> = ops
+            .iter()
+            .filter_map(|o| match o {
+                crate::scene::Op::Image { image, xf, .. } => Some((image.width, image.height, image.rgba.clone(), *xf)),
+                _ => None,
+            })
+            .collect();
+        let at = Affine::translate((20.0, 20.0));
+        let own = [[0, 0, 0, 255], [255, 255, 255, 255]].concat();
+        let tinted = [[255, 0, 0, 255], [255, 255, 255, 255]].concat();
+        assert_eq!(images, [(2, 1, own, at), (2, 1, tinted, at)], "{kind:?}");
+    }
+}
+
 /// An opaque image in a CMYK color is tinted in its inks before they are converted: its mid gray
 /// has the color of a fill of about half of each ink.
 #[test]
@@ -1709,22 +1760,29 @@ fn linear_gray_profile() -> Vec<u8> {
     icc
 }
 
-/// The dark tones of a 16-bit image are converted from its profile before they become 8-bit: a
-/// linear gray too dark for the first 8-bit step is a visible step from black in sRGB.
+/// The dark tones of a 16-bit image, and of a floating-point gray one, are converted from its profile
+/// before they become 8-bit: a linear gray too dark for the first 8-bit step is a visible step from
+/// black in sRGB.
 #[test]
-fn a_16_bit_image_with_a_profile_and_a_fill_keeps_its_dark_steps() {
+fn a_deep_image_with_a_profile_and_a_fill_keeps_its_dark_steps() {
     use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
-    let img = Image::from_u16(2, 1, ChannelLayout::Gray, &[0, 126]).unwrap().with_icc(Some(linear_gray_profile()));
-    let bytes = craft_image_codecs::encode(&img, Format::Png, &EncodeOptions { embed_icc: true, ..Default::default() }).unwrap();
-    let mut d = doc_with(100.0, 100.0, vec![]);
-    let image = image_node(&mut d, bytes, 2, 1, Affine::translate((20.0, 20.0)));
-    add(&mut d, colored(image, red(), false));
-    let pixels = image_pixels(&d, Kind::Emf);
-    // 126 / 65,535 of the light is 6.3 / 255 in sRGB, and 0 when it is rounded to 8 bits first.
-    let [black, dark] = [pixels[0][0], pixels[0][1]];
-    assert_eq!(black, [255, 0, 0, 255]);
-    assert_eq!(dark[..3], [255, 0, 0]);
-    assert!(dark[3].abs_diff(249) <= 1, "{}", dark[3]);
+    let integer = Image::from_u16(2, 1, ChannelLayout::Gray, &[0, 126]).unwrap();
+    let float = Image::from_f32(2, 1, ChannelLayout::Gray, &[0.0, 126.0 / 65_535.0]).unwrap();
+    for (img, format, mime) in [(integer, Format::Png, "image/png"), (float, Format::Tiff, "image/tiff")] {
+        let img = img.with_icc(Some(linear_gray_profile()));
+        let bytes = craft_image_codecs::encode(&img, format, &EncodeOptions { embed_icc: true, ..Default::default() }).unwrap();
+        let mut d = doc_with(100.0, 100.0, vec![]);
+        let image = image_node(&mut d, bytes.clone(), 2, 1, Affine::translate((20.0, 20.0)));
+        let NodeKind::Image(im) = &image.kind else { panic!("an image") };
+        d.images.insert(im.key.clone(), ImageBlob::new(mime, bytes));
+        add(&mut d, colored(image, red(), false));
+        let pixels = image_pixels(&d, Kind::Emf);
+        // 126 / 65,535 of the light is 6.3 / 255 in sRGB, and 0 when it is rounded to 8 bits first.
+        let [black, dark] = [pixels[0][0], pixels[0][1]];
+        assert_eq!(black, [255, 0, 0, 255], "{mime}");
+        assert_eq!(dark[..3], [255, 0, 0], "{mime}");
+        assert!(dark[3].abs_diff(249) <= 1, "{mime}: {}", dark[3]);
+    }
 }
 
 /// An image colored with a fill that can't be decoded is left out with the warning a plain one
@@ -2485,6 +2543,54 @@ fn nine_slice_symbols_in_tiles_are_cut_at_the_size_of_the_pattern() {
         let boxes: Vec<_> = fills(&ops).into_iter().filter(|(_, rgb)| *rgb == [255, 0, 0]).map(|(path, _)| path.control_box()).collect();
         assert!(boxes.len() == 1 && (boxes[0].x1 - corner).abs() < 1e-6, "{in_tile} in the tile, painted at {scale}: {boxes:?}");
     }
+}
+
+/// An envelope around a stretched instance of a symbol with 9-slice guides, whose gradient crosses
+/// them, writes the gradient once in a format that does not clip, and in clipped cells in one that does.
+#[test]
+fn an_envelope_writes_9_sliced_art_once_without_clipping() {
+    use vectorcraft_color::GradientKind;
+    use vectorcraft_doc::EnvelopeKind;
+    let square = |r: Rect, fill| path(shapes::rectangle(r), fill, Paint::None, 0.0);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb8(0, 0, 255))];
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let instance = NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::new([3.0, 0.0, 0.0, 1.0, 50.0, 100.0]) };
+    // The red rectangle gives the envelope its size.
+    let content = vec![Arc::new(square(Rect::new(50.0, 100.0, 350.0, 200.0), red())), Arc::new(Node::new(NodeId(0), instance))];
+    let kind = Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 });
+    let frame = Box::new(Affine::IDENTITY);
+    let envelope = NodeKind::Envelope { content, kind, frame, options: Default::default(), fidelity: 50.0, editing: false };
+    let mut d = doc_with(400.0, 300.0, vec![Node::new(NodeId(0), envelope)]);
+    let art = Arc::new(square(Rect::new(0.0, 0.0, 100.0, 100.0), gradient));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art });
+    d.set_symbol_nine_slice("Panel", Some(Default::default()));
+    let written = |clipping| crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run().0;
+    let whole = written(false);
+    let colors: Vec<_> = fills(&whole).into_iter().map(|(_, rgb)| rgb).collect();
+    assert_eq!(colors.iter().filter(|rgb| **rgb != [255, 0, 0]).count(), 1, "{colors:?}");
+    assert!(clips(&written(true)) > clips(&whole) + 1, "a clip for each cell");
+}
+
+/// An inline graphic with a stretched instance of a symbol whose gradient crosses its 9-slice guides
+/// is written as the gradient once in a format that does not clip.
+#[test]
+fn an_inline_graphic_writes_9_sliced_art_once_without_clipping() {
+    use vectorcraft_color::GradientKind;
+    let style = CharStyle { fill: red(), ..CharStyle::default() };
+    let mut t = TextObject::point(Point::new(50.0, 150.0), "H", style.clone());
+    t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Holder"), style));
+    let mut d = doc_with(400.0, 300.0, vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb8(0, 0, 255))];
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let panel = path(shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), gradient, Paint::None, 0.0);
+    let holder = NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::new([3.0, 0.0, 0.0, 1.0, 0.0, 0.0]) };
+    for (name, art) in [("Panel", panel), ("Holder", Node::new(NodeId(0), holder))] {
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    }
+    d.set_symbol_nine_slice("Panel", Some(Default::default()));
+    let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, false).run();
+    let colors: Vec<_> = fills(&ops).into_iter().map(|(_, rgb)| rgb).collect();
+    assert_eq!(colors.iter().filter(|rgb| **rgb != [255, 0, 0]).count(), 1, "{colors:?}");
 }
 
 /// Art reaching past its tile overlaps the next tile's, so the tiles keep their own shapes and

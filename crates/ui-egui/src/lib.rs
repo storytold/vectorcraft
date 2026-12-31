@@ -47,6 +47,7 @@ pub mod canvas;
 mod caught;
 pub mod chrome;
 mod closed_docs;
+mod closed_memory;
 pub(crate) mod color_fields;
 pub mod community;
 pub mod control;
@@ -147,6 +148,7 @@ mod type_editing;
 mod ui_fonts;
 pub mod unsaved;
 pub mod updates_ui;
+mod whats_new;
 pub mod workspaces;
 
 #[cfg(test)]
@@ -290,6 +292,8 @@ pub struct VectorcraftApp {
     home_previews: Option<canvas::RecentPreviews>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) updates_rt: updates_ui::Runtime,
+    /// The What's New list.
+    whats_new: whats_new::Runtime,
     /// The status bar's frame rate ([`frame_rate`]).
     frame_rate: frame_rate::FrameRate,
     /// Hover position in document coordinates.
@@ -305,14 +309,13 @@ pub struct VectorcraftApp {
     clipboard_publishing: sysclip::Publishing,
     /// A URL to open through egui in the next frame's tick.
     pending_url: Option<String>,
-    /// `VECTORCRAFT_TITLEBAR` chose this window's frame (Linux and the BSDs), so Preferences › User
-    /// Interface › System Title Bar and VectorCraft Title Bar on Every Desktop do not apply while
-    /// it is set. `false` unless the host sets it.
-    pub titlebar_from_env: bool,
-    /// Linux and the BSDs: `VECTORCRAFT_TITLEBAR` is unset and the desktop would draw the window's
-    /// frame on this session with Preferences › User Interface › System Title Bar on or off while
-    /// VectorCraft Title Bar on Every Desktop is off, so the dialog says so under System Title Bar.
-    /// Set by the desktop app from the frame decision when it opens the window; `false` elsewhere.
+    /// The environment variable that chose this window's frame, `VECTORCRAFT_TITLEBAR` or
+    /// `CRAFT_TITLEBAR`: Preferences › User Interface › Title Bar (System Title Bar on Windows) does
+    /// not apply while it is set. `None` unless the host sets it.
+    pub titlebar_from_env: Option<&'static str>,
+    /// Linux and the BSDs: the desktop draws the window's frame on this session with Preferences ›
+    /// User Interface › Title Bar on Automatic, and the note under that choice says so. Set by the
+    /// desktop app from the frame decision when it opens the window; `false` elsewhere.
     pub desktop_keeps_frame: bool,
     /// macOS: Window › Application Frame, as far as the host has taken the main window's frame away
     /// ([`Self::set_frame_phase`]).
@@ -398,6 +401,8 @@ pub struct VectorcraftApp {
     pub(crate) close_waits: unsaved::Waiting,
     /// What File › Reopen Closed Document needs beside the documents the session keeps.
     pub(crate) closed_docs: closed_docs::ClosedDocs,
+    /// What the next frame drops of documents that closed.
+    pub(crate) closed_memory: closed_memory::ClosedMemory,
     /// The Preferences window, while it is open.
     pub(crate) prefs: Option<Box<prefs_dialog::PrefsWindow>>,
     /// The preferences the interface last applied, to apply only what changed.

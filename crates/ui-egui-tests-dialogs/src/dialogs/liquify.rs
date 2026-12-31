@@ -77,4 +77,27 @@ mod tests {
         expected["intensity"] = json!(0.65);
         assert_eq!(app.session.tool_options_of("wrinkle"), expected);
     }
+
+    /// A row shows 30 for a stored 30.4 %, and 30 typed there is an edit.
+    #[test]
+    fn typing_the_shown_percentage_replaces_the_saved_fraction() {
+        for key in ["intensity", "horizontal", "vertical"] {
+            let mut app = crate::testing::windowed(app());
+            app.run("tool.setOption", json!({"tool": "wrinkle", "values": {key: 0.304}})).unwrap();
+            open(&mut app, "wrinkle").unwrap();
+            set(&mut app, key, json!(30.0));
+            assert!(confirm(&mut app));
+            assert_eq!(app.session.tool_options_of("wrinkle")[key], json!(0.3), "{key}");
+        }
+    }
+
+    /// Simplify takes 0, as the tool's option does.
+    #[test]
+    fn simplify_starts_at_zero() {
+        let mut app = crate::testing::windowed(app());
+        open(&mut app, "warp").unwrap();
+        set(&mut app, "simplify", json!(0.0));
+        assert!(confirm(&mut app));
+        assert_eq!(app.session.tool_options_of("warp")["simplify"].as_f64(), Some(0.0));
+    }
 }

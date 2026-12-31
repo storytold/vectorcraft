@@ -774,3 +774,105 @@ fn the_checker_lists_every_directive_the_host_reads() {
         assert_eq!(listed, [d.as_str()], "{line}");
     }
 }
+
+/// Values for a directive's line on both sides of the host's rules: names, quotes, what follows a
+/// name, and the length limits.
+fn directive_values() -> Vec<String> {
+    let mut values: Vec<String> = [
+        "",
+        "a",
+        "_a1",
+        "9a",
+        "$a",
+        "a b",
+        "a;",
+        "a // b",
+        "a;// b",
+        "a /* b */",
+        "a//b",
+        "a; b",
+        ";",
+        "// b",
+        "on; // b",
+        "größe",
+        "a\u{BD}",
+        "\\u0061",
+        "on",
+        "OFF",
+        "'on'",
+        "\"\"",
+        "\"a\"",
+        "'a'",
+        "\"a",
+        "\"",
+        "\"a\" \"b\"",
+        "\"a\";",
+        "\"a\" ; // b \"c\"",
+        "'a'/* b */",
+        "'a' /* b */; // c",
+        "'a' /* b */ c",
+        "'a' /* b",
+        "a /* b */ c",
+        "a /* b */; /* c */ // d",
+        "a /* b *//* c */// d",
+        "on /* b",
+        "\"a\"b",
+        "\"on\"; b",
+        "\"a b\"",
+        "\"9a\"",
+        "\"größe\"",
+        "\"a\u{1}b\"",
+        "'a\"b'",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    values.push(format!("on // {}", "a".repeat(4097)));
+    for n in [64, 65, 4096, 4097] {
+        values.push("a".repeat(n));
+        values.push(format!("\"{}\"", "a".repeat(n - 2)));
+        values.push(format!("\"{}\"", "a".repeat(n)));
+    }
+    // The limits are in bytes, and `é` is two of them.
+    for n in [32, 33, 2048, 2049] {
+        values.push("é".repeat(n));
+        values.push(format!("\"{}\"", "é".repeat(n)));
+    }
+    values
+}
+
+/// Whether the host reads the preprocessor lines of `source`, which has no other fault. The engines
+/// the run made are dropped, since a session keeps only a few.
+fn host_takes(s: &mut Session, source: &str) -> bool {
+    let taken = s.execute("script.run", &json!({"source": source, "name": "probe.js"})).is_ok();
+    let kept = s.execute("script.engines", &json!({})).unwrap();
+    for engine in kept["engines"].as_array().unwrap() {
+        s.execute("script.engine.drop", &json!({"name": engine["name"]})).unwrap();
+    }
+    taken
+}
+
+#[test]
+fn the_checker_reports_the_directive_lines_the_host_refuses() {
+    let mut s = Session::new();
+    // An `#include` line's file is not read for a script given as text, so its run always fails.
+    for d in DirectiveName::ALL.into_iter().filter(|d| *d != DirectiveName::Include) {
+        for value in directive_values() {
+            let source = format!("#{} {value}\nvar a = 1;\n", d.as_str());
+            let r = check("probe.jsx", source.as_bytes(), None, &Limits::default());
+            let found: Vec<_> = r.problems.iter().map(|p| p.code).collect();
+            let want: &[&str] = if host_takes(&mut s, &source) { &[] } else { &["refusedDirective"] };
+            assert_eq!(found, want, "{source:?}");
+        }
+    }
+    for (source, want) in [
+        ("// c\n#target a\n#engine a\nvar x;\n", None),
+        ("var x;\n#engine a\n", Some("misplacedEngine")),
+        ("/* c */;\n#targetengine a\n", Some("misplacedEngine")),
+        ("#engine a\n#engine a\n", Some("repeatedEngine")),
+        ("#engine a\n#targetengine a\n", Some("repeatedEngine")),
+    ] {
+        let r = check("probe.jsx", source.as_bytes(), None, &Limits::default());
+        assert_eq!(r.problems.iter().map(|p| p.code).collect::<Vec<_>>(), Vec::from_iter(want), "{source:?}");
+        assert_eq!(host_takes(&mut s, source), want.is_none(), "{source:?}");
+    }
+}

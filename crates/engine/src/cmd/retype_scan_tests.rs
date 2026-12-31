@@ -68,6 +68,56 @@ fn united_letters_count_one_each_in_the_font_list_and_the_scan() {
     assert!(s.doc().unwrap().doc == before, "nothing changes");
 }
 
+/// The shapes that the search for similar fonts takes of `area`, without the numbers of a scan.
+fn similar_shapes(s: &Session, area: Rect) -> Vec<kurbo::BezPath> {
+    let search = super::super::similar::SimilarSearch::prepare_in(s, Some(area), &[]).unwrap();
+    search.pieces(bundled()).unwrap().0.into_iter().map(|pc| pc.path).collect()
+}
+
+/// The middle of the outline that the d and the o make lies outside an area over the o.
+#[test]
+fn an_area_over_one_of_two_united_letters_finds_it() {
+    let mut s = session();
+    let ink = super::super::touching::tests::touching("do", 36.0);
+    let id = s.execute("path.create", &json!({"d": ink.to_svg()})).unwrap()["id"].as_u64().unwrap();
+    let b = ink.bounding_box();
+    let area = Rect::new(b.x0 + 0.55 * b.width(), b.y0 - 1.0, b.x1 + 1.0, b.y1 + 1.0);
+    assert!(!area.contains(b.center()));
+    let r = scan(&mut s, &[id], json!({"installed": false, "count": 96, "area": [area.x0, area.y0, area.x1, area.y1]}));
+    assert_eq!((&r["shapes"], &r["groups"][0]["members"], &r["truncated"]), (&json!(1), &json!([0]), &json!(false)), "{r}");
+    assert_eq!(sans_matched(&r), 1, "{r}");
+    // The search for similar fonts compares the outline whole.
+    assert_eq!(similar_shapes(&s, area).len(), 1);
+    // The d and the o each have their middle beside an area between them.
+    let between = [b.x0 + 0.45 * b.width(), b.y0 - 1.0, b.x0 + 0.55 * b.width(), b.y1 + 1.0];
+    let r = scan(&mut s, &[id], json!({"installed": false, "area": between}));
+    assert_eq!(r["shapes"], json!(0), "{r}");
+}
+
+/// The letters beside the n reach into the area. Each is a letter by itself, with its middle outside.
+#[test]
+fn whole_letters_that_reach_into_an_area_are_not_listed() {
+    let mut s = session();
+    let id = outlined(&mut s, 40.0, 100.0, "Hand", SANS);
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let roots = super::super::selected_roots(&s).unwrap();
+    let read = |s: &Session, area| -> Vec<kurbo::BezPath> {
+        let (pieces, ..) = super::super::retype_pieces_in(&s.doc().unwrap().doc, &roots, Some(128), area).unwrap();
+        pieces.into_iter().map(|pc| pc.path).collect()
+    };
+    let mut letters = read(&s, None);
+    letters.sort_by(|a, b| a.bounding_box().x0.total_cmp(&b.bounding_box().x0));
+    assert_eq!(letters.len(), 4);
+    let n = letters.remove(2);
+    let area = n.bounding_box().inflate(6.0, 6.0);
+    let taken = read(&s, Some(area));
+    assert_eq!((taken.len(), &taken[0]), (3, &n), "the a and the d come along, after the n");
+    let r = scan(&mut s, &[id], json!({"installed": false, "count": 96, "area": [area.x0, area.y0, area.x1, area.y1]}));
+    assert_eq!((&r["shapes"], &r["groups"][0]["members"], &r["truncated"]), (&json!(1), &json!([0]), &json!(false)), "{r}");
+    assert_eq!(sans_matched(&r), 1, "{r}");
+    assert_eq!(similar_shapes(&s, area), [n]);
+}
+
 #[test]
 fn words_in_two_fonts_are_two_groups_the_largest_first() {
     let mut s = session();
@@ -468,8 +518,8 @@ fn letters_beside_a_lettered_plate_of_the_other_tone_are_read_with_those_on_it()
     }
 }
 
-/// How many shapes `area`, in pixels, of an opaque gray image shows.
-fn shapes_in(w: u32, h: u32, gray: impl Fn(u32, u32) -> u8, area: [f64; 4]) -> Value {
+/// An opaque gray image placed in a new document, its id, and `area`, in pixels, in document space.
+fn gray_page(w: u32, h: u32, gray: impl Fn(u32, u32) -> u8, area: [f64; 4]) -> (Session, NodeId, Rect) {
     let mut s = session();
     let of = |x, y| {
         let v = gray(x, y);
@@ -481,7 +531,13 @@ fn shapes_in(w: u32, h: u32, gray: impl Fn(u32, u32) -> u8, area: [f64; 4]) -> V
     let b = image_bounds(&s, id);
     let at = |x: f64, y: f64| (b.x0 + x * b.width() / f64::from(w), b.y0 + y * b.height() / f64::from(h));
     let [x0, y0, x1, y1] = area;
-    scan_area(&mut s, id, Rect::from_points(at(x0, y0), at(x1, y1)))["shapes"].clone()
+    (s, id, Rect::from_points(at(x0, y0), at(x1, y1)))
+}
+
+/// How many shapes `area`, in pixels, of an opaque gray image shows.
+fn shapes_in(w: u32, h: u32, gray: impl Fn(u32, u32) -> u8, area: [f64; 4]) -> Value {
+    let (mut s, id, area) = gray_page(w, h, gray, area);
+    scan_area(&mut s, id, area)["shapes"].clone()
 }
 
 /// Ten bars 14 pixels wide and 6 apart cover most of the edge of a strip through their middle.
@@ -509,6 +565,9 @@ fn a_crowded_image_around_an_area_does_not_hide_its_letters() {
         if dot || bar || rule { 0 } else { 255 }
     };
     assert_eq!(shapes_in(900, 600, page, [100.0, 510.0, 300.0, 580.0]), json!(4));
+    // The rule is no part of the bar nearest to it, also without the dots.
+    let ruled = |x: u32, y: u32| if y < 500 { 255 } else { page(x, y) };
+    assert_eq!(shapes_in(900, 600, ruled, [100.0, 510.0, 300.0, 580.0]), json!(4));
 }
 
 /// The first margin, as wide as the area, holds more dots than are traced: the area is traced alone.
@@ -527,6 +586,39 @@ fn a_crowded_image_beside_a_large_area_does_not_hide_its_letters() {
         if dot || arm { 0 } else { 255 }
     };
     assert_eq!(shapes_in(900, 600, cross, [300.0, 300.0, 600.0, 595.0]), json!(0));
+}
+
+/// Two bars joined by a crossbar, with an area over the right one, whose first margin holds the whole shape or
+/// cuts it off. The margin that holds the shape has more dots than are traced, and for the last area so does
+/// the one that cuts it off. Dots above the shape leave it whole. Dots beside it are in its row, which is too
+/// long to read.
+#[test]
+fn a_shape_that_reaches_into_an_area_is_read_whole_from_a_crowded_margin_or_reported() {
+    const W: u32 = 1200;
+    const H: u32 = 1000;
+    let joined = |x: u32, y: u32| {
+        let bar = (500..800).contains(&y) && ((300..380).contains(&x) || (620..700).contains(&x));
+        bar || ((600..640).contains(&y) && (380..620).contains(&x))
+    };
+    let read = |dot: fn(u32, u32) -> bool, area: [f64; 4]| -> (Vec<Rect>, bool) {
+        let (s, id, area) = gray_page(W, H, |x, y| if joined(x, y) || dot(x, y) { 0 } else { 255 }, area);
+        let b = image_bounds(&s, id);
+        let (pieces, truncated, _) = super::super::retype_pieces_in(&s.doc().unwrap().doc, &[id], Some(128), Some(area)).unwrap();
+        let (kx, ky) = (f64::from(W) / b.width(), f64::from(H) / b.height());
+        let pixels = |p: Rect| Rect::new((p.x0 - b.x0) * kx, (p.y0 - b.y0) * ky, (p.x1 - b.x0) * kx, (p.y1 - b.y0) * ky);
+        (pieces.iter().map(|pc| pixels(pc.path.bounding_box())).collect(), truncated)
+    };
+    let above: fn(u32, u32) -> bool = |x, y| y < 330 && x % 5 < 3 && y % 5 < 3;
+    let beside: fn(u32, u32) -> bool = |x, y| x >= 870 && (500..800).contains(&y) && x % 4 < 3 && y % 4 < 3;
+    for area in [[540.0, 480.0, 860.0, 820.0], [620.0, 480.0, 760.0, 820.0], [590.0, 480.0, 870.0, 820.0]] {
+        let (boxes, truncated) = read(above, area);
+        assert_eq!((boxes.len(), truncated), (1, false), "{area:?}: {boxes:?}");
+        let b = boxes[0];
+        let off = [b.x0 - 300.0, b.y0 - 500.0, b.x1 - 700.0, b.y1 - 800.0].map(f64::abs).into_iter().fold(0.0, f64::max);
+        assert!(off < 3.0, "{area:?}: {b:?}");
+        let (boxes, truncated) = read(beside, area);
+        assert!(truncated, "{area:?}: {boxes:?}");
+    }
 }
 
 /// Black lettering on a white label on black: the black around the label is no letter.
@@ -582,7 +674,7 @@ fn two_bars(clear: u32) -> vectorcraft_trace::Raster {
 
 #[test]
 fn an_area_past_the_pixel_limit_is_analyzed_smaller_and_its_letters_stay_in_place() {
-    use super::super::image::{letters_around, part_of};
+    use super::super::image::{LeftOut, letters_around, part_of};
     let source = two_bars(0);
     let all = Rect::new(0.0, 0.0, 400.0, 300.0);
     let max = 120_000 / 9;
@@ -590,8 +682,7 @@ fn an_area_past_the_pixel_limit_is_analyzed_smaller_and_its_letters_stay_in_plac
     assert!(u64::from(small.width) * u64::from(small.height) <= max, "{} by {}", small.width, small.height);
     let same = part_of(&source, Rect::new(90.0, 40.0, 150.0, 100.0), max).unwrap();
     assert_eq!((same.width, same.height, same.pixel(9, 10), same.pixel(10, 10)), (60, 60, [255; 4], [0, 0, 0, 255]), "a small part is copied");
-    let mut truncated = false;
-    let (letters, ..) = letters_around(&source, all, all, max, true, &mut truncated).unwrap();
+    let (letters, ..) = letters_around(&source, all, all, max, true, &mut LeftOut::default()).unwrap();
     assert_eq!(letters.len(), 2);
     for (letter, bar) in letters.iter().zip([Rect::new(100.0, 50.0, 140.0, 250.0), Rect::new(240.0, 50.0, 280.0, 250.0)]) {
         let b = letter.bounding_box();

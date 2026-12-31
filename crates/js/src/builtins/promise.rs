@@ -726,6 +726,12 @@ impl Interp {
 // ---- the job queue ----
 
 impl Interp {
+    /// Has the run going now, whose code has ended, end with `completion` once its jobs have run.
+    pub(crate) fn end_with(&mut self, completion: Value) {
+        self.promises.completion = Some(completion);
+        self.promises.draining = true;
+    }
+
     /// A run begun with [`crate::Realm::start`] is going: its script's code or the jobs after it.
     pub(crate) fn running(&self) -> bool {
         !self.frames.is_empty() || self.promises.draining

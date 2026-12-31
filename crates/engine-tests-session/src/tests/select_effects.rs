@@ -927,6 +927,28 @@ fn offset_path_on_a_live_object_makes_its_hit_area_larger() {
     }
 }
 
+/// Offset Path on a group makes the art of a symbol instance in it larger. A click and a marquee take
+/// the instance, not an object of its symbol's art, on that art and beside its own box.
+#[test]
+fn offset_path_on_a_group_makes_the_hit_area_of_an_instance_in_it_larger() {
+    let mut s = session();
+    let a = rect(&mut s, 40.0, 40.0, 40.0, 40.0, "#ff0000");
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    let inst = id_of(&run(&mut s, "symbol.new", json!({"name": "Square"})));
+    let group = id_of(&run(&mut s, "object.group", json!({"ids": [inst.0]})));
+    assert!(fresh_click(&mut s, 32.0, 60.0).is_empty(), "beside the art");
+    give_effects(&mut s, group, &[("path.offsetPath", json!({"offset": 12}))], true);
+    assert_ne!(pixel(&s, 32, 60), WHITE, "the art reaches there");
+    for x in [32.0, 60.0] {
+        assert_eq!(fresh_click(&mut s, x, 60.0), [group], "a click at {x}");
+        let hit = vectorcraft_doc::hit::hit_test(&s.doc().unwrap().doc, Point::new(x, 60.0), Default::default()).unwrap();
+        assert_eq!(hit.leaf, inst, "the object under a click at {x}");
+    }
+    let edge = Rect::new(24.0, 58.0, 34.0, 62.0);
+    assert_eq!(vectorcraft_doc::hit::marquee(&s.doc().unwrap().doc, edge, None, true), [inst], "a marquee over the edge");
+    assert!(fresh_click(&mut s, 16.0, 60.0).is_empty(), "beside the larger art");
+}
+
 /// A blend, a placed document and a mesh that a Transform effect of their own moves keep taking
 /// clicks and marquees anywhere in their box, where they are drawn: between a blend's steps, on an
 /// empty part of a placed page, and with a marquee that lies wholly inside.

@@ -107,6 +107,42 @@ fn gradient_picker_edits_selected_stop_and_keeps_gradient() {
 }
 
 #[test]
+fn a_gradient_picker_on_whole_type_keeps_each_runs_other_stops() {
+    let (mut app, ctx) = app();
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AB"})).unwrap()["id"].as_u64().unwrap();
+    app.run(
+        "paint.setFill",
+        json!({"ids": [id], "gradient": {"stops": [
+            {"offset": 0, "color": "#c00000"}, {"offset": 1, "color": "#1020b0"}
+        ]}}),
+    )
+    .unwrap();
+    let state = app.session.doc_mut().unwrap();
+    let node = std::sync::Arc::make_mut(&mut state.doc).node_mut(NodeId(id)).unwrap();
+    let vectorcraft_doc::NodeKind::Text(text) = &mut node.kind else { panic!("text fixture") };
+    let mut second = text.runs[0].clone();
+    text.runs[0].text = "A".into();
+    second.text = "B".into();
+    let Paint::Gradient(gradient) = &mut second.style.fill else { panic!("gradient fixture") };
+    gradient.gradient.stops[1].set_color(Color::BLACK, None);
+    text.runs.push(second);
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    set_hex(&mut app, &ctx, "#008000");
+    ok(&mut app, &ctx);
+    let vectorcraft_doc::NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+    let colors: Vec<_> = text
+        .runs
+        .iter()
+        .map(|run| {
+            let Paint::Gradient(gradient) = &run.style.fill else { panic!("the run keeps its gradient") };
+            gradient.gradient.stops.iter().map(|stop| stop.color.to_hex()).collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(colors, [vec!["#008000", "#1020b0"], vec!["#008000", "#000000"]]);
+}
+
+#[test]
 fn a_gradient_picker_rejects_a_change_to_solid_character_paint() {
     let (mut app, ctx) = app();
     let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AAAA BBBB"})).unwrap()["id"].as_u64().unwrap();
@@ -365,6 +401,31 @@ fn freeform_gradient_picker_edits_point_six_on_wide_art() {
     assert_eq!(actual[6].color.to_hex(), "#008000");
     expected[6].color = actual[6].color;
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn picker_of_new_freeform_points_rejects_changed_selection_with_the_same_first_object() {
+    let (mut app, ctx) = app();
+    let mut rect = |x, width, height| {
+        let id = app.run("shape.rectangle", json!({"x": x, "y": 70, "width": width, "height": height})).unwrap()["id"].as_u64().unwrap();
+        app.run("paint.setFill", json!({"gradient": {"kind": "freeform"}})).unwrap();
+        id
+    };
+    let square = rect(10, 40, 40);
+    let wide = rect(60, 120, 40);
+    let replacement = rect(190, 120, 40);
+    app.run("select.set", json!({"ids": [square, wide]})).unwrap();
+    app.run("paint.freeform.addPoint", json!({"at": [30, 90], "color": "#808000"})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+    assert!(matches!(&target, Target::FreeformPoint { added: Some(_), .. }));
+    assert!(target.paint_row_problem(&app).is_none());
+
+    app.run("select.set", json!({"ids": [square, replacement]})).unwrap();
+    let uid = app.session.proxy_source_id(false).unwrap().0;
+    assert_eq!(uid, NodeId(square), "the displayed gradient still belongs to the first object");
+    assert!(target.paint_row_problem(&app).is_some(), "the picker refuses a changed set of gradient targets");
 }
 
 /// Recolors a white and black freeform default for the fill or stroke through the picker and checks that its first stop

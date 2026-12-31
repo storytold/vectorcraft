@@ -118,8 +118,8 @@ struct SectionInputs {
 
 impl SectionInputs {
     /// The Character section's inputs: the values its controls show ([`character::shown_values`], which do not lay the
-    /// text out), the style they are read from, the fields' edit target ([`character::character_target`], with the
-    /// caret), the font picker's settings, filters and family sets (and its sample text while a control outside the
+    /// text out), the style they are read from, the families an empty story mixes, which decide the styles offered, the
+    /// fields' edit target ([`character::character_target`], with the caret), the font picker's settings, filters and family sets (and its sample text while a control outside the
     /// canvas has the keyboard focus), the type units and the fonts. While the section
     /// runs in every pass ([`Live`]), none of them is read. With the inputs, the values, for the section to show.
     fn character(app: &mut VectorcraftApp, ctx: &egui::Context) -> (Self, Option<CharacterValues>) {
@@ -134,6 +134,7 @@ impl SectionInputs {
         let shown = (
             values.clone(),
             character::text_style(app),
+            character::empty_story_families(app),
             // The fields' edit target, caret included: a field drops a value typed into it, or sent to it by a screen
             // reader or a script, when its target changed since the section last ran, and the Kerning field sets the
             // pair at the caret.
@@ -306,6 +307,41 @@ mod tests {
         assert_eq!(runs, (25, 0), "each typed character runs the Character section once and the Paragraph section never");
         assert_ne!(panel.value("Width"), width, "the Transform section shows the wider type");
         assert!(panel.app().canvas.caret_kerning.is_none(), "the typed text is not laid out for the kerning at the caret");
+    }
+
+    /// The Character section's inputs change with the family of a frame of an empty story selected whole that the edited
+    /// frame does not have, though the shown values stay the same: the styles the section offers depend on it. It runs in
+    /// a process of its own, as the test above does.
+    #[test]
+    fn a_family_in_another_empty_frame_changes_the_character_inputs() {
+        if !crate::testing::in_own_process("panels::properties::type_sections::tests::a_family_in_another_empty_frame_changes_the_character_inputs") {
+            return;
+        }
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+        let area = json!({"x": 10, "y": 10, "text": "", "font": "Source Sans 3", "area": {"width": 150, "height": 60}});
+        let first = app.run("text.create", area).unwrap()["id"].as_u64().expect("text.create answers the new type's id");
+        let second = app.run("text.thread.add", json!({"from": first, "rect": [200, 10, 150, 60]})).unwrap()["id"].as_u64();
+        let second = vectorcraft_doc::NodeId(second.expect("text.thread.add answers the new frame's id"));
+        app.run("select.set", json!({"ids": [first]})).unwrap();
+        app.select_tool("type");
+        app.session.set_tool_option("textSelection", &json!({"editing": first, "anchor": 0, "caret": 0}));
+        app.run("select.all", json!({})).unwrap();
+        let ctx = crate::testing::ui_context();
+        let mut inputs = |family: &str| {
+            let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+            let vectorcraft_doc::NodeKind::Text(text) = &mut doc.node_mut(second).unwrap().kind else { panic!("not text") };
+            for run in &mut text.runs {
+                run.style.font_family = family.into();
+            }
+            let (inputs, values) = SectionInputs::character(&mut app, &ctx);
+            let values = values.expect("the section does not run in every pass");
+            assert_eq!(values.family, None, "{family} differs from the edited frame's family");
+            inputs.shown
+        };
+        let serif = inputs("Source Serif 4");
+        assert_eq!(inputs("Source Serif 4"), serif, "the same story keeps the inputs");
+        assert_ne!(inputs("JetBrains Mono"), serif, "another family changes them");
     }
 
     /// A caret moved to another pair runs the Character section once, though both pairs show the same values, with or

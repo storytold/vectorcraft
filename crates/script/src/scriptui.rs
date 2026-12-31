@@ -1289,9 +1289,9 @@ pub fn install(realm: &mut Realm, link: &super::Link, kept: Vec<(String, HostIte
     realm.define_script_ui(items)
 }
 
-/// The named engine of the run, for a palette.
-pub fn palette_engine(host: &Host) -> Result<&str, HostError> {
-    host.engine.as_deref().ok_or_else(|| HostError::Error(PALETTE_NEEDS_ENGINE.into()))
+/// The named engine of the code that runs now, for a palette.
+pub fn palette_engine(host: &Host) -> Result<String, HostError> {
+    host.engine.borrow().clone().ok_or_else(|| HostError::Error(PALETTE_NEEDS_ENGINE.into()))
 }
 
 /// `new Window("palette")`: refused in a run without a named engine.

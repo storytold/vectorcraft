@@ -182,7 +182,24 @@ fn forget_placed_nib(s: &Session) {
 /// yet, as it does once the file is read.
 #[test]
 fn an_export_page_holds_the_brush_art_of_a_placed_file_not_read_yet() {
-    let (mut s, id, _dir) = placed_nib_session("pages-placed-nib");
+    let (s, id, _dir) = placed_nib_session("pages-placed-nib");
+    assert_exports_hold_the_placed_nib(s, id);
+}
+
+/// So does the page when the link gives a path where no file is, and the file lies beside the document.
+#[test]
+fn an_export_page_holds_the_brush_art_of_a_placed_file_beside_the_document() {
+    let (mut s, id, dir) = placed_nib_session("pages-placed-nib-beside");
+    let st = s.doc_mut().unwrap();
+    st.path = Some(dir.join("parent.vectorcraft").to_string_lossy().into_owned());
+    let NodeKind::PlacedDocument(p) = &mut Arc::make_mut(&mut st.doc).node_mut(id).unwrap().kind else { panic!("a placed document") };
+    p.link.path = dir.join("gone").join("nib.vectorcraft").to_string_lossy().into_owned();
+    p.link.relative = None;
+    assert_exports_hold_the_placed_nib(s, id);
+}
+
+/// Checks the page or crop of each export of `s`, a [`placed_nib_session`] with the placed file `id`.
+fn assert_exports_hold_the_placed_nib(mut s: Session, id: NodeId) {
     let nib_sized = |(w, h): (f64, f64), what: &str| {
         assert!((w - PLACED_NIB.width()).abs() <= 1.0 && (h - PLACED_NIB.height()).abs() <= 1.0, "{what}: {w} × {h}");
     };
@@ -254,7 +271,7 @@ fn a_plot_of_a_placed_file_holds_what_its_file_draws_past_its_box() {
         assert!(vectorcraft_render::encode::output_bounds(doc).unwrap().x1 < 235.0, "only the box is measured");
     };
     for format in ["hpgl", "dxf"] {
-        let whole = output_art_bounds(&s.doc().unwrap().doc, format).unwrap();
+        let whole = output_art_bounds(&s.doc().unwrap().doc, format, Default::default()).unwrap();
         assert!(whole.x1 > 235.0, "{format}: the file draws past its box: {whole:?}");
         for read in ["not read", "read"] {
             if read == "not read" {
@@ -310,11 +327,11 @@ fn measuring_an_export_opens_only_the_placed_files_it_shows() {
     }
 
     let mut doc = Document::clone(&s.doc().unwrap().doc);
-    let whole = output_art_bounds(&doc, "png").unwrap();
+    let whole = output_art_bounds(&doc, "png", Default::default()).unwrap();
     assert!(whole.x0 < 100.0, "both files count: {whole:?}");
     assert!(OUTPUT_LOADS.take().contains(&other_key), "a file in a visible layer is opened");
     doc.node_mut(other_layer).unwrap().visible = false;
-    let bounds = output_art_bounds(&doc, "png").unwrap();
+    let bounds = output_art_bounds(&doc, "png", Default::default()).unwrap();
     assert!(near(bounds, PLACED_NIB, 0.5), "{bounds:?}");
     assert_eq!(OUTPUT_LOADS.take(), [shown_key], "only the file of the visible layer is opened");
 }
@@ -351,8 +368,47 @@ fn assets_measured_together_are_measured_as_they_are_alone() {
     s.execute("assets.list", &json!({})).unwrap();
     assert_eq!(crate::cmd::place::document::OUTPUT_LOADS.take(), [key.as_str()], "the hidden group's file is opened, once for both assets");
     let around = NodeId(around.as_u64().unwrap());
-    export::isolated(&s.doc().unwrap().doc, &[around], "Around").unwrap();
+    export::isolated(&s.doc().unwrap().doc, &[around], "Around", Default::default()).unwrap();
     assert_eq!(crate::cmd::place::document::OUTPUT_LOADS.take(), [key], "a crop counts the hidden objects in the art");
+}
+
+/// One export looks for a missing placed file once at each path, however many files it writes and also
+/// when it measures the art first. The next export looks for it again.
+#[test]
+fn the_files_of_one_export_look_for_a_missing_placed_file_once() {
+    use crate::cmd::place::document::LINKED_TRIES;
+
+    let (mut s, _, dir) = placed_nib_session("missing-placed-nib");
+    // The placed file is on the cut layer, which both files of a paired export hold.
+    let line = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 40})).unwrap()["id"].clone();
+    s.execute("addon.packaging.setRole", &json!({"ids": [line], "role": "cut"})).unwrap();
+    s.execute("layer.new", &json!({"name": "Artwork", "top": true})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 120, "y": 20, "width": 60, "height": 40})).unwrap();
+    let parent = dir.join("parent.vectorcraft");
+    s.execute("document.save", &json!({"path": parent.to_string_lossy()})).unwrap();
+    std::fs::remove_file(dir.join("nib.vectorcraft")).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": parent.to_string_lossy()})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    let cut = s.doc().unwrap().doc.layers.iter().find(|l| l.name.as_deref() != Some("Artwork")).unwrap().id.0;
+    for export in ["first", "second"] {
+        for (command, params) in [
+            ("document.exportForScreens", json!({"fullDocument": true, "formats": [{"format": "pdf"}, {"format": "svg"}]})),
+            ("document.exportPdf", json!({"useArtboards": false})),
+            ("document.exportSelection", json!({"format": "pdf"})),
+            ("document.serialize", json!({"format": "vectorcraft", "includeLinked": true})),
+            ("cut.exportPdfs", json!({"folder": dir.to_string_lossy(), "name": export, "cut": cut, "marks": null})),
+        ] {
+            LINKED_TRIES.take();
+            s.execute(command, &params).unwrap();
+            let mut tried = LINKED_TRIES.take();
+            let all = tried.len();
+            tried.sort_unstable();
+            tried.dedup();
+            assert_ne!(all, 0, "{export} {command}: the file is looked for");
+            assert_eq!(all, tried.len(), "{export} {command}: {tried:?}");
+        }
+    }
 }
 
 /// The file of an object whose link is broken is not taken from another object's link to the same
@@ -384,9 +440,9 @@ fn a_crop_looks_for_files_through_the_links_of_its_own_objects() {
     assert!(doc.images[&shared].is_proxy(), "only the preview is saved");
 
     OUTPUT_LOADS.take();
-    export::isolated(doc, &[broken], "Broken").unwrap();
+    export::isolated(doc, &[broken], "Broken", Default::default()).unwrap();
     assert_eq!(OUTPUT_LOADS.take(), [""; 0], "the other object's file is opened");
-    export::isolated(doc, &[linked], "Linked").unwrap();
+    export::isolated(doc, &[linked], "Linked", Default::default()).unwrap();
     assert_eq!(OUTPUT_LOADS.take(), [shared.as_str()]);
 
     // Measured together, each object still has the size it has alone: the one with the broken link
@@ -435,7 +491,7 @@ fn a_crop_keeps_the_order_of_its_links_to_a_file() {
         .map(|path| s.execute("file.place", &json!({"path": path.to_string_lossy(), "crop": "bounding"})).unwrap()["ids"][0].clone());
     let mut group = |ids: Value| NodeId(s.execute("object.group", &json!({"ids": ids})).unwrap()["id"].as_u64().unwrap());
     let (one, other) = (group(json!([first, second])), group(json!([third, fourth])));
-    let crops = export::OutputCrops::of(&s.doc().unwrap().doc, &[one, other]);
+    let crops = export::OutputCrops::of(&s.doc().unwrap().doc, &[one, other], Default::default());
     assert!(crops.own(&[one]).is_none(), "the first object has the links in the order of both together");
     assert!(crops.own(&[other]).is_some(), "the other object looks beside the copy first");
 }

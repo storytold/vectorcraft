@@ -180,6 +180,95 @@ fn a_symbol_instance_recolours_its_art() {
     assert_eq!(render(&d).pixel(50, 50), [0, 255, 0, 255]);
 }
 
+/// An adjustment of an instance or of a group recolors the art of the symbols nested in it, at any
+/// depth, after the adjustment that a nested instance has itself: red turned twice by 120 degrees is
+/// blue. An instance of the same symbol beside them stays red.
+#[test]
+fn an_adjustment_recolours_the_symbols_nested_in_its_object() {
+    let placed = |symbol: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+    let with_hue = |mut n: Node| {
+        n.appearance.effects.push(hue());
+        n
+    };
+    let grouped = |n: Node| Node::group(NodeId(0), vec![Arc::new(n)]);
+    let (green, blue) = ([0, 255, 0, 255], [0, 0, 255, 255]);
+    for (what, n, want) in [
+        ("an instance", with_hue(placed("Outer")), green),
+        ("an instance around it", with_hue(placed("Outermost")), green),
+        ("a group", with_hue(grouped(placed("Red"))), green),
+        ("a group of a nested one", with_hue(grouped(placed("Outermost"))), green),
+        ("a group of an adjusted one", with_hue(grouped(with_hue(placed("Red")))), blue),
+        ("a group of an adjusted one around it", with_hue(grouped(with_hue(placed("Outer")))), blue),
+    ] {
+        let mut beside = placed("Red");
+        beside.transform(Affine::translate((50.0, 0.0)), false);
+        let mut d = doc_with(vec![n, beside]);
+        for (name, art) in [("Red", red_square(10.0, 10.0)), ("Outer", grouped(placed("Red"))), ("Outermost", grouped(placed("Outer")))] {
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        let img = render(&d);
+        assert_eq!((img.pixel(25, 25), img.pixel(75, 25)), (want, [255, 0, 0, 255]), "{what}");
+    }
+}
+
+/// In a group with an adjustment, the step halfway between a symbol instance and a red path, a copy of the
+/// front key, mixes the paints that the keys have and is then adjusted once, after the adjustments that the
+/// keys have themselves. A key without a fill mixes nothing in.
+#[test]
+fn a_step_between_an_instance_and_a_path_is_adjusted_once() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    let with_hue = |mut n: Node| {
+        n.appearance.effects.push(hue());
+        n
+    };
+    let path = red_square(65.0, 35.0);
+    let plain = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Blue".into(), xf: Affine::translate((20.0, 50.0)) });
+    let mut stained = plain.clone();
+    stained.appearance = path.appearance.clone();
+    let mut art = red_square(-15.0, -15.0);
+    art.appearance.set_fill(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    let (green, blue) = ([0, 255, 0, 255], [0, 0, 255, 255]);
+    for (what, keys, want) in [
+        ("an instance without a fill", [plain, path.clone()], green),
+        ("a red instance", [stained.clone(), path.clone()], green),
+        ("adjusted keys", [with_hue(stained), with_hue(path)], blue),
+    ] {
+        let [instance, path] = keys.map(Arc::new);
+        for (front, children) in [("the path", vec![instance.clone(), path.clone()]), ("the instance", vec![path, instance])] {
+            let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+            let blend = Node::new(NodeId(0), NodeKind::Blend { children, spec });
+            let mut d = doc_with(vec![with_hue(Node::group(NodeId(0), vec![Arc::new(blend)]))]);
+            d.symbols.push(Symbol { dynamic: false, name: "Blue".into(), art: Arc::new(art.clone()) });
+            assert_eq!(render(&d).pixel(50, 50), want, "{what}, {front} in front");
+        }
+    }
+}
+
+/// In a group of type and an instance of a red symbol that Offset Path widens, the group's adjustment recolors
+/// the instance and its copy 45 pt to the right, with Crop Marks on each copy and around all the copies.
+#[test]
+fn a_groups_adjustment_recolors_an_instance_beside_type_with_crop_marks() {
+    let marks = fx("cropMarks", json!({}));
+    let copies = fx("distort.transform", json!({"moveH": 45, "copies": 1}));
+    for effects in [vec![marks.clone(), copies.clone()], vec![copies, marks]] {
+        for (adjusted, want) in [(false, [255, 0, 0, 255]), (true, [0, 255, 0, 255])] {
+            let mut instance = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Red".into(), xf: Affine::IDENTITY });
+            instance.appearance.effects.push(fx("path.offsetPath", json!({"offset": 2.0})));
+            let style = CharStyle { size: 12.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+            let text = Node::new(NodeId(902), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 80.0), "Type", style))));
+            let mut group = Node::group(NodeId(0), vec![Arc::new(instance), Arc::new(text)]);
+            group.appearance.effects.clone_from(&effects);
+            if adjusted {
+                group.appearance.effects.push(hue());
+            }
+            let mut d = doc_with(vec![group]);
+            d.symbols.push(Symbol { dynamic: false, name: "Red".into(), art: Arc::new(red_square(10.0, 10.0)) });
+            let img = render(&d);
+            assert_eq!((img.pixel(25, 25), img.pixel(70, 25)), (want, want), "{effects:?}, adjusted: {adjusted}");
+        }
+    }
+}
+
 /// Separations Preview shows a symbol instance (35..65 across, 10..40 down) inside its crop marks as
 /// it shows the instance without them: an adjustment recolors its own inks before the plate takes
 /// them, and its copy 45 pt below it is on the plate too.
@@ -211,6 +300,50 @@ fn separations_show_an_adjusted_instance_inside_its_crop_marks_as_without_them()
         for y in [25, 70] {
             assert_eq!(marked.pixel(50, y), plain.pixel(50, y), "{what}, {y} down");
             assert_eq!(plain.pixel(50, y) == plain.pixel(50, 25), y == 25 || copied, "{what}, {y} down");
+        }
+    }
+}
+
+/// A red square (35..65 on each side) whose fill or whose object in a group turns green draws a solid and a
+/// Vector Bevel as a green square does. So does one whose own adjustment recolors a rendered solid.
+#[test]
+fn adjustments_recolor_what_solids_and_bevels_are_made_from() {
+    let rendered = fx("threeD.extrude", json!({"depth": 10, "render": {"mode": "rendered", "quality": "low"}}));
+    let effects = [("faces", fx("threeD.extrude", json!({"depth": 10}))), ("bevel", fx(effects::VECTOR_BEVEL, json!({}))), ("image", rendered)];
+    let red = || red_square(35.0, 35.0);
+    let green = || {
+        let mut n = red();
+        n.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0).into();
+        n
+    };
+    let grouped = |mut n: Node| {
+        n.id = NodeId(900);
+        Node::group(NodeId(0), vec![Arc::new(n)])
+    };
+    let adjusted = || {
+        let mut n = red();
+        n.appearance.effects.push(hue());
+        n
+    };
+    let mut filled = red();
+    filled.appearance.fill_mut().unwrap().effects.push(hue());
+    for (what, effect) in &effects {
+        let mut cases = vec![("a fill", filled.clone(), green()), ("a member", grouped(adjusted()), grouped(green()))];
+        if *what == "image" {
+            cases.push(("the object", adjusted(), green()));
+        }
+        for (owner, got, want) in cases {
+            let [got, want] = [got, want].map(|mut n| {
+                n.appearance.effects.push(effect.clone());
+                render(&doc_with(vec![n]))
+            });
+            assert_ne!(want.pixel(50, 50), [255; 4], "{what}, {owner}: the square is drawn");
+            for (x, y) in (0..100).flat_map(|y| (0..100).map(move |x| (x, y))) {
+                let (a, b) = (got.pixel(x, y), want.pixel(x, y));
+                for (one, other) in a.into_iter().zip(b) {
+                    assert!(one.abs_diff(other) <= 2, "{what}, {owner}, at {x}, {y}: {a:?}, not {b:?}");
+                }
+            }
         }
     }
 }

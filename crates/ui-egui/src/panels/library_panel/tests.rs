@@ -320,6 +320,52 @@ fn save_dialog_writes_user_libraries_that_the_window_menu_lists() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A CSS library of a gradient with more stops than CSS gets shows the command's warning in the
+/// status bar: saved with the dialog as a User Defined library or to a file, and with the command.
+#[test]
+fn a_css_library_without_some_stops_shows_the_warning() {
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Swatch};
+    let dir = vectorcraft_testkit::temp_dir("library-panel-css-stops");
+    let services = crate::Services { write: Some(Box::new(|_: &str, _: &[u8]| Ok(()))), ..Default::default() };
+    let mut app = VectorcraftApp::new(Session::new(), services);
+    let picker = scripted(&mut app);
+    app.session.swatch_libraries.set_user_dir(Some(dir.to_string_lossy().to_string()));
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.session
+        .edit("Swatch", |d, _| {
+            let stops = (0..4000_u16).map(|i| {
+                let color = if i.is_multiple_of(2) { Color::rgb8(255, 0, 0) } else { Color::rgb8(0, 255, 255) };
+                GradientStop::new(f32::from(i) / 3999.0, color)
+            });
+            let gradient = Gradient { method: GradientMethod::HueClockwise, ..Gradient::new(GradientKind::Linear, stops.collect()) };
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+            d.swatches.push(Swatch { name: "Wheel".into(), paint, global: false, spot: false });
+            Ok(())
+        })
+        .unwrap();
+    let reply = app.run("swatch.library.save", json!({"format": "css"})).unwrap();
+    let warning = crate::io::notes_of(&reply).pop().expect("the gradient needs more stops than CSS gets");
+    assert!(warning.contains("Wheel"), "{warning}");
+    assert_eq!(app.ui.status, warning);
+
+    let fields = |to: &str| [("format", json!("css")), ("name", json!("Kit")), ("saveTo", json!(to))];
+    app.run("ui.saveSwatchLibrary", json!({})).unwrap();
+    confirm_save(&mut app, &fields("user"));
+    assert_eq!(app.ui.status, format!("Saved to User Defined: Kit; {warning}"));
+    app.run("ui.saveSwatchLibrary", json!({})).unwrap();
+    confirm_save(&mut app, &fields("file"));
+    save_to_tmp(&mut app, &picker);
+    assert_eq!(app.ui.status, format!("Saved /tmp/Kit.css with 1 note: {warning}"));
+
+    app.services.write = Some(Box::new(|_, _| Err("disk full".into())));
+    app.run("ui.saveSwatchLibrary", json!({})).unwrap();
+    confirm_save(&mut app, &fields("file"));
+    save_to_tmp(&mut app, &picker);
+    assert!(app.told.0.iter().any(|(message, detail)| message.starts_with("Can't save") && detail.contains("disk full")), "{:?}", app.told.0);
+    assert!(app.ui.status.ends_with("disk full"), "{}", app.ui.status);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn saving_to_a_file_and_opening_a_palette_file() {
     let written = std::rc::Rc::new(std::cell::RefCell::new(vec![]));

@@ -7,23 +7,22 @@ use vectorcraft_graph::{MAX_TICK_MARKS, calculated_axes, defaults_in_mode, draw_
 
 use super::data::apply_data;
 use super::series::{picked_series, reselect_series};
-use crate::cmd::{bad, f64_req, named_id, number_or, switch_or, text_param};
+use crate::cmd::{at_least, bad, f64_req, named_id, number_in, number_or, switch_or, text_param};
 use crate::{EngineError, NodeId, Result, Session};
 
-/// A count parameter: a whole number, also as the float a dialog sends back (3.0), at most `max`.
-pub(super) fn count_param(p: &Value, key: &str, max: u64) -> Option<usize> {
-    let v = p.get(key)?;
-    let n = v.as_u64().or_else(|| v.as_f64().filter(|x| x.is_finite() && *x >= 0.0).map(|x| x.round().min(max as f64) as u64))?;
-    usize::try_from(n.min(max)).ok()
-}
+/// The most divisions a value axis takes.
+const MAX_DIVISIONS: usize = 100;
 
-/// [`count_param`], or `None` when `p` leaves `key` out or gives null. A negative number is an error, and so is any
-/// other value, such as `"5"`.
-pub(super) fn count_given(p: &Value, key: &str, max: u64, cmd: &str) -> Result<Option<usize>> {
+/// The column and cluster widths a graph takes, in percent.
+const WIDTHS: (f64, f64) = (1.0, 1000.0);
+
+/// Reads a graph count. An omitted or null count returns `None`.
+/// A live call rejects values outside the range. A saved step uses the nearest limit.
+/// The accepted count rounds to the nearest whole number.
+fn count_given(p: &Value, key: &str, (min, max): (usize, usize), cmd: &str) -> Result<Option<usize>> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) if !v.is_number() => Err(bad(cmd, format!("`{key}` must be a number, not {v}"))),
-        Some(_) => count_param(p, key, max).map(Some).ok_or_else(|| bad(cmd, format!("`{key}` must be 0 or more"))),
+        Some(_) => number_in(p, key, 0.0, (min as f64, max as f64), cmd).map(|n| Some(n.round() as usize)),
     }
 }
 
@@ -44,7 +43,13 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
         .transpose()?
         .unwrap_or_default();
     let (x, y) = (f64_req(p, "x", C)?, f64_req(p, "y", C)?);
-    let (w, h) = (number_or(p, "width", 200.0, C)?.abs().max(1.0), number_or(p, "height", 150.0, C)?.abs().max(1.0));
+    // A saved step's negative side is a length, as when the step was recorded.
+    let replaying = s.replaying();
+    let side = |key: &str, default: f64| -> Result<f64> {
+        let v = number_or(p, key, default, C)?;
+        at_least(if replaying { v.abs() } else { v }, key, 1.0, C)
+    };
+    let (w, h) = (side("width", 200.0)?, side("height", 150.0)?);
     let mut spec = GraphSpec { kind, rect: Rect::new(x, y, x + w, y + h), ..GraphSpec::default() };
     if !apply_data(&mut spec, p, C)? {
         // Starter data so the new graph shows something (edit it with Object → Graph → Data…).
@@ -133,10 +138,11 @@ fn query_type_options(spec: &GraphSpec, count: usize, picked: &[usize]) -> Value
         Some(_) => None,
     };
     let mut fields = json!({
-        "type": kind.id(), "columnWidth": spec.column_width, "clusterWidth": spec.cluster_width, "legend": spec.legend,
-        "markPoints": spec.mark_points, "connectPoints": spec.connect_points, "edgeToEdge": spec.edge_to_edge, "ticks": spec.ticks,
-        "axisMin": spec.axis_min, "axisMax": spec.axis_max, "valueAxis": value_axis, "separateScales": spec.separate_scales,
-        "rightTicks": spec.right_ticks, "rightAxisMin": spec.right_axis_min, "rightAxisMax": spec.right_axis_max,
+        "type": kind.id(), "columnWidth": spec.column_width.clamp(WIDTHS.0, WIDTHS.1),
+        "clusterWidth": spec.cluster_width.clamp(WIDTHS.0, WIDTHS.1), "legend": spec.legend,
+        "markPoints": spec.mark_points, "connectPoints": spec.connect_points, "edgeToEdge": spec.edge_to_edge,
+        "ticks": spec.ticks.min(MAX_DIVISIONS), "axisMin": spec.axis_min, "axisMax": spec.axis_max, "valueAxis": value_axis, "separateScales": spec.separate_scales,
+        "rightTicks": spec.right_ticks.min(MAX_DIVISIONS), "rightAxisMin": spec.right_axis_min, "rightAxisMax": spec.right_axis_max,
         "tickLength": spec.tick_length.id(), "tickMarks": spec.tick_marks.clamp(1, MAX_TICK_MARKS), "rightTickLength": spec.right_tick_length.id(),
         "rightTickMarks": spec.right_tick_marks.clamp(1, MAX_TICK_MARKS), "categoryTickLength": spec.category_tick_length.id(),
         "categoryTickMarks": spec.category_tick_marks.clamp(1, MAX_TICK_MARKS), "ticksBetweenLabels": spec.ticks_between_labels,
@@ -293,7 +299,7 @@ pub(super) fn set_type(s: &mut Session, p: &Value) -> Result<Value> {
     for (key, slot) in
         [("tickMarks", &mut spec.tick_marks), ("rightTickMarks", &mut spec.right_tick_marks), ("categoryTickMarks", &mut spec.category_tick_marks)]
     {
-        *slot = count_given(p, key, MAX_TICK_MARKS as u64, C)?.map_or(*slot, |n| n.max(1));
+        *slot = count_given(p, key, (1, MAX_TICK_MARKS), C)?.unwrap_or(*slot);
     }
     spec.ticks_between_labels = switch_or(p, "ticksBetweenLabels", spec.ticks_between_labels, C)?;
     if let Some(v) = text_param(p, "piePosition", C)? {
@@ -311,7 +317,7 @@ pub(super) fn set_type(s: &mut Session, p: &Value) -> Result<Value> {
             *slot = one_line(v);
         }
     }
-    spec.right_ticks = count_given(p, "rightTicks", 100, C)?.unwrap_or(spec.right_ticks);
+    spec.right_ticks = count_given(p, "rightTicks", (0, MAX_DIVISIONS), C)?.unwrap_or(spec.right_ticks);
     for (key, slot) in [
         ("rightAxisMin", &mut spec.right_axis_min),
         ("rightAxisMax", &mut spec.right_axis_max),
@@ -322,8 +328,8 @@ pub(super) fn set_type(s: &mut Session, p: &Value) -> Result<Value> {
             *slot = v;
         }
     }
-    spec.column_width = number_or(p, "columnWidth", spec.column_width, C)?.clamp(1.0, 1000.0);
-    spec.cluster_width = number_or(p, "clusterWidth", spec.cluster_width, C)?.clamp(1.0, 1000.0);
+    spec.column_width = number_in(p, "columnWidth", spec.column_width, WIDTHS, C)?;
+    spec.cluster_width = number_in(p, "clusterWidth", spec.cluster_width, WIDTHS, C)?;
     spec.legend = switch_or(p, "legend", spec.legend, C)?;
     spec.drop_shadow = switch_or(p, "dropShadow", spec.drop_shadow, C)?;
     spec.first_row_in_front = switch_or(p, "firstRowInFront", spec.first_row_in_front, C)?;
@@ -351,7 +357,7 @@ pub(super) fn set_type(s: &mut Session, p: &Value) -> Result<Value> {
     spec.mark_points = switch_or(p, "markPoints", spec.mark_points, C)?;
     spec.connect_points = switch_or(p, "connectPoints", spec.connect_points, C)?;
     spec.edge_to_edge = switch_or(p, "edgeToEdge", spec.edge_to_edge, C)?;
-    spec.ticks = count_given(p, "ticks", 100, C)?.unwrap_or(spec.ticks);
+    spec.ticks = count_given(p, "ticks", (0, MAX_DIVISIONS), C)?.unwrap_or(spec.ticks);
     // Options that leave the graph as it is record no step of history.
     if spec == stored {
         return Ok(json!({ "id": id.0 }));

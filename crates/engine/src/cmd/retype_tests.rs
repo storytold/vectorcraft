@@ -1746,6 +1746,29 @@ fn an_image_past_the_part_limit_keeps_whole_rows() {
     assert!(!super::image::kept_parts(parts.clone(), 5).unwrap().1);
 }
 
+/// The rows that reach into the part of the image asked about are kept before the rows above them.
+#[test]
+fn an_image_past_the_part_limit_keeps_the_rows_asked_about_first() {
+    use super::image::{LeftOut, kept_parts_near};
+    use kurbo::{Rect, Shape};
+    // Three bars in row one and two in row two.
+    let top = [0.0, 30.0, 60.0].map(|x| Rect::new(x, 0.0, x + 10.0, 50.0));
+    let low = [0.0, 30.0].map(|x| Rect::new(x, 100.0, x + 10.0, 150.0));
+    let parts: Vec<kurbo::BezPath> = top.iter().chain(&low).map(|b| b.to_path(0.1)).collect();
+    let kept = |max: usize, near: Rect| {
+        let (kept, left_out) = kept_parts_near(parts.clone(), max, Some(near)).unwrap();
+        (kept.iter().map(Shape::bounding_box).collect::<Vec<_>>(), left_out)
+    };
+    let over_low = Rect::new(5.0, 110.0, 8.0, 120.0);
+    assert_eq!(kept(4, over_low), (low.to_vec(), LeftOut { any: true, near: false }));
+    // Between the bars of row two there is no part of it.
+    let between = Rect::new(15.0, 110.0, 20.0, 120.0);
+    assert_eq!(kept(4, between), (top.to_vec(), LeftOut { any: true, near: false }));
+    // Row one does not fit, which leaves the room to row two.
+    let over_top = Rect::new(5.0, 10.0, 8.0, 20.0);
+    assert_eq!(kept(2, over_top), (low.to_vec(), LeftOut { any: true, near: true }));
+}
+
 #[test]
 fn raised_strokes_need_a_nearby_row_and_a_close_aligned_pair() {
     use kurbo::{Rect, Shape};
@@ -2257,11 +2280,17 @@ fn matched_image_letters_on_one_line_keep_distinct_colors_of_the_same_tone() {
 
 #[test]
 fn image_letters_preserve_tagged_working_rgb() {
+    if !crate::tests::in_own_process("cmd::retype::tests::image_letters_preserve_tagged_working_rgb") {
+        return;
+    }
     image_letters_tagged_rgb(vectorcraft_color::cms::PROPHOTO_RGB);
 }
 
 #[test]
 fn image_letters_use_displayed_colors_of_other_rgb_profiles() {
+    if !crate::tests::in_own_process("cmd::retype::tests::image_letters_use_displayed_colors_of_other_rgb_profiles") {
+        return;
+    }
     image_letters_tagged_rgb(vectorcraft_color::cms::SRGB);
     image_letters_tagged_rgb(vectorcraft_color::cms::DISPLAY_P3);
 }
@@ -2310,9 +2339,6 @@ fn image_letters_tagged_rgb(working: &str) {
     use crate::tests::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display};
     use vectorcraft_color::{Paint, cms};
 
-    if !crate::tests::in_own_process("cmd::retype::tests::image_letters_preserve_tagged_working_rgb") {
-        return;
-    }
     let [r, g, b] = TAGGED_INK;
     let png = prophoto_png(100, 60, |x, y| {
         if (10..50).contains(&y) && (10..30).contains(&x) {

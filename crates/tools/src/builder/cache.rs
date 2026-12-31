@@ -4,10 +4,12 @@ use super::map::BuilderMap;
 use super::source::ReadSettings;
 use super::source::{ArtSource, BACKGROUND_SEGMENTS, Inputs};
 use super::{Arc, Document, NodeId, Point, ReadArt, Receiver, ToolContext, TryRecvError, po};
+use crate::select::hover_inputs;
 
-/// What a [`RegionCache`] map was built for: the document's address and revision, the selected ids
-/// and whether filled open paths count as closed.
-pub(super) type CacheKey = (usize, (u64, u64), Vec<NodeId>, bool);
+/// What a [`RegionCache`] map was built for: the document's address and revision, the selected ids,
+/// whether filled open paths count as closed, and the fonts, plug-ins and placed files as they were
+/// ([`hover_inputs`]).
+pub(super) type CacheKey = (usize, (u64, u64), Vec<NodeId>, bool, (u64, u64));
 
 /// A map being built on another thread: the key it is for, the art it is built from, and the channel
 /// it arrives on.
@@ -31,10 +33,10 @@ struct Found {
     inputs: Option<Inputs>,
 }
 
-/// The planar map of the current selection, cached by document identity, revision, selection and
-/// whether filled open paths count as closed. When only the document's identity or revision
-/// changed and the selected art did not (a view setting, a preference, a copy of the
-/// document), the map is kept under the new key ([`RegionCache::rekey`]).
+/// The planar map of the current selection, cached by its [`CacheKey`]. When the selected art did not
+/// change with the document's identity or revision (a view setting, a preference, a copy of the
+/// document), or with the fonts, plug-ins and placed files, the map is kept under the new key
+/// ([`RegionCache::rekey`]).
 #[derive(Default)]
 pub(super) struct RegionCache {
     pub(super) key: Option<CacheKey>,
@@ -124,15 +126,20 @@ impl RegionCache {
     }
 
     pub(super) fn key_for(cx: &ToolContext, open_filled_as_closed: bool) -> CacheKey {
-        (cx.doc as *const Document as usize, cx.revision, cx.selection.objects.clone(), open_filled_as_closed)
+        (cx.doc as *const Document as usize, cx.revision, cx.selection.objects.clone(), open_filled_as_closed, hover_inputs())
     }
 
     /// Is the map the one for the document's revision and the selection of `cx`? Also in a copy of
     /// the document at that revision (a save stamps its dates on a copy).
     pub(super) fn is_current(&self, cx: &ToolContext, open_filled_as_closed: bool) -> bool {
-        self.key
-            .as_ref()
-            .is_some_and(|(_, revision, ids, closed)| (*revision, *closed) == (cx.revision, open_filled_as_closed) && *ids == cx.selection.objects)
+        let same = |k: &CacheKey| (k.1, k.3) == (cx.revision, open_filled_as_closed) && k.2 == cx.selection.objects && !self.outside_changed();
+        self.key.as_ref().is_some_and(same)
+    }
+
+    /// Did the fonts, plug-ins or placed files change since the map was made, where its art depends on
+    /// them ([`ArtSource::reads_outside`])?
+    pub(super) fn outside_changed(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| s.reads_outside()) && self.key.as_ref().is_some_and(|k| k.4 != hover_inputs())
     }
 
     /// The art of the selection of `cx`, not read yet.
@@ -178,6 +185,19 @@ impl RegionCache {
         Some(ReadArt { source, inputs: Arc::clone(&self.built.inputs) })
     }
 
+    /// The map for a gesture: the installed one while only the outside inputs differ from its key, so a
+    /// drag keeps the map it started on. After any other change of the key, and when the build for the
+    /// key failed on another thread, the map [`Self::get`] gives, which can read the art on this thread.
+    pub(super) fn for_gesture(&mut self, cx: &ToolContext, open_filled_as_closed: bool) -> &BuilderMap {
+        let doc = cx.doc as *const Document as usize;
+        let kept = |k: &CacheKey| (k.0, k.1, k.3) == (doc, cx.revision, open_filled_as_closed) && k.2 == cx.selection.objects;
+        let failed = self.failed.as_ref().is_some_and(|k| *k == Self::key_for(cx, open_filled_as_closed));
+        if !failed && self.key.as_ref().is_some_and(kept) {
+            return &self.built.map;
+        }
+        self.get(cx, open_filled_as_closed)
+    }
+
     /// The map, built again only when the key changes, with filled open paths closed when
     /// `open_filled_as_closed` (Shape Builder only). A Shape Builder map has the outline edges too,
     /// so hovering and erasing use the same map. Waits for a map being built on another thread for
@@ -209,7 +229,7 @@ impl RegionCache {
     }
 
     /// When the map, or the map being built, is for the selection of `cx` but for another revision
-    /// or address of the document, and the selected art is what it is made from
+    /// or address of the document or other outside inputs, and the selected art is what it is made from
     /// ([`ArtSource::same_art`]), files it under the key of `cx`: nothing it is made from changed.
     /// Art that is not heavy is read too, so its map also stays when a change of the art leaves its
     /// inputs as they were. Returns the art when that did not file a map, for the caller to build from.

@@ -218,15 +218,17 @@ struct Tree<'a, 'i> {
     linked: HashSet<XNode<'a, 'i>>,
     /// How deep each element's own tree goes, itself and what `<use>`s in it show included.
     depths: HashMap<XNode<'a, 'i>, usize>,
+    /// The elements that go in one more element each.
+    wrapped: &'a HashSet<roxmltree::NodeId>,
 }
 
 impl<'a, 'i> Tree<'a, 'i> {
     /// `None` when matching the rules takes more tests than `budget` allows.
-    fn of(xml: &'a roxmltree::Document<'i>) -> Option<Self> {
+    fn of(xml: &'a roxmltree::Document<'i>, wrapped: &'a HashSet<roxmltree::NodeId>) -> Option<Self> {
         let sheets = Measure::new(xml);
         let rules = sheets.rules_setting(sets_link);
         let ids = by_id(xml);
-        let mut tree = Tree { shown: HashMap::new(), links: HashMap::new(), linked: HashSet::new(), depths: HashMap::new() };
+        let mut tree = Tree { shown: HashMap::new(), links: HashMap::new(), linked: HashSet::new(), depths: HashMap::new(), wrapped };
         let mut seen = HashSet::new();
         // Each with whether it is in a text, where usvg reads no `<use>`: `budget` hasn't measured
         // what one there names. A `<use>` can show a part of a text outside it.
@@ -268,12 +270,18 @@ impl<'a, 'i> Tree<'a, 'i> {
         while let Some((n, measured)) = todo.pop() {
             if measured {
                 let deepest = self.parts(n).map(|c| self.depth(c)).max().unwrap_or(0);
-                self.depths.insert(n, 1 + deepest);
+                let levels = self.levels(n);
+                self.depths.insert(n, levels + deepest);
             } else if entered.insert(n) {
                 todo.push((n, true));
                 todo.extend(self.parts(n).map(|c| (c, false)));
             }
         }
+    }
+
+    /// The elements that `n` counts as: itself, and the one it goes in.
+    fn levels(&self, n: XNode<'a, 'i>) -> usize {
+        1 + usize::from(self.wrapped.contains(&n.id()))
     }
 
     fn depth(&self, n: XNode<'a, 'i>) -> usize {
@@ -310,14 +318,15 @@ impl<'a, 'i> Tree<'a, 'i> {
         match place {
             Place::At(n) => {
                 let depth = self.depth(n);
-                let part = |c, by| Step { to: Place::At(c), levels: 1, by };
+                let levels = self.levels(n);
+                let part = |c, by| Step { to: Place::At(c), levels, by };
                 let mut steps: Vec<_> = n.children().filter(XNode::is_element).map(|c| part(c, By::Part)).collect();
                 steps.extend(self.shown.get(&n).map(|c| part(*c, By::Shown)));
                 let shows = self.shown.contains_key(&n);
                 if let Some(links) = self.links.get(&n) {
                     steps.extend(painted(links, depth));
                     let taken = self.parts(n).any(|c| self.inherits(c));
-                    steps.extend(follow(&links.own, if taken { depth } else { 1 }, if shows { By::Marker } else { By::Link }));
+                    steps.extend(follow(&links.own, if taken { depth } else { levels }, if shows { By::Marker } else { By::Link }));
                 }
                 if let Some(around) = n.parent_element() {
                     // Reached by a link: no way passes the elements around it.
@@ -350,7 +359,7 @@ impl<'a, 'i> Tree<'a, 'i> {
     fn taken_at(&self, place: Place<'a, 'i>) -> usize {
         match place {
             Place::At(n) if self.takes(n) => self.depth(n),
-            Place::PaintsOf(n) if self.takes(n) => 1,
+            Place::PaintsOf(n) if self.takes(n) => self.levels(n),
             _ => 0,
         }
     }
@@ -530,10 +539,11 @@ struct Visit<'a, 'i> {
     first: usize,
 }
 
-/// The deepest a way through `xml` goes from its root (the root alone is 1). As deep as can be when
-/// its rules can't all be matched ([`Tree::of`]). Without recursion.
-pub(super) fn deepest(xml: &roxmltree::Document) -> usize {
-    let Some(tree) = Tree::of(xml) else { return usize::MAX };
+/// The deepest a way through `xml` goes from its root (the root alone is 1), with each element of
+/// `wrapped` in one more element. As deep as can be when its rules can't all be matched
+/// ([`Tree::of`]). Without recursion.
+pub(super) fn deepest(xml: &roxmltree::Document, wrapped: &HashSet<roxmltree::NodeId>) -> usize {
+    let Some(tree) = Tree::of(xml, wrapped) else { return usize::MAX };
     let root = Place::At(xml.root_element());
     if tree.links.is_empty() {
         return tree.own_depth(root);
@@ -585,7 +595,7 @@ mod tests {
     /// How deep an SVG holding `body` goes, its root included.
     fn depth(body: &str) -> usize {
         let text = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">{body}</svg>"#);
-        deepest(&roxmltree::Document::parse(&text).unwrap())
+        deepest(&roxmltree::Document::parse(&text).unwrap(), &HashSet::new())
     }
 
     /// `n` groups in one another around `inside`.
@@ -636,6 +646,23 @@ mod tests {
         let deep = MAX_ELEMENT_DEPTH / 3;
         let found = depth(&format!("{markers}<g id='g'>{}</g>", groups(deep, path)));
         assert!(found > 4 * deep, "{found}");
+    }
+
+    /// An element that goes in another one adds a level each time a way passes it: once where it stands, and
+    /// once in each marker that shows it inside the others.
+    #[test]
+    fn a_wrapped_element_counts_each_time_a_way_passes_it() {
+        let added = |body: &str| {
+            let text = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">{body}</svg>"#);
+            let xml = roxmltree::Document::parse(&text).unwrap();
+            let wrapped: HashSet<_> = xml.descendants().filter(|n| n.attribute("class") == Some("w")).map(|n| n.id()).collect();
+            deepest(&xml, &wrapped) - deepest(&xml, &HashSet::new())
+        };
+        assert_eq!(added("<g class='w'><rect/></g><rect class='w'/>"), 1);
+        assert_eq!(added("<g class='w'><use href='#x'/></g><defs><g id='x'><g class='w'><rect/></g></g></defs>"), 2);
+        let markers: String = (0..3).map(|i| format!("<marker id='m{i}'><use href='#g'/></marker>")).collect();
+        let path = "<path marker-start='url(#m0)' marker-mid='url(#m1)' marker-end='url(#m2)'/>";
+        assert!(added(&format!("{markers}<g id='g'><g class='w'>{path}</g></g>")) >= 3);
     }
 
     /// Two patterns are filled with each other, and one leads on to the next two. usvg drops only the

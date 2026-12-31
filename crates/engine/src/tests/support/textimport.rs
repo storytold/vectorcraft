@@ -86,6 +86,11 @@ struct Word97 {
     rects: Vec<[i32; 4]>,
     /// The OfficeArtContent, which holds the shapes of the anchors; empty: there is none.
     drawing: Vec<u8>,
+    /// The PlfLst, the LVLs that follow it, which its size doesn't count, and the PlfLfo; empty: there is
+    /// none.
+    lists: Vec<u8>,
+    list_levels: Vec<u8>,
+    list_overrides: Vec<u8>,
     /// Bytes the WordDocument stream holds from its byte 900 on (904 with an `nfib_new`).
     delayed: Vec<u8>,
     /// Characters `ccpText` gives beyond the pieces.
@@ -203,6 +208,30 @@ impl Word97 {
         lists
     }
 
+    /// The style sheet, with each style's paragraph and character properties.
+    fn style_sheet(&self) -> Vec<u8> {
+        let mut stsh = words(&[18, self.cstd.unwrap_or(self.styles.len() as u16), 10, 1, 0, 15, 0, 0, 0, 0]);
+        for (istd, s) in self.styles.iter().enumerate() {
+            let Some((stk, base, papx, chpx)) = s else {
+                stsh.extend([0, 0]);
+                continue;
+            };
+            let upx = |bytes: Vec<u8>| [words(&[bytes.len() as u16]), bytes.clone(), vec![0; bytes.len() % 2]].concat();
+            let grlpupx = match stk {
+                1 => [upx([(istd as u16).to_le_bytes().to_vec(), papx.clone()].concat()), upx(chpx.clone())].concat(),
+                _ => upx(chpx.clone()),
+            };
+            let cupx = if *stk == 1 { 2 } else { 1 };
+            let mut std = words(&[0x0FFE, stk | (base << 4), cupx | (0x0FFF << 4), 0, 0, 1, u16::from(b'S'), 0]);
+            std.extend(grlpupx);
+            let len = std.len() as u16;
+            std[6..8].copy_from_slice(&len.to_le_bytes());
+            stsh.extend(len.to_le_bytes());
+            stsh.extend(std);
+        }
+        stsh
+    }
+
     fn build(&self) -> Vec<u8> {
         // The file information block, with fibRgCswNew's two values when it has them.
         let mut wd = vec![0u8; if self.nfib_new == 0 { 900 } else { 904 }];
@@ -281,26 +310,7 @@ impl Word97 {
         let plc: Vec<u8> = cps.iter().flat_map(|c| c.to_le_bytes()).chain(pcds).collect();
         let prcs = self.prcs.iter().flat_map(|p| [&[0x01][..], &(p.len() as u16).to_le_bytes(), p].concat());
         let clx = self.clx.clone().unwrap_or_else(|| prcs.chain([vec![0x02], (plc.len() as u32).to_le_bytes().to_vec(), plc].concat()).collect());
-        let words = |v: &[u16]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
-        let mut stsh = words(&[18, self.cstd.unwrap_or(self.styles.len() as u16), 10, 1, 0, 15, 0, 0, 0, 0]);
-        for (istd, s) in self.styles.iter().enumerate() {
-            let Some((stk, base, papx, chpx)) = s else {
-                stsh.extend([0, 0]);
-                continue;
-            };
-            let upx = |bytes: Vec<u8>| [words(&[bytes.len() as u16]), bytes.clone(), vec![0; bytes.len() % 2]].concat();
-            let grlpupx = match stk {
-                1 => [upx([(istd as u16).to_le_bytes().to_vec(), papx.clone()].concat()), upx(chpx.clone())].concat(),
-                _ => upx(chpx.clone()),
-            };
-            let cupx = if *stk == 1 { 2 } else { 1 };
-            let mut std = words(&[0x0FFE, stk | (base << 4), cupx | (0x0FFF << 4), 0, 0, 1, u16::from(b'S'), 0]);
-            std.extend(grlpupx);
-            let len = std.len() as u16;
-            std[6..8].copy_from_slice(&len.to_le_bytes());
-            stsh.extend(len.to_le_bytes());
-            stsh.extend(std);
-        }
+        let stsh = self.style_sheet();
         let mut ffn = words(&[self.fonts.len() as u16, 0]);
         for (i, name) in self.fonts.iter().enumerate() {
             let units: Vec<u16> = name.encode_utf16().chain([0]).collect();
@@ -325,6 +335,13 @@ impl Word97 {
         if !self.drawing.is_empty() {
             pairs[50] = (table.len() as u32, self.drawing.len() as u32);
             table.extend(&self.drawing);
+        }
+        for (index, part, after) in [(73, &self.lists, &self.list_levels), (74, &self.list_overrides, &Vec::new())] {
+            if !part.is_empty() {
+                pairs[index] = (table.len() as u32, part.len() as u32);
+                table.extend(part);
+                table.extend(after);
+            }
         }
         let mut put = |at: usize, bytes: &[u8]| wd[at..at + bytes.len()].copy_from_slice(bytes);
         let flags = self.flags | if self.zero_table { 0 } else { 0x0200 };
@@ -352,6 +369,11 @@ impl Word97 {
 }
 
 include!("textimport/compound_file.rs");
+
+/// The bytes of `values`, each as a 16-bit little-endian word.
+fn words(values: &[u16]) -> Vec<u8> {
+    values.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
 
 /// The Prm1 of list `igrpprl` of the Clx.
 fn prm1(igrpprl: u16) -> u16 {

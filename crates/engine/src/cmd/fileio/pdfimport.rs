@@ -11,7 +11,7 @@ use vectorcraft_pdf::{Choice, CropTo, ImportOptions, PdfError, TextAs};
 
 use super::super::colormgmt::Grays;
 use super::super::place::document;
-use super::super::{Result, Session, bad, check_numbers, number_or, parse_range, text_param};
+use super::super::{Result, Session, bad, number_in, parse_range, text_param};
 use super::load::FileBytes;
 use super::reader::{Reading, Source};
 use super::{err, source};
@@ -557,10 +557,10 @@ const INFO: &str = "document.pdfInfo";
 pub(super) fn pdf_info(_: &mut Session, p: &Value) -> Result<Value> {
     let bytes = Arc::new(source(p, INFO)?.bytes);
     let o = LoadOptions::from_params(INFO, p)?;
-    check_numbers(p, &["thumbnailSize"], INFO)?;
+    let size = number_in(p, "thumbnailSize", 160.0, (16.0, 1024.0), INFO)?;
     // Programs whose header is only `%!` are PostScript too, as `clipboard.importEps` reads them.
     if bytes.starts_with(b"%!") || vectorcraft_pdf::is_postscript(&bytes) {
-        return postscript_info(&bytes, p);
+        return postscript_info(&bytes, p, size);
     }
     // The file is read once, for its pages and the thumbnail.
     let opened = match vectorcraft_pdf::open_shared_pdf(&bytes, o.password.as_deref()) {
@@ -583,7 +583,7 @@ pub(super) fn pdf_info(_: &mut Session, p: &Value) -> Result<Value> {
     let mut out = json!({"pages": pages.len(), "needsPassword": false, "pageInfo": pages});
     if let Some(page) = thumbnail_page(p, info.pages.len(), "PDF")? {
         let (doc, _) = opened_page_document(&bytes, &opened, page, &o)?;
-        out["thumbnail"] = json!(thumbnail(&doc, p)?);
+        out["thumbnail"] = json!(thumbnail(&doc, size)?);
     }
     Ok(out)
 }
@@ -600,23 +600,21 @@ fn thumbnail_page(p: &Value, count: usize, what: &str) -> Result<Option<usize>> 
 /// `document.pdfInfo` of a PostScript file (an EPS, a `.ps` file, a `.ai` in PostScript form): one
 /// page, the page [`vectorcraft_eps::page`] reads, with no PDF boxes. Its thumbnail is the file as
 /// the EPS reader reads it without any editing data it carries: what the page prints, or the
-/// file's preview when its PostScript can't be read.
-fn postscript_info(bytes: &[u8], p: &Value) -> Result<Value> {
+/// file's preview when its PostScript can't be read, `size` px on its longer side.
+fn postscript_info(bytes: &[u8], p: &Value, size: f64) -> Result<Value> {
     let page = vectorcraft_eps::page(bytes).map_err(err)?;
     let info = json!({"width": page.width(), "height": page.height(), "rotation": 0, "boxes": {}});
     let mut out = json!({"pages": 1, "needsPassword": false, "pageInfo": [info]});
     if thumbnail_page(p, 1, "file")?.is_some() {
         let _fonts = super::load::own_fonts_only();
         let doc = vectorcraft_eps::import_with(bytes, false).map_err(err)?.document;
-        out["thumbnail"] = json!(thumbnail(&doc, p)?);
+        out["thumbnail"] = json!(thumbnail(&doc, size)?);
     }
     Ok(out)
 }
 
-/// A PNG of `doc`'s first artboard, `thumbnailSize` px (default 160, from 16 to 1024) on its longer
-/// side, base64.
-fn thumbnail(doc: &Document, p: &Value) -> Result<String> {
-    let size = number_or(p, "thumbnailSize", 160.0, INFO)?.clamp(16.0, 1024.0);
+/// A PNG of `doc`'s first artboard, `size` px on its longer side, base64.
+fn thumbnail(doc: &Document, size: f64) -> Result<String> {
     let r = doc.artboards.first().map(|a| a.rect).ok_or_else(|| err("the page has no area"))?;
     let png = super::encode(doc, "png", &json!({"scale": size / r.width().max(r.height()).max(1.0)}))?;
     Ok(vectorcraft_format::base64_encode(&png))

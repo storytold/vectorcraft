@@ -50,6 +50,7 @@ use vectorcraft_doc::{
     PiePosition, PieSort, SERIES_LINE_WIDTH, SeriesPaint, SeriesStrokeStyle, StrokeAlign, StrokeLayer, TextObject, TickLength, ValueAxisSide,
     default_series_color,
     graph::{graph_art_without_type, scale::zero_fraction},
+    stroke_geometry::{aligned_width, ends_closed},
 };
 
 pub(crate) use self::designs::{Copies, copies_in_own_paint, design_of, draws_design, framed_by};
@@ -475,9 +476,14 @@ fn may_show(n: &Node, window: Window, mut lines: impl Iterator<Item = Rect>, end
         return true;
     }
     let NodeKind::Path { path, .. } = &n.kind else { return false };
+    // An inside stroke paints the spike of one subpath where another one's fill holds it, so the spikes are
+    // those of the stroke before it is cut to its side.
+    let closed = ends_closed(std::iter::once(path));
+    let whole = |s: &StrokeLayer| StrokeLayer { width: aligned_width(s, closed), align: StrokeAlign::Center, ..s.clone() };
+    let strokes: Vec<StrokeLayer> = n.appearance.painted_strokes().map(whole).collect();
     path.subpaths.iter().any(|sp| {
         joints(sp).into_iter().filter(|(a, _)| ends(a.end())).any(|(a, b)| {
-            let tips = n.appearance.painted_strokes().filter_map(|s| s.miter_tip(sp.closed, &a, &b));
+            let tips = strokes.iter().filter_map(|s| s.miter_tip(closed, &a, &b));
             tips.map(|tip| Rect::from_points(a.end(), tip)).any(shows)
         })
     })
@@ -556,10 +562,7 @@ fn is_whole_box(path: &kurbo::BezPath, b: Rect) -> bool {
 /// and surely shows nowhere.
 pub(crate) fn members(n: &Node, window: Window) -> impl Iterator<Item = (&Node, Window)> {
     let children = n.children().map(Vec::as_slice).unwrap_or_default();
-    let clip = match &n.kind {
-        NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => children.first(),
-        _ => None,
-    };
+    let clip_at = n.clipping_path_index();
     // The box around the region, and whether the region fills it.
     let region = |c: &Node| match vectorcraft_effects::reshaped_clip_outline(c) {
         // The path's live effects reshape the region.
@@ -573,7 +576,7 @@ pub(crate) fn members(n: &Node, window: Window) -> impl Iterator<Item = (&Node, 
             Some((b, vectorcraft_effects::geometric_clip_outline(c).is_some_and(|(path, _)| is_whole_box(&path, b))))
         }
     };
-    let inside = clip.map_or(window, |c| {
+    let inside = n.clipping_path().map_or(window, |c| {
         if !matches!(c.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) {
             return Window { whole: Rect::ZERO, ..window };
         }
@@ -581,7 +584,7 @@ pub(crate) fn members(n: &Node, window: Window) -> impl Iterator<Item = (&Node, 
         Window { around: window.around.intersect(b), whole: if fills { window.whole.intersect(b) } else { Rect::ZERO } }
     });
     // The clipping path isn't cut by itself.
-    children.iter().enumerate().map(move |(i, c)| (&**c, if i == 0 && clip.is_some() { window } else { inside }))
+    children.iter().enumerate().map(move |(i, c)| (&**c, if clip_at == Some(i) { window } else { inside }))
 }
 
 /// Whether some of box `b` is inside `window` ([`members`]).
@@ -2805,6 +2808,14 @@ mod tests {
                 (s.join, s.miter_limit) = (LineJoin::Miter, 1000.0);
             }
         }
+        // The same line with an inside stroke, in a rectangle of its own path that holds the spike.
+        let mut held = spiked.clone();
+        if let NodeKind::Path { path, .. } = &mut held.kind {
+            path.subpaths.extend(shapes::rectangle(Rect::new(200.0, 90.0, 400.0, 500.0)).subpaths);
+        }
+        if let Some(s) = held.appearance.stroke_mut() {
+            s.align = StrokeAlign::Inside;
+        }
         let mut window = |r| path(shapes::rectangle(r), Paint::None, 1.0);
         let inside = window(Rect::new(120.0, 120.0, 180.0, 180.0));
         let around = window(Rect::new(250.0, 120.0, 320.0, 180.0));
@@ -2813,6 +2824,7 @@ mod tests {
         let below = window(Rect::new(250.0, 270.0, 320.0, 290.0));
         let on_plot = window(plot);
         let on_spike = window(Rect::new(299.0, 260.0, 301.0, 262.0));
+        let on_inside_spike = window(Rect::new(298.0, 450.0, 301.0, 452.0));
         let offset = |n: &Node, by: i32| {
             let mut n = n.clone();
             let params = serde_json::json!({ "offset": by });
@@ -2834,6 +2846,7 @@ mod tests {
             ("a path around it that an effect shrinks to nothing", group(vec![&offset(&around, -40), &line], true), false),
             ("a path around a strip of a wide line", group(vec![&beside, &crossed], true), true),
             ("a path around a part of its miter spike", group(vec![&on_spike, &spiked], true), true),
+            ("a path around a part of an inside stroke's miter spike", group(vec![&on_inside_spike, &held], true), true),
             ("one path with a point between the corners", group(vec![&bent], false), true),
             ("a path around one piece of it", group(vec![&around, &bent], true), true),
             ("two paths that meet", group(vec![&upper, &lower], false), true),
@@ -2852,6 +2865,48 @@ mod tests {
             let plot = Plot { rect: plot, zero: plot.y1 };
             assert_eq!(axis_stroke(&art, (plot, Edges::default()), &|_| false, &|_| true), Some((red.clone(), 1.0)), "{what}");
         }
+    }
+
+    /// The marked clipping path of a group or layer gives the region wherever it is among the members, and it
+    /// is not cut itself. An open document keeps it on top of the art.
+    #[test]
+    fn a_clip_group_shows_its_art_in_its_clipping_path_in_either_order() {
+        use craft_geom::shapes;
+        let mut doc = vectorcraft_doc::Document::new(400.0, 300.0);
+        let plot = Rect::new(100.0, 100.0, 300.0, 250.0);
+        let black = Paint::solid(vectorcraft_color::Color::BLACK);
+        let mut path = |p, stroke, width| Node::path(doc.alloc_id(), p, Appearance::basic(Paint::None, stroke, width));
+        let axis = path(shapes::line(Point::new(300.0, 100.0), Point::new(300.0, 250.0)), black.clone(), 1.0);
+        let [around, beside] = [Rect::new(250.0, 90.0, 320.0, 260.0), Rect::new(120.0, 120.0, 180.0, 180.0)].map(|r| {
+            let mut clip = path(shapes::rectangle(r), Paint::None, 1.0);
+            clip.set_clipping_path(true);
+            clip
+        });
+        let right = Edges { right: true, ..Edges::default() };
+        let plot = Plot { rect: plot, zero: plot.y1 };
+        for (region, clip, shown) in [("around the line", &around, true), ("beside the line", &beside, false)] {
+            for (order, members) in [("first", [clip, &axis]), ("last", [&axis, clip])] {
+                let what = format!("a region {region}, its path {order}");
+                let children = members.map(|n| std::sync::Arc::new(n.clone())).to_vec();
+                let group = Node::new(doc.alloc_id(), NodeKind::Group { children: children.clone(), clip: true });
+                let mut layer = Node::layer(doc.alloc_id(), "Axes", vectorcraft_doc::LayerColor::Preset(0));
+                layer.children_mut().unwrap().extend(children);
+                layer.set_clips(true);
+                for clipped in [group, layer] {
+                    let uncut: Vec<_> = members_uncut(&clipped);
+                    assert_eq!(uncut, [clip.id], "{what}");
+                    let art = Node::group(doc.alloc_id(), vec![std::sync::Arc::new(clipped)]);
+                    let stroke = axis_stroke(&art, (plot, right), &|_| false, &|_| true);
+                    assert_eq!(stroke, shown.then(|| (black.clone(), 1.0)), "{what}");
+                    assert_eq!(draws_any(&art, plot.rect, right, &|_| false), shown, "{what}");
+                }
+            }
+        }
+    }
+
+    /// The members of `n` that no clip cuts.
+    fn members_uncut(n: &Node) -> Vec<NodeId> {
+        members(n, UNCLIPPED).filter(|(_, window)| *window == UNCLIPPED).map(|(c, _)| c.id).collect()
     }
 
     /// An axis line that an opacity mask may hide, its own or that of the group it is in, doesn't count as drawn,

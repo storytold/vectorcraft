@@ -34,9 +34,15 @@ pub(crate) fn follow_edit_in(before: &Document, d: &mut Document) {
     put(d, tiles);
 }
 
-/// Fit the tiles with Size Tile to Art on to the type they show, after `d` was made of `before` by measuring its
-/// type again. A tile that did not fit its art before, as in a file made with fonts that are not here, stays as
-/// it is.
+/// Whether `doc` has a tile that [`follow_measuring`] can fit.
+pub(crate) fn has_fitted_tiles(doc: &Document) -> bool {
+    doc.patterns.iter().chain(original_tile(doc)).any(|p| p.size_tile_to_art)
+}
+
+/// Fit the tiles with Size Tile to Art on to the type and the graphs they show, after `d` was made of `before` by
+/// measuring its type again and drawing the graphs again whose designs that changed
+/// ([`refit_measured_designs`](super::graph::refit_measured_designs)). A tile that did not fit its art before, as
+/// in a file made with fonts that are not here, stays as it is.
 pub(crate) fn follow_measuring(before: &Document, d: &mut Document) {
     let tiles = refitted(before, d, ArtChange::Measured);
     put(d, tiles);
@@ -51,11 +57,16 @@ pub(crate) fn same_options(ours: &PatternDef, theirs: &PatternDef) -> bool {
 /// Whether `ours`, a pattern of `d`, has the options of `theirs` and another tile that `d` fitted to art which can
 /// have another size there ([`shows_measured_art`]). With the same art, the two are the same pattern.
 pub(crate) fn fits_here(d: &Document, ours: &PatternDef, theirs: &PatternDef) -> bool {
+    may_fit_here(d, ours, theirs) && tile_fits_art(d, ours)
+}
+
+/// [`fits_here`] without measuring the art of `ours`, which copies the document: whether that tile fits its art is
+/// left to check ([`tile_fits_art`]) once the art is found to be the same.
+pub(crate) fn may_fit_here(d: &Document, ours: &PatternDef, theirs: &PatternDef) -> bool {
     ours.size_tile_to_art
         && ours.tile != theirs.tile
         && same_options(&PatternDef { tile: theirs.tile, art: vec![], ..ours.clone() }, theirs)
         && shows_measured_art(d, ours)
-        && tile_fits_art(d, ours)
 }
 
 /// Whether the tile of `def` shows type, whose size the fonts give, or a graph, whose size a design can give, also
@@ -141,7 +152,7 @@ fn refitted(before: &Document, d: &Document, change: ArtChange) -> Vec<(Option<u
 }
 
 /// The pattern as canceling its editing brings it back.
-fn original_tile(d: &Document) -> Option<&PatternDef> {
+pub(crate) fn original_tile(d: &Document) -> Option<&PatternDef> {
     d.pattern_edit.as_ref()?.original.as_ref()
 }
 

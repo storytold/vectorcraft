@@ -14,9 +14,10 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeId, PatternDef, TileType};
 use super::Result;
 use super::clipboard::Clipboard;
 use super::clipboard::resources::{Imported, SwatchChoices, same_definition};
+use super::graph::tile_fits_art;
 use super::swatchlib::LibraryInfo;
 use super::textwrap::AddedWrap;
-use super::tile_fit::{fits_here, same_options};
+use super::tile_fit::{fits_here, may_fit_here, same_options};
 
 /// Names that swatches and patterns coming in under a numbered name skip, each with the library
 /// swatch it is reserved for ([`SwatchChoices::reserving`]).
@@ -363,8 +364,11 @@ pub(crate) fn existing_pattern(d: &Document, lib: &Document, name: &str) -> Opti
     };
     let mut named = std::collections::HashSet::new();
     let firsts = d.patterns.iter().filter(|p| copy(&p.name) && named.insert(p.name.as_str()));
-    let same = |p: &PatternDef| same_options(p, def) || fits_here(d, p, def);
-    let mut found: Vec<&PatternDef> = firsts.filter(|p| same(p) && same_definition(&p.art, &def.art)).collect();
+    let same = |p: &PatternDef| {
+        let options = same_options(p, def);
+        (options || may_fit_here(d, p, def)) && same_definition(&p.art, &def.art) && (options || tile_fits_art(d, p))
+    };
+    let mut found: Vec<&PatternDef> = firsts.filter(|p| same(p)).collect();
     found.sort_by_key(|p| (p.tile != def.tile, p.name != name));
     found.first().map(|p| p.name.clone())
 }

@@ -2849,6 +2849,12 @@ digits	Malayalam	Malajalam
 	Stroke When Editable	Obrys, gdy edytowalny
 	The document has no colour swatches.	Dokument nie zawiera próbek kolorów.
 	Style Name:	Nazwa stylu:
+page-box	Art	Grafika
+page-box	Bleed	Spad
+page-box	Bounding Box	Obwiednia
+page-box	Crop	Kadrowanie
+page-box	Media	Nośnik
+page-box	Trim	Format netto
 	Crop To	Kadruj do
 	e.g. 1-3, 5	np. 1-3, 5
 	First Page	Pierwsza strona
@@ -9975,7 +9981,7 @@ breakText	Glyphs	Glify
 @msg	give a pattern name or select an object painted with a pattern	podaj nazwę wzorka albo zaznacz obiekt pomalowany wzorkiem
 @msg	give at least one of clip, invert, disabled, linked	podaj co najmniej jedno z: clip, invert, disabled, linked
 @msg	give color, none, swatch or gradient	podaj color, none, swatch lub gradient
-@msg	give color, none, swatch, gradient or opacity	podaj color, none, swatch, gradient lub opacity
+@msg	give color, none, swatch, gradient, pattern or opacity	podaj color, none, swatch, gradient, pattern lub opacity
 @msg	give dataBase64	podaj dataBase64
 @msg	give either at (a click) or area (a path drawn around the overlaps)	podaj at (kliknięcie) albo area (ścieżkę narysowaną wokół nakładających się obszarów)
 @msg	give formats or a preset, not both	podaj formats albo ustawienie, nie oba naraz

@@ -256,6 +256,37 @@ fn assert_asks_about_a_file_created_meanwhile(tag: &str, cmd: &str, typed: &str,
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The save panel closed while no file was at the name it answered, and one is there when the app takes the
+/// answer: a question asks before it is replaced. Cancel leaves the file, and OK replaces it. A panel that found
+/// the file asked about it itself.
+#[test]
+fn a_file_created_after_the_save_panel_closed_is_asked_about() {
+    let cases = [
+        ("file.saveCopy", json!({"format": "svg", "svg": {}}), "Late.svg"),
+        ("document.exportForOffice", json!({"ppi": 72}), "Late.png"),
+        ("shortcuts.exportText", json!({"format": "text"}), "Late.txt"),
+    ];
+    for (cmd, params, name) in cases {
+        for (unasked, proceed) in [(true, false), (true, true), (false, true)] {
+            let (mut app, held, dir) = on_disk("after-panel");
+            let picker = if unasked { picks::scripted_unasked(&mut app) } else { held };
+            let path = in_dir(&dir, name);
+            std::fs::write(&path, b"another program's file").unwrap();
+            save_with(&mut app, &picker, cmd, params.clone(), (&path, None));
+            crate::background::wait_all(&mut app);
+            assert_eq!(replace_asked(&app).as_deref(), unasked.then_some(name), "{cmd}: {}", app.ui.status);
+            if unasked {
+                assert_eq!(std::fs::read(&path).unwrap(), b"another program's file", "{cmd}: nothing replaces it while it asks");
+                answer_replace(&mut app, proceed);
+                crate::background::wait_all(&mut app);
+            }
+            assert!(!app.any_dialog_open(), "{cmd}: the answer asks nothing more");
+            assert_eq!(std::fs::read(&path).unwrap() == b"another program's file", !proceed, "{cmd}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
 #[test]
 fn an_export_asks_about_a_file_created_while_its_options_are_open() {
     assert_asks_about_a_file_created_meanwhile("meanwhile-export", "document.exportSelection", "card.png", false);
@@ -273,6 +304,12 @@ fn save_as_asks_about_a_file_created_while_its_options_are_open() {
 #[test]
 fn a_pdf_is_viewed_once_the_replace_question_is_answered() {
     let (mut app, _, dir) = on_disk("meanwhile-view");
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let seen = opened.clone();
+    app.services.open_file = Some(Box::new(move |path| {
+        seen.borrow_mut().push(path.to_owned());
+        Ok(())
+    }));
     let path = in_dir(&dir, "card.pdf");
     vectorcraft_engine::cmd::fileio::expect_new(&path);
     std::fs::write(&path, b"another program's file").unwrap();
@@ -280,11 +317,12 @@ fn a_pdf_is_viewed_once_the_replace_question_is_answered() {
     io::save_pdf(&mut app, vectorcraft_engine::cmd::fileio::SaveMode::SaveAs, params).unwrap();
     crate::background::wait_all(&mut app);
     assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![path.clone()]));
-    assert_eq!(app.pending_url, None, "another program's file is not opened");
+    assert!(opened.borrow().is_empty() && app.pending_url.is_none(), "another program's file is not opened");
     answer_replace(&mut app, true);
     crate::background::wait_all(&mut app);
     assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF"));
-    assert!(app.pending_url.as_deref().is_some_and(|url| url.ends_with("/card.pdf")), "{:?}", app.pending_url);
+    assert_eq!(*opened.borrow(), [std::path::absolute(&path).unwrap().to_string_lossy().into_owned()]);
+    assert!(app.pending_url.is_none(), "no browser URL");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -5,7 +5,7 @@ use super::ruby::{ruby_layout, work_limit_for_base_glyphs};
 use super::vertical::{EM_CENTER, QUARTER_TURN, align_vertically, finish_bounds};
 use super::{
     Affine, BezPath, CharStyle, Ctx, FontDb, HashMap, LayoutOptions, OtFeatures, PathData, Point, Rect, Shape, TextKind, TextLayout, TextObject,
-    VerticalAlign, keep_lone_ligature_carets,
+    Vec2, VerticalAlign, keep_lone_ligature_carets,
 };
 
 /// Lay out a text object into text-space glyph outlines (default [`LayoutOptions`]).
@@ -367,7 +367,8 @@ pub fn take_source_composer(db: &FontDb, t: &mut TextObject) -> bool {
 /// The underline and strikethrough bars of `t` laid out as `layout` (#847): per run and line, a
 /// bar from the stretch's first glyph to its last one's advance, placed and sized by the font's
 /// own underline and strikeout metrics through the glyph's transform (so the size, baseline shift
-/// and scaling follow) → (run, bar in text space). The bars run the way the glyph outlines do, so
+/// and scaling follow), from the glyph's pen: where the font moves a mark does not count
+/// → (run, bar in text space). The bars run the way the glyph outlines do, so
 /// that a nonzero fill of both as one path has no hole where they cross. Type on a path and
 /// vertical type have none yet.
 pub fn decorations(layout: &TextLayout, db: &FontDb, t: &TextObject) -> Vec<(usize, BezPath)> {
@@ -402,10 +403,16 @@ fn bar_rects(layout: &TextLayout, db: &FontDb, t: &TextObject) -> Vec<(usize, Re
         if marker {
             continue;
         }
-        let Some(style) = t.runs.get(g.run).map(|r| &r.style) else { continue };
+        let Some(run) = t.runs.get(g.run) else { continue };
+        let style = &run.style;
         if !(style.underline || style.strikethrough) {
             continue;
         }
+        // An inline graphic's transform places its art, not font units: its bar takes the size the run is
+        // set at.
+        let graphic = run.inline.is_some() && crate::edit::is_inline_text(&run.text);
+        let size = super::warichu::set_size(style, layout.vertical);
+        let inline_em = graphic.then_some(size * layout.fit_scale * style.v_scale / 100.0);
         let Some(face) = db.face_by_id(g.font_id) else { continue };
         let (x0, x1) = stretch.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), h| {
             let (s, e) = (h.origin.x, h.origin.x + h.advance);
@@ -415,10 +422,17 @@ fn bar_rects(layout: &TextLayout, db: &FontDb, t: &TextObject) -> Vec<(usize, Re
             if !on {
                 continue;
             }
-            // Font units run y down in the glyph's transform: the bar's top is at -offset. A
-            // turned glyph's bar stays along the line.
+            // Font units run y down in the glyph's transform: the bar's top is `offset` above the pen.
+            // The pen stands where the glyph does without the font's own offsets, so a bar that a
+            // raised mark starts stays with the letters. A turned glyph's bar stays along the line,
+            // and its pen without the lift of the font's pair.
             let xf = g.xf * g.unturned;
-            let (top, bottom) = ((xf * Point::new(0.0, -offset)).y, (xf * Point::new(0.0, -offset + thickness)).y);
+            let pen = g.pivot + Vec2::new(0.0, g.pair_rise);
+            let at = |units: f64| match inline_em {
+                Some(em) => (xf * pen).y + units * em / face.units_per_em(),
+                None => (xf * (pen + Vec2::new(0.0, units))).y,
+            };
+            let (top, bottom) = (at(-offset), at(-offset + thickness));
             let bar = Rect::new(x0, top.min(bottom), x1, top.max(bottom));
             if bar.width() > 0.0 && bar.height() > 0.0 && bar.width().is_finite() && bar.height().is_finite() {
                 out.push((g.run, bar));
@@ -758,10 +772,15 @@ pub(crate) fn layout_faces_per_call(db: &FontDb, t: &TextObject) -> TextLayout {
 
 #[cfg(test)]
 pub(crate) fn layout_with_ruby_work_limit(db: &FontDb, t: &TextObject, opts: &LayoutOptions, limit: usize) -> TextLayout {
+    with_ruby_work_limit(limit, || layout_with(db, t, opts))
+}
+
+#[cfg(test)]
+pub(crate) fn with_ruby_work_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
     let prior = RUBY_WORK_LIMIT.with(|cell| cell.replace(Some(limit)));
-    let layout = layout_with(db, t, opts);
+    let result = f();
     RUBY_WORK_LIMIT.with(|cell| cell.set(prior));
-    layout
+    result
 }
 
 /// One layout pass, without fitting. Warichu runs are set at their Warichu Settings Scale of
@@ -776,6 +795,7 @@ fn layout_once(db: &FontDb, t: &TextObject, opts: &LayoutOptions) -> MeasuredLay
     let original = |run: &mut usize| *run = from.get(*run).copied().unwrap_or(*run);
     l.glyphs.iter_mut().chain(l.ruby.iter_mut()).for_each(|g| original(&mut g.run));
     l.inlines.iter_mut().for_each(|i| original(&mut i.run));
+    l.ruby_readings.iter_mut().for_each(|r| original(&mut r.run));
     let mut run_ink: Vec<Option<Rect>> = vec![None; t.runs.len()];
     for (mut run, bounds) in std::mem::take(&mut l.run_ink_bounds).into_iter().enumerate() {
         original(&mut run);

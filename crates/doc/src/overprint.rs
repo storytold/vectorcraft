@@ -2,16 +2,22 @@
 //! over the inks below instead of knocking them out ([`crate::FillLayer::overprint`]).
 //! Edit → Edit Colors → Overprint Black sets it on black fills and strokes ([`OverprintBlack`]).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientStop, Paint};
 
-use crate::{Document, ImageBlob, Node, NodeId, NodeKind};
+use crate::{AppearanceItem, Document, ImageBlob, Node, NodeId, NodeKind, StrokeLayer};
 
 /// `Document.unknown` key of files from before per-fill/stroke overprint: the ids of objects
 /// marked Overprint Black ([`Document::migrate_overprint_black`]).
 pub const LEGACY_OVERPRINT_KEY: &str = "overprintBlack";
+
+/// The most objects of symbol art that [`Document::used_placements`] looks at as instances repaint it. Instances in one
+/// another multiply the looks of an art; past this it is looked at as its symbol has it.
+const MAX_CHANGED_OBJECTS: usize = 100_000;
 
 /// Black ink of at least `min_k` (0..1): CMYK with that much K and, unless `rich`, no cyan,
 /// magenta or yellow; or a grey that dark. RGB and Lab colours are never black ink.
@@ -209,6 +215,14 @@ pub fn image_row_draws(i: &crate::AppearanceItem) -> bool {
 /// Normal blend, and not a white that `discard_white` knocks out ([`DiscardWhite::discards`]).
 fn darkens(overprint: bool, blend: BlendMode, paint: &Paint, discard_white: &DiscardWhite) -> bool {
     overprint && blend == BlendMode::Normal && !discard_white.discards(paint)
+}
+
+/// Whether a file that keeps overprints marks an overprinting fill or stroke of blend mode `mode`, or the
+/// overprinting color of an image in it. The canvas draws one in another mode than Normal in that mode
+/// only. Spot inks take some modes as Normal ([`BlendMode::on_spot_ink`]), and there the paint
+/// still overprints them.
+pub fn mode_overprints(mode: BlendMode) -> bool {
+    mode.on_spot_ink() == BlendMode::Normal
 }
 
 /// The effects that only move or reshape what an object draws, keeping its own colors, besides
@@ -505,6 +519,12 @@ impl DiscardWhite {
         Self { on: doc.setup.discard_white_overprint, spot_inks: doc.spot_ink_names().into_iter().filter(|n| spot(n)).collect() }
     }
 
+    /// The setting `on`, that of the document which shows or prints placed file `file`, with the file's
+    /// spot inks.
+    pub fn in_file(on: bool, file: &Document) -> Self {
+        Self { on, ..Self::of(file) }
+    }
+
     /// The setting `on`, with no spot inks.
     pub fn new(on: bool) -> Self {
         Self { on, spot_inks: BTreeSet::new() }
@@ -541,70 +561,122 @@ impl Document {
     /// documents counts once it is read ([`Document::with_placed_art`]); that of brushes and
     /// opacity masks isn't looked at.
     pub fn has_overprint(&self) -> bool {
+        self.any_used_art(false, |_, _, _| vec![], |n| has_own_overprint_flags(n, true, true, false))
+    }
+
+    /// As [`Self::has_overprint`], for what a file that keeps overprints marks. It leaves out the fills,
+    /// strokes and image colors that only blend ([`mode_overprints`]) or paint nothing, and the whites that
+    /// Discard White Overprint knocks out ([`DiscardWhite::discards`]). It looks at the art of the brushes
+    /// that strokes draw with too. Hidden art counts only where drawing can use it. `brush_art` gives the tiles that a
+    /// stroke draws with its brush, from the file placed under the first argument, if any, with any
+    /// omitted symbol instances and pattern paints removed. A tile in colors of the stroke is an owned
+    /// copy, and `brush_art` gives each such copy once.
+    pub fn has_marked_overprint<'a>(&'a self, brush_art: impl Fn(Option<&str>, &Node, &StrokeLayer) -> Vec<Cow<'a, Node>>) -> bool {
+        let white = DiscardWhite::of(self);
+        self.any_used_art(true, brush_art, |n| marks_overprint(n, &white))
+    }
+
+    /// Whether `test` holds for the art of a layer, or of a symbol, pattern, placed file or brush (in
+    /// `brush_art`) it uses.
+    fn any_used_art<'a>(
+        &'a self,
+        visible_only: bool,
+        brush_art: impl Fn(Option<&str>, &Node, &StrokeLayer) -> Vec<Cow<'a, Node>>,
+        test: impl Fn(&Node) -> bool,
+    ) -> bool {
         let mut found = false;
         let stop = |art: &Node| {
-            found = overprints_anywhere(art, true, true) || art.has_overprint();
+            found = test(art);
             found
         };
-        self.used_placements(|_, _| vec![], stop);
+        self.used_placements(visible_only, brush_art, stop);
         found
     }
 
     /// Calls `stop` with the art of the layers, of the symbols and patterns it uses and of the files
-    /// placed in it, each once, until it returns true. Gives the keys of the placed files found.
+    /// placed in it, one node at a time until it returns true. Gives the keys of the placed files found.
     ///
-    /// `brush_art` gives the art of the brush a stroke names, with names as this document has them,
-    /// to look at too: the first name is the key of the placed file whose brush it is, if any.
+    /// `brush_art` gives the art that a stroke of an object draws with its brush, with names as this
+    /// document has them, to look at too: the first argument is the key of the placed file whose brush
+    /// it is, if any. Borrowed art is looked at once, and owned art each time it is given. With
+    /// `visible_only`, hidden objects and what only they use are left out, except where the steps of a blend
+    /// can show them, and so are the members of a compound path, which paints them with its own fills and
+    /// strokes. The art of a symbol is then given as each instance paints it, once for the same changes, up
+    /// to [`MAX_CHANGED_OBJECTS`].
     pub(crate) fn used_placements<'a>(
         &'a self,
-        brush_art: impl Fn(Option<&str>, &str) -> Vec<&'a Node>,
+        visible_only: bool,
+        brush_art: impl Fn(Option<&str>, &Node, &StrokeLayer) -> Vec<Cow<'a, Node>>,
         mut stop: impl FnMut(&Node) -> bool,
     ) -> BTreeSet<String> {
-        // Art, with what comes before the names it uses in this document and the key of the file whose
-        // names it has: the art of a placed document has the names its own file gives them, unless
-        // this document replaced it.
-        let mut waiting: Vec<(&Node, String, Option<String>)> = self.layers.iter().map(|l| (l.as_ref(), String::new(), None)).collect();
-        let (mut used, mut read, mut brushes) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        while let Some((art, prefix, file)) = waiting.pop() {
-            if stop(art) {
-                break;
+        let mut waiting: Vec<_> = self.layers.iter().map(|l| PendingArt::new(l)).collect();
+        // Brush art is known by its address: strokes can draw with other tiles of one brush.
+        let (mut used, mut read, mut tiles) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::<*const Node>::new());
+        // Each symbol is counted once, however many instances repaint it.
+        let (mut changed_left, mut sizes) = (MAX_CHANGED_OBJECTS, BTreeMap::new());
+        while let Some(PendingArt { art, prefix, file, force, strips_brushes }) = waiting.pop() {
+            if visible_only && !force && !art.visible {
+                continue;
             }
-            art.walk(&mut |n| {
+            let result = walk_used_art(&art, visible_only, false, &mut |n| {
+                if stop(n) {
+                    return ControlFlow::Break(());
+                }
                 if let NodeKind::PlacedDocument(p) = &n.kind {
                     let key = format!("{prefix}{}", p.key);
                     if let Some((art, prefix)) = self.mounted_art(&key).filter(|_| read.insert(key.clone())) {
                         let file = (!prefix.is_empty()).then_some(key);
-                        waiting.push((art.as_ref(), prefix, file));
+                        waiting.push(PendingArt { prefix, file, ..PendingArt::new(art) });
                     }
                 }
                 let (runs, type_path) = match &n.kind {
                     NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_appearance()),
                     _ => (&[][..], None),
                 };
-                for row in n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)) {
-                    let stroke = match row {
-                        crate::AppearanceItem::Stroke(stroke) if stroke.visible && stroke.width > 0.0 => stroke,
-                        _ => continue,
-                    };
-                    let Some(name) = stroke.brush.as_deref() else { continue };
+                let rows = n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items));
+                for stroke in rows.filter(|_| !strips_brushes).filter_map(brushed_stroke) {
                     let owner = stroke.brush_placement.as_deref().or(file.as_deref());
-                    if brushes.insert((owner.map(str::to_owned), name.to_owned())) {
-                        waiting.extend(brush_art(owner, name).into_iter().map(|art| (art, String::new(), None)));
-                    }
+                    let unseen = brush_art(owner, n, stroke).into_iter().filter(|art| match art {
+                        Cow::Borrowed(art) => tiles.insert(std::ptr::from_ref(*art)),
+                        Cow::Owned(_) => true,
+                    });
+                    waiting.extend(unseen.map(|art| PendingArt {
+                        art,
+                        prefix: String::new(),
+                        file: None,
+                        force: false,
+                        strips_brushes: visible_only,
+                    }));
                 }
                 let inline = runs.iter().filter_map(|r| r.inline.as_ref()).map(|a| (false, a.symbol.as_str()));
                 let overrides = crate::swatches::override_paints(n).filter_map(crate::depth::pattern_used);
+                let changes = if visible_only { instance_changes(n) } else { None };
                 for (pattern, name) in crate::depth::uses(n).chain(inline).chain(overrides) {
                     let name = format!("{prefix}{name}");
                     if pattern {
-                        let def = self.pattern(&name).filter(|_| used.insert((pattern, name.clone())));
-                        waiting.extend(def.into_iter().flat_map(|p| &p.art).map(|a| (a.as_ref(), String::new(), None)));
+                        let def = self.pattern(&name).filter(|_| used.insert((pattern, name.clone(), None)));
+                        waiting.extend(def.into_iter().flat_map(|p| &p.art).map(|a| PendingArt::new(a)));
                     } else {
-                        let def = self.symbol(&name).filter(|_| used.insert((pattern, name.clone())));
-                        waiting.extend(def.map(|s| (s.art.as_ref(), String::new(), None)));
+                        let Some(def) = self.symbol(&name) else { continue };
+                        let size = changes.as_ref().map(|_| *sizes.entry(std::ptr::from_ref(def)).or_insert_with(|| def.art.count().max(1)));
+                        let size = size.filter(|size| *size <= changed_left);
+                        if !used.insert((pattern, name, changes.clone().filter(|_| size.is_some()))) {
+                            continue;
+                        }
+                        // A symbol instance draws its definition's root even when that root is hidden.
+                        let mut pending = PendingArt { force: true, ..PendingArt::new(&def.art) };
+                        if let Some(size) = size {
+                            changed_left -= size;
+                            pending.art = Cow::Owned(changed_art(&def.art, n, &prefix));
+                        }
+                        waiting.push(pending);
                     }
                 }
+                ControlFlow::Continue(())
             });
+            if result.is_break() {
+                break;
+            }
         }
         read
     }
@@ -626,6 +698,75 @@ impl Document {
     }
 }
 
+/// Art that [`Document::used_placements`] has yet to look at.
+struct PendingArt<'a> {
+    art: Cow<'a, Node>,
+    /// What comes before the names the art uses in this document: the art of a placed document has the
+    /// names its own file gives them, unless this document replaced it.
+    prefix: String,
+    /// The key of the placed file whose names the art has.
+    file: Option<String>,
+    /// Whether the art is drawn when its root is hidden.
+    force: bool,
+    /// Whether its own strokes draw without the brushes they name, as in the tile of a brush. Resources
+    /// that it names draw with theirs.
+    strips_brushes: bool,
+}
+
+impl<'a> PendingArt<'a> {
+    fn new(art: &'a Node) -> Self {
+        Self { art: Cow::Borrowed(art), prefix: String::new(), file: None, force: false, strips_brushes: false }
+    }
+}
+
+/// What tells the art of symbol instance `n` apart from that of other instances of the symbol: its own changes to the
+/// parts, its stain and its Repeater color. `None` for an instance that shows the art as the symbol has it, and for other
+/// objects.
+fn instance_changes(n: &Node) -> Option<String> {
+    let NodeKind::SymbolInstance { .. } = n.kind else { return None };
+    let extras = n.extras();
+    let stain = crate::symbol_overrides::stain(n).and_then(|(_, amount)| Some((&n.appearance.fill()?.paint, amount)));
+    let changed = !extras.symbol_overrides.is_empty() || stain.is_some() || extras.repeater_color.is_some();
+    changed.then(|| format!("{:?}", (&extras.symbol_overrides, stain, &extras.repeater_color)))
+}
+
+/// Symbol art `art` as instance `n` shows it ([`crate::symbol_overrides::instance_art`]). The patterns that the instance
+/// gives it get `prefix` before their names, as the art around the instance is named.
+fn changed_art(art: &Node, n: &Node, prefix: &str) -> Node {
+    if prefix.is_empty() {
+        return crate::symbol_overrides::instance_art(art, n);
+    }
+    let mut n = n.clone();
+    for paint in n.extras_mut().symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten() {
+        if let Paint::Pattern { pattern, .. } = paint {
+            pattern.insert_str(0, prefix);
+        }
+    }
+    crate::symbol_overrides::instance_art(art, &n)
+}
+
+/// The stroke of `row`, when it is shown, has a width and names a brush.
+fn brushed_stroke(row: &crate::AppearanceItem) -> Option<&StrokeLayer> {
+    match row {
+        crate::AppearanceItem::Stroke(stroke) if stroke.visible && stroke.width > 0.0 && stroke.brush.is_some() => Some(stroke),
+        _ => None,
+    }
+}
+
+/// Visits a root and its descendants, following hidden blend keys when they can supply drawn steps. With
+/// `visible_only`, the members of a compound path are not visited: their own fills and strokes don't paint.
+fn walk_used_art<'a>(n: &'a Node, visible_only: bool, in_blend: bool, visit: &mut impl FnMut(&'a Node) -> ControlFlow<()>) -> ControlFlow<()> {
+    visit(n)?;
+    if visible_only && matches!(n.kind, NodeKind::Compound { .. }) {
+        return ControlFlow::Continue(());
+    }
+    let in_blend = visible_only && crate::live::shows_hidden_members(n, in_blend);
+    for child in n.children().into_iter().flatten().filter(|c| !visible_only || c.visible || in_blend) {
+        walk_used_art(child, visible_only, in_blend, visit)?;
+    }
+    ControlFlow::Continue(())
+}
+
 /// Whether any fill, stroke, character or image color within `n`'s subtree is set to overprint.
 pub fn any_overprints(n: &Node) -> bool {
     overprints_anywhere(n, true, true)
@@ -637,6 +778,11 @@ fn overprints_anywhere(n: &Node, images: bool, characters: bool) -> bool {
 }
 
 fn has_overprint_flags(n: &Node, images: bool, characters: bool, stored_type_paths: bool) -> bool {
+    has_own_overprint_flags(n, images, characters, stored_type_paths)
+        || n.children().is_some_and(|c| c.iter().any(|c| has_overprint_flags(c, images, characters, stored_type_paths)))
+}
+
+fn has_own_overprint_flags(n: &Node, images: bool, characters: bool, stored_type_paths: bool) -> bool {
     n.appearance.items.iter().any(|i| i.overprint())
         || (images && n.extras().colorize_overprint)
         || matches!(&n.kind, NodeKind::Text(t) if {
@@ -644,7 +790,191 @@ fn has_overprint_flags(n: &Node, images: bool, characters: bool, stored_type_pat
             appearance.is_some_and(|a| a.items.iter().any(|i| i.overprint()))
                 || (characters && t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
         })
-        || n.children().is_some_and(|c| c.iter().any(|c| has_overprint_flags(c, images, characters, stored_type_paths)))
+}
+
+/// Whether a file that keeps overprints marks any paint of `n` itself ([`mode_overprints`]). Characters
+/// have no blend mode of their own. A paint of None, a fill or stroke at 0%, a stroke without a width and a
+/// white that `white` discards are not marked, nor is the paper white of an image, which puts no ink down.
+fn marks_overprint(n: &Node, white: &DiscardWhite) -> bool {
+    let paints = |p: &Paint| !p.is_none() && !white.discards(p);
+    let row = |i: &crate::AppearanceItem| {
+        let drawn = !matches!(i, crate::AppearanceItem::Stroke(s) if s.width <= 0.0);
+        drawn && i.visible() && i.opacity() > 0.0 && i.overprint() && mode_overprints(i.blend()) && paints(i.paint())
+    };
+    let image = || n.extras().colorize.as_deref().is_some_and(|p| !white.paper_white(p));
+    n.appearance.items.iter().any(row)
+        || (n.colorize_overprints() && mode_overprints(n.blend) && image())
+        || matches!(&n.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(|a| a.items.iter().any(row))
+            || t.runs.iter().map(|r| &r.style).any(|c| (c.overprint_fill && paints(&c.fill))
+                || (c.overprint_stroke && c.has_stroke() && paints(&c.stroke))))
+}
+
+/// Whether `n`, a member of a knockout group or page that is not its clipping path, knocks out the
+/// members below it as one element, by the shape of what it paints. Not a group whose members do
+/// so themselves ([`Node::passes_knockout_through`]), a template layer, a guide or a piece of a
+/// mesh-warped image, which knocks out its outline. A layer that does not print knocks out only with
+/// `non_printing`, for output that draws such layers too.
+pub fn knocks_out_as_painted(n: &Node, non_printing: bool) -> bool {
+    let paints = match n.kind {
+        NodeKind::RulerGuide { .. } | NodeKind::Path { guide: true, .. } => false,
+        NodeKind::Layer { template, printable, .. } => (printable || non_printing) && !template,
+        _ => true,
+    };
+    n.visible && paints && !n.passes_knockout_through() && n.knockout_outline().is_none()
+}
+
+/// The knockout shape of element `whole` of a knockout group, as a group that knocks out what is
+/// below it and paints nothing: it is isolated and at 0% opacity ([`only_knocks_out`]). `whole` in it
+/// knocks out instead of overprinting, at full opacity without its opacity mask unless these define
+/// its shape ([`Node::knockout_shape`]). `drawn` is `whole` without the paint left out: what the paint
+/// it still has knocks out is not in the shape ([`leave_out_paint_of`]).
+pub fn knockout_shape_of(whole: &Arc<Node>, drawn: &Node) -> Node {
+    let mut shape = whole.clone();
+    leave_out_paint_of(&mut shape, drawn);
+    clear_overprints(&mut shape);
+    let n = Arc::make_mut(&mut shape);
+    n.blend = BlendMode::Normal;
+    if !n.knockout_shape {
+        n.opacity = 1.0;
+        if n.extras().mask.is_some() {
+            n.extras_mut().mask = None;
+        }
+    }
+    let mut group = Node::group(whole.id, vec![shape]);
+    (group.opacity, group.isolate) = (0.0, true);
+    group
+}
+
+/// Take the paint of `drawn` off `shape`, the same object with more paint: a translucent fill that is
+/// in both would knock out what is below it twice. Art made from the whole object keeps its paint: an
+/// object with visible effects that draw from its paint ([`draws_from_paints`]), a brushed stroke, a
+/// pattern paint, a symbol instance, a live blend or a repeat. Strokes that an effect follows
+/// ([`follows_strokes`]) are hidden instead, and those of characters stay.
+pub fn leave_out_paint_of(shape: &mut Arc<Node>, drawn: &Node) {
+    leave_out_paint_in(shape, drawn, false, false);
+}
+
+/// Whether one of `effects` draws from the paints of the art, as a shadow or a blur does, and not only
+/// moves or reshapes it ([`reshapes_only`]). Convert to Shape does too with its option `onArt`: the size of its
+/// shape is that of the area that is painted.
+pub fn draws_from_paints(effects: &[crate::Effect]) -> bool {
+    let on_art = |e: &crate::Effect| crate::random_transform::flag(&e.params, crate::appearance::ON_ART, false);
+    let sized_by_paint = |e: &crate::Effect| e.id.starts_with("convertToShape.") && on_art(e);
+    effects.iter().any(|e| e.visible && (!reshapes_only(&e.id) || sized_by_paint(e)))
+}
+
+/// Whether the shape of what `look` draws depends on which of its strokes have paint: with an effect that
+/// measures them (`strokeBounds`), or an Outline Stroke effect on the object or on a visible fill, which
+/// outlines the object's own stroke.
+pub fn follows_strokes(look: &crate::Appearance) -> bool {
+    let outlines = |e: &crate::Effect| e.visible && e.id == "path.outlineStroke";
+    let measures = |e: &crate::Effect| e.visible && crate::random_transform::flag(&e.params, "strokeBounds", false);
+    look.effects.iter().any(|e| outlines(e) || measures(e))
+        || look.items.iter().any(|item| item.is_fill() && item.visible() && item.effects().iter().any(outlines))
+}
+
+/// Draw a fill or stroke no more. It loses its paint, except a stroke that an effect follows
+/// ([`follows_strokes`]): that one is hidden and still measured.
+pub fn leave_out_item(item: &mut AppearanceItem, followed: bool) {
+    match item {
+        AppearanceItem::Stroke(s) if followed => {
+            s.measure_in_clip_fill |= s.visible;
+            s.visible = false;
+        }
+        _ => *item.paint_mut() = Paint::None,
+    }
+}
+
+/// [`leave_out_paint_of`], in a group or layer that visible effects reshape when `reshaped`: they measure
+/// its visible members, so an image there gets an opacity of 0% instead of being hidden. With
+/// `strokes_followed`, one of those effects follows the strokes.
+fn leave_out_paint_in(shape: &mut Arc<Node>, drawn: &Node, reshaped: bool, strokes_followed: bool) {
+    let plain = match &shape.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::Layer { .. } => true,
+        NodeKind::Group { .. } => !shape.is_compound_shape() && shape.extras().shaper.is_none(),
+        _ => false,
+    };
+    if !plain || draws_from_paints(&shape.appearance.effects) || shape.id != drawn.id {
+        return;
+    }
+    let strokes_followed = strokes_followed || follows_strokes(&shape.appearance);
+    let same = |whole: &Paint, left: &Paint| whole == left && !matches!(whole, Paint::Pattern { .. });
+    let n = Arc::make_mut(shape);
+    if matches!(n.kind, NodeKind::Image(_)) {
+        // Its rows can give its pixels their color, so they stay together.
+        if drawn.visible && n.appearance == drawn.appearance {
+            if reshaped {
+                n.opacity = 0.0;
+            } else {
+                n.visible = false;
+            }
+        }
+        return;
+    }
+    let rows = |items: &mut Vec<AppearanceItem>, left: &[AppearanceItem], followed: bool| {
+        for (it, left) in items.iter_mut().zip(left) {
+            let made = draws_from_paints(it.effects()) || matches!(it, AppearanceItem::Stroke(s) if s.brush.is_some());
+            if !made && it.visible() == left.visible() && same(it.paint(), left.paint()) {
+                leave_out_item(it, followed);
+            }
+        }
+    };
+    rows(&mut n.appearance.items, &drawn.appearance.items, strokes_followed);
+    if let (NodeKind::Text(t), NodeKind::Text(left)) = (&mut n.kind, &drawn.kind) {
+        if let (Some(path), Some(left)) = (t.type_path_paint.as_deref_mut(), left.type_path_paint.as_deref())
+            && !draws_from_paints(&path.effects)
+        {
+            let followed = strokes_followed || follows_strokes(path);
+            rows(&mut path.items, &left.items, followed);
+        }
+        for (style, left) in t.runs.iter_mut().zip(&left.runs).map(|(r, left)| (&mut r.style, &left.style)) {
+            if same(&style.fill, &left.fill) {
+                style.fill = Paint::None;
+            }
+            if !strokes_followed && same(&style.stroke, &left.stroke) {
+                style.stroke = Paint::None;
+            }
+        }
+    }
+    if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+        let reshaped = reshaped || n.appearance.effects.iter().any(|e| e.visible);
+        for (c, left) in n.children_mut().into_iter().flatten().zip(drawn.children().into_iter().flatten()) {
+            leave_out_paint_in(c, left, reshaped, strokes_followed);
+        }
+    }
+}
+
+/// Whether `n` is a group that paints nothing and only knocks out, as [`knockout_shape_of`] makes.
+pub fn only_knocks_out(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { clip: false, .. }) && n.isolate && n.opacity <= 0.0
+}
+
+/// Element `n` of a knockout group above `shape` ([`knockout_shape_of`]), for an element that is
+/// drawn without some of its paint: that paint then knocks out the members below `n`, and the
+/// backdrop of the knockout group shows there. The two are in a plain group, a layer for a layer, whose
+/// members are elements of the knockout group themselves. It has the id of `n`.
+pub fn over_knockout_shape(n: Arc<Node>, shape: Arc<Node>) -> Node {
+    let id = n.id;
+    let color = match n.kind {
+        NodeKind::Layer { color, .. } => Some(color),
+        _ => None,
+    };
+    let members = vec![shape, n];
+    let Some(color) = color else { return Node::group(id, members) };
+    let mut layer = Node::layer(id, "", color);
+    layer.name = None;
+    if let Some(children) = layer.children_mut() {
+        *children = members;
+    }
+    layer
+}
+
+/// The element that `n` holds above its knockout shape when [`over_knockout_shape`] made it, else `n`.
+pub fn over_its_knockout_shape(n: &Arc<Node>) -> &Arc<Node> {
+    match n.children().map(Vec::as_slice) {
+        Some([shape, element]) if element.id == n.id && only_knocks_out(shape) => element,
+        _ => n,
+    }
 }
 
 /// Stop every fill and stroke of `a`'s subtree overprinting (characters' too), copying only the
@@ -708,6 +1038,40 @@ mod tests {
         assert!(is_black_ink(&Color::cmyk(0.0, 0.0, 0.0, 0.8), 0.75, false) && !is_black_ink(&Color::cmyk(0.0, 0.0, 0.0, 0.8), 0.9, false));
         assert!(is_black_ink(&Color::gray(1.0), 1.0, false));
         assert!(!is_black_ink(&Color::rgb(0.0, 0.0, 0.0), 1.0, true), "RGB black is not ink");
+    }
+
+    /// Two stained instances of a symbol in each of 20 symbols in one another would give the innermost art a million looks.
+    #[test]
+    fn repainted_symbols_in_one_another_are_looked_at_up_to_a_limit() {
+        let stained = |symbol: String, paint: Paint| {
+            let mut n = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::IDENTITY });
+            n.appearance.set_fill(paint);
+            n.appearance.fill_mut().unwrap().opacity = 0.5;
+            n
+        };
+        let mut d = Document::new(100.0, 100.0);
+        let leaf = Node::path(NodeId(0), Default::default(), Appearance::basic(cmyk(0.0, 0.0, 0.0, 0.0), Paint::None, 0.0));
+        d.symbols.push(crate::Symbol { dynamic: false, name: "0".into(), art: std::sync::Arc::new(leaf) });
+        for level in 1..=20 {
+            let inner = format!("{}", level - 1);
+            let pair = [cmyk(1.0, 0.0, 0.0, 0.0), cmyk(0.0, 1.0, 0.0, 0.0)].map(|paint| std::sync::Arc::new(stained(inner.clone(), paint)));
+            let art = Node::group(NodeId(0), pair.to_vec());
+            d.symbols.push(crate::Symbol { dynamic: false, name: format!("{level}"), art: std::sync::Arc::new(art) });
+        }
+        let mut top = stained("20".into(), cmyk(0.0, 0.0, 1.0, 0.0));
+        top.id = d.alloc_id();
+        d.insert(d.default_layer(), 0, top).unwrap();
+        let mut looked = 0;
+        d.used_placements(
+            true,
+            |_, _, _| vec![],
+            |_| {
+                looked += 1;
+                false
+            },
+        );
+        // The symbols' own art and one symbol past the limit are looked at too.
+        assert!((MAX_CHANGED_OBJECTS / 2..MAX_CHANGED_OBJECTS + 100).contains(&looked), "{looked}");
     }
 
     #[test]
@@ -1185,6 +1549,179 @@ mod tests {
         let na = d.node(a).unwrap();
         assert!(na.appearance.fill().unwrap().overprint && !na.appearance.stroke().unwrap().overprint, "the black fill, not the cyan stroke");
         assert!(!d.node(b).unwrap().has_overprint(), "objects not listed keep knocking out");
+    }
+
+    #[test]
+    fn an_element_over_its_knockout_shape_stays_an_element_of_the_group() {
+        let yellow = || {
+            let mut n = Node::path(NodeId(5), Default::default(), Appearance::basic(cmyk(0.0, 0.0, 1.0, 0.0), Paint::None, 1.0));
+            n.appearance.fill_mut().unwrap().overprint = true;
+            (n.opacity, n.blend) = (0.5, BlendMode::Multiply);
+            n
+        };
+        let mut layer = Node::layer(NodeId(6), "Top", crate::LayerColor::Preset(0));
+        layer.blend = BlendMode::Multiply;
+        layer.children_mut().unwrap().push(Arc::new(yellow()));
+        for element in [Arc::new(yellow()), Arc::new(layer)] {
+            let mut left = element.clone();
+            let n = match element.kind {
+                NodeKind::Layer { .. } => Arc::make_mut(&mut Arc::make_mut(&mut left).children_mut().unwrap()[0]),
+                _ => Arc::make_mut(&mut left),
+            };
+            *n.appearance.items[0].paint_mut() = Paint::None;
+            let shape = Arc::new(knockout_shape_of(&element, &left));
+            assert!(only_knocks_out(&shape));
+            let drawn = &shape.children().unwrap()[0];
+            assert_eq!((drawn.opacity, drawn.blend, any_overprints(drawn)), (1.0, BlendMode::Normal, false));
+            let around = Arc::new(over_knockout_shape(element.clone(), shape.clone()));
+            assert_eq!(matches!(around.kind, NodeKind::Layer { .. }), matches!(element.kind, NodeKind::Layer { .. }));
+            let elements = Node::knockout_elements(std::slice::from_ref(&around));
+            assert_eq!(elements.len(), 2);
+            assert!(Arc::ptr_eq(elements[0], &shape) && Arc::ptr_eq(elements[1], &element));
+            assert!(Arc::ptr_eq(over_its_knockout_shape(&around), &element) && Arc::ptr_eq(over_its_knockout_shape(&element), &element));
+        }
+        // An opacity that defines the shape stays.
+        let left = Node::path(NodeId(5), Default::default(), Appearance::basic(Paint::None, Paint::None, 1.0));
+        let shape = knockout_shape_of(&Arc::new(Node { knockout_shape: true, ..yellow() }), &left);
+        assert_eq!(shape.children().unwrap()[0].opacity, 0.5);
+    }
+
+    /// A shape keeps the paint left out and the paint a visible effect needs: one that draws from it, or that
+    /// follows the strokes. An effect that only moves or reshapes the object needs none.
+    #[test]
+    fn a_knockout_shape_holds_only_the_paint_left_out() {
+        let (black, yellow) = (cmyk(0.0, 0.0, 0.0, 0.5), cmyk(0.0, 0.0, 1.0, 0.0));
+        let both = Node::path(NodeId(5), Default::default(), Appearance::basic(black.clone(), yellow.clone(), 4.0));
+        let mut left = both.clone();
+        left.appearance.stroke_mut().unwrap().paint = Paint::None;
+        let paints = |whole: &Node, left: &Node| {
+            let shape = knockout_shape_of(&Arc::new(whole.clone()), left);
+            let look = &shape.children().unwrap()[0].appearance;
+            let stroke = look.stroke().unwrap();
+            // A stroke that is only measured is hidden.
+            assert_eq!(stroke.visible, !stroke.measure_in_clip_fill);
+            ([look.fill().unwrap().paint.clone(), stroke.paint.clone()], !stroke.visible)
+        };
+        assert_eq!(paints(&both, &left), ([Paint::None, yellow.clone()], false));
+        let mut without_fill = both.clone();
+        without_fill.appearance.fill_mut().unwrap().paint = Paint::None;
+        assert_eq!(paints(&both, &without_fill), ([black.clone(), Paint::None], false));
+        // Whether an effect on the object needs the fill and the stroke, and whether one on the fill does.
+        let (no, yes) = (serde_json::json!(false), serde_json::json!(true));
+        let number = serde_json::json!(1);
+        let cases = [
+            ("dropShadow", &no, false, [false, false], [false, false]),
+            ("dropShadow", &no, true, [true, true], [true, false]),
+            ("distort.transform", &no, true, [false, false], [false, false]),
+            ("distort.twist", &no, true, [false, false], [false, false]),
+            ("distort.twist", &yes, true, [false, true], [false, false]),
+            ("distort.twist", &number, true, [false, true], [false, false]),
+            ("path.outlineStroke", &no, true, [false, true], [false, true]),
+        ];
+        for (id, measures_strokes, visible, on_object, on_fill) in cases {
+            let effect = crate::Effect { id: id.into(), params: serde_json::json!({"strokeBounds": measures_strokes}), visible };
+            for (to_fill, [needs_fill, needs_stroke]) in [(false, on_object), (true, on_fill)] {
+                let [whole, no_stroke, no_fill] = [&both, &left, &without_fill].map(|n| {
+                    let mut n = n.clone();
+                    let effects = if to_fill { &mut n.appearance.fill_mut().unwrap().effects } else { &mut n.appearance.effects };
+                    effects.push(effect.clone());
+                    n
+                });
+                let what = format!("{id}, strokeBounds {measures_strokes}, visible {visible}, on the fill {to_fill}");
+                let fill = if needs_fill { black.clone() } else { Paint::None };
+                assert_eq!(paints(&whole, &no_stroke), ([fill, yellow.clone()], false), "{what}");
+                // A shadow keeps the stroke. An effect that follows it only measures it.
+                let measured = needs_stroke && id != "dropShadow";
+                let stroke = if needs_stroke { yellow.clone() } else { Paint::None };
+                assert_eq!(paints(&whole, &no_fill), ([black.clone(), stroke], measured), "{what}");
+                if measured {
+                    // The object that is drawn can have lost the stroke in the same way.
+                    let mut hidden = whole.clone();
+                    leave_out_item(hidden.appearance.items.iter_mut().find(|i| !i.is_fill()).unwrap(), true);
+                    assert_eq!(paints(&whole, &hidden), ([Paint::None, yellow.clone()], false), "{what}");
+                }
+            }
+        }
+        // Convert to Shape sizes its shape by the area that is painted, with its option.
+        for (on_art, needs) in [(false, false), (true, true)] {
+            let params = serde_json::json!({"onArt": on_art});
+            let effect = crate::Effect { id: "convertToShape.rectangle".into(), params, visible: true };
+            let [whole, part] = [&both, &without_fill].map(|n| {
+                let mut n = n.clone();
+                n.appearance.effects.push(effect.clone());
+                n
+            });
+            let stroke = if needs { yellow.clone() } else { Paint::None };
+            assert_eq!(paints(&whole, &part), ([black.clone(), stroke], false), "onArt {on_art}");
+        }
+        // An Outline Stroke on a fill that is hidden makes nothing, so the fill needs no stroke.
+        let outline = crate::Effect { id: "path.outlineStroke".into(), params: serde_json::json!({}), visible: true };
+        let [whole, part] = [&both, &without_fill].map(|n| {
+            let mut n = n.clone();
+            let mut hidden = n.appearance.fill().unwrap().clone();
+            hidden.effects.push(outline.clone());
+            hidden.visible = false;
+            n.appearance.items.push(AppearanceItem::Fill(hidden));
+            n
+        });
+        let shape = knockout_shape_of(&Arc::new(whole), &part);
+        let look = &shape.children().unwrap()[0].appearance;
+        let strokes: Vec<&Paint> = look.items.iter().filter(|i| !i.is_fill()).map(|i| i.paint()).collect();
+        assert_eq!(strokes, [&Paint::None]);
+        // An effect on a group measures the strokes of its members.
+        let twist = crate::Effect { id: "distort.twist".into(), params: serde_json::json!({"strokeBounds": true}), visible: true };
+        let [whole, part] = [&both, &without_fill].map(|n| {
+            let mut group = Node::group(NodeId(6), vec![Arc::new(n.clone())]);
+            group.appearance.effects.push(twist.clone());
+            group
+        });
+        let shape = knockout_shape_of(&Arc::new(whole), &part);
+        let member = &shape.children().unwrap()[0].children().unwrap()[0].appearance;
+        assert_eq!([&member.fill().unwrap().paint, &member.stroke().unwrap().paint], [&black, &yellow]);
+        assert!(!member.stroke().unwrap().visible && member.stroke().unwrap().measure_in_clip_fill);
+    }
+
+    /// An image that a group still draws leaves the knockout shape of the group. In a group that an effect
+    /// reshapes it keeps its place there, which the effect measures.
+    #[test]
+    fn an_image_in_a_reshaped_group_keeps_its_place_in_the_knockout_shape() {
+        let image = crate::ImageObject {
+            key: "photo".into(),
+            width: 1,
+            height: 1,
+            xf: craft_geom::Affine::scale(100.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let photo = Node::new(NodeId(6), NodeKind::Image(Box::new(image)));
+        for reshaped in [false, true] {
+            let look = Appearance::basic(cmyk(0.0, 0.0, 1.0, 0.0), Paint::None, 0.0);
+            let square = Node::path(NodeId(5), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+            let mut whole = Node::group(NodeId(7), vec![Arc::new(square), Arc::new(photo.clone())]);
+            if reshaped {
+                whole.appearance.effects.push(crate::Effect { id: "distort.twist".into(), params: serde_json::json!({"angle": 30}), visible: true });
+            }
+            let mut drawn = whole.clone();
+            *Arc::make_mut(&mut drawn.children_mut().unwrap()[0]).appearance.items[0].paint_mut() = Paint::None;
+            let shape = knockout_shape_of(&Arc::new(whole), &drawn);
+            let left = &shape.children().unwrap()[0].children().unwrap()[1];
+            assert_eq!((left.visible, left.opacity), if reshaped { (true, 0.0) } else { (false, 1.0) }, "reshaped {reshaped}");
+        }
+    }
+
+    /// An opacity mask stays only when it defines the knockout shape.
+    #[test]
+    fn an_opacity_mask_stays_when_it_defines_the_knockout_shape() {
+        let mut whole = Node::path(NodeId(5), Default::default(), Appearance::basic(cmyk(0.0, 0.0, 1.0, 0.0), Paint::None, 1.0));
+        let drawn = Node::path(whole.id, Default::default(), Appearance::default());
+        let mask = crate::OpacityMask::new(Node::path(NodeId(6), Default::default(), Appearance::default()), true);
+        whole.extras_mut().mask = Some(Box::new(mask.clone()));
+        for knockout_shape in [false, true] {
+            whole.knockout_shape = knockout_shape;
+            let shape = knockout_shape_of(&Arc::new(whole.clone()), &drawn);
+            assert_eq!(shape.children().unwrap()[0].extras().mask.as_deref(), knockout_shape.then_some(&mask));
+        }
     }
 
     #[test]

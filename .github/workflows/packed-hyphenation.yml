@@ -1,6 +1,8 @@
 name: Packed hyphenation
 on:
+  # A label starts a pull request's tests (start-ci.yml).
   pull_request:
+    types: [synchronize, labeled]
     paths:
       - 'crates/text/**'
       - 'crates/pdf/src/tests/realtext.rs'
@@ -22,10 +24,18 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+# Adding a label that starts no tests gets a group of its own, so it never cancels a real run.
 concurrency:
-  group: packed-hyphenation-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: packed-hyphenation-${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name)) && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  # Lets a pull request's tests start once every review thread is resolved.
+  start:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/start-ci.yml
+
   # Runs through the suite's shared gate for its dependency cache. Without a cache, every run
   # compiled vectorcraft-text's and vectorcraft-pdf's test binaries and the workspace crates under
   # them (vectorcraft-engine and vectorcraft-testkit included) from source: 18 minutes on a fast
@@ -34,6 +44,8 @@ jobs:
   # restore it and rebuild only the crates their changes reach.
   packed:
     name: Test hyphenation with Language data
+    needs: start
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     # `cache-replace` below needs `actions: write` to delete the entry a new one replaced.
     permissions:
       contents: read

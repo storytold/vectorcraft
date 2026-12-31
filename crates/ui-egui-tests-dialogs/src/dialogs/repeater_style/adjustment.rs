@@ -13,10 +13,15 @@ mod tests {
 
     /// The window's dialogs over a Grid Repeater of a 20 × 10 source, with Adjustment open on it after `options`.
     fn adjusting(options: Value) -> Panel {
+        adjusting_shape("shape.rectangle", json!({"x": 150, "y": 0, "width": 20, "height": 10}), options)
+    }
+
+    /// [`adjusting`] over a source that the command `shape` draws with `source`.
+    fn adjusting_shape(shape: &str, source: Value, options: Value) -> Panel {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
         app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
-        app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 20, "height": 10})).unwrap();
+        app.run(shape, source).unwrap();
         app.run("select.all", json!({})).unwrap();
         app.run("object.repeater.make", options).unwrap();
         let mut panel = Panel::new(app, |app, ui| {
@@ -137,6 +142,74 @@ mod tests {
         ok(&mut panel);
         assert_eq!((option(&panel, "hexGrid"), option(&panel, "spaceX")), (json!("none"), json!(3.0)));
         assert_eq!(option(&panel, "hexGap"), Value::Null);
+    }
+
+    /// A hex grid that matches its shape replaces a Rotation typed before it.
+    #[test]
+    fn matching_the_shape_replaces_the_rotation() {
+        let hexagon = json!({"cx": 150, "cy": 50, "radius": 10, "rotation": 15});
+        let mut panel = adjusting_shape("shape.polygon", hexagon, json!({}));
+        let undo = steps(&panel);
+        set(&mut panel, "angle", json!(20.0));
+        set(&mut panel, "hexGrid", json!("matchShape"));
+        let shown = |panel: &Panel| (option(panel, "hexGrid"), option(panel, "angle"));
+        let matched = (json!("matchShape"), json!(45.0));
+        assert_eq!(shown(&panel), matched, "the preview");
+        ok(&mut panel);
+        assert_eq!(shown(&panel), matched);
+        assert_eq!(steps(&panel), undo + 1);
+
+        // Choosing None again keeps the angle the match left.
+        reopen(&mut panel);
+        set(&mut panel, "hexGrid", json!("none"));
+        ok(&mut panel);
+        assert_eq!(shown(&panel), (json!("none"), json!(45.0)));
+    }
+
+    /// A new Gap for a shape that is no hexagon any more is refused, so the dialog never shows a match it did not make.
+    #[test]
+    fn a_gap_is_refused_when_the_matched_shape_is_no_hexagon() {
+        let hexagon = json!({"cx": 150, "cy": 50, "radius": 10});
+        let mut panel = adjusting_shape("shape.polygon", hexagon, json!({"hexGrid": "matchShape"}));
+        cancel(&mut panel);
+        {
+            let mut app = panel.app();
+            let id =
+                vectorcraft_doc::NodeId(app.session.execute("object.repeater.info", &json!({})).unwrap()["repeaters"][0]["id"].as_u64().unwrap());
+            let square = app.run("shape.rectangle", json!({"x": 140, "y": 40, "width": 20, "height": 20, "select": false})).unwrap();
+            let square = vectorcraft_doc::NodeId(square["id"].as_u64().unwrap());
+            let kind = app.session.active().unwrap().doc.node(square).unwrap().kind.clone();
+            app.session
+                .edit("Edit Artwork", |doc, _| {
+                    let vectorcraft_doc::NodeKind::Repeat(spec) = &mut doc.node_mut(id).unwrap().kind else { panic!("a Repeater") };
+                    std::sync::Arc::make_mut(&mut spec.source[0]).kind = kind;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        reopen(&mut panel);
+        let undo = steps(&panel);
+        set(&mut panel, "hexGap", json!(3.0));
+        assert_eq!((option(&panel, "hexGrid"), option(&panel, "hexGap")), (json!("matchShape"), json!(0.0)));
+        ok(&mut panel);
+        assert!(is_open(&panel));
+        let held = panel.app().dialogs().unwrap().with(|host| matches!(host.held_state(dialog_id(KEY)), Some(HeldOk::Refused(_))));
+        assert!(held);
+        assert_eq!(steps(&panel), undo);
+        set(&mut panel, "hexGrid", json!("auto"));
+        assert_eq!((option(&panel, "hexGrid"), option(&panel, "hexGap")), (json!("auto"), json!(3.0)));
+    }
+
+    #[test]
+    fn a_gap_edit_keeps_the_angle_and_layout_set_by_a_command() {
+        let hexagon = json!({"cx": 150, "cy": 50, "radius": 10});
+        let mut panel = adjusting_shape("shape.polygon", hexagon, json!({"hexGrid": "matchShape"}));
+        panel.app().run("object.repeater.options", json!({"angle": 20.0})).unwrap();
+        panel.frame();
+        set(&mut panel, "hexGap", json!(3.0));
+        ok(&mut panel);
+        assert!(!is_open(&panel));
+        assert_eq!(["hexGrid", "angle", "hexGap"].map(|key| option(&panel, key)), [json!("auto"), json!(20.0), json!(3.0)]);
     }
 
     /// A command that sets a space turns the hex grid off while the dialog still shows it. An edit to the Gap or to the

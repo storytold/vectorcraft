@@ -278,8 +278,8 @@ pub struct DocState {
     pub action_studio: Arc<vectorcraft_doc::ActionStudio>,
     /// The latest recorded hand-drawn stroke with Keep Selected off.
     pub(crate) pending_stroke: Option<crate::cmd::actionstudio::PendingStroke>,
-    /// View → Show Transparency Grid, per document (saved view state, not undoable).
-    pub transparency_grid: bool,
+    /// The document's explicit transparency grid choice, if set. Saved outside undo history.
+    pub(crate) transparency_grid: Option<bool>,
     /// View → Show Missing Links: transient canvas decoration, never document artwork.
     pub show_missing_links: bool,
     /// Last worker scan, tied to the exact document snapshot it inspected.
@@ -807,13 +807,20 @@ impl DocState {
         self.take_freed_svg_source_targets(previous_next_id);
     }
 
-    /// Take stamps for ordinary IDs freed by restoring an earlier document.
+    /// Take stamps for ordinary IDs freed by restoring an earlier document. Later entries of the Action
+    /// Studio list no longer name the objects that had them.
     pub(crate) fn take_freed_svg_source_targets(&mut self, previous_next_id: u64) -> Vec<(NodeId, u64)> {
         let next_id = self.doc.peek_next_id();
         if next_id >= previous_next_id {
             return Vec::new();
         }
+        vectorcraft_doc::ActionStudio::note_undone(&mut self.action_studio, next_id);
         self.svg_source_targets.extract_if(NodeId(next_id)..NodeId(previous_next_id), |_, _| true).collect()
+    }
+
+    /// The document's transparency grid visibility, inheriting the preference when unset.
+    pub fn transparency_grid_enabled(&self, default: bool) -> bool {
+        self.transparency_grid.unwrap_or(default)
     }
 
     /// Cached missing links still present and visible in the current art. Geometry-only edits
@@ -846,7 +853,7 @@ impl DocState {
         // Saved view state lives here while the document is open (saves write it back).
         let view = doc.last_view.take();
         let action_studio = Arc::new(vectorcraft_doc::ActionStudio::default());
-        let transparency_grid = std::mem::take(&mut doc.transparency_grid);
+        let transparency_grid = doc.transparency_grid.take();
         let saved_open = doc.layers_open.take();
         let layers_open = OpenRows::new(&doc, saved_open);
         // Type not measured yet is measured in the fonts now as the document opens: a document
@@ -1097,7 +1104,8 @@ impl DocState {
     fn measure_art_to_fit(&self, indices: &[usize]) -> bool {
         let art = self.doc.without_template_sublayers();
         let unlocked = indices.iter().filter_map(|i| art.artboards.get(*i)).filter(|a| !a.locked);
-        vectorcraft_render::encode::has_art_on_any(&art, unlocked.map(|a| a.rect))
+        let mut rects = unlocked.map(|a| a.rect).peekable();
+        rects.peek().is_some() && vectorcraft_render::encode::has_art_on_any(&vectorcraft_render::encode::sized_document(&art), rects)
     }
     /// The bounds Fit to Selected Art fits an artboard to: those of the selected objects
     /// ([`objects_art_bounds`]). `None` when they have none.
@@ -1212,7 +1220,7 @@ impl DocState {
 
     /// Record `command` with `params` in the Action Studio list under `label`. `ran_on_stroke` is the
     /// entry of the stroke it ran on. `stroke_art` is the art this command drew or changed, when it is
-    /// itself a hand-drawn stroke with Keep Selected off.
+    /// itself a hand-drawn stroke with Keep Selected off. `made` is what it made ([`vectorcraft_doc::LiveEntry::made`]).
     pub(crate) fn record_live_entry(
         &mut self,
         label: &str,
@@ -1220,9 +1228,10 @@ impl DocState {
         params: serde_json::Value,
         ran_on_stroke: Option<u64>,
         stroke_art: Option<NodeId>,
+        made: Vec<vectorcraft_doc::MadeArt>,
     ) -> Option<crate::journal::LiveTakeBack> {
         let recorded =
-            Arc::make_mut(&mut self.action_studio).record_tracked_on_stroke(label.to_owned(), command.to_owned(), params, ran_on_stroke)?;
+            Arc::make_mut(&mut self.action_studio).record_tracked_with_art(label.to_owned(), command.to_owned(), params, ran_on_stroke, made)?;
         let previous_stroke =
             recorded.id.zip(stroke_art).and_then(|(entry, art)| self.pending_stroke.replace(cmd::actionstudio::PendingStroke { entry, art }));
         Some(crate::journal::LiveTakeBack { doc_uid: self.uid, reverts: self.reverts, recorded, previous_stroke })

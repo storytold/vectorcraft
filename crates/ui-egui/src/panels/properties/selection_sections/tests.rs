@@ -370,12 +370,14 @@ fn outside_changes_and_undo_show_in_the_sections() {
     assert!(!panel.shows("Group"), "one rectangle offers no Group");
     panel.app().run("shape.rectangle", json!({"x": 200, "y": 20, "width": 40, "height": 40})).unwrap();
     panel.app().run("select.all", json!({})).unwrap();
-    runs_in(&mut panel, 2);
+    let runs = runs_in(&mut panel, 2);
     assert!(panel.shows("Group"), "two rectangles offer Group");
+    assert!(runs[Section::Pathfinder as usize] > 0, "a second shape to combine runs the Pathfinder section: {runs:?}");
     panel.app().run("shape.rectangle", json!({"x": 300, "y": 20, "width": 40, "height": 40})).unwrap();
     panel.app().run("select.all", json!({})).unwrap();
     let runs = runs_in(&mut panel, 1);
-    assert!(runs[Section::Pathfinder as usize] > 0, "a third shape to combine runs the Pathfinder section: {runs:?}");
+    // No operation needs more than two shapes, so the section counts no further and stays as drawn.
+    assert_eq!(runs[Section::Pathfinder as usize], 0, "a third shape changes nothing in the Pathfinder section: {runs:?}");
 }
 
 /// A new interface theme runs every section.

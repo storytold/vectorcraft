@@ -2,7 +2,7 @@
 //! Desktop queues handle the requested copies, including the Windows driver's validated
 //! PrintTicket and craft-print's fallback. Direct-PDF jobs embed every copy.
 use std::process::Command;
-use vectorcraft_ui_egui::print::{Paper, Papers, PrintJob, PrintService, Printer, PrinterLookup, PrinterOption, SharedPrinterOptionsFn};
+use vectorcraft_ui_egui::print::{DriverSheet, Paper, Papers, PrintJob, PrintService, Printer, PrinterLookup, PrinterOption, SharedPrinterOptionsFn};
 
 mod direct_pdf;
 mod postscript;
@@ -129,9 +129,10 @@ impl SystemPrint {
     /// dropped, so later jobs use the preferences chosen there. When only the system's printer settings open, the kept
     /// settings stay. With no printer installed, the system's printer settings open. The driver's dialog would wait for
     /// a driver that is still asked for its paper sizes, so when that driver does not answer within [`SETUP_WAIT`],
-    /// nothing opens, the kept settings stay and the answer is an error.
+    /// nothing opens, the kept settings stay and the answer is an error. → the paper and orientation changed in the
+    /// driver's dialog, which jobs take from the app's own settings.
     #[cfg(windows)]
-    fn driver_setup(&mut self, printer: Option<&str>) -> Result<(), String> {
+    fn driver_setup(&mut self, printer: Option<&str>) -> Result<DriverSheet, String> {
         use vectorcraft_ui_egui::hang_beacon::{Activity, BEACON};
         let list = system::queues();
         let named = printer.map(str::trim).filter(|p| !p.is_empty());
@@ -142,7 +143,7 @@ impl SystemPrint {
         }
         let default = || list.iter().find(|p| p.default).or_else(|| list.first()).map(|p| p.name.clone());
         let Some(target) = named.map(str::to_string).or_else(default) else {
-            return system::preferences(None).map(drop);
+            return system::preferences(None).map(|_| DriverSheet::default());
         };
         let parent = self.parent;
         let earlier = kept(&self.driver);
@@ -159,20 +160,21 @@ impl SystemPrint {
                 return Err("Setup… can't open while a printer's driver is not answering. Try again once it does.".into());
             }
             choose_driver_settings(Some(target.as_str()), kept_for(&earlier, &target).cloned(), |job| {
-                craft::print::driver_settings_dialog(job, parent)
+                craft::print::driver_settings_dialog_sheet(job, parent)
             })
         };
         match chosen {
-            Ok(Some(settings)) => {
-                keep(&mut self.driver.lock().unwrap_or_else(std::sync::PoisonError::into_inner), settings);
-                Ok(())
+            Ok((settings, sheet)) => {
+                if let Some(settings) = settings {
+                    keep(&mut self.driver.lock().unwrap_or_else(std::sync::PoisonError::into_inner), settings);
+                }
+                Ok(sheet)
             }
-            Ok(None) => Ok(()),
             Err(e) => {
                 log::debug!("printing: the driver's settings dialog did not open: {e}");
                 let opened = system::preferences(Some(target.as_str()));
                 after_preferences(&mut self.driver.lock().unwrap_or_else(std::sync::PoisonError::into_inner), &target, &opened);
-                opened.map(drop)
+                opened.map(|_| DriverSheet::default())
             }
         }
     }
@@ -254,14 +256,14 @@ impl PrintService for SystemPrint {
     fn has_setup(&self) -> bool {
         true
     }
-    fn setup(&mut self, printer: Option<&str>) -> Result<(), String> {
+    fn setup(&mut self, printer: Option<&str>) -> Result<DriverSheet, String> {
         #[cfg(windows)]
         {
             self.driver_setup(printer)
         }
         #[cfg(not(windows))]
         {
-            system::setup(printer)
+            system::setup(printer).map(|()| DriverSheet::default())
         }
     }
     fn scripts_may_print(&self) -> bool {
@@ -274,17 +276,17 @@ impl PrintService for SystemPrint {
 
 /// Setup…'s driver dialog for `printer` (`None`: the default printer): `dialog` shows it for a job on that printer,
 /// opening on the `kept` settings when they were chosen for it. → the settings to keep: the new ones when the user
-/// chose OK and changed them, else `kept`.
+/// chose OK and changed them, else `kept`; and the paper and orientation changed in the dialog, none after Cancel.
 #[cfg(any(windows, test))]
 fn choose_driver_settings(
     printer: Option<&str>,
     kept: Option<craft::print::DriverSettings>,
-    dialog: impl FnOnce(&mut craft::print::Job) -> Result<bool, craft::print::Error>,
-) -> Result<Option<craft::print::DriverSettings>, String> {
+    dialog: impl FnOnce(&mut craft::print::Job) -> Result<Option<DriverSheet>, craft::print::Error>,
+) -> Result<(Option<craft::print::DriverSettings>, DriverSheet), String> {
     let mut job = craft::print::Job { printer: printer.map(str::to_string), driver_settings: kept.clone(), ..Default::default() };
     match dialog(&mut job) {
-        Ok(true) => Ok(job.driver_settings),
-        Ok(false) => Ok(kept),
+        Ok(Some(sheet)) => Ok((job.driver_settings, sheet)),
+        Ok(None) => Ok((kept, DriverSheet::default())),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -1523,7 +1525,9 @@ mod job_settings_tests {
 
     #[test]
     fn setup_keeps_what_the_driver_dialog_returns() {
-        use super::choose_driver_settings;
+        use super::{DriverSheet, choose_driver_settings};
+        let mut a4 = DriverSheet::default();
+        a4.size = Some((210_000, 297_000));
         let kept = driver("Card", 1);
         let chosen = driver("Card", 2);
         // OK: the dialog opens on the kept settings for the printer chosen, and its new settings are kept.
@@ -1531,15 +1535,15 @@ mod job_settings_tests {
             assert_eq!(job.printer.as_deref(), Some("Card"));
             assert!(job.driver_settings == Some(kept.clone()), "the dialog opens on the settings kept");
             job.driver_settings = Some(chosen.clone());
-            Ok(true)
+            Ok(Some(a4))
         });
-        assert!(new.unwrap() == Some(chosen.clone()));
-        // Cancel keeps the earlier settings.
+        assert!(new.unwrap() == (Some(chosen.clone()), a4), "the paper chosen comes back with the settings");
+        // Cancel keeps the earlier settings and reports no paper.
         let canceled = choose_driver_settings(Some("Card"), Some(kept.clone()), |job| {
             job.driver_settings = Some(chosen.clone());
-            Ok(false)
+            Ok(None)
         });
-        assert!(canceled.unwrap() == Some(kept.clone()));
+        assert!(canceled.unwrap() == (Some(kept.clone()), DriverSheet::default()));
         // A driver without a dialog is an error, so Setup… opens the printer's preferences instead.
         let refused = choose_driver_settings(None, Some(kept), |job| {
             assert!(job.printer.is_none(), "no printer chosen: the dialog uses the default one");

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use craft_geom::Rect;
 use vectorcraft_doc::{Document, ImageObject, LinkInfo, Node, NodeKind};
-use vectorcraft_svg::{ImportOptions, base64_encode, import_with, import_with_report};
+use vectorcraft_svg::{ExportOptions, ImageMode, ImportOptions, base64_encode, import_with, import_with_report};
 
 fn svg(body: &str) -> String {
     format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="120">{body}</svg>"#)
@@ -208,6 +208,120 @@ fn an_upright_jpeg_keeps_its_bytes() {
     }
 }
 
+/// A 16 × 8 PNG and a lossless WebP, red on the left half, with an EXIF block giving Orientation
+/// `orientation`.
+fn png_and_webp(orientation: u16) -> [Vec<u8>; 2] {
+    use image::ImageEncoder as _;
+    let rgb = image::RgbImage::from_fn(16, 8, |x, _| image::Rgb(if x < 8 { [220, 0, 0] } else { [255, 255, 255] }));
+    let (mut png, mut webp) = (Vec::new(), Vec::new());
+    let mut enc = image::codecs::png::PngEncoder::new(&mut png);
+    enc.set_exif_metadata(exif_block(orientation)).unwrap();
+    enc.write_image(rgb.as_raw(), 16, 8, image::ExtendedColorType::Rgb8).unwrap();
+    let mut enc = image::codecs::webp::WebPEncoder::new_lossless(&mut webp);
+    enc.set_exif_metadata(exif_block(orientation)).unwrap();
+    enc.write_image(rgb.as_raw(), 16, 8, image::ExtendedColorType::Rgb8).unwrap();
+    [png, webp]
+}
+
+/// `png` with its `eXIf` chunk moved after its pixels, before the `IEND` chunk.
+fn exif_after_pixels(png: &[u8]) -> Vec<u8> {
+    let kind = png.windows(4).position(|w| w == b"eXIf").unwrap();
+    let len = u32::from_be_bytes(png[kind - 4..kind].try_into().unwrap()) as usize;
+    let (start, end, iend) = (kind - 4, kind + 4 + len + 4, png.len() - 12);
+    [&png[..start], &png[end..iend], &png[start..end], &png[iend..]].concat()
+}
+
+/// An image a document holds with an orientation is exported as the canvas draws it, by its stored
+/// pixels, in a file that viewers and import don't turn: a JPEG, a PNG and a WebP with only the tag
+/// changed, and a TIFF as PNG.
+#[test]
+fn an_image_stored_with_an_orientation_exports_as_the_canvas_draws_it() {
+    let [png, webp] = png_and_webp(6);
+    // Dark on the left half.
+    let gray: Vec<u8> = (0..16 * 8).map(|i| if i % 16 < 8 { 0 } else { 255 }).collect();
+    for (mime, file, written) in [
+        ("image/jpeg", jpeg(Some(6)), "image/jpeg"),
+        ("image/png", png, "image/png"),
+        ("image/webp", webp, "image/webp"),
+        ("image/tiff", tiff(16, 8, 1, &gray, 6), "image/png"),
+    ] {
+        let mut d = Document::new(200.0, 120.0);
+        d.images.insert("photo".into(), vectorcraft_doc::ImageBlob::new(mime, file));
+        let im = ImageObject {
+            key: "photo".into(),
+            width: 16,
+            height: 8,
+            xf: craft_geom::Affine::translate((10.0, 20.0)) * craft_geom::Affine::scale(5.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let node = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+        d.insert(d.default_layer(), usize::MAX, node).unwrap();
+        let out = vectorcraft_svg::export(&d, &Default::default());
+        let (back, _) = import_with_report(&out).unwrap();
+        let [(_, im)] = images(&back)[..] else { panic!("{mime}: one image") };
+        assert_eq!((im.width, im.height), (16, 8), "{mime}");
+        assert!(near(placed(im), Rect::new(10.0, 20.0, 90.0, 60.0)), "{mime}: {:?}", placed(im));
+        let px = pixels(&back, im);
+        assert!(px.get_pixel(3, 4)[1] < 80 && px.get_pixel(12, 4)[1] > 200, "{mime}: the left half stays on the left");
+        assert!(out.contains(&format!("data:{written};base64,")), "{mime}");
+        if mime == "image/jpeg" {
+            assert_eq!(*back.images[&im.key].bytes, jpeg(Some(1)), "only the tag changes");
+        }
+        let opts = ExportOptions { editor_markers: true, images: ImageMode::Link, ..Default::default() };
+        let source = vectorcraft_svg::export(&d, &opts);
+        let key = d.images["photo"].content_key();
+        let ext = if mime == "image/jpeg" { "jpg" } else { mime.strip_prefix("image/").unwrap() };
+        assert!(source.contains(&format!("href=\"{key}.{ext}\"")), "{mime}");
+    }
+}
+
+/// Taking the orientation out of a file changes only its tag, and a PNG chunk's checksum with it; a
+/// file without one that turns it, and one cut off in its EXIF data, give nothing.
+#[test]
+fn a_file_without_its_orientation_keeps_every_other_byte() {
+    use vectorcraft_doc::decode::without_orientation;
+    for (turned, upright) in png_and_webp(6).into_iter().zip(png_and_webp(1)) {
+        assert_eq!(without_orientation(&turned), Some(upright.clone()));
+        assert_eq!(without_orientation(&upright), None);
+        let exif = turned.windows(8).position(|w| w == [b'I', b'I', 0x2a, 0, 8, 0, 0, 0]).unwrap();
+        assert_eq!(without_orientation(&turned[..exif + 20]), None, "cut off");
+        // Bytes past the end of the image aren't its metadata.
+        let chunk = &turned[exif - 8..];
+        assert_eq!(without_orientation(&[&upright[..], chunk].concat()), None, "past the end");
+    }
+    let [mut late, upright] = [6, 1].map(|o| exif_after_pixels(&png_and_webp(o)[0]));
+    assert_eq!(without_orientation(&late), Some(upright), "a chunk after the pixels");
+    let crc_end = late.len() - 12;
+    late[crc_end - 1] ^= 1;
+    assert_eq!(without_orientation(&late), None, "bad eXIf CRC");
+    let gray = [0, 0, 255, 255, 0, 0, 255, 255];
+    assert_eq!(without_orientation(&tiff(4, 2, 1, &gray, 6)), Some(tiff(4, 2, 1, &gray, 1)));
+    // An Orientation of type BYTE (1) for SHORT (3), which import turns by too.
+    let of_bytes = |orientation| {
+        let mut file = tiff(4, 2, 1, &gray, orientation);
+        let tag = file.windows(4).position(|w| w == [0x12, 1, 3, 0]).unwrap();
+        file[tag + 2] = 1;
+        file
+    };
+    assert!(vectorcraft_doc::cmyk::exif_orientation(&of_bytes(6)).is_some());
+    assert_eq!(without_orientation(&of_bytes(6)), Some(of_bytes(1)));
+    for orientation in 2..=8 {
+        assert_eq!(without_orientation(&jpeg(Some(orientation))), Some(jpeg(Some(1))), "{orientation}");
+    }
+    // A fill byte may come before a marker.
+    let filled = |orientation| {
+        let mut file = jpeg(Some(orientation));
+        file.insert(2, 0xff);
+        file
+    };
+    assert_eq!(without_orientation(&filled(6)), Some(filled(1)));
+    assert_eq!(without_orientation(&jpeg(Some(1))), None);
+    assert_eq!(without_orientation(&jpeg(None)), None);
+    assert_eq!(without_orientation(&jpeg(Some(6))[..20]), None);
+}
+
 /// A TIFF whose Orientation tag is 6 shows upright, linked, as an `image/tiff` data URL and as a
 /// data URL without a type.
 #[test]
@@ -285,6 +399,22 @@ fn a_gray_tiff_with_alpha_imports_turned_or_not() {
         let px = image::RgbaImage::from_raw(decoded.width(), decoded.height(), decoded.to_rgba8()).unwrap();
         assert_eq!(px.get_pixel(black_at.0, black_at.1).0, [0, 0, 0, 255], "orientation {orientation}: black");
         assert_eq!(px.get_pixel(clear_at.0, clear_at.1)[3], 0, "orientation {orientation}: clear");
+    }
+}
+
+/// A gray TIFF with an extra channel and a 1-bit one compressed with CCITT Group 3 are stored as gray,
+/// so a fill can color them.
+#[test]
+fn gray_and_fax_tiffs_are_stored_as_gray() {
+    use vectorcraft_testkit::tiff::{Group3, group3};
+    let rows = [vec![true, false], vec![false, true]];
+    let fax =
+        group3(&Group3 { rows: &rows, compression: 2, t4_options: 0, photometric: 0, fill_order: 1, rows_per_strip: 2, tile: None, rtc: false });
+    let alpha = tiff(2, 1, 2, &[0, 255, 90, 128], 1);
+    for (what, file, has_alpha) in [("fax", fax, false), ("gray with alpha", alpha, true)] {
+        let href = format!("data:image/tiff;base64,{}", base64_encode(&file));
+        let (d, im) = import_one(&format!(r#"<image href="{href}" width="20" height="20"/>"#), None);
+        assert_eq!(d.images[&im.key].gray_source().map(|gray| gray.alpha), Some(has_alpha), "{what}");
     }
 }
 
@@ -544,8 +674,8 @@ fn stored_icc(d: &Document, im: &ImageObject) -> (Option<Vec<u8>>, u16) {
 /// A raster that import writes again as PNG keeps the gray or RGB ICC profile its file carries,
 /// byte for byte, linked and as a data URL: a TIFF, turned or not, and a turned PNG and JPEG, with
 /// 16-bit samples kept at 16 bits and the resolution kept beside the profile. A profile of another
-/// color space than the written samples', one too short to be a profile, and one on a TIFF whose
-/// pixels are read as RGBA by its own reader are left out, and the image still imports.
+/// color space than the written samples' and one too short to be a profile are left out, and the
+/// image still imports.
 #[test]
 fn a_raster_written_again_as_png_keeps_its_icc_profile() {
     use image::{DynamicImage, ImageEncoder as _};
@@ -600,7 +730,8 @@ fn a_raster_written_again_as_png_keeps_its_icc_profile() {
         ("gray TIFF with an RGB profile", tiff_of(&gray8, &rgb_icc), None, 8, None),
         ("RGB TIFF with a CMYK profile", tiff_of(&rgb8, &cmyk_icc), None, 8, None),
         ("RGB TIFF with a profile too short to be one", tiff_of(&rgb8, &rgb_icc[..40]), None, 8, None),
-        ("gray TIFF with alpha, read as RGBA", tiff_with_icc(&tiff(4, 2, 2, &gray_alpha, 1), &rgb_icc), None, 8, None),
+        ("gray TIFF with alpha", tiff_with_icc(&tiff(4, 2, 2, &gray_alpha, 1), &gray_icc), Some(&gray_icc), 8, None),
+        ("gray TIFF with alpha and an RGB profile", tiff_with_icc(&tiff(4, 2, 2, &gray_alpha, 1), &rgb_icc), None, 8, None),
     ];
     let dir = folder("icc");
     for (what, file, icc, bits, ppi) in cases {

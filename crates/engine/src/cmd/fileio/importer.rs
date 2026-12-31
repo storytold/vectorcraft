@@ -541,7 +541,7 @@ fn build(
     if doc.too_deep(None) {
         return Err(format!("plug-in output: objects nested more than {} deep", vectorcraft_doc::MAX_DEPTH));
     }
-    warnings.extend(crate::cmd::fonts::set_font_warning(fonts));
+    warnings.extend(crate::cmd::fonts::set_font_warnings(fonts));
     Ok(ids)
 }
 
