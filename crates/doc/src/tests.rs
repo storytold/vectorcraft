@@ -1262,6 +1262,30 @@ fn a_copy_of_a_set_a_command_made_keeps_its_density() {
     assert_eq!(copies.iter().map(|id| density(*id)).collect::<Vec<_>>(), [None, Some(2.0)]);
 }
 
+/// Each copy that a live object draws of its set takes the density of the set, moved, turned or scaled. A set
+/// with that id whose instances are at other distances takes none.
+#[test]
+fn each_drawn_copy_of_a_set_keeps_its_density() {
+    let (mut d, _, _) = doc_with_rects();
+    let ids = [d.alloc_id(), d.alloc_id(), d.alloc_id()];
+    let set = |gap: f64, placed: Affine| {
+        let dot =
+            |id: NodeId, x: f64| Arc::new(Node::new(id, NodeKind::SymbolInstance { symbol: "Dot".into(), xf: placed * Affine::translate((x, 0.0)) }));
+        let mut set = Node::group(ids[0], vec![dot(ids[1], 0.0), dot(ids[2], gap)]);
+        set.name = Some(SYMBOL_SET.into());
+        Arc::new(set)
+    };
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({ ids[0].0.to_string(): 2.0 }));
+    let source = Node::group(d.alloc_id(), vec![set(10.0, Affine::IDENTITY)]);
+    let turned = Affine::translate((40.0, 7.0)) * Affine::rotate(1.0) * Affine::scale(3.0);
+    let drawn = Node::group(d.alloc_id(), vec![set(10.0, Affine::IDENTITY), set(10.0, turned), set(25.0, Affine::IDENTITY)]);
+    let copy = d.reid_placed_copies(&source, drawn, Document::reid_drawn);
+    let density = |id: NodeId| d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(id.0.to_string()).and_then(serde_json::Value::as_f64);
+    let copies: Vec<NodeId> = copy.children().unwrap().iter().map(|c| c.id).collect();
+    assert!(!copies.contains(&ids[0]), "{copies:?}");
+    assert_eq!(copies.iter().map(|id| density(*id)).collect::<Vec<_>>(), [Some(2.0), Some(2.0), None]);
+}
+
 /// The copy of a set takes its density also when the transform of an instance has no inverse.
 #[test]
 fn reid_copies_the_density_of_a_set_with_a_flat_instance() {

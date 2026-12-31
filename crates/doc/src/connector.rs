@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Document, LiveShape, Node, NodeId, NodeKind, SymbolBoxes};
 
+mod stored;
+
+pub use stored::{Before, MovedRoutes, Space, Targets, ends, same_path};
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Port {

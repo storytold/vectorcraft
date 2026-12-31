@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::{Paint, Swatch};
+use vectorcraft_doc::connector::Space;
 use vectorcraft_doc::placed_document::{RESOURCE_PREFIX, brushed_strokes, strokes_mut};
 use vectorcraft_doc::random_transform::settled_to_compare;
 use vectorcraft_doc::swatches::walk_with_masks_once;
@@ -28,6 +29,7 @@ use vectorcraft_engine_art::each_mut_with;
 use vectorcraft_render::effects::plain_transforms;
 use vectorcraft_tools::distort::perspective::{attachment, release};
 
+use super::routes::with_routes_of;
 use crate::families::{CompositeImport, node_families, plan_import};
 use crate::loops::components;
 use crate::names::SymbolOptions;
@@ -497,6 +499,9 @@ fn variant_rebuilds_symbol(doc: &Document, variants: &VariantLookup, symbol: &Sy
         return false;
     }
     let rebuilt = variants.art_with_swaps(doc, &base.art, &variant.swaps);
+    let size = doc.symbol_natural_xf(&base.name);
+    let actual = if size.inverse().is_finite() { size } else { craft_geom::Affine::IDENTITY };
+    let rebuilt = with_routes_of(rebuilt, &symbol.art, Space { boxes: &variants.symbol_boxes(doc), actual });
     canon_linked(doc, std::slice::from_ref(&symbol.art)).same(&canon_linked(doc, std::slice::from_ref(&rebuilt)))
 }
 
@@ -4495,6 +4500,178 @@ mod naming_tests {
         let copy = target.symbols.iter().find(|s| s.name == *symbol).unwrap();
         assert_eq!(copy.art.children().unwrap()[1].appearance.effects[0].params["radius"].as_f64(), Some(4.0));
         assert!(target.symbol_variant(symbol).is_none(), "the base with the smaller blur cannot rebuild this art");
+    }
+
+    /// A placed variant stays one when a connector in its art goes to the port of a replacement of another size,
+    /// and an object on that connector moves with it.
+    #[test]
+    fn a_placed_variant_with_a_connector_to_its_replacement_stays_a_variant() {
+        use craft_geom::{Point, Vec2};
+        use vectorcraft_doc::connector::{Binding, Connector, Port, Route};
+        use vectorcraft_doc::objects_on_path::{CENTER, ObjectsOnPath, place, place_along};
+        let square = |half: f64| {
+            let art = shapes::rectangle(Rect::new(-half, -half, half, half));
+            Node::path(NodeId(1), art, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+        };
+        let route = |x: f64| Route::Straight.path(Point::new(x, 0.0), Point::new(90.0, 0.0), Vec2::ZERO, Vec2::ZERO);
+        let dot = instance("Dot");
+        let mut wire = Node::path(NodeId(2), route(50.0), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+        let start = Some(Binding { object: dot.id, port: Port::Right });
+        wire.extras_mut().connector = Some(Connector { route: Route::Straight, start, end: None, keep_copied_route: false });
+        let mut mark = square(2.0);
+        mark.id = NodeId(3);
+        let on_path = ObjectsOnPath::new(wire.id, &[&mark], CENTER, 0.0);
+        let mut along = Node::group(NodeId(4), vec![Arc::new(wire), Arc::new(mark)]);
+        along.extras_mut().objects_on_path = Some(Box::new(on_path));
+        let mut source = Document::new(20.0, 20.0);
+        place(&mut along, &source.symbol_boxes());
+        let base = Arc::new(Node::group(NodeId(5), vec![Arc::new(dot), Arc::new(along)]));
+        let variant = SymbolVariant { of: "Card".into(), swaps: vec![SymbolSwap { path: vec![0], symbol: "Star".into(), scale: [1.0; 2] }] };
+        source.symbols.extend([
+            Symbol { name: "Dot".into(), art: Arc::new(square(50.0)), dynamic: false },
+            Symbol { name: "Star".into(), art: Arc::new(square(25.0)), dynamic: false },
+            Symbol { name: "Card".into(), art: base.clone(), dynamic: true },
+        ]);
+        let mut changed = source.art_with_swaps(&base, &variant.swaps);
+        let along = Arc::make_mut(&mut Arc::make_mut(&mut changed).children_mut().unwrap()[1]);
+        let before = along.clone();
+        *Arc::make_mut(&mut along.children_mut().unwrap()[0]).path_data_mut().unwrap() = route(25.0);
+        place_along(&before, along, &source.symbol_boxes(), Affine::scale_non_uniform(2.0, 1.0));
+        source.symbols.push(Symbol { name: "Card changed".into(), art: changed, dynamic: true });
+        source.set_symbol_variant("Card changed", Some(&variant));
+        for name in ["Card", "Card changed"] {
+            crate::symbols::set_natural_size(&mut source, name, Some((40.0, 20.0)));
+        }
+
+        let mut target = Document::new(20.0, 20.0);
+        let mut art = [instance("Card changed")];
+        adopt(&mut target, &source, &mut art, "file.place").unwrap();
+        let NodeKind::SymbolInstance { symbol, .. } = &art[0].kind else { panic!("an instance") };
+        assert_eq!(target.symbol_variant(symbol).map(|v| v.of), Some("Card".into()));
+        let placed = target.symbols.iter().find(|s| s.name == *symbol).unwrap();
+        let along = placed.art.children().unwrap()[1].children().unwrap();
+        let ends = |path: &craft_geom::PathData| path.subpaths[0].anchors.iter().map(|a| a.p.x).collect::<Vec<_>>();
+        assert_eq!(ends(along[0].path_data().unwrap()), [25.0, 90.0]);
+        let middle = along[1].geometric_bounds().unwrap().center();
+        assert!(middle.distance(Point::new(25.0, 0.0)) < 1e-6, "the object starts the connector: {middle:?}");
+
+        let assert_ordinary = |source: &Document| {
+            let mut target = Document::new(20.0, 20.0);
+            let mut art = [instance("Card changed")];
+            adopt(&mut target, source, &mut art, "file.place").unwrap();
+            let NodeKind::SymbolInstance { symbol, .. } = &art[0].kind else { panic!("an instance") };
+            assert_eq!(target.symbol_variant(symbol), None);
+        };
+
+        // The base symbol does not give a route that ends off the port.
+        let art = &mut source.symbols.iter_mut().find(|s| s.name == "Card changed").unwrap().art;
+        let along = Arc::make_mut(&mut Arc::make_mut(art).children_mut().unwrap()[1]);
+        *Arc::make_mut(&mut along.children_mut().unwrap()[0]).path_data_mut().unwrap() = route(40.0);
+        assert_ordinary(&source);
+
+        // Both routes meet the same port on an unchanged object.
+        let mut fixed = square(50.0);
+        fixed.id = NodeId(6);
+        let fixed = Arc::new(fixed);
+        for name in ["Card", "Card changed"] {
+            let art = &mut source.symbols.iter_mut().find(|s| s.name == name).unwrap().art;
+            let children = Arc::make_mut(art).children_mut().unwrap();
+            let mut wire = (*children[1].children().unwrap()[0]).clone();
+            wire.extras_mut().connector.as_mut().unwrap().start = Some(Binding { object: fixed.id, port: Port::Right });
+            let mut path = route(50.0);
+            if name == "Card" {
+                path.subpaths[0].anchors[0].h_out.y += 20.0;
+            }
+            *wire.path_data_mut().unwrap() = path;
+            children[1] = Arc::new(wire);
+            children.push(fixed.clone());
+        }
+        assert_ordinary(&source);
+
+        // The base route ends off that port. The port does not move with a symbol, so the connector stays there.
+        let mut set_base_route = |x: f64| {
+            let art = &mut source.symbols.iter_mut().find(|s| s.name == "Card").unwrap().art;
+            let wire = &mut Arc::make_mut(art).children_mut().unwrap()[1];
+            *Arc::make_mut(wire).path_data_mut().unwrap() = route(x);
+            source.clone()
+        };
+        assert_ordinary(&set_base_route(60.0));
+
+        // With the same route in both, the symbol stays a variant.
+        let source = set_base_route(50.0);
+        let mut target = Document::new(20.0, 20.0);
+        let mut art = [instance("Card changed")];
+        adopt(&mut target, &source, &mut art, "file.place").unwrap();
+        let NodeKind::SymbolInstance { symbol, .. } = &art[0].kind else { panic!("an instance") };
+        assert_eq!(target.symbol_variant(symbol).map(|v| v.of), Some("Card".into()));
+    }
+
+    /// A placed variant stays one when a replacement turns an object about the port that a connector is attached
+    /// to, which changes the shape of that connector and not its ends.
+    #[test]
+    fn a_placed_variant_with_a_connector_to_a_turned_object_stays_a_variant() {
+        use craft_geom::{Point, Vec2};
+        use vectorcraft_doc::connector::{Binding, Connector, Port, Route};
+        use vectorcraft_doc::objects_on_path::{ObjectsOnPath, place, place_along};
+        const RIGHT_MIDDLE: u8 = 5;
+        let square = |half: f64| {
+            let art = shapes::rectangle(Rect::new(-half, -half, half, half));
+            Node::path(NodeId(1), art, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+        };
+        let wire = |id, route, path, start, end| {
+            let mut wire = Node::path(id, path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+            wire.extras_mut().connector = Some(Connector { route, start, end, keep_copied_route: false });
+            wire
+        };
+        let pin = Symbol { name: "Pin".into(), art: Arc::new(square(2.0)), dynamic: false };
+        let mut measured = Document::new(20.0, 20.0);
+        measured.symbols.push(pin.clone());
+        let boxes = measured.symbol_boxes();
+        let guide_route = |x: f64| Route::Straight.path(Point::new(0.0, -100.0), Point::new(x, 0.0), Vec2::ZERO, Vec2::ZERO);
+        let on_mark = Binding { object: NodeId(3), port: Port::Right };
+        let curve = |along: &Node| {
+            let (port, dir) = on_mark.resolve_on(&along.children().unwrap()[1], &boxes).unwrap();
+            assert!(port.distance(Point::new(0.0, -100.0)) < 1e-6, "the mark turns about its port: {port:?}");
+            Route::Curved.path(port, Point::new(-80.0, -60.0), dir, Vec2::ZERO)
+        };
+        let dot = instance("Dot");
+        let guide = wire(NodeId(2), Route::Straight, guide_route(50.0), None, Some(Binding { object: dot.id, port: Port::Right }));
+        let mut mark = instance("Pin");
+        mark.id = NodeId(3);
+        let on_path = ObjectsOnPath::new(guide.id, &[&mark], RIGHT_MIDDLE, 0.0);
+        let mut along = Node::group(NodeId(4), vec![Arc::new(guide), Arc::new(mark)]);
+        along.extras_mut().objects_on_path = Some(Box::new(on_path));
+        place(&mut along, &boxes);
+        let own = curve(&along);
+        let to_mark = wire(NodeId(6), Route::Curved, own.clone(), Some(on_mark), None);
+        let base = Arc::new(Node::group(NodeId(5), vec![Arc::new(dot), Arc::new(along.clone()), Arc::new(to_mark)]));
+        let variant = SymbolVariant { of: "Card".into(), swaps: vec![SymbolSwap { path: vec![0], symbol: "Star".into(), scale: [1.0; 2] }] };
+        let mut source = Document::new(20.0, 20.0);
+        source.symbols.extend([
+            pin,
+            Symbol { name: "Dot".into(), art: Arc::new(square(50.0)), dynamic: false },
+            Symbol { name: "Star".into(), art: Arc::new(square(25.0)), dynamic: false },
+            Symbol { name: "Card".into(), art: base.clone(), dynamic: true },
+        ]);
+        let mut changed = source.art_with_swaps(&base, &variant.swaps);
+        let mut turned = along.clone();
+        *Arc::make_mut(&mut turned.children_mut().unwrap()[0]).path_data_mut().unwrap() = guide_route(25.0);
+        place_along(&along, &mut turned, &boxes, Affine::IDENTITY);
+        let bent = curve(&turned);
+        assert_ne!(bent, own);
+        let children = Arc::make_mut(&mut changed).children_mut().unwrap();
+        children[1] = Arc::new(turned);
+        *Arc::make_mut(&mut children[2]).path_data_mut().unwrap() = bent.clone();
+        source.symbols.push(Symbol { name: "Card changed".into(), art: changed, dynamic: true });
+        source.set_symbol_variant("Card changed", Some(&variant));
+
+        let mut target = Document::new(20.0, 20.0);
+        let mut art = [instance("Card changed")];
+        adopt(&mut target, &source, &mut art, "file.place").unwrap();
+        let NodeKind::SymbolInstance { symbol, .. } = &art[0].kind else { panic!("an instance") };
+        assert_eq!(target.symbol_variant(symbol).map(|v| v.of), Some("Card".into()));
+        let placed = target.symbols.iter().find(|s| s.name == *symbol).unwrap();
+        assert_eq!(placed.art.children().unwrap()[2].path_data(), Some(&bent));
     }
 
     #[test]
