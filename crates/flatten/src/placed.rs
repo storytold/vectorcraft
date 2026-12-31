@@ -116,11 +116,13 @@ fn settle_symbol(def: &mut Symbol, remaining: &mut usize) -> bool {
     settle_random_parts(std::slice::from_mut(&mut def.art), room) && !def.dynamic
 }
 
-/// Adds a warning once when a blend's random keys stayed live.
+/// The warning that a blend's random keys stayed live.
+pub const RANDOM_BLEND_REFUSED: &str = "a blend in a placed document could not keep the random values of its Transform effects";
+
+/// Adds [`RANDOM_BLEND_REFUSED`] once when a blend's random keys stayed live.
 pub fn note_random_blend_refused(notes: &mut Vec<String>, refused: bool) {
-    const WARNING: &str = "a blend in a placed document could not keep the random values of its Transform effects";
-    if refused && !notes.iter().any(|n| n == WARNING) {
-        notes.push(WARNING.into());
+    if refused && !notes.iter().any(|n| n == RANDOM_BLEND_REFUSED) {
+        notes.push(RANDOM_BLEND_REFUSED.into());
     }
 }
 
