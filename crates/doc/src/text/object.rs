@@ -786,7 +786,7 @@ impl TextObject {
     }
     /// [`Self::char_paint_reach`] of the character fills and strokes whose paint and opacity `shows` picks.
     pub fn char_paint_reach_of(&self, shows: impl Fn(&Paint, f32) -> bool) -> f64 {
-        let fill = |r: &TextRun| if shows(&r.style.fill, 1.0) { r.style.fill.contour_outset() } else { 0.0 };
+        let fill = |r: &TextRun| if shows(&r.style.fill, r.style.fill_opacity) { r.style.fill.contour_outset() } else { 0.0 };
         let stroke = |r: &TextRun| {
             let stroke = r.style.has_stroke().then(|| r.style.stroke_layer());
             stroke.filter(|st| shows(&st.paint, st.opacity)).map_or(0.0, |st| st.reach())

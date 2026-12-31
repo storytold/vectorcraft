@@ -16042,6 +16042,28 @@ fn type_in_opacity_masks_is_written_as_type() {
     assert_eq!(t.plain_text(), "Mask");
 }
 
+/// Type whose characters have a see-through fill or stroke is written as its outlines, which keep the opacity.
+#[test]
+fn translucent_character_paints_write_type_as_outlines_in_editing_data() {
+    for stroke in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 70.0), "Faint", style(18.0, Color::BLACK));
+        let style = &mut t.runs[0].style;
+        if stroke {
+            style.stroke = Paint::solid(Color::BLACK);
+            style.stroke_width = 2.0;
+            style.stroke_opacity = 0.5;
+        } else {
+            style.fill_opacity = 0.5;
+        }
+        let t = text_node(&mut doc, t);
+        doc.insert(Some(layer), usize::MAX, t).unwrap();
+        assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.iter().any(|w| w == writer::TYPE));
+        assert_eq!(program(&doc).matches("/AI11Text :").count(), 0);
+    }
+}
+
 /// Black point type `text` at `at`, 18 points: in a mask, it hides what is under it.
 fn black_type(doc: &mut Document, at: (f64, f64), text: &str) -> Node {
     let t = vectorcraft_doc::TextObject::point(at.into(), text, style(18.0, Color::BLACK));

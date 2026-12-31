@@ -3397,8 +3397,10 @@ pub fn paints_type_in_more_than_one_look(n: &Node) -> bool {
     }
     let own = n.appearance.items.iter().any(paints);
     let mut looks = t.runs.iter().filter(|run| run.inline.is_none() && !run.text.trim().is_empty()).filter_map(|run| {
-        let stroke = run.style.has_stroke().then_some((&run.style.stroke, run.style.stroke_width));
-        (stroke.is_some() || !run.style.fill.is_none()).then_some((&run.style.fill, stroke))
+        let style = &run.style;
+        let stroke = style.has_stroke().then_some((&style.stroke, style.stroke_opacity, style.stroke_width));
+        let fill = (!style.fill.is_none()).then_some((&style.fill, style.fill_opacity));
+        (stroke.is_some() || fill.is_some()).then_some((fill, stroke))
     });
     let first = looks.next();
     if first.is_some_and(|first| own || looks.any(|look| look != first)) {

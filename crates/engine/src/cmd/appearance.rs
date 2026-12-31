@@ -2651,14 +2651,16 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
             st.stroke = super::gradient::fitted_to_labels(&st.stroke);
         }
     };
-    // Only a pick that applies character attributes, a paragraph style or the paints, overprint and stroke options
-    // characters take changes what a kind keeps for its characters.
+    // Only a pick that applies character attributes, a paragraph style or the paints, transparency, overprint and
+    // stroke options characters take changes what a kind keeps for its characters.
     let (f, k) = (attrs.appearance.fill, attrs.appearance.stroke);
     let to_characters = (attrs.character && picked.text.is_some())
         || !label_styles.is_empty()
         || f.color
+        || f.transparency
         || f.overprint
         || k.color
+        || k.transparency
         || k.overprint
         || k.weight
         || k.cap
@@ -3181,7 +3183,9 @@ impl Picked {
             // ([`CharStyle::set_glyph_form`]).
             glyph_alternate: st.glyph_alternate.take().filter(|_| keeps_glyph),
             fill: std::mem::take(&mut st.fill),
+            fill_opacity: st.fill_opacity,
             stroke: std::mem::take(&mut st.stroke),
+            stroke_opacity: st.stroke_opacity,
             fill_plate_source: st.fill_plate_source.take(),
             stroke_plate_source: st.stroke_plate_source.take(),
             fill_source_inks: st.fill_source_inks.take(),
@@ -3467,14 +3471,14 @@ fn focal_attrs(to: &mut Appearance, from: &Appearance, a: &AppearanceAttrs, mut 
 }
 
 /// The fill and stroke attributes `a` of `from` onto a type run's characters (their stroke takes
-/// what characters have: paint, weight, cap, join, miter limit, dashes and overprint). Taking a
+/// what characters have: paint, opacity, weight, cap, join, miter limit, dashes and overprint). Taking a
 /// stroke color gives an unpainted stroke no weight. Applying stroke attributes gives a painted
 /// stroke a default weight of 1 pt. Type keeps an explicit zero from its own sampled character.
 fn run_attrs(st: &mut CharStyle, from: &Appearance, a: &AppearanceAttrs, own: bool) {
     let mut ap = st.basic_appearance();
     focal_attrs(&mut ap, from, a, Focal::default());
     let (Some(f), Some(k)) = (ap.fill(), ap.stroke()) else { return };
-    (st.fill, st.overprint_fill) = (f.paint.clone(), f.overprint);
+    (st.fill, st.fill_opacity, st.overprint_fill) = (f.paint.clone(), f.opacity, f.overprint);
     if a.fill.color {
         (st.fill_plate_source, st.fill_source_inks) = (f.plate_source.clone(), f.source_inks.clone());
     }

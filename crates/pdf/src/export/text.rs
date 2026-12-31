@@ -12,7 +12,7 @@ use super::{
 };
 use crate::tags::{Shown, Tag, Tagging};
 use vectorcraft_doc::text::INLINE_CHAR;
-use vectorcraft_doc::{FillLayer, NodeId};
+use vectorcraft_doc::{CharStyle, FillLayer, NodeId};
 use vectorcraft_effects::{TypePaths, glyphs_overlap, type_outline, whole_type_outline};
 use vectorcraft_text::{ByRun, PositionedGlyph};
 
@@ -20,7 +20,7 @@ impl Exporter<'_> {
     /// Paint character stroke `st` of the glyphs `bp`, drawn as `path`, in the text space `text_xf`
     /// places, with its cap, join and dashes. `bounds` places its unplaced gradients.
     fn character_stroke(&mut self, s: &mut Surface, (bp, path): (&BezPath, &Path), st: &StrokeLayer, page: Rect, bounds: Rect, text_xf: Affine) {
-        let overprint = PaintOverprint::Character(st.overprint);
+        let overprint = PaintOverprint::character(st.overprint, st.opacity);
         if !self.enlarged_stroke(s, bp, st, page, bounds, overprint, text_xf) {
             self.text_space_stroke(s, (bp, path), st, page, bounds, overprint, text_xf);
         }
@@ -136,20 +136,20 @@ impl Exporter<'_> {
             }
             if let (Some((fl, st, width)), Some(text)) = (fill_stroke, plain.as_deref()) {
                 s.push_transform(&text_space);
-                let (left, _) = self.glyph_text(s, &layout, &glyphs, i, text, &fl.paint, Some((st, width)), shown, None, true);
+                let (left, _) = self.glyph_text(s, &layout, &glyphs, i, text, (&fl.paint, 1.0), Some((st, width)), shown, None, true);
                 s.pop();
                 fill_stroke_rest.extend(left.iter());
                 continue;
             }
-            let fill = &run.style.fill;
+            let (fill, opacity) = (&run.style.fill, run.style.fill_opacity);
             // Colour bitmap glyphs (emoji) real text doesn't write: all of them, or those it leaves.
             let mut images: Option<Vec<usize>> = None;
             let mut as_outlines = false;
-            let overprint = PaintOverprint::Character(run.style.overprint_fill);
+            let overprint = PaintOverprint::character(run.style.overprint_fill, opacity);
             overprint.draw_non_contour(self, s, fill, BlendMode::Normal, |ex, s| {
                 s.push_transform(&text_space);
                 let page = text_page.unwrap_or(page);
-                as_outlines = ex.fills_outlines(fill, glyphs.of(i).map(|(_, g)| g));
+                as_outlines = ex.fills_outlines(&run.style, glyphs.of(i).map(|(_, g)| g));
                 ex.without_ink(
                     s,
                     fill,
@@ -159,7 +159,7 @@ impl Exporter<'_> {
                         let outlines = match plain.as_deref().filter(|_| !fill.is_none() && !as_outlines) {
                             Some(text) => {
                                 let (mut left, unwritten) =
-                                    ex.glyph_text(s, &layout, &glyphs, i, text, fill, None, shown, Some(false), faded.is_some());
+                                    ex.glyph_text(s, &layout, &glyphs, i, text, (fill, opacity), None, shown, Some(false), faded.is_some());
                                 images = Some(unwritten);
                                 left.extend(run_bars.iter());
                                 if faded.is_some() {
@@ -171,13 +171,14 @@ impl Exporter<'_> {
                             None if fill.is_none() => Cow::Borrowed(outlined.fill()),
                             None => Cow::Borrowed(outlined.fill_with_stroke()),
                         };
-                        let style = (1.0, BlendMode::Normal, overprint);
+                        let style = (opacity, BlendMode::Normal, overprint);
                         let rule = krilla::paint::FillRule::NonZero;
-                        if let Some(path) = ex.art_path(s, &outlines, 0.0, shown.filter(|_| ex.paint_shows(fill, 1.0)))
+                        let shown = shown.filter(|_| ex.paint_shows(fill, opacity));
+                        if let Some(path) = ex.art_path(s, &outlines, 0.0, shown)
                             && !ex.area(s, (&path, &outlines), rule, fill, style, layout.bounds, outlines.bounding_box(), true, page)
                         {
                             if let Some(paint) = ex.paint(s, fill, layout.bounds) {
-                                ex.fill_path(s, (&outlines, &path), Fill { paint, opacity: NormalizedF32::ONE, rule }, opaque_paint(fill), page);
+                                ex.fill_path(s, (&outlines, &path), Fill { paint, opacity: norm(opacity), rule }, opaque_paint(fill), page);
                             } else {
                                 ex.paint_past_limits(s, fill, outlines.bounding_box(), shown);
                             }
@@ -218,7 +219,7 @@ impl Exporter<'_> {
                     s.push_transform(&text_space);
                     // The paint only lets the writer write the text; the glyphs it can't write
                     // as text draw nothing, and colour bitmap glyphs are drawn already.
-                    self.glyph_text(s, &layout, &glyphs, i, text, &Paint::solid(Color::gray(0.0)), None, None, None, false);
+                    self.glyph_text(s, &layout, &glyphs, i, text, (&Paint::solid(Color::gray(0.0)), 1.0), None, None, None, false);
                     s.pop();
                 });
             } else if let Some(text) = plain.as_deref().filter(|_| glyphs.of(i).any(|(_, g)| written_unseen(g))) {
@@ -229,7 +230,7 @@ impl Exporter<'_> {
                 self.invisible = true;
                 crate::forms::form(s, Mark::Invisible, |s| {
                     s.push_transform(&text_space);
-                    self.glyph_text(s, &layout, &glyphs, i, text, &Paint::solid(Color::gray(0.0)), None, None, Some(true), false);
+                    self.glyph_text(s, &layout, &glyphs, i, text, (&Paint::solid(Color::gray(0.0)), 1.0), None, None, Some(true), false);
                     s.pop();
                 });
             }
@@ -290,34 +291,42 @@ impl Exporter<'_> {
         }
     }
 
-    /// Whether `fill` fills the outlines of a run's characters (`glyphs`), over which they are written as
-    /// invisible text: an area paint ([`Self::area_paint`]), or a gradient without ink drawn through a soft
-    /// mask ([`Self::without_ink`]) in a run with color glyphs. Those paint themselves, whatever the fill, so
-    /// they are drawn after the outlines and not as text in that mask.
+    /// Whether the fill of a run in `style` fills the outlines of its characters (`glyphs`), over which they
+    /// are written as invisible text: an area paint ([`Self::area_paint`]), a see-through fill on characters
+    /// with bars or with color glyphs, or in a run with color glyphs a gradient without ink drawn through a
+    /// soft mask ([`Self::without_ink`]). Color glyphs paint themselves, whatever the fill, so they are drawn
+    /// after the outlines and not as text with that opacity or in that mask.
     /// [`Self::may_fill_outlines`] is the part of this that does not depend on the art around the type.
-    fn fills_outlines<'g>(&mut self, fill: &Paint, mut glyphs: impl Iterator<Item = &'g PositionedGlyph>) -> bool {
+    fn fills_outlines<'g>(&mut self, style: &CharStyle, mut glyphs: impl Iterator<Item = &'g PositionedGlyph>) -> bool {
+        let fill = &style.fill;
         if self.area_paint(fill, true) {
             return true;
         }
-        if !self.may_fill_outlines(fill, glyphs.any(paints_itself)) {
+        let colored = glyphs.any(paints_itself);
+        if !self.may_fill_outlines(style, colored) {
             return false;
         }
-        let Paint::Gradient(g) = fill else { return false };
-        if self.inkless_blend(g) != Some(true) {
+        let masked = matches!(fill, Paint::Gradient(g) if self.inkless_blend(g) == Some(true));
+        if style.fill_opacity >= 1.0 && !masked {
             return false;
         }
         // Invisible text skips color glyphs.
-        if let Tagging::Inside(tag) = &mut self.tagging {
+        if colored && let Tagging::Inside(tag) = &mut self.tagging {
             tag.written = false;
         }
         true
     }
 
-    /// Whether [`Self::fills_outlines`] can be true for `fill` in a run, with color glyphs or not
+    /// Whether [`Self::fills_outlines`] can be true for a run in `style`, with color glyphs or not
     /// (`colored`), whatever the overprint and blend mode it is drawn in.
-    fn may_fill_outlines(&self, fill: &Paint, colored: bool) -> bool {
+    fn may_fill_outlines(&self, style: &CharStyle, colored: bool) -> bool {
+        let (fill, opacity) = (&style.fill, style.fill_opacity);
         let masks = colored && self.holds_groups() && self.file_images_keep_inks();
-        self.area_paint(fill, true) || (masks && matches!(fill, Paint::Gradient(g) if self.gradient_without_ink(g) == Some(true)))
+        // Paint glyphs and decoration bars together so their overlap takes the fill opacity once.
+        let bars = opacity > 0.0 && (style.underline || style.strikethrough);
+        self.area_paint(fill, true)
+            || ((colored || bars) && opacity < 1.0 && !fill.is_none())
+            || (masks && matches!(fill, Paint::Gradient(g) if self.gradient_without_ink(g) == Some(true)))
     }
 
     /// Start the type object `n` (`t` laid out as `layout`) in the structure tree, for
@@ -503,7 +512,7 @@ impl Exporter<'_> {
         s.set_stroke(None);
     }
 
-    /// Fill the glyphs of run `run` of `layout` (`glyphs`: all of its glyphs by run) with `fill` as
+    /// Fill the glyphs of run `run` of `layout` (`glyphs`: all of its glyphs by run) with `fill` at `opacity` as
     /// text in their fonts, embedded (in text space; `text` is the plain text followed by
     /// [`BREAK_HYPHENS`], the characters the glyphs stand for, which make the text selectable and
     /// searchable) → the outlines of the glyphs left to draw as paths:
@@ -541,7 +550,7 @@ impl Exporter<'_> {
         glyphs: &ByRun<PositionedGlyph>,
         run: usize,
         text: &str,
-        fill: &Paint,
+        (fill, opacity): (&Paint, f32),
         stroke: Option<(&StrokeLayer, f64)>,
         shown: Option<Rect>,
         bent: Option<bool>,
@@ -567,7 +576,7 @@ impl Exporter<'_> {
                     rest.extend(type_outline(&g.outline, stroke.is_some()).iter());
                 }
             } else if !written {
-                ex.glyphs_past_limits(s, line, fill, shown);
+                ex.glyphs_past_limits(s, line, (fill, opacity), shown);
             }
             glyphs.clear();
         };
@@ -655,7 +664,7 @@ impl Exporter<'_> {
                 None => {
                     if let Some(l) = line.take() {
                         let text = text_of(&l);
-                        let drawn = self.draw_glyph_line(s, l, text, fill, stroke, layout.bounds);
+                        let drawn = self.draw_glyph_line(s, l, text, (fill, opacity), stroke, layout.bounds);
                         left_out(self, s, &mut rest, drawn, &mut in_line);
                     }
                     line = Some(GlyphLine { face: g.font_id, font, size, frame, layout_line: g.line, glyphs: vec![], marker: marker_at });
@@ -671,30 +680,36 @@ impl Exporter<'_> {
             if hyphen.is_some()
                 && let Some(l) = line.take()
             {
-                let drawn = self.draw_glyph_line(s, l, text, fill, stroke, layout.bounds);
+                let drawn = self.draw_glyph_line(s, l, text, (fill, opacity), stroke, layout.bounds);
                 left_out(self, s, &mut rest, drawn, &mut in_line);
             }
         }
         if let Some(l) = line {
             let text = text_of(&l);
-            let drawn = self.draw_glyph_line(s, l, text, fill, stroke, layout.bounds);
+            let drawn = self.draw_glyph_line(s, l, text, (fill, opacity), stroke, layout.bounds);
             left_out(self, s, &mut rest, drawn, &mut in_line);
         }
         (rest, unwritten)
     }
 
-    /// Note the glyphs of a line filled with `fill` that [`Self::draw_glyph_line`] left out
-    /// ([`Self::past_limits`]): their outlines where `fill` shows, and colour glyphs whatever it is.
+    /// Note the glyphs of a line filled with `fill` at `opacity` that [`Self::draw_glyph_line`] left out
+    /// ([`Self::past_limits`]): their outlines where the fill shows, and colour glyphs whatever it is.
     /// SVG glyphs are drawn apart from the text.
     #[inline(never)]
-    fn glyphs_past_limits<'g>(&mut self, s: &Surface, glyphs: impl Iterator<Item = &'g PositionedGlyph>, fill: &Paint, shown: Option<Rect>) {
+    fn glyphs_past_limits<'g>(
+        &mut self,
+        s: &Surface,
+        glyphs: impl Iterator<Item = &'g PositionedGlyph>,
+        (fill, opacity): (&Paint, f32),
+        shown: Option<Rect>,
+    ) {
         if self.image_left_out.is_none() {
             return;
         }
         for g in glyphs.filter(|g| !is_svg_glyph(g)) {
             let image = g.placed_image().map(|(image, to_text)| to_text.transform_rect_bbox(image.rect()));
             let art = g.colour.as_ref().and_then(|art| art.geometric_bounds()).map(|b| g.xf.transform_rect_bbox(b));
-            let outline = (!g.outline.elements().is_empty() && self.paint_shows(fill, 1.0)).then(|| g.outline.control_box());
+            let outline = (!g.outline.elements().is_empty() && self.paint_shows(fill, opacity)).then(|| g.outline.control_box());
             for ink in [image, art, outline].into_iter().flatten() {
                 self.past_limits(s, ink, shown);
             }
@@ -724,7 +739,7 @@ impl Exporter<'_> {
         s.pop();
     }
 
-    /// Draw glyphs `line` (of `text`), filled with `fill` (whose space is text space, where
+    /// Draw glyphs `line` (of `text`), filled with `fill` at `opacity` (its space is text space, where
     /// `bounds` is), then stroked with `stroke` at its width in text space. A line that would be
     /// written with a pen position, size or spacing (in thousandths of an em) beyond [`MAX_COORD`]
     /// is left out → `false`. The second result says whether the line was written as text.
@@ -733,7 +748,7 @@ impl Exporter<'_> {
         s: &mut Surface,
         line: GlyphLine,
         text: &str,
-        fill: &Paint,
+        (fill, opacity): (&Paint, f32),
         stroke: Option<(&StrokeLayer, f64)>,
         bounds: Rect,
     ) -> (bool, bool) {
@@ -779,7 +794,7 @@ impl Exporter<'_> {
                 })
             });
             s.set_stroke(stroke);
-            s.set_fill(Some(Fill { paint, opacity: NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero }));
+            s.set_fill(Some(Fill { paint, opacity: norm(opacity), rule: krilla::paint::FillRule::NonZero }));
             s.draw_glyphs(krilla::geom::Point::from_xy(0.0, 0.0), &glyphs, line.font, text, size as f32, false);
             s.set_stroke(None);
         }
@@ -843,7 +858,7 @@ impl Exporter<'_> {
         // The runs whose fill can be drawn on the characters' outlines.
         let colored: HashSet<usize> = layout.glyphs.iter().filter(|g| paints_itself(g)).map(|g| g.run).collect();
         let outlined: HashSet<usize> =
-            t.runs.iter().enumerate().filter(|(i, run)| self.may_fill_outlines(&run.style.fill, colored.contains(i))).map(|(i, _)| i).collect();
+            t.runs.iter().enumerate().filter(|(i, run)| self.may_fill_outlines(&run.style, colored.contains(i))).map(|(i, _)| i).collect();
         vectorcraft_effects::type_beside_text(n, t, &layout, &items, &mut |_, gi, g| plain && !outlined.contains(&g.run) && as_text(gi, g))
     }
 
@@ -1243,11 +1258,12 @@ fn paints_itself(g: &PositionedGlyph) -> bool {
     g.image.is_some() || g.colour.is_some()
 }
 
-/// `t` with all of its characters filled with `paint`, without overprint.
+/// `t` with all of its characters filled with `paint` at full opacity, without overprint.
 fn filled_with(t: &TextObject, paint: &Paint) -> TextObject {
     let mut t = t.clone();
     for r in &mut t.runs {
         r.style.fill = paint.clone();
+        r.style.fill_opacity = 1.0;
         r.style.overprint_fill = false;
     }
     t

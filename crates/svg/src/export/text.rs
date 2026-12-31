@@ -154,11 +154,7 @@ impl Writer<'_> {
         {
             self.warn("dithered gradients on characters are written without dither");
         }
-        let (fill, opacity) = self.paint_at_opacity(&st.fill, Some(bounds), 1.0);
-        p.push(("fill", fill));
-        if opacity < 1.0 {
-            p.push(("fill-opacity", fmt_num(f64::from(opacity), 3)));
-        }
+        self.fill_props(&st.fill_layer(), FillRule::NonZero, Some(bounds), &mut p);
         // An inside or outside stroke is drawn on the glyph outlines instead
         // ([`Self::aligned_char_strokes`]): SVG strokes text centred only.
         if st.has_stroke() && !aligned(st) {
@@ -181,6 +177,8 @@ impl Writer<'_> {
     /// behind the characters through the path writer, including its stack filters. The object's own
     /// fill and stroke over characters without paint, and its own stroke under or over filled ones,
     /// are the paint of the live text where that draws the same picture ([`own_paint::own_paint`]).
+    /// Characters with a see-through fill are outlines where the fills of one run meet
+    /// ([`vectorcraft_effects::run_fills_overlap`]).
     ///
     /// Inline graphics ([`vectorcraft_doc::TextRun::inline`]) are written after the characters as
     /// instances of their symbols (a `<use>` of the symbol's def where it can be shared), all in
@@ -256,7 +254,18 @@ impl Writer<'_> {
         } else if turned_cluster && !self.opts.outline_text {
             self.warn("type with rotated marks, ligatures or Glyph Scaling is exported as outlines to keep its look");
         }
+        // Readers paint glyphs and decoration bars separately, so a see-through fill can show twice.
+        let see_through = |opacity: f32| opacity > 0.0 && opacity < 1.0;
+        let see_through_fill = |r: &vectorcraft_doc::TextRun| see_through(r.style.fill_opacity) && !r.style.fill.is_none();
+        let decorated_fill = |r: &vectorcraft_doc::TextRun| see_through_fill(r) && (r.style.underline || r.style.strikethrough);
+        let overlapping = !self.opts.outline_text
+            && t.runs.iter().any(see_through_fill)
+            && (t.runs.iter().any(decorated_fill) || vectorcraft_effects::run_fills_overlap(&lay, |i| t.runs.get(i).is_some_and(see_through_fill)));
+        if overlapping {
+            self.warn("type with a see-through fill and overlapping glyphs or text decorations is exported as outlines to keep its look");
+        }
         let outlined = self.opts.outline_text
+            || overlapping
             || t.vertical
             || !t.ruby.is_empty()
             || t.stacks_warichu()
@@ -267,6 +276,15 @@ impl Writer<'_> {
             || unwritable_hyphen
             || turned_cluster
             || turned_decoration;
+        // The strokes of neighboring letters often meet, so type with a see-through one stays text.
+        let see_through_stroke =
+            |i: usize| t.runs.get(i).filter(|r| see_through(r.style.stroke_opacity) && r.style.has_stroke()).map(|r| r.style.stroke_layer());
+        if !outlined
+            && (0..t.runs.len()).any(|i| see_through_stroke(i).is_some())
+            && vectorcraft_effects::run_strokes_overlap(&lay, see_through_stroke)
+        {
+            self.warn("type with a see-through stroke can look denser where the strokes of its characters meet");
+        }
         // Every writer below draws this one layout of the type.
         if lay.ruby_omitted {
             self.warn("Ruby readings were omitted to keep text layout bounded");
@@ -1985,11 +2003,8 @@ fn breaks_decorations(t: &TextObject, line: &Line) -> bool {
             return false;
         }
         let gap = b.x - (a.x + a.advance * a.scale);
-        gap > PLACE_TOLERANCE
-            || (gap < -PLACE_TOLERANCE
-                && !first.fill.is_none()
-                && !last.fill.is_none()
-                && !(matches!(first.fill, Paint::Solid { .. }) && matches!(last.fill, Paint::Solid { .. })))
+        let opaque = |st: &CharStyle| matches!(st.fill, Paint::Solid { .. }) && st.fill_opacity >= 1.0;
+        gap > PLACE_TOLERANCE || (gap < -PLACE_TOLERANCE && !first.fill.is_none() && !last.fill.is_none() && !(opaque(first) && opaque(last)))
     })
 }
 

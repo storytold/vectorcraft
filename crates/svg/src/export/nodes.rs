@@ -3548,9 +3548,12 @@ impl Writer<'_> {
             }
             Paint::Pattern { .. } => true,
         };
+        let paints_through = |p: &Paint, opacity: f32| see_through(p) || (opacity < 1.0 && !p.is_none());
+        let see_through_style =
+            |st: &vectorcraft_doc::CharStyle| paints_through(&st.fill, st.fill_opacity) || paints_through(&st.stroke, st.stroke_opacity);
         let translucent = |n: &Node| {
             let kind = match &n.kind {
-                NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some() || see_through(&r.style.fill) || see_through(&r.style.stroke)),
+                NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some() || see_through_style(&r.style)),
                 NodeKind::Image(im) => {
                     let e = n.extras();
                     // An image that can't be read here can be partly transparent where the file is

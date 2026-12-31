@@ -2067,18 +2067,20 @@ impl<'a> Scene<'a> {
             if outlined.is_empty() {
                 continue;
             }
-            let overprint = self.overprints(run.style.overprint_fill, &run.style.fill);
-            if fonts.is_none() {
-                if !run.style.fill.is_none() {
+            // A fill or stroke at opacity 0 draws nothing and is left out.
+            if run.style.fill_opacity > 0.0 && !run.style.fill.is_none() {
+                self.note_item(run.style.fill_opacity, BlendMode::Normal);
+                let overprint = self.overprints(run.style.overprint_fill, &run.style.fill);
+                if fonts.is_none() {
                     self.fill(outlined.fill_with_stroke(), FillRule::NonZero, &run.style.fill, layout.bounds, overprint);
-                }
-            } else {
-                self.show(&shown, &run.style.fill, overprint);
-                if !art.elements().is_empty() {
-                    self.fill(&art, FillRule::NonZero, &run.style.fill, layout.bounds, overprint);
+                } else {
+                    self.show(&shown, &run.style.fill, overprint);
+                    if !art.elements().is_empty() {
+                        self.fill(&art, FillRule::NonZero, &run.style.fill, layout.bounds, overprint);
+                    }
                 }
             }
-            if run.style.has_stroke() {
+            if run.style.stroke_opacity > 0.0 && run.style.has_stroke() {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
                 self.char_stroke(outlined.stroke(), &run.style.stroke_layer(), layout.bounds);
             }

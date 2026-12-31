@@ -228,7 +228,7 @@ impl Writer<'_> {
     /// Is `n` itself, a mask on it, or one of its fills, strokes or characters that paint, not opaque?
     /// The art in `n` and in its patterns and brushes, and the pixels of an image, are left out.
     fn translucent(&self, n: &Node, at: DrawnPlace) -> bool {
-        let faint_style = |st: &CharStyle| faint(&st.fill, 1.0) || (st.has_stroke() && faint(&st.stroke, st.stroke_layer().opacity));
+        let faint_style = |st: &CharStyle| faint(&st.fill, st.fill_opacity) || (st.has_stroke() && faint(&st.stroke, st.stroke_opacity));
         let faint_item = |i: &AppearanceItem| {
             let paint = if self.draws_brush_art(i, at) { &Paint::None } else { i.paint() };
             item_paints(i) && faint(paint, i.opacity())

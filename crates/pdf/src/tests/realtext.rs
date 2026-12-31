@@ -80,6 +80,35 @@ fn type_is_written_as_text_in_embedded_subset_fonts() {
     assert!(!String::from_utf8_lossy(&pdf(&d, true).bytes).contains("/Font"));
 }
 
+/// Independent character fill alpha is written with both live text and glyph outlines.
+#[test]
+fn character_fill_opacity_survives_pdf_export() {
+    let mut st = style(24.0);
+    st.fill_opacity = 0.375;
+    let d = doc(vec![TextObject::point(Point::new(20.0, 60.0), "Translucent label", st)]);
+    for outline in [false, true] {
+        let r = pdf(&d, outline);
+        let bytes = String::from_utf8_lossy(&r.bytes);
+        assert!(bytes.contains("/ca 0.375"), "missing character fill alpha (outline={outline})");
+        if !outline {
+            assert_eq!(texts(&import_as(&r.bytes, TextAs::Text)), ["Translucent label"]);
+        }
+    }
+}
+
+/// A see-through fill paints a run's glyphs and bars as one path, under invisible text. An opaque one
+/// paints the glyphs as text.
+#[test]
+fn see_through_decorated_type_paints_one_fill_with_invisible_text() {
+    for (underline, strikethrough) in [(true, false), (false, true)] {
+        for fill_opacity in [0.5, 1.0] {
+            let st = CharStyle { fill_opacity, underline, strikethrough, ..style(40.0) };
+            let d = doc(vec![TextObject::point(Point::new(20.0, 60.0), "Hg", st)]);
+            assert_eq!(ops(&d).contains("3 Tr"), fill_opacity < 1.0, "{underline}, {strikethrough}, {fill_opacity}");
+        }
+    }
+}
+
 /// Type that a Transform effect only moves and copies, on the type or on its group, is written as
 /// text, the copies too.
 #[test]

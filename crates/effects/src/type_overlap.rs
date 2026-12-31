@@ -13,12 +13,7 @@ use vectorcraft_text::TextLayout;
 /// outlines are compared, flattened; past 20 million segment pairs it says they do.
 pub fn glyphs_overlap(layout: &TextLayout, st: &StrokeLayer, width: f64) -> bool {
     let tolerance = (width / 32.0).max(1e-3);
-    let join = match st.join {
-        LineJoin::Miter => kurbo::Join::Miter,
-        LineJoin::Round => kurbo::Join::Round,
-        LineJoin::Bevel => kurbo::Join::Bevel,
-    };
-    let style = kurbo::Stroke::new(width).with_join(join).with_miter_limit(st.miter_limit.max(1.0));
+    let style = kurbo::Stroke::new(width).with_join(kurbo_join(st.join)).with_miter_limit(st.miter_limit.max(1.0));
     let glyphs: Vec<Shapes> = layout
         .glyphs
         .iter()
@@ -53,6 +48,60 @@ pub fn glyphs_overlap(layout: &TextLayout, st: &StrokeLayer, width: f64) -> bool
         }
     }
     false
+}
+
+/// Whether the fills of two glyphs of one run meet, in the runs `counts` holds for. The canvas fills a
+/// run once, while a reader that fills its glyphs one at a time paints a see-through fill twice there.
+pub fn run_fills_overlap(layout: &TextLayout, counts: impl Fn(usize) -> bool) -> bool {
+    run_shapes_meet(layout.glyphs.iter().filter(|g| counts(g.run)).map(|g| (g.run, g.outline.clone())), 1e-3)
+}
+
+/// Whether the strokes of two glyphs of one run meet, `stroke` giving the stroke of the runs to check:
+/// [`run_fills_overlap`] for strokes.
+pub fn run_strokes_overlap(layout: &TextLayout, stroke: impl Fn(usize) -> Option<StrokeLayer>) -> bool {
+    let stroked = layout.glyphs.iter().filter_map(|g| {
+        let st = stroke(g.run)?;
+        let style = kurbo::Stroke::new(st.width).with_join(kurbo_join(st.join)).with_miter_limit(st.miter_limit.max(1.0));
+        Some((g.run, kurbo::stroke(g.outline.iter(), &style, &kurbo::StrokeOpts::default(), 1e-2)))
+    });
+    run_shapes_meet(stroked, 1e-2)
+}
+
+/// Whether two of `shapes` with the same number meet, flattened within `tolerance`. Past
+/// [`OVERLAP_CHECKS`] segment pairs it says they do.
+fn run_shapes_meet(shapes: impl Iterator<Item = (usize, BezPath)>, tolerance: f64) -> bool {
+    let mut shapes: Vec<(usize, Rect, BezPath)> =
+        shapes.filter(|(_, p)| !p.elements().is_empty()).map(|(run, p)| (run, p.bounding_box(), p)).collect();
+    shapes.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.x0.total_cmp(&b.1.x0)));
+    let mut budget = OVERLAP_CHECKS;
+    for (i, (run, ra, a)) in shapes.iter().enumerate() {
+        let mut flat = None;
+        for (_, rb, b) in shapes.iter().skip(i + 1).take_while(|(other, rb, _)| other == run && rb.x0 <= ra.x1) {
+            let apart = rb.y0 > ra.y1 || ra.y0 > rb.y1;
+            let cost = if apart {
+                1
+            } else {
+                let flat = flat.get_or_insert_with(|| segments(a, tolerance));
+                let other = segments(b, tolerance);
+                let cost = flat.len().saturating_mul(other.len());
+                if cost <= budget && meet((flat, a), (&other, b), tolerance) {
+                    return true;
+                }
+                cost
+            };
+            let Some(left) = budget.checked_sub(cost) else { return true };
+            budget = left;
+        }
+    }
+    false
+}
+
+fn kurbo_join(join: LineJoin) -> kurbo::Join {
+    match join {
+        LineJoin::Miter => kurbo::Join::Miter,
+        LineJoin::Round => kurbo::Join::Round,
+        LineJoin::Bevel => kurbo::Join::Bevel,
+    }
 }
 
 /// A glyph's bounds, its fill outline and its stroke outline, each with its flattened segments.
@@ -109,6 +158,6 @@ pub(crate) fn distance(a: &kurbo::Line, b: &kurbo::Line) -> f64 {
     to(a.p0, b).min(to(a.p1, b)).min(to(b.p0, a)).min(to(b.p1, a))
 }
 
-/// The most segment pairs [`glyphs_overlap`] compares before it gives up (and the type goes out
-/// as outlines): some tens of milliseconds.
+/// The most segment pairs [`glyphs_overlap`] and [`run_shapes_meet`] compare before they give up (and the
+/// type goes out as outlines): some tens of milliseconds.
 const OVERLAP_CHECKS: usize = 20_000_000;

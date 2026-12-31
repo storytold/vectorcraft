@@ -1861,10 +1861,11 @@ impl<'a> Writer<'a> {
     /// `XL` where Standard Vertical Roman Alignment, Tate-chu-yoko or the language changes (a language
     /// without a number is written as the default one). A text object with the alignment mark on
     /// some characters also writes `1 TV` before characters without it that come first.
-    /// When `japanese` is true, `font` ([`font_of`]) is set in its Japanese form.
+    /// When `japanese` is true, `font` ([`font_of`]) is set in its Japanese form. A fill or stroke at
+    /// opacity 0 draws nothing and is left out.
     fn char_style(&mut self, st: &CharStyle, p: &ParaStyle, font: &(String, bool, f64, f64), japanese: bool, needs_initial_roman: bool) {
-        let fill = !st.fill.is_none();
-        let stroke = st.has_stroke();
+        let fill = !st.fill.is_none() && st.fill_opacity > 0.0;
+        let stroke = st.has_stroke() && st.stroke_opacity > 0.0;
         let render = match (fill, stroke) {
             (true, false) => 0,
             (false, true) => 1,

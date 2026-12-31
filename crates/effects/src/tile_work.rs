@@ -288,7 +288,11 @@ pub fn type_beside_text(
         }
         if !run.style.fill.is_none() {
             drawn.apply_affine(t.xf);
-            let fill = FillLayer { overprint: run.style.overprint_fill, ..FillLayer::new(laid_out(&run.style.fill, layout.bounds, t.xf)) };
+            let fill = FillLayer {
+                opacity: run.style.fill_opacity,
+                overprint: run.style.overprint_fill,
+                ..FillLayer::new(laid_out(&run.style.fill, layout.bounds, t.xf))
+            };
             placed.extend(piece(&drawn, vec![AppearanceItem::Fill(fill)]));
         }
         if stroked {

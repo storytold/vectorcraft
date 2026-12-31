@@ -107,6 +107,23 @@ fn a_font_size_is_a_number_with_a_css_unit() {
     }
 }
 
+/// A paint opacity is a number or a percentage, kept from 0 to 1. A declaration with another value is no
+/// declaration, so the one before it holds.
+#[test]
+fn a_paint_opacity_is_a_number_or_a_percentage() {
+    for (v, opacity) in [("0.5", 0.5), (" 25% ", 0.25), ("2", 1.0), ("-1", 0.0), ("INITIAL", 1.0)] {
+        assert_eq!(paint_opacity(v), Some(opacity), "{v}");
+        assert!(is_value("fill-opacity", v) && is_value("stroke-opacity", v), "{v}");
+    }
+    for v in ["", "half", "5px", "nan", "bogus(0.5)"] {
+        assert_eq!(paint_opacity(v), None, "{v}");
+        assert!(!is_value("fill-opacity", v), "{v}");
+    }
+    for v in ["inherit", "unset"] {
+        assert!(is_value("stroke-opacity", v), "{v}");
+    }
+}
+
 /// The face a font name gives is looked up once for each weight, however many elements ask for it,
 /// those a `<use>` shows in another font size, which makes a text of its own, included.
 #[test]
