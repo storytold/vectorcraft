@@ -21,6 +21,11 @@ use vectorcraft_effects::preview::{Measure, bounds_in_with};
 /// of the tile's shorter side.
 const TILE_TOLERANCE: f64 = 1e-3;
 
+/// The notes of a pattern's tile whose art shows past the tile, in a file with too many objects or in art
+/// that is nested too deeply.
+pub(super) const TILE_NOT_CLIPPED: &str = "a pattern's tile could not clip its art within the object limit";
+pub(super) const DEEP_TILE_NOT_CLIPPED: &str = "a pattern's tile could not clip its art without nesting objects too deeply";
+
 /// The comment that declares a file's large canvas scale.
 const CANVAS_SCALE: &[u8] = b"%AI24_LargeCanvasScale:";
 
@@ -916,7 +921,7 @@ impl<'a> Reader<'a> {
     fn cut_to_tile(&mut self, art: Vec<Arc<Node>>, tile: Rect) -> Vec<Arc<Node>> {
         if self.nodes > self.node_room.most - 2 && !within_tile(&self.doc, &art, tile) {
             self.refused_nodes = self.refused_nodes.min(self.nodes.saturating_add(2).saturating_sub(self.design_objects));
-            self.warn("a pattern's tile could not clip its art within the object limit");
+            self.warn(TILE_NOT_CLIPPED);
             return art;
         }
         let (art, cut) = cut_to_tile(&mut self.doc, art, tile);
@@ -1904,7 +1909,7 @@ pub(crate) fn cut_to_tile(doc: &mut Document, art: Vec<Arc<Node>>, tile: Rect) -
     }
     let deepest = 1 + art.iter().map(|n| depth(n)).max().unwrap_or(0);
     if deepest > MAX_DEPTH || deepest > vectorcraft_doc::MAX_DEPTH {
-        return (art, Err("a pattern's tile could not clip its art without nesting objects too deeply"));
+        return (art, Err(DEEP_TILE_NOT_CLIPPED));
     }
     let clip = NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: true, guide: false };
     let clip = Arc::new(Node::new(doc.alloc_id(), clip));
@@ -2089,15 +2094,19 @@ mod tests {
             assert_eq!(reader.warnings, [DEFINITIONS_LEFT_OUT], "{what}");
         }
         let mut full = Reader::new(b"");
-        full.brush_art_sections = brush::MAX_BRUSH_ART;
+        full.brush_art_sections = brush::MAX_BRUSH_ART - 1;
         full.define_brush_art(art.as_bytes());
-        assert_eq!((full.brush_art.len(), full.definitions_note()), (0, Some(DEFINITIONS_LEFT_OUT)));
+        assert_eq!((full.brush_art.len(), full.definitions_note()), (1, None), "the last brush art that fits");
+        full.define_brush_art(art.replace("(B)", "(C)").as_bytes());
+        assert_eq!((full.brush_art.len(), full.definitions_note()), (1, Some(DEFINITIONS_LEFT_OUT)));
         let mut full = Reader::new(b"");
         full.define_pattern(pattern.as_bytes());
         let tile = *full.pattern_tiles.get("P").expect("the pattern's tile");
-        full.pattern_tiles.extend((1..MAX_PATTERNS).map(|i| (format!("P{i}"), tile)));
+        full.pattern_tiles.extend((2..MAX_PATTERNS).map(|i| (format!("P{i}"), tile)));
         full.define_pattern(pattern.replace("(P)", "(Q)").as_bytes());
-        assert_eq!((full.doc.patterns.len(), full.definitions_note()), (1, Some(DEFINITIONS_LEFT_OUT)));
+        assert_eq!((full.doc.patterns.len(), full.definitions_note()), (2, None), "the last pattern that fits");
+        full.define_pattern(pattern.replace("(P)", "(R)").as_bytes());
+        assert_eq!((full.doc.patterns.len(), full.definitions_note()), (2, Some(DEFINITIONS_LEFT_OUT)));
     }
 
     /// The page's art within the box of a symbol left out stands for its instances. Type can be out of

@@ -43,6 +43,7 @@ mod colorants;
 mod gradient_midpoints;
 mod legacy_ai;
 pub mod mojikumi_file;
+mod object_data;
 mod ppd;
 mod print;
 mod scene;
