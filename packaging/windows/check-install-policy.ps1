@@ -570,13 +570,13 @@ try {
     Set-SessionProperty $session 'OLDMACHINEDESKTOPSHORTCUT' $case[2]
     if ($session.EvaluateCondition($executeConditions['SetOLDDESKTOPSHORTCUT']) -ne 0) { throw "An update must not delete a desktop shortcut that the old version of its scope did not install (ALLUSERS='$($case[0])')." }
   }
-  # Reject invalid shortcut values during installation and repair.
+  # Refuse other values than 0 and 1, except in an uninstall.
   $valueGuard = @(Read-Rows $database 'SELECT `Condition`, `Description` FROM `LaunchCondition`' 2 | Where-Object { $_[0] -match 'INSTALLDESKTOPSHORTCUT' })
   if ($valueGuard.Count -ne 1) { throw 'Expected one launch condition for the values of INSTALLDESKTOPSHORTCUT.' }
   foreach ($case in @(
     @('', '', '', 1), @('0', '', '', 1), @('1', '', '', 1),
     @('01', '', '', 0), @('2', '', '', 0), @('no', '', '', 0),
-    @('no', '1', '', 0), @('no', '1', 'ALL', 1)
+    @('no', '1', '', 0), @('no', '', 'ALL', 0), @('no', '1', 'ALL', 1)
   )) {
     Set-SessionProperty $session 'INSTALLDESKTOPSHORTCUT' $case[0]
     Set-SessionProperty $session 'Installed' $case[1]

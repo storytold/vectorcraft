@@ -55,7 +55,7 @@
          at the start. The folders are the ones that Windows records, so a moved desktop is found.
          HKLM\Software has a separate view for 32-bit and 64-bit programs. -->
     <Property Id="INSTALLDESKTOPSHORTCUT" Secure="yes" />
-    <Launch Condition="REMOVE OR NOT INSTALLDESKTOPSHORTCUT OR INSTALLDESKTOPSHORTCUT = &quot;0&quot; OR INSTALLDESKTOPSHORTCUT = &quot;1&quot;" Message="INSTALLDESKTOPSHORTCUT must be 1 to create a desktop shortcut, or 0 for no desktop shortcut." />
+    <Launch Condition="(Installed AND REMOVE = &quot;ALL&quot;) OR NOT INSTALLDESKTOPSHORTCUT OR INSTALLDESKTOPSHORTCUT = &quot;0&quot; OR INSTALLDESKTOPSHORTCUT = &quot;1&quot;" Message="INSTALLDESKTOPSHORTCUT must be 1 to create a desktop shortcut, or 0 for no desktop shortcut." />
     <Property Id="EXISTINGDESKTOPSHORTCUT_USER">
       <RegistrySearch Id="UserDesktopLink" Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders" Name="Desktop" Type="directory"><FileSearch Name="VectorCraft.lnk" /></RegistrySearch>
     </Property>
