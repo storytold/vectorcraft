@@ -6,11 +6,18 @@
 //! the test.
 //!
 //! The rule reports `let _ = ctx.run_ui(input, …);` and `drop(ctx.run_ui(input, …))` in test code. A
-//! statement without the `let` does not compile without a warning. The output of a helper that returns
-//! it is not followed.
+//! statement without the `let` does not compile without a warning. It also reports a frame of which the
+//! test reads something else and leaves the textures: `ctx.run_ui(input, …).shapes`, and
+//! `let out = ctx.run_ui(input, …);` when the rest of the block reads only other fields of `out`, or drops
+//! it. A look at the textures (`out.textures_delta.set.len()`) leaves them in the output. An `out` or a
+//! `textures_delta` that is given, lent or returned whole counts as handled. The output of a helper that
+//! returns it is not followed.
 
-use super::flow::{arguments, receiver};
-use super::{File, Hit, Rule, calls_at, contains, in_regions, is_ident, matching, skip_ws};
+use super::flow::{Span, arguments, plain_let, receiver};
+use super::{File, Hit, Rule, calls_at, contains, enclosing_open, in_regions, is_ident, matching, skip_ws, statement_end, words};
+
+/// The field of a frame's output that must not be dropped with a change in it.
+const TEXTURES: &str = "textures_delta";
 
 pub(super) fn hits(file: &File) -> Vec<Hit> {
     let m = &file.m;
@@ -24,15 +31,96 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         if !in_regions(&file.regions, at) || arguments(m, at).len() != 2 {
             continue;
         }
-        let Some(start) = thrown_away(&m[..from]) else { continue };
         let Some(close) = matching(m, skip_ws(m, at + "run_ui".len())) else { continue };
-        if matches!(m.get(skip_ws(m, close + 1)), Some(b';' | b')')) {
+        let whole = matches!(m.get(skip_ws(m, close + 1)), Some(b';' | b')'));
+        if let Some(start) = thrown_away(&m[..from]).filter(|_| whole) {
             let mut hit = file.hit(at, Rule::DroppedFrame, file.test_at(at), "throws away the output of an egui frame".to_owned());
             (hit.first, hit.last) = (file.lines.of(start), hit.line);
+            hits.push(hit);
+        } else if let Some((field, end)) = other_field(m, from, close + 1) {
+            let mut hit = file.hit(at, Rule::DroppedFrame, file.test_at(at), format!("takes `{field}` of an egui frame and drops its textures"));
+            (hit.first, hit.last) = (file.lines.of(from), file.lines.of(end));
+            hits.push(hit);
+        } else if let Some((name, (start, end))) = unhandled(m, from, close) {
+            let mut hit = file.hit(at, Rule::DroppedFrame, file.test_at(at), format!("keeps `{name}` of an egui frame and drops its textures"));
+            (hit.first, hit.last) = (file.lines.of(start), file.lines.of(close));
+            // The line that handled the textures can be what changed.
+            hit.gates.extend(file.lines.of(close)..=file.lines.of(end));
             hits.push(hit);
         }
     }
     hits
+}
+
+/// The field that the code from `after` takes of the frame that starts at `from`, and where its name ends, when it
+/// leaves the textures in the frame or drops them.
+fn other_field(m: &[u8], from: usize, after: usize) -> Option<(String, usize)> {
+    let (field, end, is_field) = member(m, after)?;
+    (is_field && !(field == TEXTURES && takes_textures(m, from, end))).then_some((field, end))
+}
+
+/// Whether the textures whose name ends at `end`, of the frame that starts at `from`, are changed or given to other code.
+fn takes_textures(m: &[u8], from: usize, end: usize) -> bool {
+    if member(m, end).is_some() { !only_reads(m, end) } else { thrown_away(&m[..from]).is_none() }
+}
+
+/// Whether the code from `after` only looks at the textures in front of it: at a field of them, or with a method that changes nothing.
+fn only_reads(m: &[u8], after: usize) -> bool {
+    member(m, after).is_some_and(|(name, _, is_field)| is_field || matches!(name.as_str(), "is_empty" | "clone"))
+}
+
+/// The name of the frame `m[from..=close]`, and from where to where it has that name, when nothing there handles its textures.
+fn unhandled(m: &[u8], from: usize, close: usize) -> Option<(String, Span)> {
+    let statement = m[..from].iter().rposition(|c| matches!(c, b';' | b'{' | b'}')).map_or(0, |end| end + 1);
+    let start = words(m, b"let", statement, from).pop()?;
+    let (name, value) = plain_let(m, start)?;
+    if value.0 != from || skip_ws(m, close + 1) != value.1 || m.get(value.1) != Some(&b';') {
+        return None;
+    }
+    let block = enclosing_open(m, start)?;
+    let end = matching(m, block)?;
+    let uses = words(m, name.as_bytes(), value.1, end);
+    // The next `let` of the block that takes the name ends what this one binds.
+    let again = uses.iter().find(|&&at| is_bound(m, at) && enclosing_open(m, at) == Some(block));
+    let end = again.map_or(end, |&at| statement_end(m, at));
+    // In an inner block that binds the name again, it is another value from that `let` on.
+    let inner = uses.iter().filter(|&&at| at < end && is_bound(m, at) && enclosing_open(m, at) != Some(block));
+    let shadowed: Vec<Span> = inner.filter_map(|&at| Some((statement_end(m, at), matching(m, enclosing_open(m, at)?)?))).collect();
+    let own = |at: &usize| *at < end && !shadowed.iter().any(|&(from, to)| from <= *at && *at <= to);
+    let handled = uses.iter().copied().filter(own).any(|at| handles(m, (at, at + name.len())));
+    (!handled).then_some((name, (start, end)))
+}
+
+/// Whether the name at `at` is the one that a `let` binds.
+fn is_bound(m: &[u8], at: usize) -> bool {
+    let before = m[..at].trim_ascii_end();
+    let before = before.strip_suffix(b"mut").map_or(before, <[u8]>::trim_ascii_end);
+    before.ends_with(b"let") && !before[..before.len() - "let".len()].last().is_some_and(|&c| is_ident(c))
+}
+
+/// Whether the use of a frame at `span` can take care of its textures: it changes or takes them, calls a method, or passes the frame on.
+fn handles(m: &[u8], (from, to): Span) -> bool {
+    let before = m[..from].trim_ascii_end();
+    let another = before.ends_with(b".") && !before.ends_with(b"..");
+    if another || is_bound(m, from) {
+        return false;
+    }
+    // `drop(out)` and `drop(out.textures_delta)` drop the changes themselves.
+    match member(m, to) {
+        None => thrown_away(before).is_none(),
+        Some((name, end, true)) => name == TEXTURES && takes_textures(m, from, end),
+        Some((.., false)) => true,
+    }
+}
+
+/// The field or the method that the code from `after` takes, where its name ends, and whether it is a field.
+fn member(m: &[u8], after: usize) -> Option<(String, usize, bool)> {
+    let dot = skip_ws(m, after);
+    let from = skip_ws(m, dot + 1);
+    let name: Vec<u8> = m.get(from..)?.iter().copied().take_while(|&c| is_ident(c)).collect();
+    let end = from + name.len();
+    let called = m.get(skip_ws(m, end)) == Some(&b'(');
+    (m.get(dot) == Some(&b'.') && !name.is_empty()).then(|| (String::from_utf8_lossy(&name).into_owned(), end, !called))
 }
 
 /// Where the `let _ =` or the `drop(` that the code ends with starts.
@@ -73,8 +161,57 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_of_which_the_test_takes_something_else_is_reported() {
+        let notes = |body: &str| hits(&format!("#[test]\nfn t() {{\n{body}\n}}\n")).into_iter().map(|h| h.note).collect::<Vec<_>>();
+        for body in [
+            "let out = ctx.run_ui(raw, |_| {});\nassert!(out.shapes.is_empty());",
+            "let mut out = ctx.run_ui(raw, |ui| {\n    show(ui);\n});\nlet commands = &mut out.viewport_output;\nassert_eq!(commands.len(), 1);",
+            "let out: egui::FullOutput = ctx.run_ui(raw, |_| {});\ncheck();",
+            "let out = ctx.run_ui(raw, |_| {});\ncheck(out.shapes.len());\ndrop(out);",
+            // The clear is of the next frame.
+            "let out = ctx.run_ui(raw, |_| {});\ncheck(&out.shapes);\nlet mut out = ctx.run_ui(raw, |_| {});\nout.textures_delta.clear();",
+            // Another value has a field of the name.
+            "let out = ctx.run_ui(raw, |_| {});\ncheck(frame.out);",
+            "let out = ctx.run_ui(raw, |_| {});\ncheck(out.shapes.len());\ndrop(out.textures_delta);",
+            // The clear is of a frame of the inner block.
+            "let out = ctx.run_ui(raw, |_| {});\n{\n    let mut out = frame();\n    out.textures_delta.clear();\n}\ncheck(&out.shapes);",
+            // A look at the textures leaves them there.
+            "let out = ctx.run_ui(raw, |_| {});\nassert_eq!(out.textures_delta.set.len(), 1);\nassert!(!out.textures_delta.is_empty());",
+        ] {
+            assert_eq!(notes(body), ["keeps `out` of an egui frame and drops its textures"], "{body}");
+        }
+        for body in ["let shapes = ctx.run_ui(raw, |_| {}).shapes;", "check(ctx.run_ui(raw, |_| {})\n    .shapes.len());"] {
+            assert_eq!(notes(body), ["takes `shapes` of an egui frame and drops its textures"], "{body}");
+        }
+        for body in ["let changed = ctx.run_ui(raw, |_| {}).textures_delta.set.len();", "drop(ctx.run_ui(raw, |_| {}).textures_delta);"] {
+            assert_eq!(notes(body), ["takes `textures_delta` of an egui frame and drops its textures"], "{body}");
+        }
+    }
+
+    #[test]
+    fn a_removed_clear_counts_as_a_change_of_the_frame() {
+        let src = "#[test]\nfn t() {\n    let out = ctx.run_ui(raw, |_| {});\n    let shapes = &out.shapes;\n    assert_eq!(shapes.len(), 1);\n}\nfn other() {}\n";
+        let found = hits(src);
+        assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [3]);
+        assert!(touches(&found[0], Some(&[5].into())), "a line where the frame has its name");
+        assert!(!touches(&found[0], Some(&[7].into())), "another function");
+        let field = hits("#[test]\nfn t() {\n    let shapes = ctx\n        .run_ui(raw, |_| {})\n        .shapes;\n    check(shapes);\n}\n");
+        assert_eq!(field.iter().map(|h| (h.first, h.last)).collect::<Vec<_>>(), [(3, 5)], "to the field on a line of its own");
+    }
+
+    #[test]
     fn a_frame_whose_textures_are_handled_is_not_reported() {
         for body in [
+            "let mut out = ctx.run_ui(raw, |_| {});\ncheck(&out.shapes);\nout.textures_delta.clear();",
+            "let out = ctx.run_ui(raw, |_| {});\npainter.add(out.textures_delta);\npaint(out.shapes);",
+            "let out = ctx.run_ui(raw, |_| {});\nfinish(app);\nout",
+            "let out = ctx.run_ui(raw, |_| {});\nif painted(&out) {\n    check();\n}",
+            "let out = ctx.run_ui(raw, |_| {});\nall.append(out);",
+            "let out = ctx.run_ui(raw, |_| {});\nlet _ = out.drop_without_applying_deltas();",
+            "let out = ctx.run_ui(raw, |_| {});\nif last {\n    let mut out = out;\n    out.textures_delta.clear();\n}",
+            "let delta = ctx.run_ui(raw, |_| {}).textures_delta;",
+            "let mut out = ctx.run_ui(raw, |_| {});\nassert_eq!(out.textures_delta.set.len(), 1);\nlet delta = std::mem::take(&mut out.textures_delta);",
+            "let out = draw(ctx.run_ui(raw, |_| {}));\ncheck(out.shapes);",
             "ctx.run_ui(raw, |_| {}).textures_delta.clear();",
             "ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();",
             "let out = ctx.run_ui(raw, |_| {});\nassert!(out.shapes.is_empty());\nout.drop_without_applying_deltas();",

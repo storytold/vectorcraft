@@ -217,8 +217,12 @@
 //!   hold, so a failure shows a borrow panic or hangs ([`message_borrow`]).
 //! - `double-borrow`: a guard of a cell or a lock taken while the test still holds another one of it, so
 //!   the test panics or hangs ([`double_borrow`]).
-//! - `dropped-frame`: an egui frame whose output a test throws away, which panics when the frame changed
-//!   a texture ([`dropped_frame`]).
+//! - `dropped-frame`: an egui frame whose output or textures a test throws away, which panics when the
+//!   frame changed a texture ([`dropped_frame`]).
+//! - `hidden-error`: an assertion that a result is `Ok`, which fails without showing the error
+//!   ([`hidden_error`]).
+//! - `either-outcome`: an assertion that passes when the call succeeds and when it fails
+//!   ([`either_outcome`]).
 //! - `held-wait`: a test waits for all of the background work while its own gate still holds a part of
 //!   it ([`held_wait`]).
 //! - `idle-frame`: a test expects the app to ask for no more frames while the scan of the system's fonts
@@ -446,6 +450,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+mod asserted;
 mod bare_refusal;
 mod bent_closing_edge;
 mod cache_key;
@@ -478,6 +483,7 @@ mod dropped_parse;
 mod dropped_range;
 mod dropped_refusal;
 mod effect_params;
+mod either_outcome;
 mod empty_clip_box;
 mod empty_maximum;
 mod english_label;
@@ -495,6 +501,7 @@ mod foreign_href;
 mod hand_caption;
 mod held_wait;
 mod hex_alpha;
+mod hidden_error;
 pub mod icons;
 mod idle_frame;
 mod ignored_type;
@@ -681,6 +688,8 @@ pub enum Rule {
     MessageBorrow,
     DoubleBorrow,
     DroppedFrame,
+    HiddenError,
+    EitherOutcome,
     HeldWait,
     UnheldAnswer,
     WrittenId,
@@ -818,6 +827,8 @@ impl Rule {
         Rule::MessageBorrow,
         Rule::DoubleBorrow,
         Rule::DroppedFrame,
+        Rule::HiddenError,
+        Rule::EitherOutcome,
         Rule::HeldWait,
         Rule::UnheldAnswer,
         Rule::WrittenId,
@@ -955,6 +966,8 @@ impl Rule {
             Rule::MessageBorrow => "message-borrow",
             Rule::DoubleBorrow => "double-borrow",
             Rule::DroppedFrame => "dropped-frame",
+            Rule::HiddenError => "hidden-error",
+            Rule::EitherOutcome => "either-outcome",
             Rule::HeldWait => "held-wait",
             Rule::UnheldAnswer => "unheld-answer",
             Rule::WrittenId => "written-id",
@@ -1163,7 +1176,13 @@ impl Rule {
                 "bind the guard to a local once and use it for both (`let app = panel.app();` in a block of its own), or bind the first value in a statement before the second one: a guard that no local holds lives to the end of its statement"
             }
             Rule::DroppedFrame => {
-                "end the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`: dropping the output panics when the frame changed a texture"
+                "end the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`, or keep the output as `let mut out = …` and call `out.textures_delta.clear()`: dropping the output panics when the frame changed a texture"
+            }
+            Rule::HiddenError => {
+                "show the error in the message, `assert!(r.is_ok(), \"{:?}\", r.err())`, or `unwrap` the result where the test checks more: a failure in a log otherwise does not say what went wrong"
+            }
+            Rule::EitherOutcome => {
+                "assert the one outcome that the code has for this input, `assert_eq!(r, Err(…))` or a check of the value of `r.unwrap()`: a change from one to the other passes"
             }
             Rule::HeldWait => {
                 "let the held work go on first, or wait only for the work that is not held (`font_downloads.join_list()`): the test's thread waits for a thread that waits for the test"
@@ -4285,6 +4304,8 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(message_borrow::hits(&file));
     hits.extend(double_borrow::hits(&file));
     hits.extend(dropped_frame::hits(&file));
+    hits.extend(hidden_error::hits(&file, &hits));
+    hits.extend(either_outcome::hits(&file));
     hits.extend(held_wait::hits(&file));
     hits.extend(unheld_answer::hits(&file));
     hits.extend(written_id::hits(&file));
@@ -18662,7 +18683,7 @@ mod tests {
     fn only_weak_checks_are_reported_once_per_test() {
         let bad = "#[test]\nfn t() {\n    assert!(parse(\"a\").is_ok());\n    assert!(!list().is_empty());\n}\n";
         assert_eq!(hits(bad), [(2, "only-weak")]);
-        let good = "#[test]\nfn t() {\n    assert!(parse(\"a\").is_ok());\n    assert_eq!(parse(\"a\").unwrap(), 1);\n}\n";
+        let good = "#[test]\nfn t() {\n    assert!(find(\"a\").is_some());\n    assert_eq!(find(\"a\").unwrap(), 1);\n}\n";
         assert_eq!(hits(good), []);
         let refusal = "#[test]\nfn t() {\n    assert!(parse(\"\").is_err());\n}\n";
         assert_eq!(hits(refusal), [], "is_err is not on the plan's list");
@@ -18678,7 +18699,7 @@ mod tests {
 
     #[test]
     fn functions_declared_in_a_test_count_only_when_called() {
-        let unused = "#[test]\nfn t() {\n    fn unused() {\n        assert_eq!(1, 1);\n    }\n    assert!(parse(\"x\").is_ok());\n}\n";
+        let unused = "#[test]\nfn t() {\n    fn unused() {\n        assert_eq!(1, 1);\n    }\n    assert!(parse(\"x\").is_some());\n}\n";
         assert_eq!(hits(unused), [(2, "only-weak")], "a declared function's assertion does not run");
         let array_return =
             unused.replace("fn unused() {\n        assert_eq!(1, 1);", "fn unused() -> [u8; 1] {\n        assert_eq!(1, 1);\n        [1]");
@@ -23000,7 +23021,7 @@ mod tests {
 
     #[test]
     fn checks_in_failure_messages_do_not_end_only_weak() {
-        let src = "#[test]\nfn t() {\n    assert!(parse(input).is_ok(), \"{:?}\", probe().unwrap_err());\n}\n";
+        let src = "#[test]\nfn t() {\n    assert!(parse(input).is_some(), \"{:?}\", probe().unwrap_err());\n}\n";
         assert_eq!(hits(src), [(2, "only-weak")]);
         assert_eq!(hits(&src.replace("    assert!", "    let _ = probe().unwrap_err();\n    assert!")), []);
     }
@@ -28359,7 +28380,7 @@ set_modified(r#"a"b"#, later);"##;
         let (src, ctx) = body_src();
         let message = src.replace("    keeping(body);", "    assert!(parse(input).is_ok(), \"{}\", keeping(body));");
         assert_eq!(hits_in("crates/x/src/tests.rs", &message, &ctx), [(8, "only-weak")], "the message runs only when the check fails");
-        let condition = src.replace("    keeping(body);", "    assert!(parse(input).is_ok(), \"{}\", 1);\n    keeping(body);");
+        let condition = src.replace("    keeping(body);", "    assert!(parse(input).is_some(), \"{}\", 1);\n    keeping(body);");
         assert_eq!(hits_in("crates/x/src/tests.rs", &condition, &ctx), [], "a call of its own");
     }
 
