@@ -2697,6 +2697,7 @@ fn an_effect_on_a_shaper_group_is_measured_without_its_original_shapes() {
     for (what, effect) in [
         ("Drop Shadow", fx("stylize.dropShadow", json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}))),
         ("Gaussian Blur", fx("blur.gaussian", json!({"radius": 2}))),
+        ("Rasterize", fx("rasterize", json!({"useDocumentResolution": false, "resolution": 72}))),
     ] {
         for nested in [false, true] {
             let mut d = Document::new(1000.0, 100.0);
