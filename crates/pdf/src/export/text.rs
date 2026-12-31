@@ -938,7 +938,6 @@ impl Exporter<'_> {
         let t = filled.as_ref().unwrap_or(t);
         // The runs whose fill can be drawn on the characters' outlines.
         let colored: HashSet<usize> = layout.glyphs.iter().filter(|g| paints_itself(g)).map(|g| g.run).collect();
-        let glyphs = ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
         let markers = markers_by_glyph(&layout);
         let text = plain.then(|| t.plain_text() + BREAK_HYPHENS);
         let outlined: HashSet<usize> = t
@@ -948,7 +947,7 @@ impl Exporter<'_> {
             .filter(|(i, run)| {
                 let joined = fill_bars_together(&run.style)
                     || text.as_deref().is_some_and(|text| {
-                        fill_spans_overlap(&run.style, glyphs.of(*i), &layout, &markers, text, |g| {
+                        fill_spans_overlap(&run.style, (glyphs.of(*i), &glyphs.clusters), &layout, &markers, text, |g| {
                             looks_as_laid_out(g).then(|| embedded(g.font_id)).flatten()
                         })
                     });
