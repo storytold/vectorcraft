@@ -436,6 +436,39 @@ mod tests {
         assert!(!is_open(&panel));
     }
 
+    /// After Undo a new Repeater can take the id of the one the dialog edits: OK refuses, and the next pass closes the
+    /// dialog.
+    #[test]
+    fn a_repeater_that_takes_the_id_after_undo_is_not_edited() {
+        let mut panel = adjusting(json!({}));
+        panel.click("Preview");
+        panel.frame();
+        set(&mut panel, "spaceX", json!(40.0));
+        let (id, space) = (option(&panel, "id"), option(&panel, "spaceX"));
+        {
+            let mut app = panel.app();
+            app.run("edit.undo", json!({})).unwrap();
+            app.run("select.all", json!({})).unwrap();
+            app.run("object.repeater.make", json!({})).unwrap();
+        }
+        assert_eq!(option(&panel, "id"), id, "the new Repeater has the id");
+        let undo = steps(&panel);
+        ok(&mut panel);
+        assert!(!is_open(&panel));
+        assert_eq!(option(&panel, "spaceX"), space);
+        assert_eq!(steps(&panel), undo);
+    }
+
+    /// The dialog needs a window and a document.
+    #[test]
+    fn opening_it_without_a_window_or_a_document_is_an_error() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let node = vectorcraft_doc::NodeId(1);
+        assert_eq!(vectorcraft_ui_egui::dialogs::repeater_options::open_on(&mut app, node), Err("No window is open.".to_owned()));
+        *app.ui_ctx_mut() = Some(egui::Context::default());
+        assert_eq!(vectorcraft_ui_egui::dialogs::repeater_options::open_on(&mut app, node), Err("No document is open.".to_owned()));
+    }
+
     /// Opening the dialog again rolls its preview back first, so the rows show the Repeater's own values.
     #[test]
     fn opening_it_again_shows_the_values_without_the_preview() {

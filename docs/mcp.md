@@ -15580,9 +15580,9 @@ The panel lists the same options for every setting of the chosen geometry. A dim
 on.
 The Repeater panel's Options button, Object › Repeat › Options and a double-click on repeated artwork open Repeat Options for
 the Repeater, a dialog with Preview, OK and Cancel like the one of Radial, Grid and Mirror.
-The panel's Sources section shows thumbnails of the source artwork, with the Selection option under them. Its Add Symbol, Replace,
-Remove, Move Earlier, Move Later and Randomize Sources buttons are always shown and are dimmed while they cannot act. Delete or
-Backspace in the list removes the selected source. Clipped
+The panel's Sources section, which can be collapsed, shows thumbnails of the source artwork, with the Selection option under them.
+While the section is open, its Add Symbol, Replace, Remove, Move Earlier, Move Later and Randomize Sources buttons are always shown
+and are dimmed while they cannot act. Delete or Backspace in the list removes the selected source, unless it is the only one. Clipped
 Content, Distorted and the options of the layouts other than Grid are in the panel alone, and the panel menu saves, applies,
 copies and pastes geometry. `object.repeater.sources` reads the source list in placement order.
 `object.repeater.editSources` adds or replaces a document symbol, removes a source, or moves it to a new position.
@@ -15748,7 +15748,7 @@ file or template keeps the effects, so exporting or saving one does not give thi
 the PDF copy in the file lacks them.
 Repeat Options for a Repeater previews edits before applying them in one step. It edits `scaling`, `colorizer`, `rotateByTone`,
 `angle`, `copyRotation`, `scaleMin`, `scaleMax` and `toneRotation`. It closes without a change when another document becomes the
-active one or the Repeater is deleted.
+active one, the Repeater is deleted, or Undo or Redo runs.
 For the Grid layout it also edits `hexGrid`, `hexGap` (shown with a hex grid on, in place of the spaces, the shifts and
 `fixedTileCount`; `matchShape` also hides the Rotation row), `extentW`, `extentH`, `spaceX`, `spaceY`, `shiftX`, `shiftY`, `content`,
 `fixedTileCount`, `verticalFirst`, `resizeChangesCount` (not for a Repeater that has a template) and the four flips.

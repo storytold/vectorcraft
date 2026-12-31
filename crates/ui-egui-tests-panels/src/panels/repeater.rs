@@ -660,6 +660,17 @@ mod tests {
         assert_eq!(steps(&panel), undo + 2);
     }
 
+    /// A scatter layout has Minimum Separation in the panel.
+    #[test]
+    fn minimum_separation_is_set_in_the_panel() {
+        let mut panel = panel();
+        panel.app().run("object.repeater.options", json!({"geometry": "halton"})).unwrap();
+        panel.frame();
+        panel.frame();
+        panel.type_into("Minimum Separation", "5");
+        assert_eq!(option(&panel, "scatterOptions")["minimumSeparation"], json!(5.0));
+    }
+
     #[test]
     fn release_gives_the_shapes_and_the_boundary_back() {
         let mut panel = panel();

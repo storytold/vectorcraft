@@ -1250,18 +1250,27 @@ mod tests {
         assert_eq!(source_buttons(&panel), [false; 4]);
     }
 
-    /// After Undo an id can name another source, so none is selected, also when the section was closed meanwhile.
+    /// After Undo an id can name another source or Repeater, so no source is selected and no symbol is chosen.
     #[test]
-    fn undo_drops_the_selected_source() {
+    fn undo_drops_the_selected_source_and_the_symbol() {
         let mut panel = sources_panel();
+        let repeater = shown_id(&panel.app()).unwrap();
+        let extra = panel.app().run("shape.rectangle", json!({"x": 185, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        panel.app().run("symbol.new", json!({"name": "Dot", "ids": [extra]})).unwrap();
+        panel.app().run("select.set", json!({"ids": [repeater]})).unwrap();
+        panel.frame();
+        panel.click("Symbol");
+        panel.click("Dot");
         panel.click("First");
         panel.click_role("Move Later", Role::BUTTON);
         panel.frame();
-        assert_eq!(source_buttons(&panel), [false, true, true, false]);
+        assert_eq!(source_buttons(&panel), [true, true, true, false]);
+        assert!(panel.enabled_role("Add Symbol", Role::BUTTON));
         panel.app().run("edit.undo", json!({})).unwrap();
         panel.frame();
         panel.frame();
         assert_eq!(source_buttons(&panel), [false; 4]);
+        assert!(!panel.enabled_role("Add Symbol", Role::BUTTON));
     }
 
     /// Delete and Backspace in the list remove the selected source and never the Repeater.

@@ -338,9 +338,12 @@ pub mod dialogs {
         pub const KEY: &str = crate::dialogs::relink::KEY;
     }
 
+    /// Repeat Options for a Repeater.
     pub mod repeater_options {
+        /// The dialog's key in the window's dialogs.
         pub const KEY: &str = crate::dialogs::repeater_options::KEY;
 
+        /// Opens the dialog on the first selected Repeater.
         pub fn open(app: &mut crate::VectorcraftApp) -> Result<(), String> {
             crate::dialogs::repeater_options::open(app)
         }

@@ -35,16 +35,12 @@ pub struct SourceList {
 
 impl SourceList {
     /// Draws the source controls of the Repeater `shown` of `doc`. Returns the `object.repeater.editSources` params of
-    /// the button clicked, or of Delete or Backspace on the selected source. The selected source is dropped when `shown`
-    /// changes, and the chosen symbol when it names another Repeater.
+    /// the button clicked, or of Delete or Backspace on the selected source. The selected source and the chosen symbol are
+    /// dropped when `shown` changes.
     pub fn show(&mut self, ui: &mut egui::Ui, doc: &Arc<Document>, shown: Shown) -> Option<Value> {
         let (uid, repeater, _) = shown;
         if self.shown != Some(shown) {
-            if self.shown.is_none_or(|(was_uid, was, _)| (was_uid, was) != (uid, repeater)) {
-                self.symbol.clear();
-            }
-            self.selection = Selection::default();
-            self.shown = Some(shown);
+            *self = Self { closed: self.closed, shown: Some(shown), ..Self::default() };
         }
         let sources = repeated_art(doc, repeater)?;
         let deleted = source_grid(ui, uid, doc, sources, &mut self.selection).filter(|_| sources.len() > 1);
@@ -102,7 +98,7 @@ impl SourceList {
 }
 
 /// The Selection drop-down and the Randomize Sources button for the Repeater options `info`. Returns the
-/// `object.repeater.options` params of a change.
+/// `object.repeater.options` params of a change. Draws nothing when `info` has no valid Selection or seed.
 pub fn selection_option(ui: &mut egui::Ui, info: &Value) -> Option<Value> {
     let entries = [
         Entry::new(SourceSelection::Together, tl!("All Sources")),
@@ -110,7 +106,8 @@ pub fn selection_option(ui: &mut egui::Ui, info: &Value) -> Option<Value> {
         Entry::new(SourceSelection::Random, tl!("Random Sources")),
         Entry::new(SourceSelection::Backdrop, tl!("Sources by Backdrop")),
     ];
-    let current = serde_json::from_value(info["sourceSelection"].clone()).unwrap_or(SourceSelection::Together);
+    let current: SourceSelection = serde_json::from_value(info["sourceSelection"].clone()).ok()?;
+    let seed = u32::try_from(info["sourceSeed"].as_u64()?).ok()?;
     let mut edit = None;
     row(ui, tl!("Selection:"), |ui, name| {
         let picked = Select::new(name.to_owned(), Bind::given(current), &entries).show(ui);
@@ -120,7 +117,6 @@ pub fn selection_option(ui: &mut egui::Ui, info: &Value) -> Option<Value> {
     });
     let fixed = (current != SourceSelection::Random).then(|| tl!("Set Selection to Random Sources to use this button."));
     if button_unless(ui, tl!("Randomize Sources"), fixed) {
-        let seed = info["sourceSeed"].as_u64().and_then(|seed| u32::try_from(seed).ok()).unwrap_or(0);
         edit = Some(json!({ "sourceSeed": seed.wrapping_add(1) }));
     }
     edit

@@ -24,10 +24,12 @@ use crate::preview::LivePreview;
 pub const KEY: &str = "repeaterOptions";
 const COMMAND: &str = "object.repeater.options";
 
-/// The open dialog, with the Repeater it edits and that Repeater's drawing (`uid` and `reverts`).
+/// The open dialog, with the Repeater it edits, that Repeater's drawing (`uid` and `reverts`) and the drawing's
+/// `history_restores`, after which the Repeater's id can name another one.
 pub struct Open {
     id: DialogId,
     drawing: (u64, u64),
+    restores: u64,
     node: NodeId,
     preview: Preview,
 }
@@ -54,7 +56,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<(), String> {
 pub fn open_on(app: &mut VectorcraftApp, node: NodeId) -> Result<(), String> {
     let ctx = app.ui_ctx().ok_or_else(|| tl!("No window is open.").to_owned())?;
     let active = app.session().active().ok_or_else(|| tl!("No document is open.").to_owned())?;
-    let drawing = (active.uid, active.reverts);
+    let (drawing, restores) = ((active.uid, active.reverts), active.history_restores);
     if repeated_art(&active.doc, node).is_none() {
         return Err(tl!("Select a Repeater.").to_owned());
     }
@@ -82,6 +84,9 @@ pub fn open_on(app: &mut VectorcraftApp, node: NodeId) -> Result<(), String> {
         if !app.session().active().is_some_and(|doc| (doc.uid, doc.reverts) == drawing) {
             return Err(tl!("Return to the original drawing to apply the adjustment.").to_owned());
         }
+        if !app.session().active().is_some_and(|doc| doc.history_restores == restores) {
+            return Err(tl!("Reopen this dialog after Undo, Redo or a canceled edit.").to_owned());
+        }
         let params = apply.params(node, &result.fields, kept_hex(app, node));
         let live = std::mem::take(&mut *apply.live.lock().unwrap_or_else(PoisonError::into_inner));
         live.commit(app, COMMAND, params).map(|_| ())
@@ -89,7 +94,7 @@ pub fn open_on(app: &mut VectorcraftApp, node: NodeId) -> Result<(), String> {
     let cancel: Box<dyn FnOnce(&mut VectorcraftApp)> = Box::new(move |app| close.roll_back(app));
     let id = open_held_with(app, dialog, commit, HeldOptions { cancel: Some(cancel), ..Default::default() })
         .ok_or_else(|| tl!("No window is open.").to_owned())?;
-    app.open_dialogs_mut().repeater = Some(Open { id, drawing, node, preview });
+    app.open_dialogs_mut().repeater = Some(Open { id, drawing, restores, node, preview });
     Ok(())
 }
 
@@ -316,13 +321,15 @@ impl Preview {
     }
 }
 
-/// Previews the open dialog's values, and cancels the dialog once its drawing is not the active one or its Repeater is
-/// gone.
+/// Previews the open dialog's values, and cancels the dialog once its drawing is not the active one, its Repeater is
+/// gone or Undo or Redo took the drawing to another history step.
 pub fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(open) = app.open_dialogs_mut().repeater.take() else { return };
     let Some(host) = app.dialogs() else { return };
     let (node, preview) = (open.node, &open.preview);
-    let there = app.session().active().is_some_and(|state| (state.uid, state.reverts) == open.drawing && repeated_art(&state.doc, node).is_some());
+    let there = app.session().active().is_some_and(|state| {
+        (state.uid, state.reverts) == open.drawing && state.history_restores == open.restores && repeated_art(&state.doc, node).is_some()
+    });
     if !there {
         host.with(|host| host.cancel_by_id(ctx, open.id));
         return;
