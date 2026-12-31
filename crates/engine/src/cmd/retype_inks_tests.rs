@@ -1,6 +1,6 @@
 //! Images with dark and light lettering, built here.
 
-use kurbo::{Affine, BezPath, Point, Rect, Shape as _};
+use kurbo::{Affine, BezPath, Point, Rect, Shape as _, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, NodeId};
@@ -845,6 +845,23 @@ fn a_low_letter_across_the_side_of_an_area_is_told_by_the_letters_beside_it() {
     assert_eq!(across(vec![low]), (vec![], false), "a low shape alone is no lettering");
     let speck = Rect::new(29.5, 10.0, 30.5, 11.0).to_path(0.1);
     assert_eq!(across(vec![l(8.0, 8.0), speck]), (vec![1], false), "a speck away from the letters");
+}
+
+/// Squares on one banner with one across the side of the area. More of them than are grouped may hide a letter there.
+/// A group that is grouped shows that it has none.
+#[test]
+fn a_group_too_large_to_look_through_across_the_side_of_an_area_is_reported() {
+    let square = |i: usize| (Rect::new(10.0, 10.0, 17.0, 17.0) + Vec2::new(20.0 * i as f64, 0.0)).to_path(0.1);
+    let mut banner = Rect::new(5.0, 5.0, 20.0 * (MAX_PARTS + 2) as f64, 22.0).to_path(0.1);
+    banner.extend(square(0).iter());
+    let raster = Raster::from_fn(8, 8, |_, _| WHITE);
+    // The banner takes one of the places for parts, so `MAX_PARTS` squares are not read but still looked through.
+    for (count, across) in [(100, false), (MAX_PARTS, false), (MAX_PARTS + 1, true)] {
+        let squares: Vec<BezPath> = (0..count).map(square).collect();
+        let keep = |b: Rect| InCrop { across: b.x0 < 12.0 && b.x1 > 12.0, ..InCrop::WHOLE };
+        let found = inks::letters_from_outlines(&raster, Ink::dark(128), &[banner.clone()], squares, keep).unwrap();
+        assert_eq!((found.groups.len(), found.across), (0, across), "{count} squares");
+    }
 }
 
 /// An L that touches the edge of the crop and lies across a side of the area. Among clear pixels it may be a light

@@ -753,7 +753,7 @@ pub(super) fn letters_around(source: &tr::Raster, seen: Rect, around: Rect, max:
             None => inks::letters(&raster, dark, &parts, lies)?,
         };
         // A part all around `seen` is not read, so it does not show by itself that the crop cuts a letter on it.
-        read.across |= (around == seen || read.goes_on) && parts.iter().any(|p| lies(p.bounding_box()).all_around);
+        read.across |= (around == seen || read.cut_letter) && parts.iter().any(|p| lies(p.bounding_box()).all_around);
         read
     } else {
         inks::Groups::default()

@@ -30157,7 +30157,9 @@ the art around the area holds more than is traced, the area is traced alone, and
 out of it are read whole from the art around it, where the rows of parts that reach into the area are read before the others.
 `truncated` is true when a letter in the first ink that the area cuts may stay cut off because such a row alone holds too many
 parts, or because the art around the area cannot be traced or is read with the two inks swapped. A letter in the other ink that
-the area cuts is not completed then, and `truncated` is also true when there may be one.
+the area cuts is not completed then, and `truncated` is also true when there may be one. On a shape that lies around the
+area on all four sides, a light part that goes on past the traced art counts as such a letter unless it reaches a corner
+of that art, as the paper beside a cross does, or is a plain solid shape with no letters beside it.
 Without `area`, an image is read as `type.retype` reads it at the default `threshold`, light lettering included.
 Installed fonts that are not loaded yet are searched for the outlined shapes and the lettering of images, unless
 `installed` is false, as `type.retypeFonts` searches them. These
