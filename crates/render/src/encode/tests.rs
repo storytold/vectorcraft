@@ -1577,8 +1577,10 @@ fn output_bounds_hold_the_brush_art_of_hidden_blend_keys_after_the_placement_bud
     let d = holding(d, group);
     let (b, plain) = (output_bounds(&d).unwrap(), art_bounds(&d).unwrap());
     assert!(b.y0 <= -9.5, "the step's 100 pt nib paints 50 pt above y 40: {b:?}");
-    // The plain bounds hold the room that culling leaves for the brushes of the keys, hidden ones too.
-    assert!(b.y0 < plain.y0 - 1.0, "the step's reach is counted: {b:?}, {plain:?}");
+    // Both bounds hold the step's brush art as it is made. The measure of brush art alone does not make it
+    // past the budget: it estimates the step's reach, with more room than the art takes.
+    let estimate = fx::brush_art_bounds(&d.symbol_boxes(), &d.layers[0]).unwrap();
+    assert!(estimate.y0 < plain.y0 - 1.0, "the step's reach is counted: {estimate:?}, {plain:?}");
 }
 
 /// Past the first 4,096 placements, a blend counts the brush art of the step nearer a key at 0%
