@@ -711,9 +711,11 @@ mod tests {
         for layout in [false, true] {
             let mut doc = doc_with_rects(1);
             let id = doc.layers[0].children().unwrap()[0].id;
-            let extras = doc.node_mut(id).unwrap().extras_mut();
-            let measured = if layout { &mut extras.laid_out_as } else { &mut extras.measured_as };
-            *measured = Some(kept.clone());
+            {
+                let mut extras = doc.node_mut(id).unwrap().extras_mut();
+                let measured = if layout { &mut extras.laid_out_as } else { &mut extras.measured_as };
+                *measured = Some(kept.clone());
+            }
             assert!(doc.node(id).unwrap().held_bytes() > 1 << 20, "layout: {layout}");
             let mut renamed = doc.clone();
             renamed.node_mut(id).unwrap().name = Some("Renamed".into());
