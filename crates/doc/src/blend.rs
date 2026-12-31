@@ -2883,12 +2883,17 @@ fn open_step_anchors(p: &SubPath, q: &SubPath) -> usize {
     if m == n || m <= 1 || n <= 1 || m + n > contours::MAX_ANCHORS {
         return longer;
     }
+    let union = open_station_union(p, q);
     if (has_curve(p) || has_curve(q)) && refines_aligned(p, q) {
-        // The union holds at most `m + n - 2` stations, so its `m + n - 3` intervals each split at
-        // most [`REFINE_GROWTH`] times over the rounds.
-        return REFINE_GROWTH.saturating_mul(m + n - 3).saturating_add(1).min(contours::MAX_ANCHORS).max(longer);
+        // A pair that cannot align grows to the larger count; one that can align is refined. The
+        // union holds at most `m + n - 2` stations, so its `m + n - 3` intervals each split at most
+        // [`REFINE_GROWTH`] times over the rounds.
+        return match union {
+            Some(_) => REFINE_GROWTH.saturating_mul(m + n - 3).saturating_add(1).min(contours::MAX_ANCHORS).max(longer),
+            None => longer,
+        };
     }
-    match open_station_union(p, q) {
+    match union {
         Some(union) => union.max(longer).min(contours::MAX_ANCHORS),
         None => longer,
     }
@@ -15201,6 +15206,33 @@ mod tests {
             let step = &pair.at(t).subpaths[0];
             assert!(step.anchors.len() <= most, "the turned step at {t} holds {} anchors, {most} counted", step.anchors.len());
         }
+        // A curved pair whose stations can never align grows to the larger count, so the estimate
+        // must charge it no refinement: otherwise groups of such members would be refused.
+        let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
+        let two =
+            PathData::single(SubPath::new(vec![anc((0.0, 0.0), (0.0, 0.0), (0.0, 60.0)), anc((100.0, 0.0), (100.0, 60.0), (100.0, 0.0))], false));
+        // Two anchors one 1e-4 apart are inside a single merge band, so every turning is unsafe.
+        let four = PathData::single(SubPath::new(
+            vec![
+                anc((0.0, 0.0), (0.0, 0.0), (0.0, 60.0)),
+                anc((50.0, 60.0), (50.0, 60.0), (50.00005, 60.0)),
+                anc((50.0001, 60.0), (50.00005, 60.0), (50.00015, 60.0)),
+                anc((100.0, 0.0), (100.0, 60.0), (100.0, 0.0)),
+            ],
+            false,
+        ));
+        assert!(common_stations(&two.subpaths[0], &four.subpaths[0]).is_none(), "the pair cannot align");
+        let (a, b) = (key(&two), key(&four));
+        let most = most_step_anchors(&a, &b);
+        assert_eq!(most, 4, "an unalignable pair was charged refinement: {most}");
+        let mut growth = PairGrowth::default();
+        growth.add(&a, &b);
+        assert_eq!(growth.anchors, 0, "an unalignable pair grew in the estimate");
+        let pair = PathPair::new(&two, &four, (None, None));
+        for t in [0.1, 0.5, 0.9] {
+            let step = &pair.at(t).subpaths[0];
+            assert!(step.anchors.len() <= most, "the unalignable step at {t} holds {} anchors, {most} counted", step.anchors.len());
+        }
     }
 
     /// The width profile and pen pressure of a bent open key run along its own segments, and go
@@ -24052,6 +24084,23 @@ mod tests {
         let mut growth = PairGrowth::default();
         growth.add(&a, &b);
         assert!(growth.anchors > 0, "the estimate did not charge the refinement a turned pair makes");
+    }
+
+    /// A straight aligned pair holds its station union: the canonical Hermite reconstructs a straight
+    /// segment exactly, so refinement adds no anchor even though `lerp_subpath` takes that branch.
+    #[test]
+    fn a_straight_aligned_pair_keeps_its_station_union() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let line = PathData::single(SubPath::polyline(&[at((0.0, 0.0)), at((100.0, 0.0))], false));
+        let pieces = PathData::single(SubPath::polyline(&[at((0.0, 0.0)), at((50.0, 0.0)), at((100.0, 0.0))], false));
+        let key = |path: &PathData| Node::path(NodeId(1), path.clone(), Appearance::default_art());
+        let (a, b) = (key(&pieces), key(&line));
+        assert_eq!(most_step_anchors(&a, &b), 3, "the straight pair was refined past its station union");
+        let pair = PathPair::new(&pieces, &line, (None, None));
+        for t in [0.1, 0.5, 0.9] {
+            let step = &pair.at(t).subpaths[0];
+            assert_eq!(step.anchors.len(), 3, "the straight step at {t} gained an anchor: {step:?}");
+        }
     }
 
     /// A two-anchor open curve blended with a group of 100 three-anchor members pairs member by
