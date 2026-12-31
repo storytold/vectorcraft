@@ -911,3 +911,27 @@ fn on_the_web_a_paste_read_after_another_document_shows_pastes_nothing_in_it() {
     app.paste_from_host(&ctx, picture(), egui::Modifiers::COMMAND, origin);
     assert_eq!(count(&app), 1);
 }
+
+/// A picture pasted while type is edited is not for the canvas, also when the edit ended before the page read the
+/// file. A paste that comes after the edit goes in.
+#[test]
+fn on_the_web_a_paste_into_edited_type_read_after_the_edit_pastes_nothing() {
+    let mut app = web_app();
+    run(&mut app, "file.new", json!({"width": 400, "height": 300}));
+    let text = run(&mut app, "text.create", json!({"x": 20, "y": 60, "text": "Type", "size": 12}))["id"].as_u64().unwrap();
+    let ctx = crate::testing::ui_context();
+    let view = app.view_info();
+    app.session.select_tool("type", view).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"id": text, "start": 1, "end": 1}));
+    assert!(app.session.tool_wants_text());
+    app.note_paste_origin(&ctx);
+    let origin = VectorcraftApp::paste_origin(&ctx);
+    app.session.select_tool("selection", view).unwrap();
+    assert!(!app.session.tool_wants_text());
+
+    let picture = || Flavour { mime: PNG, data: blue_png() };
+    app.paste_from_host(&ctx, picture(), egui::Modifiers::COMMAND, origin);
+    assert_eq!(count(&app), 1, "only the type is there");
+    host_paste(&mut app, &ctx, picture(), egui::Modifiers::COMMAND);
+    assert_eq!(count(&app), 2);
+}

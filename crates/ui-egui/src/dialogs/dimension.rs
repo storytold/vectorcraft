@@ -434,20 +434,28 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 ctx.request_repaint();
             }
             let document = dialog.document;
-            (dialog.held.take().map(|style| (style, document)), dialog.font_change())
+            let filed = dialog.held.take().map(|style| {
+                let picked = (style.font_family != dialog.opened.font_family).then(|| style.font_family.clone());
+                (style, document, picked)
+            });
+            (filed, dialog.font_change())
         }
         None => (None, None),
     });
     if let Some((before, after)) = font {
         store_picker_settings(app, &before, after);
     }
-    if let Some((style, document)) = filed {
+    if let Some((style, document, picked)) = filed {
         let active = app.session.active().map(|state| (state.uid, state.reverts));
         let answer = if app.session.prefs.dimension_options_per_document && document != active {
             Err(Label::from("The active document changed. Reopen Dimension Tool Options to save its measurements."))
         } else {
             app.run("tool.setOption", json!({"tool":"dimension","values":{"style":style}})).map(drop).map_err(Label::from)
         };
+        // `tool.setOption` is none of the commands that note a font as recent.
+        if let (Ok(()), Some(family)) = (&answer, picked) {
+            app.note_recent_font(&family);
+        }
         dialogs.with(|host| {
             if let Some(dialog) = host.get_mut_by_id::<DimensionDialog>(id) {
                 dialog.held.answer(answer);
@@ -1119,6 +1127,33 @@ mod tests {
         let documents = app.session.documents();
         assert_eq!(documents.len(), 2);
         assert!(documents.iter().all(|state| state.doc.dimension_measurement.is_none()));
+    }
+
+    /// A family picked for the dimension text becomes the newest recent font once Save is accepted, not on Cancel and
+    /// not when the family stayed.
+    #[test]
+    fn a_family_saved_in_tool_options_becomes_the_newest_recent_font() {
+        let (app, fx) = driven();
+        app.borrow_mut().ui.recent_fonts = vec!["Inter".into()];
+        let host = WindowDialogs::of(fx.ctx(), &WindowKey::main());
+        let pick = |family: &str| {
+            let id = reopen(&app, &host);
+            host.with(|h| h.get_mut_by_id::<DimensionDialog>(id).unwrap().draft.font_family = family.into());
+            id
+        };
+        let id = pick("Source Serif 4");
+        pump(&mut app.borrow_mut(), fx.ctx());
+        assert!(host.with(|h| h.cancel_by_id(fx.ctx(), id)));
+        assert_eq!(app.borrow().ui.recent_fonts, ["Inter"], "Cancel applies no font");
+
+        let id = pick("Source Serif 4");
+        assert!(save(&app, &host, fx.ctx(), id));
+        assert_eq!(app.borrow().ui.recent_fonts, ["Source Serif 4", "Inter"]);
+
+        app.borrow_mut().ui.recent_fonts = vec!["Inter".into()];
+        let id = reopen(&app, &host);
+        assert!(save(&app, &host, fx.ctx(), id));
+        assert_eq!(app.borrow().ui.recent_fonts, ["Inter"], "the family stayed");
     }
 
     /// The controls of Tool Options that share a caption have names that start with it and add their part.

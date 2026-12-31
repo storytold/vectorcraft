@@ -66,6 +66,7 @@ mod fields {
     pub use vectorcraft_ui_dialogs::fields::*;
 
     mod pastes;
+    pub(crate) use pastes::is_held;
 }
 mod file_asks;
 pub mod find_font;

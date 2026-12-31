@@ -226,6 +226,20 @@ fn a_failed_copy_after_the_paste_was_pressed_leaves_its_read_alone() {
     assert_eq!(read_text(&mut app, Some(b"99".to_vec()), failed).as_deref(), Some("25"));
 }
 
+/// The hosts give a paste event's text LF line ends: a clipboard text with CRLF line ends still counts as the one that a
+/// failed Copy found, so the paste takes that copy's text. Another line stays another text.
+#[test]
+fn a_paste_event_with_other_line_ends_takes_the_failed_copy_s_text() {
+    for (delivered, expected) in [("99\n7", "25"), ("99\r\n7", "25"), ("99\n8", "99\n8")] {
+        let services = crate::Services { clipboard: Some(Box::new(HeldOpen("99\r\n7".into()))), ..Default::default() };
+        let (mut app, _ctx) = after_a_failed_copy_with(services);
+        let failed = FailedCopy::latest(&app);
+        assert!(failed.is_some(), "the copy's formats were not written");
+        assert_eq!(read_text(&mut app, Some(delivered.as_bytes().to_vec()), failed).as_deref(), Some(expected), "{delivered:?}");
+        assert_eq!(app.unwritten_copy_unchecked().is_some(), expected == "25", "{delivered:?}");
+    }
+}
+
 /// A paste queued behind a running read still types the text of the failed Copy it was pressed after, when another Copy
 /// comes before its turn.
 #[test]

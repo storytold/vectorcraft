@@ -131,13 +131,15 @@ impl VectorcraftApp {
 
     /// Shows the font folder warnings this window has not shown yet in the status bar, once each
     /// ([`Self::show_background_warnings`]). `warnings` is the whole list,
-    /// [`vectorcraft_text::font_folder_warnings`], whose earlier entries were shown before.
+    /// [`vectorcraft_text::font_folder_warnings`], whose earlier entries were shown before. The notes
+    /// of a save, an export or a startup script that the status bar shows stay after them.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn report_font_folder_warnings(&mut self, mut warnings: Vec<String>) {
         let count = warnings.len();
         if count > self.font_folder_warnings_shown {
-            drop(warnings.drain(..self.font_folder_warnings_shown));
-            self.show_background_warnings(warnings);
+            let earlier: Vec<String> = warnings.drain(..self.font_folder_warnings_shown).collect();
+            let others = self.ui.status_notes.as_ref().is_some_and(|(_, notes)| notes.iter().any(|note| !earlier.contains(note)));
+            self.show_background_warnings(warnings, others);
             self.font_folder_warnings_shown = count;
         }
     }
@@ -290,5 +292,22 @@ mod tests {
         app.report_font_folder_warnings(warnings);
         assert_eq!(app.ui.status, later);
         assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), vec![later.to_owned()])));
+    }
+
+    /// The warnings of a save shown when a font folder warning arrives stay in the hover after it, and a print failure
+    /// among them keeps its place in the list.
+    #[test]
+    fn a_font_folder_warning_keeps_the_notes_of_the_save_shown_before_it() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let saved = ["One gradient was changed", "Printing from a script failed: offline"].map(str::to_owned);
+        crate::io::save::show_with_notes(&mut app, "Saved art.svg".into(), saved.to_vec());
+        app.ui.script_print_failure_notes = vec![(1, 1)];
+
+        let warning = "A font folder warning".to_owned();
+        app.report_font_folder_warnings(vec![warning.clone()]);
+        assert_eq!(app.ui.status, warning);
+        let [first, second] = saved;
+        assert_eq!(app.ui.status_notes, Some((warning.clone(), vec![warning, first, second])));
+        assert_eq!(app.ui.script_print_failure_notes, [(1, 2)]);
     }
 }

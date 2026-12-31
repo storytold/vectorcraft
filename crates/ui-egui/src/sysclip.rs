@@ -1031,6 +1031,8 @@ pub struct PasteOrigin {
     pub value_box: bool,
     /// Whether a modal dialog or a menu had the keys ([`VectorcraftApp::dialog_has_keys`]).
     pub(crate) dialog: bool,
+    /// Whether a text field or the Type tool had the keyboard ([`VectorcraftApp::pastes_into_text`]).
+    pub(crate) text: bool,
 }
 
 /// Reads (and decodes) what a paste takes off the UI thread and reports whether the text saved after
@@ -1923,7 +1925,7 @@ impl VectorcraftApp {
                 ctx.input_mut(|i| {
                     i.events.retain(|e| {
                         let egui::Event::Paste(t) = e else { return true };
-                        let other = Some(t.as_bytes()) != held.as_deref();
+                        let other = held.as_deref().is_none_or(|held| !crate::fields::is_held(t, held));
                         (refused, newer) = (refused || !other, newer || other);
                         other
                     });
@@ -1994,7 +1996,9 @@ impl VectorcraftApp {
         let document = crate::menus::shown_document(self);
         // The layers this pass shows are known only once it has ended, so `paste_origin` looks at them.
         let dialogs = (self.modal_pending(), crate::panel_docking::panel_layers(self).to_vec());
+        let text = self.pastes_into_text(ctx);
         ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::unique("clipboard.pastes-into-text"), text);
             data.insert_temp(egui::Id::unique("clipboard.shown-document"), document);
             data.insert_temp(egui::Id::unique("clipboard.dialogs"), dialogs);
         });
@@ -2008,21 +2012,22 @@ impl VectorcraftApp {
             document: ctx.data(|data| data.get_temp::<Option<u64>>(egui::Id::unique("clipboard.shown-document"))).flatten(),
             value_box: crate::canvas::value_box::had_keys(ctx),
             dialog: modal || crate::layer_open(ctx, OpenFilter::Modal, &flyouts),
+            text: ctx.data(|data| data.get_temp::<bool>(egui::Id::unique("clipboard.pastes-into-text"))).unwrap_or(false),
         }
     }
 
     /// Paste `f`, which the host read from the system clipboard itself (a web page's paste carries
     /// pictures and files, egui's Paste event text only), as the paste chord `held` pastes:
-    /// unless a field or the Type tool has the keyboard, as with the paste keys. `origin` is [`Self::paste_origin`] as
-    /// the paste came. While the Home screen covers the document, nothing is pasted, as with the paste keys
-    /// ([`crate::menus::hidden_by_home`]), and a paste that came with no document shown pastes nothing in one shown since.
+    /// unless a field or the Type tool has the keyboard or had it as the paste came, as with the paste keys. `origin` is
+    /// [`Self::paste_origin`] as the paste came. While the Home screen covers the document, nothing is pasted, as with
+    /// the paste keys ([`crate::menus::hidden_by_home`]), and a paste that came with no document shown pastes nothing in one shown since.
     /// While a modal dialog or a menu has the keys, or when one had them as the paste came, nothing is pasted either.
     /// A paste that came in a document that is not the one shown now pastes nothing, and the status bar says so. When a
     /// drawing tool's open value box had the keyboard as the paste came or has it now, Paste and Paste Without Formatting
     /// take no art, as with their keys, even if the box closed while the host read the paste; Paste in Place still pastes.
     /// When the command is refused, while a plug-in run holds the documents for example, `f` is dropped.
     pub fn paste_from_host(&mut self, ctx: &egui::Context, f: Flavour, held: egui::Modifiers, origin: PasteOrigin) {
-        if self.pastes_into_text(ctx) {
+        if origin.text || self.pastes_into_text(ctx) {
             return;
         }
         // The paste command the V chord held belongs to (Paste in Place for Cmd+Shift+V by default), else Paste.
@@ -2665,7 +2670,8 @@ impl VectorcraftApp {
     pub(crate) fn event_paste_text(&mut self, delivered: Option<String>) -> Result<Option<String>, String> {
         self.drop_replaced_copy();
         let unwritten = self.clipboard_publishing.unwritten.as_ref();
-        if unwritten.is_some_and(|copy| delivered.is_none() || delivered.as_deref().map(str::as_bytes) == copy.held.as_deref()) {
+        let same = |held: Option<&[u8]>| delivered.as_deref().is_none_or(|text| held.is_some_and(|held| crate::fields::is_held(text, held)));
+        if unwritten.is_some_and(|copy| same(copy.held.as_deref())) {
             unless_busy(self.clipboard.read(&[TEXT]))?;
         }
         Ok(delivered)
