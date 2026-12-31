@@ -26,6 +26,10 @@ pub const MIXES_SHIFTED: &str =
 /// An amount of ink that prints nothing.
 const NO_INK: f32 = 1e-4;
 
+/// The most ink amounts, one for each stop and spot ink, that the layers of a gradient are made from. Each
+/// stop holds the amount of every ink, and there are as many stops as inks or more.
+const MAX_INK_AMOUNTS: usize = 1 << 16;
+
 /// What the layers of a gradient ([`ink_layers`]) become.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum InkParts {
@@ -241,6 +245,9 @@ pub fn ink_layers(d: &Document, g: &Gradient, parts: InkParts) -> Option<InkLaye
         return None;
     }
     let (cms, names) = (doc_cms(d), spot_names(d, g));
+    if g.stops.len().saturating_mul(names.len()) > MAX_INK_AMOUNTS {
+        return None;
+    }
     let stops = mixes(d, g, &names, &cms, cms.settings().intent)?;
     // PDF export writes a translucent mesh of a spot ink and process colors without the ink.
     let translucent = stops.iter().any(|m| m.opacity < 1.0);

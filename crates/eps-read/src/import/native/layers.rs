@@ -979,11 +979,10 @@ impl AiLayers {
     }
 
     /// The editing copy with `page_widths`, the widths the file's PDF part gives the characters of
-    /// its fonts ([`vectorcraft_pdf::Opened::page_widths`]): type whose font record keeps no
-    /// version is set in the installed copy of its font that sets them at those widths, where
-    /// several copies answer to its name. The layers read before take them too, and a text document
-    /// read before is read again with them, since its fonts are found once, with the widths they had
-    /// then.
+    /// its fonts ([`vectorcraft_pdf::Opened::page_widths`]). The widths can select the first
+    /// matching face when the font record gives no version, or the only matching face of the
+    /// recorded version when the search is complete. Layers already read also receive these
+    /// widths, and the text document is read again to select its fonts with them.
     pub fn with_page_widths(mut self, page_widths: vectorcraft_pdf::PageWidths) -> Self {
         if let Some(Ok(structure)) = &mut self.structure {
             structure.page_widths = page_widths.clone();

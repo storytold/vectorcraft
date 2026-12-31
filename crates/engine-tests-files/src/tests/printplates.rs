@@ -1784,6 +1784,22 @@ fn expand_says_what_it_does_to_the_inks_of_a_gradient() {
     assert!(reply["warning"].as_str().is_some_and(|w| w.contains("process colors")), "{reply}");
 }
 
+/// A gradient with more stops times spot inks than the limit becomes process colors, with the warning.
+#[test]
+fn an_expanded_gradient_of_very_many_inks_becomes_process_colors() {
+    for (inks, warns) in [(8, false), (260, true)] {
+        let mut s = two_inks("rgb");
+        let name = |i: usize| format!("Ink {i}");
+        for i in 0..inks {
+            run(&mut s, "swatch.new", json!({"name": name(i), "color": format!("#{:02x}4060", i % 256), "spot": true}));
+        }
+        let stops: Vec<Value> = (0..inks).map(|i| json!({"offset": i as f64 / (inks - 1) as f64, "swatch": name(i)})).collect();
+        square(&mut s, 20.0, 160.0, json!({"gradient": {"stops": stops}}));
+        let reply = run(&mut s, "object.expand", json!({}));
+        assert_eq!(reply["warning"].to_string().contains("became process colors"), warns, "{inks} inks: {reply}");
+    }
+}
+
 /// Flatten Transparency leaves an opaque stroke with two inks along it as it is, and makes opaque meshes in
 /// its colors with Convert All Strokes to Outlines, as a PDF file without transparency does.
 #[test]

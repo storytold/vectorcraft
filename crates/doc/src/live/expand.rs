@@ -715,12 +715,14 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
 }
 
 /// `art`, what an envelope bends in place of `from`, with the look of `from` ([`carry_look`]) and its
-/// attributes ([`Node::stand_in_for`]), marked when `from` is type ([`mark_bent_type`]), but not in a
-/// clipping path, which clips by flat outlines.
+/// attributes ([`Node::stand_in_for`]). When `from` is type and `art` the group of its outlines, it is
+/// marked ([`mark_bent_type`]), but not in a clipping path, which clips by flat outlines. Type can also
+/// be one path already, with the 3D effects of its own fills and strokes.
 fn art_to_bend(from: &Node, art: Node, clipping: bool) -> Node {
     let mut art = carry_look(from, art);
     art.stand_in_for(from);
-    if matches!(from.kind, NodeKind::Text(_)) && !clipping { mark_bent_type(from, art) } else { art }
+    let outlines = matches!(from.kind, NodeKind::Text(_)) && matches!(art.kind, NodeKind::Group { .. });
+    if outlines && !clipping { mark_bent_type(from, art) } else { art }
 }
 
 /// `outlines`, the group of the outlines of type `from`, marked as such, with the outlines that the
@@ -3423,7 +3425,8 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// only their overrides show included ([`crate::SymbolBoxes::shown_art`]), grown by
 /// [`crate::SymbolBoxes::scaled_brush_pad`]. In boxes made
 /// by [`crate::SymbolBoxes::without_art_strokes`], the outsets in the art do not count, and the pad
-/// does. The strokes of a blend's steps count where they reach past those of its keys
+/// does. Those made by [`crate::SymbolBoxes::beside_brush_art`] leave out the miter spikes of brushed
+/// strokes. The strokes of a blend's steps count where they reach past those of its keys
 /// ([`crate::blend::steps_outset`]). The paint of a group or layer adds to that of the type, compound
 /// shapes, clip groups and live objects in it, which it goes round, and not to that of paths, images
 /// and symbol instances ([`Node::visual_of_measured_members`]). Unpainted Repeater boundary subtrees
@@ -3456,9 +3459,10 @@ pub(crate) fn max_outset_enveloped(nodes: &[Arc<Node>], symbols: Option<&crate::
 /// `around` is what the objects around the nodes do to the corners of the brushed art in them.
 fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: Option<bool>, outer: f64, around: Reshaping) -> f64 {
     let brush_room = symbols.is_some_and(|s| s.leaves_brush_room());
+    let beside_brush_art = symbols.is_some_and(|s| s.measures_beside_brush_art());
     let mut o = 0.0f64;
     for c in nodes {
-        let own = c.appearance.outset();
+        let own = if beside_brush_art { c.appearance.outset_beside_brush_art() } else { c.appearance.outset() };
         let (art, turns) = match &c.kind {
             NodeKind::Repeat(r) => (r.repeated(), r.turns_copies()),
             NodeKind::Blend { children, spec } => (children.as_slice(), spec.turns_steps()),
@@ -3478,6 +3482,9 @@ fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: 
         if let NodeKind::Blend { children, .. } = &c.kind {
             let paint = |n: &Arc<Node>| outset_of(std::slice::from_ref(n), symbols, art_turned, 0.0, art_around);
             reach = reach.max(crate::blend::steps_outset(children, inner, &paint));
+        }
+        if let NodeKind::Repeat(repeat) = &c.kind {
+            reach += repeat.outlined_letters_past(symbols);
         }
         o = o.max(match c.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => reach.max(outer),

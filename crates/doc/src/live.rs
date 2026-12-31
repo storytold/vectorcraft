@@ -1227,6 +1227,25 @@ mod tests {
         assert_eq!(*options, EnvelopeOptions::NEW, "the inner envelope covers what it did");
     }
 
+    /// An envelope whose object is replaced by art without a box keeps no shift, so new art in it is mapped
+    /// from its own box.
+    #[test]
+    fn an_envelope_left_without_a_box_keeps_no_shift() {
+        let path = |r: Rect| Node::path(NodeId(2), craft_geom::shapes::rectangle(r), crate::Appearance::default_art());
+        let mut n = flat_envelope(3, path(Rect::new(40.0, 30.0, 60.0, 45.0)), Affine::IDENTITY, EnvelopeOptions::NEW);
+        let source = EnvelopeSource { bounds: Rect::new(10.0, 20.0, 110.0, 70.0), edit_margin: false };
+        keep_envelope_source(&mut n, Some(source));
+        let shift = |n: &Node| {
+            let NodeKind::Envelope { options, .. } = &n.kind else { panic!("an envelope") };
+            options.bounds_shift
+        };
+        assert_eq!(shift(&n), [10.0, 25.0, 30.0, 50.0]);
+        let source = envelope_source(&n);
+        n.children_mut().unwrap()[0] = Arc::new(Node::group(NodeId(2), vec![]));
+        keep_envelope_source(&mut n, source);
+        assert_eq!(shift(&n), [0.0; 4]);
+    }
+
     /// Replacing objects in the art of opacity masks, symbols, graph designs and patterns keeps the boxes of
     /// the envelopes around them there. An envelope around the object that has the mask stays as it is, and the
     /// art of a symbol variant with the ids of its base symbol's art is not measured for them.

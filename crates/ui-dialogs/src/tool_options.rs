@@ -41,6 +41,18 @@ pub fn set_options(app: &mut VectorcraftApp, tool: &str, values: Map<String, Val
     app.run("tool.setOption", json!({"tool": tool, "values": values})).map(|_| ())
 }
 
+/// The options `tool` has before any are set, which Reset in its options dialog puts back.
+pub fn default_options(tool: &str) -> Value {
+    vectorcraft_tools::create(tool).options()
+}
+
+/// The [`default_options`] of `tool` that `params` have rows for, as the rows hold them.
+pub fn default_fields(tool: &str, params: &[Param]) -> DialogFields {
+    let Value::Object(mut options) = default_options(tool) else { return DialogFields::new() };
+    options.retain(|key, _| params.iter().any(|row| row.key == *key));
+    form::fields_of(params, &options)
+}
+
 /// Sets the options of `tool` its dialog changed: those in `values` that differ from `opened`, the options the dialog
 /// opened with. An option the dialog left alone is not sent, so a value set some other way while it was open stays.
 pub fn set_changed_options(app: &mut VectorcraftApp, tool: &str, opened: &Map<String, Value>, mut values: Map<String, Value>) -> Result<(), String> {

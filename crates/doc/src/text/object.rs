@@ -786,7 +786,7 @@ impl TextObject {
     }
     /// [`Self::char_paint_reach`] of the character fills and strokes whose paint and opacity `shows` picks.
     pub fn char_paint_reach_of(&self, shows: impl Fn(&Paint, f32) -> bool) -> f64 {
-        let fill = |r: &TextRun| if shows(&r.style.fill, 1.0) { r.style.fill.contour_outset() } else { 0.0 };
+        let fill = |r: &TextRun| if shows(&r.style.fill, r.style.fill_opacity) { r.style.fill.contour_outset() } else { 0.0 };
         let stroke = |r: &TextRun| {
             let stroke = r.style.has_stroke().then(|| r.style.stroke_layer());
             stroke.filter(|st| shows(&st.paint, st.opacity)).map_or(0.0, |st| st.reach())
@@ -1086,7 +1086,8 @@ impl crate::Node {
     /// and tab stops ([`TextObject::keep_type_values_in_range`]), its ruby spans
     /// ([`TextObject::normalize_ruby`]: a range past the text, an inverted one or an empty reading
     /// would lay out nothing), and the superscript, subscript and small caps proportions of the
-    /// type and of graphs' label styles ([`CharStyle::keep_scripts_in_range`]). It recurses through
+    /// type ([`CharStyle::keep_scripts_in_range`]). Graph label styles keep their dimensions and
+    /// proportions in range too. It recurses through
     /// the art: call it on art no deeper than [`crate::depth::MAX_DEPTH`].
     pub fn keep_values_in_range(&mut self) {
         crate::placed_document::each_mut(self, &mut |n| {
@@ -1100,6 +1101,7 @@ impl crate::Node {
             if let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) {
                 let l = &mut g.label_styles;
                 for st in [&mut l.values, &mut l.categories, &mut l.legend].into_iter().flatten() {
+                    st.keep_dimensions_in_range();
                     st.keep_scripts_in_range();
                 }
             }
@@ -1145,9 +1147,9 @@ impl crate::Document {
         self.keep_style_scripts_in_range();
     }
 
-    /// The character dimensions, indents, paragraph spacing and tab stops of the character and
-    /// paragraph styles, kept as [`TextObject::keep_type_values_in_range`] keeps the type's, and a
-    /// null miter limit of a style as the number type reads it as.
+    /// The character dimensions and paint opacities, indents, paragraph spacing and tab stops of the
+    /// character and paragraph styles, kept as [`TextObject::keep_type_values_in_range`] keeps the
+    /// type's, and a null miter limit of a style as the number type reads it as.
     fn keep_style_dimensions_in_range(&mut self) {
         // Styles store the attributes they set by their serialized names (a number, or null for
         // Auto leading); a number is rewritten only when it changes.
@@ -1167,6 +1169,10 @@ impl crate::Document {
             st.diacritic_vertical = num("diacriticVertical").unwrap_or(st.diacritic_vertical);
             st.warichu_gap = num("warichuGap").unwrap_or(st.warichu_gap);
             st.warichu_scale = num("warichuScale").unwrap_or(st.warichu_scale);
+            let opacities = ["fill_opacity", "stroke_opacity"].map(|k| {
+                let fixed = num(k).filter(|v| !(0.0..=1.0).contains(v)).map(|v| v.clamp(0.0, 1.0));
+                (k, fixed)
+            });
             st.keep_dimensions_in_range();
             // Lines and the Line Breaking Options are whole numbers: a stored number outside the
             // range, or with a fraction, becomes the nearest whole number within it.
@@ -1208,7 +1214,7 @@ impl crate::Document {
                 ("diacriticVertical", Some(st.diacritic_vertical)),
                 ("leading", st.leading),
             ];
-            for (k, v) in kept {
+            for (k, v) in kept.into_iter().chain(opacities.into_iter().filter(|(_, v)| v.is_some())) {
                 if let Some(old) = attrs.get_mut(k)
                     && old.is_number()
                     && old.as_f64() != v
