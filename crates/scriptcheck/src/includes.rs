@@ -14,12 +14,19 @@
 //! `#include` line is a cycle when the file it names includes the file the line is in, directly or
 //! through other files.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use crate::analyze::{self, IncludeRef, Known};
 use crate::directives::{IncludePaths, MAX_PATH};
 use crate::report::{Acc, IncludeStatus};
+
+/// The most bytes of names and `#includepath` folders worked through, in all, to find the paths
+/// the `#include` lines may mean (a folder or name the checker doesn't follow counts too: it is
+/// still read to be refused). A script of a few hundred includes with a few folders each uses a
+/// thousandth of it; past it the includes not yet followed are [`IncludeStatus::Limit`].
+const MAX_CANDIDATE_BYTES: usize = 64 << 20;
 
 /// An included file that was read and is checked: its path inside the script's folder, its bytes,
 /// and the `#includepath` folders in force at its start, with whether some were left out.
@@ -90,6 +97,8 @@ pub(crate) fn follow(
     let mut edges: BTreeSet<(usize, usize)> = BTreeSet::new();
     // The bytes read and the included files read, those not checked too, and the paths looked up.
     let (mut total, mut loaded, mut lookups) = (bytes, 0usize, 0usize);
+    // The bytes of names and folders worked through for the paths ([`MAX_CANDIDATE_BYTES`]).
+    let examined = Cell::new(0usize);
     // The files to check.
     let mut checked: Vec<ReadFile> = vec![];
     while let Some(w) = work.pop_front() {
@@ -99,7 +108,8 @@ pub(crate) fn follow(
             let mut status = if inc.value.is_empty() { IncludeStatus::Missing } else { IncludeStatus::NotFollowed };
             let (mut found, mut to): (Option<String>, Option<usize>) = (None, None);
             let mut refused = false;
-            for path in candidates(&folder, &inc.value, &inc.paths.folders) {
+            let cut = Cell::new(false);
+            for path in candidates(&folder, &inc.value, &inc.paths.folders, &examined, &cut) {
                 acc.steps = acc.steps.saturating_add(1);
                 if let Some(&(before, file)) = read.get(&path) {
                     (status, found, to) = (before, Some(path), file);
@@ -152,7 +162,9 @@ pub(crate) fn follow(
                 (found, to) = (Some(path), Some(file));
                 break;
             }
-            if status == IncludeStatus::Missing {
+            if cut.get() {
+                status = IncludeStatus::Limit;
+            } else if status == IncludeStatus::Missing {
                 status = not_found(&inc, refused);
             }
             if let Some(to) = to {
@@ -295,12 +307,35 @@ fn join(folder: &str, rel: &str) -> Option<String> {
 /// once: the name itself, then the name in each `#includepath` folder. Each is worked out when it
 /// is tried. Names and folders the checker doesn't follow, and names or folders that lead out of
 /// the script's folder, give none. An empty name also gives none.
-fn candidates<'a>(folder: &'a str, name: &'a str, paths: &'a [String]) -> impl Iterator<Item = String> + 'a {
-    let name = Some(name).filter(|n| !n.is_empty() && !unfollowed(n));
+///
+/// Every folder looked at is charged to `examined` by its length and the name's, the ones refused
+/// too, and once that is past [`MAX_CANDIDATE_BYTES`] no more paths are given.
+fn candidates<'a>(
+    folder: &'a str,
+    name: &'a str,
+    paths: &'a [String],
+    examined: &'a Cell<usize>,
+    cut: &'a Cell<bool>,
+) -> impl Iterator<Item = String> + 'a {
+    let charge = move |bytes: usize| {
+        let total = examined.get().saturating_add(bytes.saturating_add(1));
+        examined.set(total);
+        if total > MAX_CANDIDATE_BYTES {
+            cut.set(true);
+            return false;
+        }
+        true
+    };
+    let name = Some(name).filter(|n| !n.is_empty() && !unfollowed(n) && charge(folder.len().saturating_add(n.len())));
     let first = name.and_then(|n| join(folder, n));
-    let inside = name
-        .into_iter()
-        .flat_map(move |n| paths.iter().filter(|p| !unfollowed(p)).filter_map(move |p| walk(folder, p)).filter_map(move |p| join(&p, n)));
+    let inside = name.into_iter().flat_map(move |n| {
+        paths
+            .iter()
+            .take_while(move |p| charge(folder.len().saturating_add(p.len()).saturating_add(n.len())))
+            .filter(|p| !unfollowed(p))
+            .filter_map(move |p| walk(folder, p))
+            .filter_map(move |p| join(&p, n))
+    });
     let mut tried: Vec<String> = vec![];
     first.into_iter().chain(inside).filter(move |p| {
         let new = !tried.contains(p);
@@ -316,7 +351,30 @@ mod tests {
     use super::*;
 
     fn tried(folder: &str, name: &str, paths: &[String]) -> Vec<String> {
-        candidates(folder, name, paths).collect()
+        candidates(folder, name, paths, &Cell::new(0), &Cell::new(false)).collect()
+    }
+
+    #[test]
+    fn candidate_work_stops_at_the_first_over_budget_path() {
+        let examined = Cell::new(MAX_CANDIDATE_BYTES - 2);
+        let cut = Cell::new(false);
+        let paths = ["a".to_string(), "b".to_string(), "c".to_string()];
+        assert_eq!(candidates("", "x", &paths, &examined, &cut).collect::<Vec<_>>(), ["x"]);
+        assert!(cut.replace(false));
+        assert_eq!(examined.get(), MAX_CANDIDATE_BYTES + 3, "only the crossing folder was examined");
+        assert!(candidates("", "later", &paths, &examined, &cut).next().is_none());
+        assert!(cut.replace(false));
+        assert!(candidates("", "/absolute", &paths, &examined, &cut).next().is_none());
+        assert!(!cut.get());
+    }
+
+    #[test]
+    fn both_candidates_charge_the_including_directory() {
+        let examined = Cell::new(0);
+        let cut = Cell::new(false);
+        let paths = [".".to_string()];
+        let _ = candidates("deep/path", "x", &paths, &examined, &cut).count();
+        assert_eq!(examined.get(), 11 + 12);
     }
 
     #[test]
