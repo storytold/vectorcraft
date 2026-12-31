@@ -10,9 +10,11 @@ use vectorcraft_doc::{
 
 use super::adopt::adopt;
 
-/// A symbol, a pattern or a graph design of a placed file whose type goes on with a paragraph of another
-/// frame, in its art or in an opacity mask, is not the document's one of that name whose type starts the
-/// paragraph. It comes in under a free name with the continued paragraph, and placing the file again uses it.
+/// A symbol or a pattern of a placed file whose type goes on with a paragraph of another frame, in its art or
+/// in an opacity mask, is not the document's one of that name whose type starts the paragraph. It comes in
+/// under a free name with the continued paragraph, and placing the file again uses it. So does a graph design
+/// with such type in an opacity mask. A graph starts the paragraph of other type in a design, so the
+/// document's design is used there.
 #[test]
 fn a_definition_with_a_continued_paragraph_differs_from_one_without_it() {
     let square = |id: u64| Node::path(NodeId(id), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
@@ -54,7 +56,8 @@ fn a_definition_with_a_continued_paragraph_differs_from_one_without_it() {
         let patterns: Vec<_> = d.patterns.iter().map(|p| (p.name.as_str(), continues(&p.art[0]))).collect();
         let designs: Vec<_> = d.graph_designs.iter().map(|g| (g.name.as_str(), continues(&g.art))).collect();
         let expected = [("Story", false), ("Story 2", true)];
-        assert_eq!([symbols, patterns, designs], [expected; 3], "in a mask: {in_mask}");
+        assert_eq!([symbols, patterns], [expected; 2], "in a mask: {in_mask}");
+        assert_eq!(designs, expected[..if in_mask { 2 } else { 1 }], "in a mask: {in_mask}");
     }
 }
 

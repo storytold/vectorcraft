@@ -349,8 +349,8 @@ fn canon(dst: &Document, parts: &[Arc<Node>]) -> ArtTrees {
 }
 
 /// [`canon`] with the connectors of the art attached to the objects among `parts`, and with the paragraphs
-/// that go on from another frame ([`Document::reid_stored_parts`]), as `dst` copies the art of symbols,
-/// patterns and graph designs in.
+/// that go on from another frame ([`Document::reid_stored_parts`]), as `dst` copies the art of symbols and
+/// patterns in.
 fn canon_linked(dst: &Document, parts: &[Arc<Node>]) -> ArtTrees {
     canon_parts(dst, parts, Document::reid_stored_parts)
 }
@@ -489,11 +489,13 @@ fn same_brush(dst: &Document, ours: &Brush, theirs: &Brush) -> bool {
 }
 
 /// Do graph designs `a` and `b` draw the same, with their connectors attached to the same objects of
-/// the art, whatever ids it has ([`canon_linked`])?
+/// the art, whatever ids it has? A graph starts the first paragraph of the type in a design's art, but not in
+/// the opacity masks there ([`Document::reid_connector_parts`]), so only the masks are compared by the
+/// paragraphs that go on from another frame.
 fn same_design(dst: &Document, a: &GraphDesign, b: &GraphDesign) -> bool {
     let linked = |design: &GraphDesign| {
         let art = settled_one(&design.art, &mut vectorcraft_doc::live::max_generated());
-        canon_linked(dst, std::slice::from_ref(&art))
+        canon_parts(dst, std::slice::from_ref(&art), Document::reid_connector_parts)
     };
     Arc::ptr_eq(&a.art, &b.art) || linked(a).same(&linked(b))
 }
@@ -2064,7 +2066,7 @@ pub(super) fn adopt_beside(
             def.name = new.to_string();
             refs(Arc::make_mut(&mut def.art), &mut masks, &mut rename);
             random_blend_refused |= super::settle_random_parts(std::slice::from_mut(&mut def.art), &mut remaining);
-            def.art = Arc::new(dst.reid_stored(&def.art));
+            def.art = Arc::new(dst.reid_with_connectors(&def.art));
             dst.graph_designs.push(def);
         }
     }
