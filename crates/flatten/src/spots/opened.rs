@@ -7,11 +7,11 @@ use std::sync::Arc;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::inks::spot_color;
-use vectorcraft_doc::swatches::{node_paints, override_paints, walk_with_masks};
-use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeKind, art_symbol_references, live, symbol_overrides};
+use vectorcraft_doc::swatches::{node_paints, override_paints};
+use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeKind, live, symbol_overrides};
 use vectorcraft_render::effects;
 
-use super::definitions::{Definitions, Question, walk_with_enabled_masks};
+use super::definitions::{Definitions, Question, own_symbols, walk_with_enabled_masks};
 use super::same_placed_ink;
 use crate::analysis::{Faces, Scratch, carried_live_art};
 use crate::options::FlattenOptions;
@@ -49,7 +49,7 @@ pub(crate) fn with_placed_art(doc: &Document, art: &Node) -> Option<(Document, N
 fn name_image_plates(doc: &mut Document, art: &Node) -> Option<()> {
     let (mut shown, mut unnamed) = (BTreeSet::new(), false);
     for root in drawn(doc, art).0 {
-        walk_with_masks(root, &mut |n| {
+        walk_with_enabled_masks(root, &mut |n| {
             if let NodeKind::Image(im) = &n.kind {
                 shown.insert(im.key.clone());
                 // Pixels made from an image in a file do not tell which file it is.
@@ -75,18 +75,18 @@ fn name_image_plates(doc: &mut Document, art: &Node) -> Option<()> {
 }
 
 /// `art` of `doc` with the art of the symbols and pattern tiles that it draws at any depth, each once, and
-/// the names of those patterns.
+/// the names of those patterns. A disabled opacity mask draws nothing.
 fn drawn<'a>(doc: &'a Document, art: &'a Node) -> (Vec<&'a Node>, BTreeSet<&'a str>) {
     let (mut roots, mut symbols, mut patterns) = (vec![art], BTreeSet::new(), BTreeSet::new());
     let mut next = 0;
     while let Some(&root) = roots.get(next) {
         next += 1;
-        for name in art_symbol_references(root, true) {
-            if symbols.insert(name) {
-                roots.extend(doc.symbol(name).map(|s| &*s.art));
+        walk_with_enabled_masks(root, &mut |n| {
+            for name in own_symbols(n) {
+                if symbols.insert(name) {
+                    roots.extend(doc.symbol(name).map(|s| &*s.art));
+                }
             }
-        }
-        walk_with_masks(root, &mut |n| {
             for paint in node_paints(n).chain(override_paints(n)) {
                 if let Paint::Pattern { pattern, .. } = paint
                     && patterns.insert(pattern.as_str())
@@ -282,6 +282,7 @@ impl Opening<'_> {
 mod tests {
     use craft_geom::{Affine, Rect, shapes};
     use vectorcraft_color::Color;
+    use vectorcraft_doc::swatches::walk_with_masks;
     use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, ImageBlob, LinkInfo, NodeId, PlacedDocument, RepeatSpec, Symbol};
 
     use super::*;
@@ -399,6 +400,79 @@ mod tests {
         p.height *= 2.0;
         let placed = Node::new(NodeId(100), NodeKind::PlacedDocument(Box::new(p)));
         assert!(with_placed_art(&d, &placed).is_none());
+    }
+
+    /// Adds what the art of an opacity mask shows to `file` and returns that art. Outside a mask, it keeps an
+    /// unevenly scaled placement of the file from opening.
+    fn refusing_mask_art(file: &mut Document, what: &str) -> Node {
+        use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+        use vectorcraft_doc::separated::{InkPlate, Separated};
+        use vectorcraft_doc::{ImageObject, InlineArt, TextObject, TextRun};
+
+        let rect = Rect::new(5.0, 5.0, 15.0, 15.0);
+        let mut blurred = square(10, rect);
+        Arc::make_mut(&mut blurred).appearance.effects.push(blur());
+        file.patterns.push(PatternDef::new("Tile", vec![blurred.clone()]));
+        file.symbols.push(Symbol { name: "Badge".into(), art: blurred, dynamic: false });
+        let kind = match what {
+            "a symbol" => NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY },
+            "an inline graphic" => {
+                let mut text = TextObject::point((5.0, 15.0).into(), "", Default::default());
+                text.runs = vec![TextRun::inline(InlineArt::new("Badge"), Default::default())];
+                NodeKind::Text(Box::new(text))
+            }
+            "a pattern" => return Node::path(NodeId(11), shapes::rectangle(rect), Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0)),
+            "an image with a plate of no swatch" => {
+                let plates = vec![InkPlate { name: "Unknown Ink".into(), cmyk: [0.0, 0.9, 0.8, 0.0], data: vec![255] }];
+                let pixels = ImageBlob::separated_tiff(&Separated::new(1, 1, plates).unwrap(), None, &[]).unwrap();
+                NodeKind::Image(Box::new(ImageObject {
+                    key: "plate".into(),
+                    width: 1,
+                    height: 1,
+                    xf: Affine::scale(10.0),
+                    link: None,
+                    placement: Default::default(),
+                    pixels: Some(Arc::new(pixels)),
+                }))
+            }
+            "a geometry effect" => {
+                let mut rough = Arc::unwrap_or_clone(square(11, rect));
+                rough.appearance.effects.push(Effect { id: "distort.roughen".into(), params: serde_json::json!({}), visible: true });
+                return rough;
+            }
+            _ => panic!("no such mask: {what}"),
+        };
+        Node::new(NodeId(11), kind)
+    }
+
+    /// What only a disabled opacity mask of a placed file shows does not keep the placement from opening:
+    /// it opens as it does without the mask.
+    #[test]
+    fn a_placement_opens_with_a_disabled_mask_as_without_it() {
+        for what in ["a symbol", "an inline graphic", "a pattern", "an image with a plate of no swatch", "a geometry effect"] {
+            let open = |state: &str| {
+                let mut file = Document::new(40.0, 20.0);
+                let mut masked = square(1, Rect::new(5.0, 5.0, 15.0, 15.0));
+                let art = refusing_mask_art(&mut file, what);
+                if state != "removed" {
+                    let mut mask = vectorcraft_doc::OpacityMask::new(art, true);
+                    mask.disabled = state == "disabled";
+                    Arc::make_mut(&mut masked).extras_mut().mask = Some(Box::new(mask));
+                }
+                let mut d = Document::new(200.0, 200.0);
+                let mut p = placed_file(&mut d, &format!("opened-mask-{state}-{what}"), file, Node::group(NodeId(0), vec![masked]));
+                d.mount_placed_resources([p.clone()]);
+                assert!(d.mounted_placement(&p).is_some(), "{what}, {state}");
+                p.width *= 2.0;
+                let placed = Node::new(NodeId(100), NodeKind::PlacedDocument(Box::new(p)));
+                with_placed_art(&d, &placed).map(|(_, art)| (left_in(&art), art.count()))
+            };
+            let without = open("removed");
+            assert_eq!(without.map(|(left, _)| left), Some(0), "{what}");
+            // A geometry effect in an enabled mask is applied before the art is placed.
+            assert_eq!(open("enabled"), without.filter(|_| what == "a geometry effect"), "{what}");
+            assert_eq!(open("disabled"), without, "{what}");
+        }
     }
 
     /// Opening a moved placement keeps its raster effects, and opening a scaled placement requires art without them.

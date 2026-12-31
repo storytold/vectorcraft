@@ -20,7 +20,8 @@ use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, Node, NodeKind, OpacityMask, RasterColorModel};
 use vectorcraft_render::effects::{self, PixelFx, RasterFx};
 
-use definitions::{Definitions, Question, walk_with_enabled_masks};
+use definitions::{Definitions, Question};
+pub(crate) use definitions::{own_symbols, walk_with_enabled_masks};
 use repainted::{copy_symbols, leaves_mixes};
 
 use crate::inks::{InkPixels, divided};

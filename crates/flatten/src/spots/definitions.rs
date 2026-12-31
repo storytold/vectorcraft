@@ -6,13 +6,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use vectorcraft_doc::{Document, Node, NodeKind, symbol_overrides};
 
 /// Visits the objects in `art`, including the art of enabled opacity masks.
-pub(super) fn walk_with_enabled_masks<'a>(art: &'a Node, visit: &mut impl FnMut(&'a Node)) {
+pub(crate) fn walk_with_enabled_masks<'a>(art: &'a Node, visit: &mut impl FnMut(&'a Node)) {
     art.walk(&mut |n| {
         visit(n);
         if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
             walk_with_enabled_masks(&mask.art, visit);
         }
     });
+}
+
+/// The symbols that `n` itself shows, as an instance or in inline graphics.
+pub(crate) fn own_symbols(n: &Node) -> impl Iterator<Item = &str> {
+    let (instance, runs) = match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => (Some(symbol.as_str()), &[][..]),
+        NodeKind::Text(t) => (None, t.runs.as_slice()),
+        _ => (None, &[][..]),
+    };
+    instance.into_iter().chain(runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str()))
 }
 
 /// What to look for in the art of a symbol and of the symbols that it shows.
@@ -135,13 +145,9 @@ impl<'a> Definition<'a> {
                 _ => {}
             }
             if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
-                walk_with_enabled_masks(&mask.art, &mut |n| match &n.kind {
-                    NodeKind::PlacedDocument(_) => found.has_placed = true,
-                    NodeKind::SymbolInstance { symbol, .. } => {
-                        found.mask_symbols.insert(symbol.as_str());
-                    }
-                    NodeKind::Text(t) => found.mask_symbols.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str())),
-                    _ => {}
+                walk_with_enabled_masks(&mask.art, &mut |n| {
+                    found.has_placed |= matches!(n.kind, NodeKind::PlacedDocument(_));
+                    found.mask_symbols.extend(own_symbols(n));
                 });
             }
         });

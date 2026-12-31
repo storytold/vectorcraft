@@ -1118,6 +1118,50 @@ fn check_placed_opacity_mask(disabled: bool) {
     check_image_plates(&mut s, &format!("placed opacity mask, disabled: {disabled}"), &[("Red Ink", [64, 64]), ("Magenta", [0, 0])]);
 }
 
+/// A disabled mask in a placed file changes no plate and gives no warning, also when it shows a symbol with
+/// a raster effect and the placed document is scaled.
+#[test]
+fn a_disabled_mask_in_a_placed_file_prints_as_no_mask_does() {
+    let dir = Folder::new("disabled-mask-in-a-placed-file");
+    for (what, masked) in [("disabled", true), ("removed", false)] {
+        let mut s = session_with_placed(&dir.file(&format!("{what}.vectorcraft")), true, |s| {
+            let id = square(s, 0.0, 60.0, red_ink());
+            let blurred = square(s, 10.0, 20.0, black());
+            run(s, "effect.apply", json!({"effect": "blur.gaussian", "params": {"radius": 4}, "ids": [blurred]}));
+            run(s, "symbol.new", json!({"name": "Badge", "ids": [blurred]}));
+            s.edit("Mask", |d, _| {
+                let mut instance = None;
+                d.walk(|n| {
+                    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+                        instance = Some(n.id);
+                    }
+                });
+                let art = std::sync::Arc::unwrap_or_clone(d.remove(instance.unwrap())?);
+                if masked {
+                    let mask = vectorcraft_doc::OpacityMask { disabled: true, ..vectorcraft_doc::OpacityMask::new(art, true) };
+                    d.node_mut(NodeId(id)).unwrap().extras_mut().mask = Some(Box::new(mask));
+                }
+                Ok(())
+            })
+            .unwrap();
+        });
+        s.edit("Scale", |d, _| {
+            let mut placed = None;
+            d.walk(|n| {
+                if matches!(n.kind, NodeKind::PlacedDocument(_)) {
+                    placed = Some(n.id);
+                }
+            });
+            let NodeKind::PlacedDocument(p) = &mut d.node_mut(placed.unwrap()).unwrap().kind else { panic!("expected a placed document") };
+            (p.width, p.height) = (p.width * 1.5, p.height * 1.5);
+            Ok(())
+        })
+        .unwrap();
+        cross_gradients(&mut s);
+        check_image_plates(&mut s, &format!("mask {what}"), &[("Red Ink", [64, 64]), ("Magenta", [0, 0])]);
+    }
+}
+
 /// A placed document whose file is missing from the document draws nothing, and the other art in the image
 /// keeps its spot ink.
 #[test]
