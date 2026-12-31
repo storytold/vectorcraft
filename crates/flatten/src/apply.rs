@@ -8400,7 +8400,9 @@ fn shows_own_overprint(d: &Document, n: &Node, reshaped: bool) -> bool {
     match &n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => rows.any(|i| overprint_row_has_shape(n, i, reshaped)),
         NodeKind::Text(t) => {
-            // The path or frame that holds the type has fills and strokes of its own.
+            // The path or frame that holds the type has fills and strokes of its own. The effects of the type
+            // reshape it too, and `type_path_shape` gives it without them.
+            let reshaped = reshaped || n.appearance.effects.iter().any(|e| e.visible && changes_shape(e));
             let frame = n.type_path_shape();
             if frame.is_some_and(|frame| frame.appearance.items.iter().any(|i| shows(i) && overprint_row_has_shape(&frame, i, reshaped))) {
                 return true;
@@ -9324,11 +9326,15 @@ mod tests {
             NodeKind::Text(t) => t.type_path_paint.as_deref().and_then(Appearance::fill).map(|fill| fill.overprint),
             _ => None,
         };
-        for (what, paint, height, overprint, shown) in [
-            ("a painted frame", Paint::solid(Color::BLACK), 50.0, true, true),
-            ("a frame that knocks out", Paint::solid(Color::BLACK), 50.0, false, false),
-            ("a frame without a paint", Paint::None, 50.0, true, false),
-            ("a frame without an area", Paint::solid(Color::BLACK), 0.0, true, false),
+        let effect = |id: &str, visible| vec![Effect { id: id.into(), params: serde_json::json!({}), visible }];
+        for (what, paint, height, effects, overprint, shown) in [
+            ("a painted frame", Paint::solid(Color::BLACK), 50.0, vec![], true, true),
+            ("a frame that knocks out", Paint::solid(Color::BLACK), 50.0, vec![], false, false),
+            ("a frame without a paint", Paint::None, 50.0, vec![], true, false),
+            ("a frame without an area", Paint::solid(Color::BLACK), 0.0, vec![], true, false),
+            ("such a frame that an effect of the type reshapes", Paint::solid(Color::BLACK), 0.0, effect("distort.roughen", true), true, true),
+            ("such a frame with a hidden effect", Paint::solid(Color::BLACK), 0.0, effect("distort.roughen", false), true, false),
+            ("such a frame with a shadow", Paint::solid(Color::BLACK), 0.0, effect("stylize.dropShadow", true), true, false),
         ] {
             let mut look = Appearance::basic(paint, Paint::None, 0.0);
             look.fill_mut().unwrap().overprint = overprint;
@@ -9336,6 +9342,7 @@ mod tests {
             text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, height)) };
             text.type_path_paint = Some(Box::new(look));
             let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+            n.appearance.effects = effects;
             assert_eq!(drops_shown_overprint(&d, &n, &drops), shown, "{what}: the preview marks it");
             assert_eq!(overprints(&n), overprint, "{what}");
             drop_overprints(&mut n);

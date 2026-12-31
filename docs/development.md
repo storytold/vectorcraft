@@ -661,11 +661,13 @@ egui keeps the nodes of an accessibility tree in a hash map and lists them in th
 
 ### Values, messages and frames a test loses
 
-The lint also fails on a hit of these seven rules:
+The lint also fails on a hit of these nine rules:
 
+- `hidden-error`: `assert!(s.execute(id, &params).is_ok())` fails without the error, so a log from another system does not say what went wrong. Show it in the message, `assert!(r.is_ok(), "{:?}", r.err())`, or call `unwrap` where the test checks more. The rule reads `assert!`, `debug_assert!` and `prop_assert!`, and each operand of an outer `&&`. It does not report a message that shows the result by its name (the same call in the message runs again and can give another result), the result of `catch_unwind` or of the `join()` of a thread, whose panic is in the log already, or a test with `#[should_panic]`. A test that `only-weak` finds gets no second hit, also when a comment allows that one.
+- `either-outcome`: `assert!(matches!(r, Ok(_) | Err(TOO_LARGE)))` and `assert!(r.is_ok() || r.is_err())` pass when the call succeeds and when it fails, so a change from one to the other passes too. Assert the outcome that the code has for this input. The rule reports a `matches!` that takes an `Ok` and an `Err` when one of them takes any value, and an `||` of the two opposite answers about one expression. It does not report a pattern with an `if`, or one that names both values (`Ok(3) | Err(3)`).
 - `dropped-parse`: a test collects parsed values with `filter_map(|t| t.parse().ok())` or `flat_map(|t| t.parse())`. A value that the code wrote wrong, such as `12pt`, is then not in the list, and the assertions about the rest pass. Leave out what is no value by what it is, then `unwrap` each parse: `d.split(' ').filter(|t| !t.is_empty()).map(|t| t.parse::<f64>().unwrap())`. The rule also reads `from_str`, `from_str_radix`, a `.parse().ok()?` inside the closure, and a function or closure of the file that is passed by name. It does not report `find_map`, or a parse with a value to use instead (`.ok().unwrap_or(0)`).
 - `message-borrow`: the message of an `assert_eq!` or `assert_ne!` borrows or locks a value that a compared operand still holds, as in `assert_eq!(lefts(&panel.app()), [10.0], "{}", panel.app().ui.status)`. When the values differ, the test panics with `RefCell already mutably borrowed` instead of its message, and with a `Mutex` it hangs. Bind the compared value to a local first, or let a helper take the panel and borrow the app itself. `assert!` drops the values of its condition before it writes the message, so it is not reported.
-- `dropped-frame`: `let _ = ctx.run_ui(…)` or `drop(ctx.run_ui(…))` throws away the output of an egui frame. egui panics when it drops texture changes that nobody applied, so the test fails as soon as the frame draws a new letter or image. End the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`.
+- `dropped-frame`: `let _ = ctx.run_ui(…)` or `drop(ctx.run_ui(…))` throws away the output of an egui frame. egui panics when it drops texture changes that nobody applied, so the test fails as soon as the frame draws a new letter or image. End the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`. The rule also reports `ctx.run_ui(…).shapes`, and `let out = ctx.run_ui(…);` when the rest of the block reads only other fields of `out` or drops it: write `let mut out` and call `out.textures_delta.clear()`. Clearing both `out.textures_delta.set` and `out.textures_delta.free` counts too. An assignment to `out` drops the frame that it had, so clear that one first, unless the new value is made from it (`out = painted(out)`). An `out` that the test gives to a function or returns is not followed.
 - `idle-frame`: a test draws the app with `tick` or `app_frame` and expects a `repaint_delay` of `Duration::MAX`, so no more frames. The app scans the system's fonts in the background and asks for a frame when the scan ends, so the test fails when that happens during the frame. Call `vectorcraft_text::FontDb::global().wait_for_installed()` before the first frame. The rule follows the functions of the same file. A wait inside an `if` still counts. It does not report a comparison that ends a loop, or a test that calls a function of another file with `settle` or `steady` in its name.
 - `replaced-window`: a test opens a file or a dialog in its app and then calls `threaded(&mut app)` or `with_jobs(&mut app, …)` of the `background` test module. Both give the app a new window, and the open dialogs stay in the old one, so the test does not find them. Call `threaded_in_window(&mut app)`, which keeps the window, or give the app its jobs before the dialog opens. The rule follows the functions of the same file. It does not find a dialog that a command opens.
 - `unmade-folder`: a test saves a file to a path such as `dir.file("doc/art.vectorcraft")` in a test folder it has just made, and nothing before the save names the folder `doc`. The save fails, because it makes no folders. Call `std::fs::create_dir_all(dir.file("doc"))` first. The rule does not read a `Folder` that the file defines or gets from an `include!`.
@@ -1266,6 +1268,7 @@ crate counts as changed when it owns a changed file, or reads one that `[package
   then, and its result says how many of the tests passed. It fails when a test failed, and names it, or when the build
   had an error. A test that hangs fails when it reaches nextest's own limit of 30 minutes before that; otherwise the
   full CI finds it.
+- The result also counts the tests that ended early because something was missing, such as a font. The log names them.
 
 `cargo xtask ci changed origin/main` runs the same tests on your computer, for the committed and the uncommitted
 changes of tracked files. Run `git fetch origin main` first, so that it compares with the newest base. In a clone of
@@ -1282,6 +1285,10 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   doesn't run. `cargo xtask ci` runs the same two as its `test` and `doctests` steps. nextest ends a
   test that runs for 30 minutes as failed (`slow-timeout` in `.config/nextest.toml`); `cargo test` has
   no such limit.
+- Below each nextest run, `cargo xtask` lists the tests that passed but printed that they skip something
+  (a line with `SKIPPED:`), with that line. A plain `cargo nextest run` does not show what a passing test prints. In a
+  build with `CRAFT_FONTS_REQUIRED=1`, the run fails when a test misses a font of the build: its line says
+  `built without …` or names `craft-fonts` or `CRAFT_FONTS_DIR`.
 - On main, and on a pull request [once a label starts them](#when-ci-runs), CI builds the tests in
   one job for each group of crates in `xtask/src/gate_groups.rs`: `interface` (`vectorcraft-ui-egui`), `interface-tests` (its test
   crates), `engine` (`vectorcraft-engine`), `engine-tests` (its test crates and
@@ -1408,7 +1415,8 @@ macOS reads synchronously. Keep helper target gates aligned with their callers i
 dead-code warnings across the workspace.
 
 `Cargo.toml` denies these clippy lints for the whole workspace, and `cargo xtask ci` runs clippy with
-`-D warnings`. Its last step, `cargo xtask wasm`, runs clippy again for `wasm32-unknown-unknown`, which
+`-D warnings`. The step also fails when Cargo itself warns about the workspace, for example about a key in a manifest
+that it does not use. Its last step, `cargo xtask wasm`, runs clippy again for `wasm32-unknown-unknown`, which
 covers the web app and the code of the other crates that only the web build compiles. The gate targets the current stable Rust (`rust-version` in `Cargo.toml` is only the
 minimum that builds the app, and no toolchain is pinned): when a new stable adds lints, they are fixed
 in the code:
