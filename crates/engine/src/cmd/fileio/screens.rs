@@ -1676,7 +1676,7 @@ pub(super) fn presets_export(s: &mut Session, p: &Value) -> Result<Value> {
     if text.len() > MAX_PRESET_FILE_BYTES {
         return Err(bad(EXPORT, format!("export presets file is larger than {MAX_PRESET_FILE_BYTES} bytes")));
     }
-    match str_param(p, "path") {
+    match crate::cmd::text_or_null(p, "path", EXPORT)? {
         Some(path) => {
             write_data_file(s, path, text.as_bytes(), EXPORT)?;
             Ok(json!({"path": path, "count": count}))

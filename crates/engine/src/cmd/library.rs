@@ -3383,7 +3383,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let text = file_text(&lib).map_err(|e| bad(C, e))?;
     let name = lib.name.clone();
-    match str_param(p, "path") {
+    match super::text_or_null(p, "path", C)? {
         Some(path) => {
             super::fileio::write_data_file(s, path, text.as_bytes(), C)?;
             Ok(json!({ "path": path, "name": name }))

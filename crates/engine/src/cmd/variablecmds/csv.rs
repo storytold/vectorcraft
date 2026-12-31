@@ -534,7 +534,7 @@ pub(super) fn dataset_export(s: &mut Session, p: &Value) -> Result<Value> {
     if csv.len() > MAX_CSV_BYTES {
         return Err(bad(C, format!("CSV would be larger than {MAX_CSV_BYTES} bytes")));
     }
-    let mut out = match str_param(p, "path") {
+    let mut out = match crate::cmd::text_or_null(p, "path", C)? {
         Some(path) => {
             let path = absolute_path(path);
             write_data_file(s, &path, csv.as_bytes(), C)?;
