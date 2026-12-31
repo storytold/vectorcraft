@@ -6018,6 +6018,8 @@ mod tests {
                 settings.compatibility = settings.standard.version();
             }
             let mut exporter = Exporter::new(&doc, &settings);
+            // An exporter gets the standard of its file from the writer.
+            Arc::get_mut(&mut exporter.out).unwrap().standard = settings.standard;
             exporter.tile_work = vectorcraft_effects::TileWork::with_limit(limit);
             exporter.tiles_fit(&doc.patterns[0], Affine::IDENTITY, area)
         };
