@@ -2073,6 +2073,8 @@ while a long call runs (#2165, #2171, #2172):
   Anything else that arrives while a call has already run for two seconds is not queued behind it:
   it is answered with error `-32003` (`data.busy` names the running call, its request id and how
   long it has run) and was **not run**, so the client can retry later or cancel the running call.
+  The server marks a call as finished before it sends the reply, so a request sent after the reply
+  is not refused because of that call.
   Requests that arrive sooner than that queue and are answered in order, as before, so a client
   that sends a few quick calls together sees no difference. At most 64 lines wait; past that the
   server stops reading until the engine catches up.
