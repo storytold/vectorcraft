@@ -72,4 +72,41 @@ mod tests {
             assert_eq!(j.rewrites(), i as u64 + 1);
         }
     }
+
+    /// A reader that noted the count of changes finds the first entry it has to read again.
+    #[test]
+    fn a_reader_finds_the_first_entry_changed_since_it_read() {
+        let entry = |i: usize| ("object.move".to_string(), json!({"dx": i}));
+        let mut j = Journal::default();
+        j.hold(Some(0));
+        for i in 0..100 {
+            j.push(entry(i));
+        }
+        assert_eq!(j.changed_since(0), 100);
+        j.replace(40, entry(0));
+        let after_first = j.rewrites();
+        j.remove(&[60, 70]);
+        let after_second = j.rewrites();
+        for i in 0..5 {
+            j.push(entry(i));
+        }
+        assert_eq!([0, after_first, after_second].map(|read| j.changed_since(read)), [40, 60, 103]);
+        // A change before the others takes their place, and one behind the end counts no further than the end.
+        j.truncate(20);
+        assert_eq!([0, after_first, after_second].map(|read| j.changed_since(read)), [20; 3]);
+        assert_eq!(j.changed_since(j.rewrites()), 20);
+    }
+
+    #[test]
+    fn changes_to_entries_let_go_start_at_the_oldest_kept_one() {
+        let mut j = Journal::default();
+        for i in 0..200 {
+            j.push(big(i));
+            let _ = j.last_mut();
+        }
+        let first = j.first_kept();
+        assert!(first > 0, "big entries were let go");
+        assert!(j.changed_since(0) <= first);
+        assert_eq!(j.since(j.changed_since(0)).len(), j.iter().count());
+    }
 }

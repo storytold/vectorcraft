@@ -1108,6 +1108,30 @@ fn two_transforms_in_one_entry_each_keep_their_pivot() {
     }
 }
 
+/// Transforms that run beside a preview of character settings for new type keep their pivots when the
+/// settings are taken back, which leaves the transforms alone in the entry.
+#[test]
+fn transforms_beside_a_preview_that_is_taken_back_keep_their_pivots() {
+    let mut s = session_with_doc();
+    let square = |s: &mut Session, x: f64, y: f64| {
+        let id = s.execute("shape.rectangle", &json!({ "x": x, "y": y, "width": 20, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({ "ids": [id] })).unwrap();
+        NodeId(id)
+    };
+    let first = square(&mut s, 10.0, 20.0);
+    let start = crate::interaction::NewTypeStart::of(s.doc().unwrap(), None);
+    s.begin_interaction("Edit").unwrap();
+    s.preview("text.newTypeStyle", &json!({ "tracking": 50 })).unwrap();
+    s.execute("object.scale", &json!({ "sx": 200, "sy": 100, "origin": [10, 20] })).unwrap();
+    s.execute("object.rotate", &json!({ "angle": 90, "origin": [50, 60] })).unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().cancel_new_type(&start);
+    s.commit_interaction().unwrap();
+    let entry = entry_id(&mut s, "command.batch");
+    let second = square(&mut s, 110.0, 70.0);
+    s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
+    assert_eq!(edges_apart(&s, first, second), [100.0, 50.0, 100.0, 50.0]);
+}
+
 /// An origin that an earlier version saved in two numbers is relative to the box with the stroke while Use Preview
 /// Bounds is on, as it was there. A new one has four numbers, relative to the path alone.
 #[test]

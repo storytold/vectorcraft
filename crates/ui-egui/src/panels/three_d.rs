@@ -32,6 +32,7 @@ use vectorcraft_effects::{
     BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_REVOLVE, EXTRUDE, INFLATE, THREE_D_TYPES, default_params, exports_three_d, is_three_d,
     merged_params,
 };
+use vectorcraft_engine::action_art::changes_document;
 
 use super::{Live, live_run};
 use crate::VectorcraftApp;
@@ -320,12 +321,23 @@ fn edits_object(doc: &vectorcraft_doc::Document, command: &str, p: &Value, id: u
         "appearance.copyFrom" if p["reverse"] == true => &["source"],
         _ => &["id", "ids"],
     };
-    let named: Vec<u64> = keys
+    let mut named: Vec<u64> = keys
         .iter()
         .filter_map(|key| p.get(*key))
         .flat_map(|ids| ids.as_array().map_or(std::slice::from_ref(ids), Vec::as_slice))
         .filter_map(Value::as_u64)
         .collect();
+    if command == "appearance.copyFrom" {
+        // The copy goes onto the compound that a named member is in. A member deleted since then can have
+        // been in any of them.
+        for named_id in named.clone() {
+            match doc.node(NodeId(named_id)) {
+                Some(n) => named.push(doc.appearance_owner(n).id.0),
+                None if named_id < doc.peek_next_id() => return true,
+                None => {}
+            }
+        }
+    }
     let names_none = keys.iter().all(|key| p.get(*key).is_none_or(Value::is_null));
     if command == "graphicStyle.redefine" {
         // The objects linked to the style follow it, and the one that gives the look keeps its own.
@@ -342,6 +354,12 @@ fn edits_object(doc: &vectorcraft_doc::Document, command: &str, p: &Value, id: u
     edited(NodeId(id)) || (command == "appearance.copyFrom" && inside())
 }
 
+/// Whether a journaled command, or a step of a journaled batch, can make another document the active one.
+fn switches_document((command, p): &(String, Value)) -> bool {
+    let mut steps = p["commands"].as_array().into_iter().flatten().filter_map(|step| step["command"].as_str());
+    changes_document(command) || steps.any(changes_document)
+}
+
 /// Drops the remembered settings of 3D effects that a command journaled since the last call can have
 /// replaced: the slot can hold a 3D effect again, as after a batch that removes one and applies another.
 fn forget_replaced(app: &mut VectorcraftApp) {
@@ -350,20 +368,24 @@ fn forget_replaced(app: &mut VectorcraftApp) {
     if app.three_d.remembered.is_empty() {
         return;
     }
-    // Entries that were taken out renumber the ones after them, so the newest one can be unread.
-    let read = if rewrites == journal.rewrites() { read } else { read.min(journal.len().saturating_sub(1)) };
-    let entries = journal.since(read);
+    // Entries that were taken out renumber the ones after them, so entries below `read` can be unread.
+    let entries = journal.since(read.min(journal.changed_since(rewrites)));
     let selected: Vec<NodeId> = subjects(app).map(|n| n.id).collect();
     // The commands of a script are read together: an earlier one can have acted on another selection.
     let selected = (entries.len() == 1).then_some(selected.as_slice());
-    let Some(doc) = app.session.active().map(|st| &st.doc) else { return };
+    // The commands acted on the active document, unless one of them can have made another one active.
+    let here = app.session.active().map(|st| st.uid).filter(|_| !entries.iter().any(switches_document));
+    let docs = app.session.documents();
     let eyedropper = &app.session.prefs.eyedropper;
     let remembered = &mut app.three_d.remembered;
     let mut forget = |command: &str, p: &Value, selected: Option<&[NodeId]>| {
         if command == "appearance.copyFrom" && !eyedropper.copies_effects(p) {
             return;
         }
-        remembered.retain(|&(_, id, item, index), _| !(replaces_effect(command, p, item, index) && edits_object(doc, command, p, id, selected)));
+        remembered.retain(|&(uid, id, item, index), _| {
+            let doc = docs.iter().find(|st| st.uid == uid && here.is_none_or(|here| here == uid)).map(|st| &st.doc);
+            doc.is_none_or(|doc| !(replaces_effect(command, p, item, index) && edits_object(doc, command, p, id, selected)))
+        });
     };
     for (id, params) in entries {
         // A discarded preview left the effects as they were.

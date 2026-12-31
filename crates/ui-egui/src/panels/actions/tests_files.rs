@@ -700,6 +700,10 @@ fn a_saved_origin_of_four_numbers_requires_version_14() {
         let steps = [
             ("effect.setParams", json!({"index": 0, "params": {"originRel": origin}})),
             ("object.rotate", json!({"angle": 90, "originRel": origin})),
+            ("object.scale", json!({"sx": 50, "sy": 200, "originRel": origin})),
+            ("object.reflect", json!({"axis": "vertical", "originRel": origin})),
+            ("object.shear", json!({"angle": 30, "axis": "horizontal", "originRel": origin})),
+            ("object.transform", json!({"matrix": [2, 0, 0, 1, 0, 0], "originRel": origin})),
         ];
         for (command, params) in steps {
             let nested = json!({"commands": [{"command": command, "params": params}]});

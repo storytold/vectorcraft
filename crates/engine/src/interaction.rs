@@ -270,6 +270,10 @@ impl Interaction {
         }
         if self.previews_new_type() {
             self.preview = None;
+            // The commands that ran beside the preview move up into its place.
+            for (step, _) in &mut self.origins {
+                *step = step.saturating_sub(1);
+            }
         }
         start.chosen.clone()
     }

@@ -164,6 +164,7 @@ fn a_failed_batch_gives_back_the_journal_entries_of_the_undo_group_its_step_canc
             assert_eq!(s.journal, journal, "panics: {panics}");
             assert_eq!(s.journal.held(), Some(held), "panics: {panics}");
             assert!(s.journal.rewrites() > rewrites, "a reader of the journal sees that it changed");
+            assert_eq!(s.journal.changed_since(rewrites), journal.len(), "no entry it read has to be read again");
             assert_eq!(documents(&replayed(&s)), before, "panics: {panics}");
 
             s.execute("edit.undoGroup.end", &json!({ "cancel": cancel })).unwrap();

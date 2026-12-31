@@ -121,7 +121,7 @@ fn opens_or_activates(id: &str) -> bool {
 }
 
 /// Whether the command can open, activate, or close a document.
-pub fn can_switch_document(id: &str) -> bool {
+pub(crate) fn can_switch_document(id: &str) -> bool {
     opens_or_activates(id) || matches!(id, "file.close" | "file.closeAll" | "document.close")
 }
 
