@@ -581,12 +581,8 @@ pub(crate) fn open_command(app: &mut VectorcraftApp, category: Option<&str>, set
             let page = categories(app).find(|page| page.eq_ignore_ascii_case(name)).ok_or_else(|| format!("no category `{name}`"))?;
             match app.prefs.as_deref_mut() {
                 Some(w) => {
-                    // A page command cancels any queued row navigation.
-                    let mut state = PreferencesState::default();
-                    state.scrolled_to = std::mem::take(&mut w.state.scrolled_to);
-                    state.error = w.state.error.take();
-                    state.pick_page(page);
-                    w.state = state;
+                    w.state.search.clear();
+                    go_to_page(&mut w.state, page);
                 }
                 None => open(app, Some(page)),
             }
@@ -595,6 +591,16 @@ pub(crate) fn open_command(app: &mut VectorcraftApp, category: Option<&str>, set
         (None, None) => open(app, None),
     }
     Ok(Value::Null)
+}
+
+/// Shows the page `page` and drops a move to a row that waits for the next pass. The search text and the message of a
+/// failed Apply stay.
+fn go_to_page(state: &mut PreferencesState, page: &str) {
+    let before = std::mem::take(state);
+    state.search = before.search;
+    state.scrolled_to = before.scrolled_to;
+    state.error = before.error;
+    state.pick_page(page);
 }
 
 /// Opens the window and has `pick` show the row `key` on its page.
@@ -819,7 +825,7 @@ pub(crate) fn set_fields(app: &mut VectorcraftApp, fields: &[(String, Value)]) -
     let w = app.prefs.as_mut().ok_or("no dialog open")?;
     for ((key, value), (text, parsed)) in fields.iter().zip(checked) {
         match (key.as_str(), text) {
-            ("__category", Some(category)) => w.state.selected = category.to_string(),
+            ("__category", Some(category)) => go_to_page(&mut w.state, category),
             ("__search", Some(search)) => w.state.search = search.to_string(),
             _ => {
                 w.put_validated(key, parsed.as_ref().unwrap_or(value));

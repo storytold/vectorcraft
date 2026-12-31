@@ -21900,7 +21900,8 @@ parameters it stays as it is. An unknown category or a key without a row is an e
 or that have a matching visible row. A row matches on its label, keywords, key, help text, or tooltip. A row's keywords
 include its English label, key, section title in the interface language and in English, and other search terms. A listed
 page shows only matching visible rows unless its title or keywords match, in which case it shows all visible rows.
-The dialog keeps the selected page when the search hides it. Setting `__category` keeps `__search`.
+The dialog keeps the selected page when the search hides it. Setting `__category` keeps `__search`
+and cancels a move to a `setting` that the window has not shown yet.
 Cmd/Ctrl+F focuses the field again; Escape in the
 field with text clears it, and Escape in the empty field closes the dialog. Pages with more than two settings include
 titled sections, and a few settings show on another page than their category: Move Locked and Hidden Artwork with Artboard

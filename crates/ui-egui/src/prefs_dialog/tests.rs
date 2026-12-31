@@ -375,21 +375,29 @@ fn the_command_opens_at_a_setting_with_the_focus_on_its_control() {
     assert!(panel.focused_role("Keyboard Increment", Role::SPIN_BUTTON));
 }
 
+/// A page given by the command or by the `__category` field, also the page of the setting itself, cancels a move to a
+/// setting that no pass has shown yet.
 #[test]
-fn a_category_command_cancels_queued_focus_on_a_setting() {
+fn a_given_page_cancels_queued_focus_on_a_setting() {
     use craft::ui::contract::Role;
-    let mut a = app();
-    open(&mut a, Some("General"));
-    let mut panel = crate::tests::panel_harness::Panel::showing(a, show);
-    panel.room(egui::vec2(900.0, 700.0));
-    panel.frame();
-    panel.app().run("edit.preferences", json!({"setting": "keyboardIncrement"})).unwrap();
-    panel.app().run("edit.preferences", json!({"category": "General"})).unwrap();
-    for _ in 0..60 {
+    for by_field in [false, true] {
+        let mut a = app();
+        open(&mut a, Some("General"));
+        let mut panel = crate::tests::panel_harness::Panel::showing(a, show);
+        panel.room(egui::vec2(900.0, 700.0));
         panel.frame();
+        panel.app().run("edit.preferences", json!({"setting": "keyboardIncrement"})).unwrap();
+        if by_field {
+            set_field(&mut panel.app(), "__category", json!("General")).unwrap();
+        } else {
+            panel.app().run("edit.preferences", json!({"category": "General"})).unwrap();
+        }
+        for _ in 0..60 {
+            panel.frame();
+        }
+        assert_eq!(page(&panel.app()), Some("General"), "by field: {by_field}");
+        assert!(!panel.focused_role("Keyboard Increment", Role::SPIN_BUTTON), "by field: {by_field}");
     }
-    assert_eq!(page(&panel.app()), Some("General"));
-    assert!(!panel.focused_role("Keyboard Increment", Role::SPIN_BUTTON));
 }
 
 /// A dimmed setting scrolls into view and takes no focus.
