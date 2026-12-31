@@ -15,6 +15,7 @@
 //! - a response that the function returns, stores or passes on, because other code can name it.
 //!
 //! The rule does not follow a response that is the result of a block, an `if` or a `match`. It does not read the name.
+//! The rule does not check that the naming call runs on every path of the function.
 
 use super::flow::{
     Callable, Source, Span, arguments, binding, binds, callables, holder, locals, path_start, plain_let, receiver, source, std_drop, unborrowed,
@@ -45,7 +46,7 @@ const INPUT: [&[u8]; 7] = [b"click", b"drag", b"click_and_drag", b"focusable_non
 const NAMES: [&[u8]; 3] = [b"widget_info", b"labelled_by", b"accessible_name"];
 
 /// The methods of a response that give the response back, besides those that start with `on_`.
-const KEEPS: [&[u8]; 5] = [b"accessible_language", b"clone", b"highlight", b"interact", b"with_new_rect"];
+const KEEPS: [&[u8]; 6] = [b"accessible_language", b"clone", b"highlight", b"interact", b"union", b"with_new_rect"];
 
 /// How many locals a sense is followed through.
 const STEPS: usize = 4;
@@ -148,8 +149,9 @@ impl Code<'_> {
         self.writes(name, start, (from, to)).into_iter().rev().find_map(|(at, value)| self.replaces(name, at, value, to).then_some(at))
     }
 
-    /// The id that an expression gives, itself or in the local that it names. Each call to `next_auto_id` gives a
-    /// different id. A local with the result of that call stands for itself.
+    /// The id that an expression gives, itself or in the local that it names. A read of `next_auto_id` can give
+    /// another id after an allocation, so the rule treats each read as a new id.
+    /// A local with the result of that call stands for itself.
     fn id(&self, span: Span) -> Option<Id> {
         let (from, to) = unborrowed(self.m, span);
         if calls_at(self.m, from, to).into_iter().any(|(_, name, _)| name == "next_auto_id") {
@@ -342,11 +344,11 @@ mod tests {
             ("let mut r = ui.interact(rect, id, Sense::click());\nr = ui.interact(r.rect, new_id, Sense::click());\nr.widget_info(info);", 1),
             ("let r = ui.interact(rect, id, Sense::click());\ndrop(r);", 1),
             (
-                "let first = ui.next_auto_id();\nui.interact(rect, first, Sense::click());\nlet second = ui.next_auto_id();\nui.ctx().accesskit_node_builder(second, |node| node.set_label(name));",
+                "let first = ui.next_auto_id();\nui.interact(rect, first, Sense::click());\nui.skip_ahead_auto_ids(1);\nlet second = ui.next_auto_id();\nui.ctx().accesskit_node_builder(second, |node| node.set_label(name));",
                 2,
             ),
             (
-                "ui.interact(rect, ui.next_auto_id(), Sense::click());\nui.ctx().accesskit_node_builder(ui.next_auto_id(), |node| node.set_label(name));",
+                "ui.interact(rect, ui.next_auto_id(), Sense::click());\nui.skip_ahead_auto_ids(1);\nui.ctx().accesskit_node_builder(ui.next_auto_id(), |node| node.set_label(name));",
                 1,
             ),
             // Another response has the name.
@@ -386,6 +388,7 @@ mod tests {
             "let r = ui.interact(rect, id, Sense::click());\nr.widget_info(|| info(name));\nif r.clicked() {\n    pick(app);\n}",
             "ui.interact(rect, id, Sense::click()).on_hover_text(\"a\").widget_info(info);",
             "ui.interact(rect, id, Sense::click()).accessible_language(\"en\").widget_info(info);",
+            "let r = ui.interact(rect, id, Sense::click());\nlet r = r.union(other);\nr.widget_info(info);",
             "let r = ui.interact(rect, id, Sense::click()).labelled_by(caption.id);\npick(app, r.clicked());",
             "let r = ui.interact(rect, id, Sense::click()).accessible_name(name);\npick(app, r.clicked());",
             "let (rect, r) = ui.allocate_exact_size(size, Sense::drag());\nlet r = r.on_hover_cursor(cursor);\nr.widget_info(info);",

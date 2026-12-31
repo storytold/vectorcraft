@@ -1059,7 +1059,9 @@ A screen reader finds no role and no name on the bare response of `ui.interact(r
 
 `unnamed-area` reads the code of `crates/ui-egui` and `crates/ui-dialogs` that ships. It reports unnamed areas from `interact`, `interact_opt`, `allocate_response`, `allocate_rect`, `allocate_exact_size`, `allocate_at_least` and `allocate_painter` when they take clicks, drags or keyboard focus. The rule follows a sense through at most four locals. After `response.interact(Sense::click())`, a hover area counts only if it came from one of these calls.
 
-The rule accepts `widget_info`, `labelled_by` and `accessible_name` on the response, or a `set_label` call in `accesskit_node_builder`. `labelled_by`, `accessible_name` and `set_label` give the area only a name. Set the role too. The rule does not check the role or the name itself.
+The rule accepts `widget_info`, `labelled_by` and `accessible_name` on the response, or a `set_label` call in `accesskit_node_builder`. `labelled_by`, `accessible_name` and `set_label` give the area only a name. Set the role too. The rule does not check the role or the name itself. The rule does not check that the naming call runs on every path of the function.
+
+Keep an id from `next_auto_id` in a local because the rule counts each call as another id.
 
 The rule skips a sense supplied by the caller and a response that the function returns, stores or passes on. It does not follow a response from a block, an `if` or a `match`. A hit on an unchanged line also fails the lint when the base did not have it. Removing `widget_info` can cause such a hit. When another control has the same action and a name, write `// test-lint: allow unnamed-area <reason>` on the line above the call.
 
