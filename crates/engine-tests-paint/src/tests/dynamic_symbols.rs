@@ -2503,6 +2503,63 @@ fn a_connector_follows_an_instance_with_a_replaced_nested_symbol_while_its_symbo
     assert_eq!(end(&mut s), port);
 }
 
+/// A connector in a dynamic symbol goes to the port of the nested symbol that replaces its own in one instance,
+/// and follows when that symbol is redefined. The connector in the symbol itself stays.
+#[test]
+fn a_connector_in_a_dynamic_symbol_goes_to_the_port_of_a_replacement() {
+    use vectorcraft_doc::connector::{Binding, Port};
+    let mut s = session();
+    let star = square(&mut s, 150.0);
+    s.execute("object.scale", &json!({"ids": [star.0], "sx": 50, "sy": 50})).unwrap();
+    let star = id(&s.execute("symbol.new", &json!({"name": "Star", "ids": [star.0]})).unwrap());
+    s.execute("edit.clear", &json!({"ids": [star.0]})).unwrap();
+    let dot = square(&mut s, 10.0);
+    let dot = id(&s.execute("symbol.new", &json!({"name": "Dot", "ids": [dot.0]})).unwrap());
+    let start = Binding { object: dot, port: Port::Right };
+    let wire = id(&s.execute("connector.create", &json!({"start": start, "end": [140, 30], "route": "straight"})).unwrap());
+    let inst = id(&s.execute("symbol.new", &json!({"name": "Wired", "ids": [dot.0, wire.0], "type": "dynamic"})).unwrap());
+    // Where the connector in the art of symbol `name` starts, and where the port is that it is attached to.
+    let start_and_port = |s: &Session, name: &str| {
+        let d = &s.doc().unwrap().doc;
+        let art = d.symbols.iter().find(|symbol| symbol.name == name).unwrap().art.clone();
+        let [nested, wire] = art.children().unwrap().as_slice() else { panic!("{name} has two objects") };
+        let bound = wire.extras().connector.unwrap().start.unwrap();
+        assert_eq!(bound.object, nested.id, "{name}");
+        (wire.path_data().unwrap().subpaths[0].anchors[0].p, bound.resolve_on(nested, &d.symbol_boxes()).unwrap().0)
+    };
+    let assert_attached = |s: &Session, name: &str| {
+        let (start, port) = start_and_port(s, name);
+        assert!(start.distance(port) < 1e-6, "{name}: {start:?} is off the port at {port:?}");
+        start
+    };
+    let own = assert_attached(&s, "Wired");
+
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    let NodeKind::SymbolInstance { symbol: variant, .. } = node(&s, inst).kind else { panic!("an instance") };
+    assert_ne!(variant, "Wired");
+    let small = assert_attached(&s, &variant);
+    assert!(small.x < own.x - 1.0, "the smaller replacement has its port further left: {small:?}, {own:?}");
+    assert_eq!(assert_attached(&s, "Wired"), own);
+
+    let large = square(&mut s, 150.0);
+    s.execute("symbol.update", &json!({"name": "Star", "ids": [large.0]})).unwrap();
+    let grown = assert_attached(&s, &variant);
+    assert!(grown.x > small.x + 1.0, "the port moves with the larger art: {grown:?}, {small:?}");
+    assert_eq!(assert_attached(&s, "Wired"), own);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(assert_attached(&s, &variant), small);
+
+    // Wider art in symbol editing mode moves the port too.
+    s.execute("symbol.edit", &json!({"name": "Star"})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let art = d.node(d.symbol_edit.as_ref().unwrap().layer).unwrap().children().unwrap()[0].id;
+    s.execute("object.scale", &json!({"ids": [art.0], "sx": 200, "sy": 100})).unwrap();
+    let edited = assert_attached(&s, &variant);
+    assert!(edited.x > small.x + 1.0, "the port moves with the wider art: {edited:?}, {small:?}");
+    assert_eq!(assert_attached(&s, "Wired"), own);
+}
+
 /// An instance in another symbol's art keeps its replacement there, and shows its symbol's own
 /// nested symbol when the replacement's symbol is deleted.
 #[test]

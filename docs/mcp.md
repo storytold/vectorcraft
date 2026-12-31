@@ -11417,7 +11417,8 @@ already walks Image Trace. Short agent entry points:
     created at or last given (a set duplicated has its source's, a pasted set the one its source had at Copy, a set
     from a placed file the one its file records, a set in a symbol, or that `symbol.breakLink` makes of one, the one
     of the set the symbol was made from, also in another document, a set in a brush, or that `brush.placeArt` places, the
-    one of the set the brush was made from, and a set in an ungrouped graph the one in its design), and the `from`
+    one of the set the brush was made from, a set in an ungrouped graph the one in its design, and a set in a copy that
+    an expanded Repeat becomes the one in the Repeat), and the `from`
     passed applies only to a set without one (a group named "Symbol Set" by hand); every set then has density `to`,
     also one whose instances do not move (one instance, or each locked). A locked or hidden instance stays where it
     is. It returns `{ids, count}`: the sets changed and the
@@ -34903,8 +34904,8 @@ Redefining or editing a symbol moves the ports of its instances. The connectors 
 the art of other symbols, patterns, brushes and graph designs follow in the same undo step, as those on the layers do.
 So do the objects of an Objects on Path group whose path is such a connector. A connector there that is attached to an
 object on it, also by way of other connectors, keeps its route.
-In an instance of a dynamic symbol with a nested symbol replaced, a connector attached to the replacement keeps the route
-it has to the symbol's own nested symbol. It can end off the port when the replacement has another size.
+In an instance of a dynamic symbol with a nested symbol replaced, a connector attached to the replacement goes to the
+port of the replacement, also when that has another size, and follows when its symbol is redefined or edited.
 Pasting, duplicating rows, Step and Repeat, Replace with Top Object, Release to Layers (Build) and graph designs attach
 a copied connector to the shapes copied with it, and so do Expand and Expand Appearance in each pattern tile, brush
 copy, repeat copy and symbol instance. An end whose shape was not copied stays where it is, attached to nothing.
