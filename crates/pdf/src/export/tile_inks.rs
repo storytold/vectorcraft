@@ -589,7 +589,8 @@ impl Exporter<'_> {
                 {
                     return None;
                 }
-                let Some(area) = self.painted_box(n).filter(|_| !first.style.fill.is_none() && first.style.fill_opacity > 0.0) else {
+                // Like a row, a fill at zero opacity is written and can knock out paint below it.
+                let Some(area) = self.painted_box(n).filter(|_| !first.style.fill.is_none()) else {
                     return Some(());
                 };
                 let overprint = self.overprints(first.style.overprint_fill, &first.style.fill);
