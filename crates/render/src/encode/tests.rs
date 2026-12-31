@@ -867,7 +867,7 @@ fn nib_envelope(d: &mut Document) -> Node {
 }
 
 /// An instance, where its art is, of a symbol of [`nib_lines`].
-fn nib_instance(d: &mut Document) -> Node {
+fn nib_lines_instance(d: &mut Document) -> Node {
     let lines = nib_lines(d);
     let art = Node::group(d.alloc_id(), lines);
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Lines".into(), art: Arc::new(art) });
@@ -1085,7 +1085,7 @@ fn image_bounds_of_live_objects_end_with_their_brush_art() {
         ]
     };
     let grouped_instance: Make = |d| {
-        let instance = nib_instance(d);
+        let instance = nib_lines_instance(d);
         Node::group(d.alloc_id(), vec![Arc::new(instance)])
     };
     let cases: [(&str, Make); 6] = [
@@ -1093,7 +1093,7 @@ fn image_bounds_of_live_objects_end_with_their_brush_art() {
         ("a repeat", repeat),
         ("an envelope", nib_envelope),
         ("a blend in a group", grouped),
-        ("a symbol instance", nib_instance),
+        ("a symbol instance", nib_lines_instance),
         ("a symbol instance in a group", grouped_instance),
     ];
     for (what, make) in cases {
@@ -1125,7 +1125,7 @@ fn bounds_with_template_layers_hold_their_brush_art_beside_live_objects() {
         let lines = nib_lines(d);
         nib_grid(d, lines, 1)
     };
-    for (what, make) in [("a symbol instance", nib_instance as Make), ("a repeat", repeat)] {
+    for (what, make) in [("a symbol instance", nib_lines_instance as Make), ("a repeat", repeat)] {
         let mut d = nib_doc();
         let n = make(&mut d);
         let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
