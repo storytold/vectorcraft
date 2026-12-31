@@ -1155,7 +1155,7 @@ impl Node {
             NodeKind::Blend { children, spec } => {
                 let painted: Vec<Option<Rect>> = children.iter().map(|c| c.visual(symbols)).collect();
                 let measure = |n: &Node, visual: bool| if visual { n.visual(symbols) } else { n.geometric(symbols) };
-                let uneven = crate::blend::uneven_reach((children, spec), &painted, symbols, &measure);
+                let uneven = crate::blend::uneven_reach((children, spec), &painted, symbols, Affine::IDENTITY, &measure);
                 let b = painted.into_iter().fold(uneven, craft_geom::union_opt);
                 let steps = crate::live::blend_step_room(children, symbols);
                 let mut o = crate::live::max_outset_turned(children, symbols, spec.turns_steps()) + steps;
