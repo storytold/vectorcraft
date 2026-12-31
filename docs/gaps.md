@@ -361,7 +361,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   outline the effects leave, matches the drawn look; a visible Scribble, Feather or Inner Glow keeps the drawn look.
   With a Transform that makes copies, a path with a Calligraphic or Art brush opens with both where the drawn look
   holds every copy. It keeps the drawn look in an opacity mask or with one, as part of a compound path, in a brush's
-  art, with a gradient, a pattern or dashes aligned to corners, beside a stroke with an arrowhead, or when its brushed
+  art, with a gradient, a pattern, a stroke whose variable width is one centered array or dashes aligned to corners,
+  beside a stroke with an arrowhead, or when its brushed
   stroke is hidden. A path that gives its brush settings of its own
   (Calligraphic angle, roundness, size, variations and channels; Art width, flips, colorization, scale and guides),
   or whose Art brush follows a variable width, scales its art proportionately or has strokes in its art, opens with them where the brush then draws the path's drawn look, for up to 256
