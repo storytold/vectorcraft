@@ -430,6 +430,18 @@
 //!   to it ([`missing_field`]). `--all` has no base and leaves this rule out.
 //! - `name-clash`: a name that a module declares or imports twice ([`name_clash`]).
 //!
+//! One rule reads the code of the interface and its tests:
+//! - `held-context`: a call of an egui context inside a closure that the same context runs, which waits for
+//!   itself ([`held_context`]).
+//!
+//! One rule reads what the change takes out:
+//! - `removed-message`: a test that compares with a message which the change removed from the code
+//!   ([`removed_message`]). `--all` has no base and leaves this rule out.
+//!
+//! One rule reads the Markdown files:
+//! - `stale-path`: a page that names a file or a crate which the repository does not have
+//!   ([`stale_path`]).
+//!
 //! Two rules read all the code at every run, and fail on every hit:
 //! - `shared-method`: code that does by itself what a shared method does, from a table of the methods, the
 //!   calls that go around each one and the functions that keep such a call ([`shared_method`]).
@@ -520,6 +532,7 @@ mod font_skip;
 mod font_version;
 mod foreign_href;
 mod hand_caption;
+mod held_context;
 mod held_wait;
 mod hex_alpha;
 pub mod icons;
@@ -564,6 +577,7 @@ mod private_guides;
 mod random_source;
 mod reach;
 mod refused_boolean;
+mod removed_message;
 mod render_origin;
 mod repeat_scan;
 mod replaced_window;
@@ -580,6 +594,7 @@ mod short_limit;
 mod silent_cut;
 mod spliced_plural;
 mod split_canvas;
+mod stale_path;
 mod subset;
 mod symbol_size;
 mod tag_count;
@@ -719,6 +734,7 @@ pub enum Rule {
     DoubleBorrow,
     DroppedFrame,
     HeldWait,
+    HeldContext,
     UnheldAnswer,
     WrittenId,
     LastByName,
@@ -795,6 +811,8 @@ pub enum Rule {
     MissingField,
     NameClash,
     UnloadedFile,
+    StalePath,
+    RemovedMessage,
     UnwalkedChunk,
     RolePick,
     NextVersion,
@@ -866,6 +884,7 @@ impl Rule {
         Rule::DoubleBorrow,
         Rule::DroppedFrame,
         Rule::HeldWait,
+        Rule::HeldContext,
         Rule::UnheldAnswer,
         Rule::WrittenId,
         Rule::LastByName,
@@ -942,6 +961,8 @@ impl Rule {
         Rule::MissingField,
         Rule::NameClash,
         Rule::UnloadedFile,
+        Rule::StalePath,
+        Rule::RemovedMessage,
         Rule::UnwalkedChunk,
         Rule::RolePick,
         Rule::NextVersion,
@@ -1013,6 +1034,7 @@ impl Rule {
             Rule::DoubleBorrow => "double-borrow",
             Rule::DroppedFrame => "dropped-frame",
             Rule::HeldWait => "held-wait",
+            Rule::HeldContext => "held-context",
             Rule::UnheldAnswer => "unheld-answer",
             Rule::WrittenId => "written-id",
             Rule::LastByName => "last-by-name",
@@ -1089,6 +1111,8 @@ impl Rule {
             Rule::MissingField => "missing-field",
             Rule::NameClash => "name-clash",
             Rule::UnloadedFile => "unloaded-file",
+            Rule::StalePath => "stale-path",
+            Rule::RemovedMessage => "removed-message",
             Rule::UnwalkedChunk => "unwalked-chunk",
             Rule::RolePick => "role-pick",
             Rule::NextVersion => "next-version",
@@ -1236,6 +1260,7 @@ impl Rule {
             Rule::DroppedFrame => {
                 "end the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`: dropping the output panics when the frame changed a texture"
             }
+            Rule::HeldContext => "call the context before the closure and use the value in it, or after the closure with what it gives",
             Rule::HeldWait => {
                 "let the held work go on first, or wait only for the work that is not held (`font_downloads.join_list()`): the test's thread waits for a thread that waits for the test"
             }
@@ -1457,6 +1482,10 @@ impl Rule {
             Rule::MissingField => "write the field, after a merge of the main branch when the field is only there",
             Rule::NameClash => "remove one of the two, or give one another name (`use … as`): the compiler refuses a name that a module has twice",
             Rule::UnloadedFile => "load the file with a `mod`, or delete it when its code is not needed",
+            Rule::RemovedMessage => "compare with the message that the code has now, or take the check out: nothing can give the old text",
+            Rule::StalePath => {
+                "write where the file is now, or leave the path out; a page about the past keeps it with `<!-- test-lint: allow stale-path <reason> -->` on the line above"
+            }
             Rule::UnwalkedChunk => {
                 "take the shapes from `painted_shapes` in `vectorcraft_ui_egui::testing::labels`, which opens both, or add an arm for `Shape::PaintChunk(shapes)` that goes through the `shape` of each"
             }
@@ -1595,6 +1624,8 @@ fn route_gate_changed(
 /// `joined-values`, `default-extras`, `letter-paper` and `bare-decoder` read the code that ships as well.
 /// A `short-limit` hit also counts if the local or the constant that it reads got a shorter time, or if
 /// the test starts to need the outcome.
+/// An `unlisted-param` or `missing-param` hit also counts if an import gave the name of a function that runs
+/// commands to one that needs them to succeed, or if the parameters of the command are others.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
         hit.rule,
@@ -1643,6 +1674,8 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::UnmarkedClipPaint
             | Rule::LostSymbolSize
             | Rule::ShortLimit
+            | Rule::UnlistedParam
+            | Rule::MissingParam
     )
 }
 
@@ -1724,6 +1757,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         hits.extend(test_only_fn::all(&sources, &ctx.module_cfgs, &ctx.lints_off));
         hits.extend(dev_dependency::all(&sources, &ctx.module_cfgs, &read_work));
         hits.extend(unloaded);
+        hits.extend(stale_path::all(root, &repo)?);
         hits.sort();
         print!("{}", report(&hits, sources.len()));
         let repo = crate::repo_files(root)?;
@@ -1748,6 +1782,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     found.counted.extend(test_only_fn::since(root, &base, &files, &lints_off)?);
     found.counted.extend(dev_dependency::since(root, &base, &files)?);
     found.counted.extend(missing_field::since(root, &base)?);
+    found.counted.extend(stale_path::since(root, &base, &repo)?);
+    found.counted.extend(removed_message::since(root, &base, &files)?);
     found.counted.extend(unloaded);
     found.counted.sort();
     match (shared, finish(&found.counted, found.older, found.files, &base)) {
@@ -1797,12 +1833,12 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let present: Vec<String> = changed.keys().filter(|p| root.join(p).is_file()).cloned().collect();
     // Files that load a module through `#[path]`, found with `git grep` (untracked files included)
     // instead of reading the tree, and the target roots beside a shared `tests/<dir>/mod.rs`.
-    let overrides = with_root_routes(discover_path_overrides(root, None, &read_work), files);
+    let overrides = with_root_routes(discover_path_overrides(root, None, &read_work)?, files);
     let read_base = cached_read(|p| read_base_blob(root, base, p, MAX_FILE, base_sizes.as_ref()));
     // The base's target roots come from the base tree: a root the change deleted still loaded the
     // shared module beside it.
     let base_overrides =
-        with_root_routes(discover_path_overrides(root, Some(base), &read_base), &base_files(root, base).unwrap_or_else(|| files.to_vec()));
+        with_root_routes(discover_path_overrides(root, Some(base), &read_base)?, &base_files(root, base).unwrap_or_else(|| files.to_vec()));
     // Files a changed file loads, directly or through other modules: an edit to a `cfg` on their
     // `mod` declaration can turn their tests on or off without a change to them.
     // Deleted files seed the walk too: a module they loaded at the base may have lost its only CI route.
@@ -1832,7 +1868,7 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
     let messages = copied_message::messages(&beside, &self::module_cfgs(&copied_message::holders(&beside), &read_work, &overrides));
     let short_crates = plugin_time::short_crates(&gated.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
-    let alternate_modules = discover_alternate_modules(root, None, &read_work, &overrides);
+    let alternate_modules = discover_alternate_modules(root, None, &read_work, &overrides)?;
     let (helpers, lints_off) = (asserting_helpers(&beside), lints_off.clone());
     let manifests = undeclared_read::Manifests::of(files, &read_work);
     let limits = short_limit::limits(&beside);
@@ -1849,7 +1885,7 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         helpers: ctx.helpers.clone(),
         ci_env: ctx.ci_env.clone(),
         module_cfgs: base_cfgs,
-        alternate_modules: discover_alternate_modules(root, Some(base), &read_base, &base_overrides),
+        alternate_modules: discover_alternate_modules(root, Some(base), &read_base, &base_overrides)?,
         short_crates: plugin_time::short_crates(&base_crates, &read_base),
         // As they are now, so a read that moved is not a new one.
         manifests: ctx.manifests.clone(),
@@ -1940,8 +1976,10 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     } else {
         command_params::Known::default()
     };
-    // `short-limit` also reads what the other files of the crate declare.
-    let reads_file = |hit: &Hit| (counts_unchanged(hit) && hit.rule != Rule::ShortLimit) || hit.rule == Rule::NeverRun;
+    // `short-limit` also reads what the other files of the crate declare, and the rules about parameters what
+    // the commands and the functions of other files do.
+    let reads_others = |hit: &Hit| matches!(hit.rule, Rule::ShortLimit | Rule::UnlistedParam | Rule::MissingParam);
+    let reads_file = |hit: &Hit| (counts_unchanged(hit) && !reads_others(hit)) || hit.rule == Rule::NeverRun;
     let base_ctx = if asked.iter().all(|(_, hit)| reads_file(hit)) {
         base_ctx
     } else {
@@ -2249,8 +2287,18 @@ fn read_all(root: &Path, paths: &[String]) -> Result<Vec<(String, String)>, Stri
 // ---- Git: the base and the changed lines ----
 
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+    git_ending(root, args, &[0])
+}
+
+/// [`git`] for `grep` and `check-ignore`, which exit with 1 when they find nothing.
+fn git_search(root: &Path, args: &[&str]) -> Result<String, String> {
+    git_ending(root, args, &[0, 1])
+}
+
+/// What Git prints for `args` when it exits with one of `codes`.
+fn git_ending(root: &Path, args: &[&str], codes: &[i32]) -> Result<String, String> {
     let out = Command::new("git").current_dir(root).args(args).output().map_err(|e| format!("git {}: {e}", args.join(" ")))?;
-    if !out.status.success() {
+    if !out.status.code().is_some_and(|code| codes.contains(&code)) {
         return Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
@@ -4390,6 +4438,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(double_borrow::hits(&file));
     hits.extend(dropped_frame::hits(&file));
     hits.extend(held_wait::hits(&file));
+    hits.extend(held_context::hits(&file));
     hits.extend(unheld_answer::hits(&file));
     hits.extend(written_id::hits(&file));
     hits.extend(last_by_name::hits(&file));
@@ -17134,14 +17183,18 @@ fn path_children(src: &str, parent: &str) -> Vec<(String, Vec<String>)> {
 /// as `graphics.rs` loading `tests_graphics.rs` is not among the files [`module_parent`] names.
 type Overrides = HashMap<String, Vec<(String, Vec<String>)>>;
 
-fn discover_alternate_modules(root: &Path, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>, overrides: &Overrides) -> HashSet<String> {
+fn discover_alternate_modules(
+    root: &Path,
+    base: Option<&str>,
+    read: &dyn Fn(&str) -> Option<String>,
+    overrides: &Overrides,
+) -> Result<HashSet<String>, String> {
     let listing = match base {
-        Some(base) => git(root, &["grep", "-z", "-l", "-w", "include", base, "--", "*.rs"]),
-        None => git(root, &["grep", "-z", "--untracked", "-l", "-w", "include", "--", "*.rs"]),
-    }
-    .unwrap_or_default();
+        Some(base) => git_search(root, &["grep", "-z", "-l", "-w", "include", base, "--", "*.rs"]),
+        None => git_search(root, &["grep", "-z", "--untracked", "-l", "-w", "include", "--", "*.rs"]),
+    }?;
     let sources = listed_sources(&listing, base, read);
-    alternate_modules(overrides, sources.iter().map(|(path, src)| (path.as_str(), src.as_str())))
+    Ok(alternate_modules(overrides, sources.iter().map(|(path, src)| (path.as_str(), src.as_str()))))
 }
 
 fn alternate_modules<'a>(overrides: &Overrides, sources: impl IntoIterator<Item = (&'a str, &'a str)>) -> HashSet<String> {
@@ -17169,14 +17222,13 @@ fn alternate_modules<'a>(overrides: &Overrides, sources: impl IntoIterator<Item 
 }
 
 /// Find the files carrying `#[path]` in the work tree or at `base`, then read that tree's sources.
-fn discover_path_overrides(root: &Path, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>) -> Overrides {
+fn discover_path_overrides(root: &Path, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>) -> Result<Overrides, String> {
     let with_path = match base {
         // `-z` lists each path verbatim, NUL-terminated: without it Git quotes a non-ASCII path.
-        Some(base) => git(root, &["grep", "-z", "-l", "-w", "path", base, "--", "*.rs"]),
-        None => git(root, &["grep", "-z", "--untracked", "-l", "-w", "path", "--", "*.rs"]),
-    }
-    .unwrap_or_default();
-    listed_path_overrides(&with_path, base, read)
+        Some(base) => git_search(root, &["grep", "-z", "-l", "-w", "path", base, "--", "*.rs"]),
+        None => git_search(root, &["grep", "-z", "--untracked", "-l", "-w", "path", "--", "*.rs"]),
+    }?;
+    Ok(listed_path_overrides(&with_path, base, read))
 }
 
 /// Read paths from `git grep -z -l` (NUL-separated), removing the revision prefix for a base-tree listing.
@@ -23961,7 +24013,7 @@ mod tests {
                 Some(base) => git(&root, &["show", &format!("{base}:{p}")]).ok(),
                 None => read_small(&root, p),
             };
-            let overrides = discover_path_overrides(&root, revision, &read);
+            let overrides = discover_path_overrides(&root, revision, &read).unwrap();
             let child = "crates/x/src/shared.rs";
             let parents: BTreeSet<&str> = overrides.get(child).into_iter().flatten().map(|(p, _)| p.as_str()).collect();
             assert_eq!(parents, [files[0].0, files[1].0].into_iter().collect(), "both whitespace forms: {revision:?}");
@@ -23969,6 +24021,12 @@ mod tests {
             let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
             assert_eq!(hits_in(child, test, &ctx), [(2, "never-run")], "the discovered gates apply: {revision:?}");
         }
+        // A search that cannot run is an error, and one that finds nothing is not.
+        let failed = discover_path_overrides(&root, Some("no-such-tree"), &|_| None).unwrap_err();
+        assert!(failed.starts_with("git grep "), "{failed}");
+        let failed = discover_alternate_modules(&root, Some("no-such-tree"), &|_| None, &Overrides::new()).unwrap_err();
+        assert!(failed.starts_with("git grep "), "{failed}");
+        assert_eq!(discover_alternate_modules(&root, None, &|_| None, &Overrides::new()), Ok(HashSet::new()));
     }
 
     #[test]

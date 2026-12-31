@@ -32518,7 +32518,13 @@ shapes of its members, as a group with a Pathfinder effect does. A composite pri
 which paint nothing there. It still draws the outlines, which the characters paint, in a group or layer with a fill or
 stroke of its own or with a Pathfinder, 3D, Crop Marks or Vector Halftone effect, in a compound shape or Shaper group,
 for the fills and strokes of type that is a clipping path, in a repeat, blend or symbol instance with effects, in a
-Repeater whose boundary distorts it, and in a symbol instance in perspective on the page. Geometry and raster effects
+Repeater whose boundary distorts it, and in a symbol instance in perspective on the page. Three of these have an
+exception. A group or layer on the page with a fill or stroke of its own and no effects but raster effects keeps the type
+and paints its outlines apart from it, but not for type in a repeat, blend or envelope in that group. A group or layer on
+the page with a 3D effect keeps the type when all visible type in it has a fill or stroke of its own that paints, no
+effects and no inline graphics, when it holds no symbol instance or live object, and when the groups in it that hold
+overprinting type are no clip groups and have no effects, fills or strokes of their own. A repeat whose effects are
+neither Pathfinder nor 3D effects keeps the type in an envelope in it. Geometry and raster effects
 on a fill or stroke of a symbol instance count only on its topmost fill and topmost stroke, when visible at more than
 0% opacity, and those on a fill or stroke of a repeat or blend do not count. 3D effects and color adjustments on their fills and strokes count on the page and not in
 an envelope. In an envelope, a repeat, blend or symbol instance whose only effects are raster effects and color

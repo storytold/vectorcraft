@@ -481,10 +481,10 @@ pub struct NodeExtras {
     /// art expanded with [`crate::live::Hooks::mark_repeater_copies`] has the mark; documents do not
     /// save it.
     pub repeater_copies: bool,
-    /// The group holds the art of a symbol instance that an envelope bends in a group or layer whose
-    /// own fills and strokes paint the shapes of its members: they paint nothing for it, as for the
-    /// instance. Only art that live evaluation makes for effects is marked; documents do not save the
-    /// mark.
+    /// The group holds the art of a symbol instance, and the own fills and strokes of the groups and
+    /// layers around it paint nothing for it, as for the instance. Live evaluation marks the art of an
+    /// instance that an envelope bends. Print marks the art that takes the place of an instance outside
+    /// an envelope. Documents do not save the mark.
     pub symbol_art: bool,
     /// The clip group is the copy of a raised member of an Intertwine, which is drawn but adds no
     /// shapes to a compound shape or a live Pathfinder effect around it. The effect takes from it where
