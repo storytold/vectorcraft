@@ -100,18 +100,41 @@ fn trace_center_marks_follow_layer_outline_overrides() {
     assert!(centers_shown(&mut app, &ctx).is_empty(), "a visible template layer draws in Preview");
 }
 
-/// A trace's hidden source image with Show Center on has a mark where the canvas draws the image. Outline draws the
-/// traced shapes in its place, for the whole window or for one layer.
-#[test]
-fn the_center_of_a_hidden_trace_source_is_marked_only_where_the_source_is_drawn() {
-    let (mut app, source_side, _) = trace_art("outlinesWithSourceImage");
-    let ctx = crate::testing::ui_context();
+/// [`trace_art`] with Show Center on for its hidden source image, whose center is (70, 30), and the traced group.
+fn trace_art_with_source_center(view: &str) -> (VectorcraftApp, NodeId) {
+    let (mut app, source_side, _) = trace_art(view);
     let doc = std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
-    let layer = doc.layers[0].id;
     let group = doc.parent_of(source_side).unwrap();
     let source = doc.node(group).unwrap().children().unwrap()[0].id;
     let attrs = vectorcraft_doc::ObjectAttributes { show_center: Some(true), ..Default::default() };
     doc.node_mut(source).unwrap().extras_mut().attrs = Some(Box::new(attrs));
+    (app, group)
+}
+
+/// Source Image view marks the source alone. Split view marks it when its center is on the source's side.
+#[test]
+fn the_center_of_a_hidden_trace_source_is_marked_in_the_views_that_draw_it() {
+    let ctx = crate::testing::ui_context();
+    for (view, split, expected) in [
+        ("sourceImage", 0.5, BTreeSet::from([(70, 30)])),
+        ("split", 0.75, BTreeSet::from([(30, 90), (70, 30)])),
+        ("split", 0.25, BTreeSet::from([(30, 90), (65, 30), (90, 30)])),
+        ("split", 0.0, BTreeSet::from([(30, 90), (65, 30), (90, 30)])),
+        ("tracingResult", 0.5, BTreeSet::from([(30, 90), (65, 30), (90, 30)])),
+    ] {
+        let (mut app, group) = trace_art_with_source_center(view);
+        let doc = std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+        doc.node_mut(group).unwrap().extras_mut().trace = Some(Box::new(json!({"view": view, "split": split})));
+        assert_eq!(centers_shown(&mut app, &ctx), expected, "{view} at {split}");
+    }
+}
+
+/// Outline draws the traced shapes in place of the source image, for the whole window or for one layer.
+#[test]
+fn the_center_of_a_hidden_trace_source_is_not_marked_in_outline() {
+    let (mut app, _) = trace_art_with_source_center("outlinesWithSourceImage");
+    let ctx = crate::testing::ui_context();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
     let shapes = BTreeSet::from([(30, 90), (65, 30), (90, 30)]);
     let with_source = BTreeSet::from([(30, 90), (65, 30), (70, 30), (90, 30)]);
     assert_eq!(centers_shown(&mut app, &ctx), with_source, "Preview draws the image under the outlines");
@@ -120,6 +143,24 @@ fn the_center_of_a_hidden_trace_source_is_marked_only_where_the_source_is_drawn(
     app.run("layer.setProps", json!({"id": layer.0, "preview": true})).unwrap();
     app.run("view.outline", json!({})).unwrap();
     assert_eq!(centers_shown(&mut app, &ctx), shapes, "the window draws in Outline");
+}
+
+/// An Image Trace object among the shapes of another one that shows their outlines alone draws in Outline too.
+#[test]
+fn a_trace_inside_an_outline_view_marks_its_traced_shapes() {
+    let (mut app, group) = trace_art_with_source_center("sourceImage");
+    let ctx = crate::testing::ui_context();
+    let outer = id_of(&app.run("object.group", json!({"ids": [group.0]})).unwrap());
+    app.run("select.none", json!({})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    let mut source = (*doc.node(group).unwrap().children().unwrap()[0]).clone();
+    source.id = doc.alloc_id();
+    source.extras_mut().attrs = None;
+    doc.insert(Some(outer), 0, source).unwrap();
+    assert_eq!(centers_shown(&mut app, &ctx), BTreeSet::from([(70, 30)]), "the inner view shows its source image");
+    let doc = std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    doc.node_mut(outer).unwrap().extras_mut().trace = Some(Box::new(json!({"view": "outlines"})));
+    assert_eq!(centers_shown(&mut app, &ctx), BTreeSet::from([(30, 90), (65, 30), (90, 30)]), "the outer view draws outlines");
 }
 
 /// A rectangle around (30, 30), an ellipse around (100, 100) with Show Center off, a plain path around (220, 30) with

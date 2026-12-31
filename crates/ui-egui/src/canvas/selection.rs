@@ -280,6 +280,13 @@ fn object_centers(doc: &Document, root: Option<NodeId>, hides: ViewHides, opts: 
         (view.shows_result() || view.shows_outlines()) && !matches!(node.kind, NodeKind::Envelope { .. } | NodeKind::Repeat(_))
     }
 
+    /// Whether the members of `node` draw in Outline: by the layer's options, or as the traced shapes of a view that
+    /// shows their outlines alone.
+    fn outline_inside(node: &Node, opts: &RenderOptions) -> bool {
+        let view = opts.trace_view(node);
+        opts.layer_outline(node) || (view.shows_outlines() && !view.shows_result())
+    }
+
     // Each split excludes its source rectangle from the traced art.
     type SourceClips = Vec<(Affine, craft_geom::Rect)>;
     fn walk(
@@ -292,20 +299,29 @@ fn object_centers(doc: &Document, root: Option<NodeId>, hides: ViewHides, opts: 
         out: &mut Vec<(Point, Color32)>,
     ) {
         let color = if let NodeKind::Layer { color, .. } = &node.kind { c32(color.rgb()) } else { color };
-        if node.shows_center()
-            && let Some(at) = node.center_point_with(symbols)
-            && !clips.iter().any(|(to_source, rect)| rect.contains(*to_source * at))
-        {
-            out.push((at, color));
+        let split = opts.trace_split_source(node).map(|(xf, rect)| (xf.inverse(), rect));
+        let mut mark = |node: &Node, part: Option<&(Affine, craft_geom::Rect)>| {
+            let inside = |at: Point, (to_source, rect): &(Affine, craft_geom::Rect)| rect.contains(*to_source * at);
+            if node.shows_center()
+                && let Some(at) = node.center_point_with(symbols)
+                && !clips.iter().any(|clip| inside(at, clip))
+                && part.is_none_or(|part| inside(at, part))
+            {
+                out.push((at, color));
+            }
+        };
+        mark(node, None);
+        // A trace view draws the source image apart from the traced shapes, in a split on its own side.
+        let source = opts.trace_view_source(node);
+        if let Some(source) = source {
+            mark(source, split.as_ref());
         }
         if !shows_child_centers(node, opts) {
             return;
         }
         let clip_count = clips.len();
-        if let Some((xf, rect)) = opts.trace_split_source(node) {
-            clips.push((xf.inverse(), rect));
-        }
-        let outline = opts.layer_outline(node);
+        clips.extend(split);
+        let outline = outline_inside(node, opts);
         let layer_opts;
         let opts = if outline == opts.outline {
             opts
@@ -313,9 +329,10 @@ fn object_centers(doc: &Document, root: Option<NodeId>, hides: ViewHides, opts: 
             layer_opts = RenderOptions { outline, ..opts.clone() };
             &layer_opts
         };
+        let source = source.map(|source| source.id);
         // The object's own view can keep a trace's hidden source among the children while Outline draws the result.
-        let hidden_source = !matches!(node.kind, NodeKind::Compound { .. }) && !opts.trace_view(node).shows_source();
-        for child in hides.children(node).filter(|child| child.visible || !hidden_source) {
+        let every_child = matches!(node.kind, NodeKind::Compound { .. });
+        for child in hides.children(node).filter(|child| (child.visible || every_child) && source != Some(child.id)) {
             walk(child, color, symbols, hides, opts, clips, out);
         }
         clips.truncate(clip_count);
@@ -337,7 +354,7 @@ fn object_centers(doc: &Document, root: Option<NodeId>, hides: ViewHides, opts: 
                     let placed = vectorcraft_doc::hit::drawn_transform(doc, ancestor) * xf;
                     clips.push((placed.inverse(), rect));
                 }
-                opts.outline = opts.layer_outline(node);
+                opts.outline = outline_inside(node, &opts);
             }
         }
         if let Some(node) = drawn_object(doc, id) {

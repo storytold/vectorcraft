@@ -18468,7 +18468,8 @@ ellipses, polygons and stars show their center unless Attributes › Show Center
 the center on for any other object. A mark is a square in the color of the object's layer, and Selection & Anchor
 Display › Size sets its size. Locked objects and the art in clipping groups have marks. Hidden art, the content of
 envelopes and repeats, and the shapes of an Image Trace object that shows its source image alone have none. In Split
-view, traced shapes have marks where their centers fall outside the source image's side of the split. In
+view, traced shapes have marks where their centers fall outside the source image's side of the split. A source image
+with Show Center on has a mark where the view of its Image Trace object draws the image. In
 isolation and in Pattern Editing Mode, only the art being edited has marks. Trim View hides marks for deselected
 objects whose centers fall outside the artboards. With no artboards, Trim View leaves all marks visible. A selected
 object keeps its own mark. Presentation Mode, 3D editing,
