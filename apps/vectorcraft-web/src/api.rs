@@ -65,13 +65,10 @@ pub(crate) fn repaint() {
     });
 }
 
-/// Keep a save instead of downloading it, when the page asked for that. True when kept.
-pub fn capture(path: &str, bytes: &[u8]) -> bool {
-    if !CAPTURE.with(Cell::get) {
-        return false;
-    }
-    SAVED.with(|s| s.borrow_mut().keep(path, bytes));
-    true
+/// Keep a save instead of downloading it, when the page asked for that (`None` when it did not). The
+/// save fails when keeping it would drop a file that the page has not read.
+pub fn capture(path: &str, bytes: &[u8]) -> Option<Result<(), String>> {
+    CAPTURE.with(Cell::get).then(|| SAVED.with(|s| s.borrow_mut().keep(path, bytes)))
 }
 
 fn to_js(v: &Value) -> JsValue {
@@ -201,7 +198,7 @@ pub fn install() -> Result<(), JsValue> {
         &obj,
         "files",
         Closure::<dyn Fn() -> JsValue>::new(|| {
-            SAVED.with(|s| to_js(&Value::Array(s.borrow().list().map(|(n, size)| json!({"path": n, "size": size})).collect())))
+            SAVED.with(|s| to_js(&Value::Array(s.borrow().list().map(|(n, size, read)| json!({"path": n, "size": size, "read": read})).collect())))
         })
         .into_js_value(),
     )?;
@@ -210,8 +207,8 @@ pub fn install() -> Result<(), JsValue> {
         "readFile",
         Closure::<dyn Fn(String) -> Result<JsValue, JsValue>>::new(|name: String| {
             SAVED.with(|s| {
-                s.borrow()
-                    .get(&name)
+                s.borrow_mut()
+                    .read(&name)
                     .map(|b| js_sys::Uint8Array::from(b).into())
                     .ok_or_else(|| js_sys::Error::new(&format!("{name}: not found")).into())
             })

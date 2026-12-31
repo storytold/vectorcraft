@@ -154,6 +154,15 @@ pub struct PrintJob<'a> {
     pub options: &'a [(String, String)],
 }
 
+/// A job that failed after [`PrintService::print`] had returned ([`PrintService::take_failures`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrintFailure {
+    /// The job's [`PrintJob::title`].
+    pub title: String,
+    /// What went wrong.
+    pub error: String,
+}
+
 /// Submission callable from the desktop background worker.
 pub type SharedPrintFn = std::sync::Arc<dyn Fn(&PrintJob<'_>) -> Result<String, String> + Send + Sync>;
 
@@ -173,6 +182,16 @@ pub trait PrintService {
     fn printers(&mut self) -> Vec<Printer>;
     /// Send `job` to its printer → what happened, for the status bar.
     fn print(&mut self, job: &PrintJob) -> Result<String, String>;
+    /// Whether [`PrintService::print`] only asks for a print dialog, as the browser's does: the person may
+    /// still cancel there, so `file.print` answers `printed: false` with `dialogPending: true`.
+    fn opens_dialog(&self) -> bool {
+        false
+    }
+    /// The jobs that failed since the last call, after `print` had returned. The app asks on every frame
+    /// and shows them in the status bar.
+    fn take_failures(&mut self) -> Vec<PrintFailure> {
+        Vec::new()
+    }
     /// Whether the service applies the job's paper keyword when printing through the driver.
     fn applies_paper(&self) -> bool {
         false
@@ -1309,12 +1328,35 @@ pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Opt
         direct_pdf,
         options: &checked.send,
     })?;
-    show_printed(app, option_status(&done, checked.ignored.iter().map(String::as_str)), warnings);
+    let asked = service.opens_dialog();
     record_options(&mut v, &checked);
     v["format"] = json!(if job.postscript { "postscript" } else { "pdf" });
     v["printer"] = json!(printer);
-    v["printed"] = json!(true);
+    v["printed"] = json!(!asked);
+    if asked {
+        v["dialogPending"] = json!(true);
+        show_dialog_pending(app, done, &checked.ignored, warnings);
+    } else {
+        show_printed(app, option_status(&done, checked.ignored.iter().map(String::as_str)), warnings);
+    }
     Ok(v)
+}
+
+/// The status line for a job handed to a print dialog: the service's `note`, then the driver options `ignored`, if any.
+fn show_dialog_pending(app: &mut VectorcraftApp, note: String, ignored: &[String], mut warnings: Vec<String>) {
+    if !ignored.is_empty() {
+        warnings.insert(0, format!("These printer options are not sent to the print dialog: {}", ignored.join(", ")));
+    }
+    show_printed(app, note, warnings);
+}
+
+/// Show the jobs that failed after they were handed over ([`PrintService::take_failures`]).
+pub(crate) fn drain_failures(app: &mut VectorcraftApp) {
+    let failures = app.services.print.as_mut().map(|service| service.take_failures()).unwrap_or_default();
+    if !failures.is_empty() {
+        let message = failures.into_iter().map(|PrintFailure { title, error }| format!("Printing {title} failed: {error}")).collect::<Vec<_>>();
+        crate::background::show_print_failure(app, |app| show_failure(app, message.join("; ")));
+    }
 }
 
 fn record_options(receipt: &mut Value, checked: &CheckedOptions) {
