@@ -30219,16 +30219,23 @@ The Touch Type tool (`touchType`, Shift+T) changes one character at a time. A cl
 (`pointer_gesture` with `touchType`) selects the object and that character and shows a box around the character.
 Dragging the box or its lower-left handle moves the character along its line and up or down. The upper-left handle
 scales it vertically, the lower-right handle scales it horizontally, the upper-right handle scales it proportionally,
-and the handle in the middle of the top edge rotates it about its pen position on the baseline. Escape lets go of the character. Each
-drag is one `text.touchType {id, start, dx?, dy?, hScale?, vScale?, rotation?}` and one undo step. `start` is the byte
-offset of the character; a ligature (one glyph for several characters) changes as a whole, and the reply's `start` and
-`end` give its bytes. `dx` (document points, in reading order) changes the kerning of the character before it on
+and the handle in the middle of the top edge rotates it about its pen position on the baseline. The box and its handles
+are where the canvas draws the character, also for type in perspective and for type in a blend key that the blend moves
+or turns, and there a drag and an arrow key are measured on the canvas. The arrow keys move the character left, right,
+up and down on the page, also in vertical type. A character moves along its line, whatever the line's angle on the page, only when
+the character before it in the text is on the same line and has the same reading direction; the first character of a
+line, and one where the reading direction changes, move only up from the line and down. In a blend with a
+stored spine or Align to Path, an edit that changes the size of a key makes the blend place the key again, which can
+move all its characters. Escape lets go of the character. Each drag is one
+`text.touchType {id, start, dx?, dy?, hScale?, vScale?, rotation?}` and one undo step. `start` is the byte offset of the
+character; a ligature (one glyph for several characters) changes as a whole, and the reply's `start` and `end` give its
+bytes. `dx` (document points, in reading order) changes the kerning of the character before it on
 its line and its own kerning, so the character moves by `dx` and the characters after it stay where they are. The first
-character of a line and a right-to-left character take no `dx`, and `dx` is limited to what kerning from -1000 to 10000 (1/1000 em) on the two
+character of a line and one where the reading direction changes take no `dx`, and `dx` is limited to what kerning from -1000 to 10000 (1/1000 em) on the two
 characters can give. `dy` raises it by baseline shift, which moves the character up from its line at any rotation, a quarter
 turn included; a character rotated with a baseline shift turns about its shifted pen position. The tool splits a drag
 into its part along the line (kerning) and its part up from the line (baseline shift), so the character follows the
-pointer at any rotation; the first character of a line and a right-to-left character follow it only up and down. `hScale`, `vScale`
+pointer at any rotation; a character that takes no `dx` follows it only up from the line and down. `hScale`, `vScale`
 and `rotation` set its scales and rotation as `text.setRangeStyle` does. Where the font kerned the character with its
 neighbors, the kerning of the two characters keeps it and the characters after it where they were along the line; a
 wider or narrower character moves the characters after it by the change in its width. Touch Type gives the character
