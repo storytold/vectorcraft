@@ -95,8 +95,8 @@ pub(crate) const PATTERN_TILES: &str = "pattern fills with more tiles than a fil
 const PATTERN_OFF_PLATE: &str =
     "pattern fills with more tiles than a fill places are left out of plates when their art is an image, a symbol, type, a brush or another pattern";
 const BRUSH_ART_LEFT_OUT: &str = "some brush stamp artwork was left out because it exceeded the symbol expansion limit";
-/// The warning for inline graphics whose art is past the limit on objects, on a page and in older `.ai` files.
-pub(crate) const TYPE_GRAPHICS: &str = "the symbols in some type are left out because their art exceeds the object limit";
+/// The warning for inline graphics whose art is past a limit, on a page and in older `.ai` files.
+pub(crate) const TYPE_GRAPHICS: &str = "the symbols in some type are left out because their art has too many objects or is nested too deep";
 const TOO_LARGE: &str = "the artwork is too large for EPS: what follows 256 MB of PostScript was left out";
 /// The most PostScript the page body may grow to: symbols and patterns that hold one another
 /// expand into every instance, so nesting depth alone doesn't bound the output. An image placed

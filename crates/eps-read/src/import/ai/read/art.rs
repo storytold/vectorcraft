@@ -179,13 +179,13 @@ pub(super) struct PlacedPdfImages {
     pub(super) bytes: usize,
     /// The bytes that are kept without a look at the free memory.
     pub(super) free_of_checks: usize,
-    /// The keys of the images counted, which the document has once.
-    images: BTreeSet<String>,
+    /// The keys of the images counted, which the document has once, each with `bytes` before it.
+    images: BTreeMap<String, usize>,
 }
 
 impl Default for PlacedPdfImages {
     fn default() -> Self {
-        Self { bytes: 0, free_of_checks: MAX_SYMBOL_PDF_BYTES, images: BTreeSet::new() }
+        Self { bytes: 0, free_of_checks: MAX_SYMBOL_PDF_BYTES, images: BTreeMap::new() }
     }
 }
 
@@ -194,14 +194,25 @@ impl PlacedPdfImages {
     /// images `kept`. Returns whether the document can keep them; it counts none of them when it can't.
     /// They are in memory already, so only the memory to spare must be free.
     fn takes(&mut self, read: &BTreeMap<String, ImageBlob>, kept: &BTreeMap<String, ImageBlob>) -> bool {
-        let new: Vec<_> = read.iter().filter(|(key, _)| !self.images.contains(key.as_str()) && !kept.contains_key(key.as_str())).collect();
+        let new: Vec<_> = read.iter().filter(|(key, _)| !self.images.contains_key(key.as_str()) && !kept.contains_key(key.as_str())).collect();
         let bytes = new.iter().fold(self.bytes, |sum, (_, b)| sum.saturating_add(b.bytes.len()));
         if bytes > self.bytes && bytes > self.free_of_checks && free_memory().is_some_and(|free| free < SPARE_MEMORY) {
             return false;
         }
-        self.images.extend(new.into_iter().map(|(key, _)| key.clone()));
-        self.bytes = bytes;
+        for (key, blob) in new {
+            self.images.insert(key.clone(), self.bytes);
+            self.bytes = self.bytes.saturating_add(blob.bytes.len());
+        }
         true
+    }
+
+    /// Takes the images counted since `bytes` were counted off the count: those of a definition that
+    /// isn't kept.
+    pub(super) fn forget_since(&mut self, bytes: usize) {
+        if self.bytes > bytes {
+            self.images.retain(|_, before| *before < bytes);
+            self.bytes = bytes;
+        }
     }
 }
 

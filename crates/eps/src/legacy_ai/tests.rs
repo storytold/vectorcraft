@@ -6829,10 +6829,11 @@ fn the_tiles_of_brushes_and_inline_graphics_are_found() {
     assert_eq!(shown.symbols, HashSet::from(["Dot".to_owned(), "Mark".to_owned()]));
 }
 
-/// A type object that is one inline graphic showing `symbol`, on a baseline at 70 points.
+/// A type object that is one inline graphic showing `symbol` 40 points high, on a baseline at 70 points.
 fn marked(doc: &mut Document, symbol: &str) -> Node {
-    let mut t = vectorcraft_doc::TextObject::point(Point::new(20.0, 70.0), "", vectorcraft_doc::CharStyle::default());
-    t.runs = vec![vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new(symbol), vectorcraft_doc::CharStyle::default())];
+    let style = vectorcraft_doc::CharStyle { size: 40.0, ..Default::default() };
+    let mut t = vectorcraft_doc::TextObject::point(Point::new(20.0, 70.0), "", style.clone());
+    t.runs = vec![vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new(symbol), style)];
     Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)))
 }
 
@@ -6849,6 +6850,7 @@ fn the_symbols_in_type_are_written_as_their_art() {
             text = tiled(&mut doc, "Tile", text);
         }
         doc.insert(doc.default_layer(), 0, text).unwrap();
+        doc.resolve_inline_art();
         let drawn = red_columns(&doc);
         assert!(drawn.is_some(), "in a tile: {in_tile}");
         let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
