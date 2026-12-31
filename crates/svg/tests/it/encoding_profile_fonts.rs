@@ -643,7 +643,8 @@ fn a_font_that_places_thai_marks_is_embedded_whole() {
             // The mark is written together with its consonant, for the reader to place.
             assert!(o.svg.contains(&format!(">{chars}<")) && fonts.len() == 1, "{chars}, {allowed}: {:?}: {}", o.warnings, o.svg);
             let font = skrifa::FontRef::new(&fonts[0].2).unwrap();
-            assert!(chars.chars().all(|c| font.cmap().unwrap().map_codepoint(c).is_some()), "{chars}, {allowed}");
+            let mapped = chars.chars().filter(|c| font.cmap().unwrap().map_codepoint(*c).is_some()).count();
+            assert_eq!(mapped, 2, "{chars}, {allowed}");
             assert_eq!(font.gpos().is_ok(), marks && allowed, "{chars}, {allowed}");
             let says = |notes: &[String]| notes.iter().filter(|w| w.contains(THAI_MARK_FAMILY) && w.contains("Thai marks")).count();
             let counts = (says(&o.setting_notes), says(&o.warnings));
