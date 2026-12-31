@@ -14,6 +14,8 @@ mod inks;
 mod links;
 mod midpoints;
 pub use midpoints::{MAX_SMOOTH_MIDPOINTS, MidpointCurve};
+mod pieces;
+pub use pieces::cut_stops;
 mod premultiplied;
 pub use premultiplied::{ExpandedStop, PremultipliedStops, premultiplied_stops};
 mod spot;

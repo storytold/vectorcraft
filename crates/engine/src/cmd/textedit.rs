@@ -438,7 +438,7 @@ pub(crate) fn type_paste(s: &Session, p: &Value, cmd: &str) -> Result<TypePaste>
         };
         (first, vectorcraft_text::thread::joins_later(later.iter().filter(stays).filter_map(text)))
     };
-    t.first_para_continues = first_continues;
+    t.set_first_para_continues(first_continues);
     let joined = edit::joined_paragraphs(&t, a, b, &copied.text(), continues);
     let clip = s.clipboard.for_type(&copied, &joined);
     Ok(TypePaste { id, range: a..b, clear, first_continues, continues, joined, copied, clip })
@@ -473,7 +473,7 @@ fn paste_type(s: &mut Session, p: &Value) -> Result<Value> {
             clear_text(d, &clear)?;
             let type_styles = TypeStyles::of(d);
             let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
-            t.first_para_continues = first_continues;
+            t.set_first_para_continues(first_continues);
             let f = t.fragment_from_document_at(f, if a == b { a.saturating_sub(1) } else { a });
             let around = edit::ParagraphEdit::of(t, a, b);
             let caret = edit::paste_range(t, a, b, &f, continues);
@@ -542,11 +542,7 @@ fn start_list(s: &mut Session, p: &Value) -> Result<Value> {
         let i = t.paragraphs_in(start, start).start;
         t.edit_paras(Some(i..i + 1), |para| {
             para.list = Some(list);
-            // A paragraph with no left or first-line indent gets the hanging indent.
-            if para.left_indent == 0.0 && para.first_line_indent == 0.0 {
-                para.left_indent = vectorcraft_doc::text::LIST_HANGING_INDENT;
-                para.first_line_indent = -vectorcraft_doc::text::LIST_HANGING_INDENT;
-            }
+            para.add_list_indent();
         });
         refresh_bounds(t);
         Ok(())

@@ -572,6 +572,7 @@ fn members_cut(n: &Node) -> Option<Node> {
     let mut extras = m.extras_mut();
     (extras.compound_shape, extras.clip_intersect) = (false, false);
     drop(extras);
+    crate::group::combine_measured_pieces(None, &mut m);
     Some(m)
 }
 

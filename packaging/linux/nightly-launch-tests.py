@@ -284,6 +284,7 @@ class TarProducer(unittest.TestCase):
         source = HERE.parents[1]
         checkout = root / "source"
         for relative in ("README.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md",
+                         "licenses/acadrust-0.6.6/LICENSE", "assets/icons/LICENSE-lucide.txt", "docs/brand/LICENSE-brand.txt",
                          "packaging/env.sh", "packaging/build-stage.sh", "packaging/nightly-common.sh", "packaging/nightly_paths.py",
                          "packaging/nightly-archive.py", "packaging/linux/nightly.sh",
                          "packaging/linux/nightly-tar-launch.sh", "assets/app-icon/vectorcraft-nightly.png"):

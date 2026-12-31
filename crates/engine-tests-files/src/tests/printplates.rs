@@ -1521,11 +1521,22 @@ fn a_flattened_gradient_stroke_becomes_opaque_meshes_in_its_colors() {
         let origin = doc.artboards[0].rect.origin();
         Renderer::new().render_region(doc, Rect::from_origin_size(origin, (200.0, 200.0)), 1.0, true)
     };
-    for mode in ["rgb", "cmyk"] {
+    let dir = Folder::new("placed-gradient-stroke");
+    for (mode, placed) in [("rgb", false), ("cmyk", false), ("rgb", true), ("cmyk", true)] {
         let mut s = two_inks(mode);
-        let id = gradient_stroke(&mut s, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+        let mut id = gradient_stroke(&mut s, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+        if placed {
+            // An uneven scale turns the strokes of a placed file into outlines.
+            let src = dir.file(&format!("{mode}.vectorcraft"));
+            save(&mut s, &src);
+            s = two_inks(mode);
+            id = run(&mut s, "file.place", json!({"path": src, "at": [100, 100]}))["ids"][0].as_u64().unwrap();
+            run(&mut s, "object.scale", json!({"sx": 50, "sy": 100}));
+        }
+        let mode = if placed { format!("{mode}, placed") } else { mode.to_owned() };
         run(&mut s, "object.flattenTransparency", json!({}));
-        assert!(matches!(s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind, NodeKind::Path { .. }), "{mode}: the opaque stroke stays");
+        let kind = s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind.clone();
+        assert!(matches!(kind, NodeKind::Path { .. } | NodeKind::PlacedDocument(_)), "{mode}: the opaque stroke stays");
         let before = drawn(&s.doc().unwrap().doc);
         let settings = json!({"compatibility": "1.3", "preserveEditing": false, "flattener": {"strokesToOutlines": true}});
         let file = run(&mut s, "document.exportPdf", settings);
@@ -1533,7 +1544,8 @@ fn a_flattened_gradient_stroke_becomes_opaque_meshes_in_its_colors() {
         assert!(warnings.contains("became process colors") && !warnings.contains("transparen"), "{mode}: {warnings}");
         let file = vectorcraft_format::base64_decode(file["dataBase64"].as_str().unwrap()).unwrap();
         let file = crate::cmd::fileio::page_document(&file, 0, &Default::default()).unwrap().0;
-        run(&mut s, "object.flattenTransparency", json!({"ids": [id], "strokesToOutlines": true}));
+        let reply = run(&mut s, "object.flattenTransparency", json!({"ids": [id], "strokesToOutlines": true}));
+        assert!(reply["warning"].as_str().is_some_and(|w| w.contains("became process colors")), "{mode}: {reply}");
         let flat = Document::clone(&s.doc().unwrap().doc);
         for (what, doc) in [("the command", flat), ("the file", file)] {
             for layer in &doc.layers {

@@ -575,6 +575,29 @@ fn a_deletion_that_keeps_the_linked_file_warns() {
     }
 }
 
+/// Removing a graphic asks the write guard about its linked file. A refused one stays, with a warning, and
+/// the graphic is gone.
+#[test]
+fn a_write_guard_keeps_the_linked_file_of_a_removed_graphic() {
+    let dir = TempDir::new("library-linked-guarded");
+    let (mut s, g) = placed(&dir);
+    let file = files(&dir).remove(0);
+    let art = std::fs::read(&file).unwrap();
+    let guarded = file.file_name().unwrap().to_owned();
+    let guard = std::rc::Rc::new(
+        move |path: &std::path::Path| {
+            if path.file_name() == Some(guarded.as_os_str()) { Err("this file stays".to_owned()) } else { Ok(()) }
+        },
+    );
+    let params = json!({"library": "Brand", "kind": "graphic", "item": g});
+    let reply = vectorcraft_engine_base::file_access::with_write_guard(guard, || run(&mut s, "library.removeItem", params));
+    let warnings = reply["warnings"].as_array().unwrap();
+    assert!(warnings.len() == 1 && warnings[0].as_str().unwrap().contains("this file stays"), "{reply}");
+    assert_eq!(std::fs::read(&file).unwrap(), art);
+    let left: Vec<usize> = s.libraries.all().iter().map(|(_, library)| library.graphics.len()).collect();
+    assert_eq!(left, [0]);
+}
+
 /// A save keeps the linked file that another window gave the graphic since this one read the library.
 #[test]
 fn a_save_keeps_the_link_another_session_made() {

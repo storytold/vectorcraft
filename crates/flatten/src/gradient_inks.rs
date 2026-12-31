@@ -4,7 +4,7 @@
 //! inks mix, each goes in a layer of its own, and the upper layers multiply over the lowest one: the
 //! canvas shows and the plates print the inks over each other, as they do for the gradient.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -14,7 +14,7 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::inks::{shown_gradient, spot_color, stop_inks};
 use vectorcraft_doc::live::GradientMesh;
-use vectorcraft_doc::{ColorMode, Document, Knockout, Node, OpacityMask};
+use vectorcraft_doc::{ColorMode, Document, Knockout, Node, NodeId, OpacityMask};
 use vectorcraft_engine_art::doc_cms;
 
 /// The warning for a gradient whose spot colors its expanded art can't keep ([`InkNotes::lost`]).
@@ -551,6 +551,7 @@ pub struct InkNotes {
 thread_local! {
     static NOTES: Cell<Option<InkNotes>> = const { Cell::new(None) };
     static ONE_SET: Cell<bool> = const { Cell::new(false) };
+    static STROKES: RefCell<Option<Vec<(NodeId, InkNotes)>>> = const { RefCell::new(None) };
 }
 
 /// Runs `f` and gives with its result what the gradients expanded in it changed about their inks
@@ -572,6 +573,33 @@ pub fn note_inks(notes: InkNotes) {
     if let Some(noted) = NOTES.get() {
         NOTES.set(Some(noted.and(notes)));
     }
+}
+
+/// Runs `f` and gives with its result the objects whose strokes it outlined, with what that changed about their
+/// inks ([`note_stroke_inks`]). Nested runs and unwinding leave those of the run around them as they were.
+pub fn noting_stroke_inks<T>(f: impl FnOnce() -> T) -> (T, Vec<(NodeId, InkNotes)>) {
+    struct Restore(Option<Vec<(NodeId, InkNotes)>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STROKES.set(self.0.take());
+        }
+    }
+    let _outer = Restore(STROKES.replace(Some(vec![])));
+    let made = f();
+    (made, STROKES.take().unwrap_or_default())
+}
+
+/// [`note_inks`] for the outlines that take the place of the strokes of object `id`.
+pub fn note_stroke_inks(id: NodeId, notes: InkNotes) {
+    if notes == InkNotes::default() {
+        return;
+    }
+    note_inks(notes);
+    STROKES.with_borrow_mut(|strokes| {
+        if let Some(strokes) = strokes {
+            strokes.push((id, notes));
+        }
+    });
 }
 
 /// Notes that `g` became art without links, which loses the spot inks it has, and Registration.
@@ -610,6 +638,15 @@ impl InkNotes {
     /// These notes and `other`.
     pub fn and(self, other: InkNotes) -> InkNotes {
         InkNotes { lost: self.lost || other.lost, shifted: self.shifted || other.shifted }
+    }
+
+    /// Adds the warnings to `notes`, each once.
+    pub fn add_to(self, notes: &mut Vec<String>) {
+        for warning in self.warnings() {
+            if !notes.iter().any(|n| n == warning) {
+                notes.push(warning.to_owned());
+            }
+        }
     }
 
     /// The warnings, in order.

@@ -2,6 +2,7 @@
 //! Convert All Strokes to Outlines find in the files they show, and those files' art put in the
 //! document as editable art so that [`super::apply`] can outline it.
 
+use crate::gradient_inks::{InkNotes, in_one_set, noting_stroke_inks};
 use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::MAX_INLINE_DEPTH;
@@ -80,6 +81,8 @@ pub struct Files {
     /// When pages are set, `nested` reports only files whose placed document's frame shows on those pages.
     /// With `None`, `nested` reports files regardless of where the frame shows.
     pub(super) pages: Option<Vec<Rect>>,
+    /// What outlining strokes in the files' art changed about their inks, for those that show on the pages.
+    pub(super) inks: InkNotes,
 }
 
 impl Default for Files {
@@ -107,6 +110,7 @@ impl Files {
             nested: vec![],
             nested_anywhere: false,
             pages: None,
+            inks: InkNotes::default(),
         }
     }
 
@@ -135,6 +139,21 @@ impl Files {
             }
         }
         Ok(())
+    }
+
+    /// Adds what outlining `strokes`, those of objects in the art `id` of a file, changed about their inks. When
+    /// pages are set, the stroke must show on one of them.
+    fn note_inks(&mut self, d: &Document, id: NodeId, strokes: Vec<(NodeId, InkNotes)>) {
+        for (stroke, inks) in strokes {
+            let shows = self.pages.as_deref().is_none_or(|pages| {
+                // Art of an opacity mask shows where the file's art does.
+                let shown = if d.node(stroke).is_some() { stroke } else { id };
+                d.is_visible(shown) && d.node(shown).is_some_and(|n| !OutlineOutput::new(pages, d, shown).misses(d, n))
+            });
+            if shows {
+                self.inks = self.inks.and(inks);
+            }
+        }
     }
 
     /// Whether `id` is art of a file that took the place of its placed document.
@@ -365,7 +384,10 @@ impl Files {
         let placed = self.pages.is_some().then(|| n.clone());
         let planned = (n.count_with_masks() as u64).saturating_sub(1) + made;
         let mut notes = vec![];
-        if expand_read(d, id, &read, boxed, &mut notes, C)? {
+        // Nothing flattens the outlines that this makes of strokes.
+        let (expanded, strokes) = noting_stroke_inks(|| in_one_set(|| expand_read(d, id, &read, boxed, &mut notes, C)));
+        if expanded? {
+            self.note_inks(d, id, strokes);
             // Paths whose effects can't follow the placement are the art of the effects now.
             let more = d.node(id).map_or(0, |n| (n.count_with_masks() as u64).saturating_sub(planned));
             let left = left.checked_sub(more).ok_or_else(too_many)?;
