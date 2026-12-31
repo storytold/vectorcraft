@@ -787,7 +787,7 @@ action_sets = [{ name = "Mine", actions = [{ name = 7, steps = [["client.secret"
 
         let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.ui = store.get().ui.clone();
+        app.ui = (*store.get().ui).clone();
         let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
         flush(&app, &store, &mut unsaved);
         let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();

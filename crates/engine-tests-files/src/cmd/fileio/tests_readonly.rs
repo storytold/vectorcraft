@@ -44,7 +44,7 @@ fn a_save_leaves_a_read_only_file_as_it_is() {
         let mut readonly = original.clone();
         readonly.set_readonly(true);
         std::fs::set_permissions(&path, readonly).unwrap();
-        let saved = session.execute("file.save", &json!({}));
+        let saved = session.execute("document.save", &json!({}));
         let dirty = session.doc().unwrap().is_dirty();
         let elsewhere = dir.join(format!("Copy.{format}")).to_string_lossy().into_owned();
         let saved_elsewhere = session.execute("file.saveAs", &json!({"path": elsewhere}));

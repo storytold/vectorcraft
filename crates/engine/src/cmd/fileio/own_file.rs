@@ -40,6 +40,12 @@ impl OwnFile {
         Some(Self { path: path.to_string(), stamp: Some(current(path)?), digest: None, unverified: false })
     }
 
+    /// [`Self::now`] with the contents, when they may be read: a later version with the same size and time is
+    /// another one. A file that changes meanwhile counts as changed.
+    pub fn now_with_contents(path: &str) -> Option<Self> {
+        Self::read(path, current(path))
+    }
+
     /// Records that the file at `path` changed during the read.
     pub(crate) fn changed_during_read(path: &str) -> Self {
         Self { path: path.to_string(), stamp: None, digest: None, unverified: false }
@@ -581,6 +587,25 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read(&link).unwrap(), b"second");
         s.execute("document.save", &json!({})).unwrap();
+    }
+
+    /// Another program changed the document's file, which an export writes after another file: neither is written.
+    #[test]
+    fn an_export_of_several_files_compares_them_before_it_writes_the_first() {
+        let folder = vectorcraft_testkit::TempDir::new("own-file-several");
+        let path = folder.join("Poster.svg").to_string_lossy().into_owned();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 40, "height": 40, "artboards": 2})).unwrap();
+        let doc = s.doc().unwrap().doc.clone();
+        let enc = super::super::Encoded { files: vec![(None, b"main".to_vec()), (Some(1), b"board".to_vec())], ..Default::default() };
+        let files: Vec<String> = enc.named(&doc, &path).into_iter().map(|(p, _)| p).collect();
+        let [first, own] = files.as_slice() else { panic!("two files: {files:?}") };
+        s.execute("document.save", &json!({"path": own})).unwrap();
+        std::fs::write(own, "another program's version").unwrap();
+        let r = over_own_file(&mut s, |_| super::super::write_encoded(Some(&path), "Poster.svg", &doc, &enc, json!({}), None));
+        assert!(matches!(r, Err(EngineError::ChangedOnDisk)), "{r:?}");
+        assert!(!std::path::Path::new(first).exists(), "no part of the export is written");
+        assert_eq!(std::fs::read_to_string(own).unwrap(), "another program's version");
     }
 
     /// The document knows the version a command wrote before it failed at a later file.

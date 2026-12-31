@@ -121,13 +121,20 @@ impl OwnTarget {
     }
 
     /// Notes that a person just agreed to replace the file at `path`: the version there now may be replaced, a
-    /// later one not.
+    /// later one not. When `path` leads to the document's file, that version is the only one read: another file
+    /// put at `path` meanwhile is not agreed to.
     pub(super) fn approve(&mut self, path: &str) {
-        if let Some(file) = self.file_at(path) {
-            self.approved = OwnFile::now(file.path());
+        let own = self.file_at(path);
+        let reached = self.reached.as_ref().is_some_and(|(reached, _)| reached == path);
+        if own.is_none() && !reached {
+            return;
         }
-        if self.reached.as_ref().is_some_and(|(reached, _)| reached == path) {
-            self.reached = OwnFile::now(path).map(|now| (path.to_string(), now));
+        let now = OwnFile::now_with_contents(own.as_ref().map_or(path, OwnFile::path));
+        if reached {
+            self.reached = now.clone().map(|now| (path.to_string(), now));
+        }
+        if own.is_some() {
+            self.approved = now;
         }
     }
 
@@ -193,7 +200,7 @@ pub(crate) fn note_approved(app: &mut VectorcraftApp, files: &[String]) {
     let own = |st: &vectorcraft_engine::DocState| st.own_file().filter(|own| files.iter().any(|file| own.is_at(file)));
     for own in app.session.documents().iter().filter_map(own).collect::<Vec<_>>() {
         app.saves.approved_own.retain(|approved| approved.path() != own.path());
-        app.saves.approved_own.extend(OwnFile::now(own.path()));
+        app.saves.approved_own.extend(OwnFile::now_with_contents(own.path()));
     }
 }
 
@@ -372,6 +379,29 @@ mod tests {
         });
     }
 
+    /// The OK for a hard link to the document's file counts for the version there then, not for a file that another
+    /// program puts in the link's place later.
+    #[test]
+    fn an_approval_through_a_hard_link_counts_for_the_version_there() {
+        let folder = vectorcraft_testkit::TempDir::new("own-target-approved-link");
+        let (own, link) = (folder.join("own.svg"), folder.join("link.svg"));
+        let path = link.to_string_lossy().into_owned();
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        app.session.execute("document.save", &json!({"path": own.to_string_lossy()})).unwrap();
+        std::fs::hard_link(&own, &link).unwrap();
+        let uid = app.session.active().unwrap().uid;
+        let mut target = crate::file_asks::as_automated(&mut app, true, |app| OwnTarget::of(app, uid, &path, false)).unwrap();
+        std::fs::write(&own, "another program's version").unwrap();
+        let refused = |target: &OwnTarget| matches!(target.check(&path), Err(vectorcraft_engine::EngineError::ChangedOnDisk));
+        assert!(refused(&target), "nobody agreed");
+        target.approve(&path);
+        assert!(!refused(&target), "the approved version");
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, "another program's new file").unwrap();
+        assert!(refused(&target), "another file in the link's place");
+    }
+
     /// The OK of the question about replacing files counts for the version that was there then, also when a later
     /// question about another file is answered before the export writes.
     #[test]
@@ -391,6 +421,10 @@ mod tests {
         assert!(refused(&mut app), "the answer was for another export");
         app.saves.replace_files_ok.push(own.clone());
         assert!(!refused(&mut app), "the approved version");
+        let approved = std::fs::metadata(&own).unwrap().modified().unwrap();
+        std::fs::write(&own, "ANOTHER PROGRAM'S VERSION").unwrap();
+        std::fs::File::options().write(true).open(&own).unwrap().set_modified(approved).unwrap();
+        assert!(refused(&mut app), "a later version with the size and time of the approved one");
         std::fs::write(&own, "a later version").unwrap();
         note_approved(&mut app, &[other]);
         assert!(refused(&mut app), "a version after the answer");

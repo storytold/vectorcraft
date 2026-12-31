@@ -1961,7 +1961,7 @@ fn an_answer_about_another_file_does_not_replace_a_later_version() {
             if Path::new(p) == created && !created.exists() {
                 std::fs::write(&created, CREATED).map_err(|e| e.to_string())?;
             }
-            fileio::write_file(p, b).map_err(|e| e.to_string())
+            fileio::write_file_with(p, &mut |w| w.write_all(b)).map_err(|e| e.to_string())
         }));
         let params = json!({"path": base.join("out/doc.svg"), "artboards": [0, 1]});
         let reply = request(&mut app, &tx, "engine.execute", json!({"command": "file.exportAs", "params": params}));

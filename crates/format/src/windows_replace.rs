@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use winsafe::co;
 
-use crate::atomic::{OverwriteError, RecoveryError, create_private, held_by_other, keep_whole, sync_file, temp_path, verbatim_if_long};
+use crate::atomic::{
+    OverwriteError, RecoveryError, create_private, held_by_other, keep_whole, rename_no_replace, sync_file, temp_path, verbatim_if_long,
+};
 
 /// How often [`replace_file`] tries a file that another program holds open. A virus scanner opens a
 /// new file for a moment, and `ReplaceFileW` shares the replacement with nobody.
@@ -182,11 +184,13 @@ fn put_with_backup(tmp: &Path, target: &Path, check: &dyn Fn() -> io::Result<()>
 }
 
 /// The error for a replacement of `target` that failed with `error`. When the old file has the backup's
-/// name (`ERROR_UNABLE_TO_MOVE_REPLACEMENT_2`), it gets its own name back. When that fails too, no file
-/// is at `target`: the error names both files and is one of [`crate::overwrite_cut_short`].
+/// name (`ERROR_UNABLE_TO_MOVE_REPLACEMENT_2`), it gets its own name back, unless another program put a file
+/// there meanwhile, which stays. When it does not get its name back, the old file is not at `target`: the
+/// error names both files and is one of [`crate::overwrite_cut_short`].
 fn restore(error: io::Error, tmp: &Path, target: &Path, backup: &Path) -> io::Error {
-    let moved = std::fs::symlink_metadata(target).is_err() && std::fs::symlink_metadata(backup).is_ok();
-    if !moved || std::fs::rename(backup, target).is_ok() {
+    // Nothing had the backup's name before the replacement ([`put_with_backup`]).
+    let moved = std::fs::symlink_metadata(backup).is_ok();
+    if !moved || rename_no_replace(backup, target).is_ok() {
         return error;
     }
     let why = format!("{error} (the new content is kept in {}, the file as it was in {})", keep_whole(tmp).display(), backup.display());
@@ -444,6 +448,13 @@ mod tests {
             assert!(error.to_string().contains(&*file.to_string_lossy()), "{error}");
             assert_eq!(std::fs::read(file).unwrap(), content);
         }
+        // A file that another program put at the free name stays, and so do the other two.
+        std::fs::rename(&kept, &tmp).unwrap();
+        std::fs::write(&path, b"theirs").unwrap();
+        let error = restore(failed(), &tmp, &path, &backup);
+        assert!(crate::overwrite_cut_short(&error), "{error:?}");
+        assert!(error.to_string().contains(&*backup.to_string_lossy()), "{error}");
+        assert_eq!([&path, &kept, &backup].map(|file| std::fs::read(file).unwrap()), [b"theirs".to_vec(), b"new".to_vec(), b"old".to_vec()]);
     }
 
     /// Where no second name of the file can be made, the file itself is replaced, with the same things
