@@ -28964,7 +28964,9 @@ recorded for undo.
   since its last match. A match on a hidden or locked layer comes back with `selected: false` and the selection stays
   as it is. The legacy `edit.findNext`, `edit.replaceMatch` and `{find, ...}` form of `edit.findReplace` each search
   within individual style runs, so none can replace a match spanning runs. The structured search can match text across
-  runs; when a style condition is joined with text, both conditions must match the same run.
+  runs. In a group of conditions joined with `and`, the style conditions (fill, stroke, stroke weight, font and font
+  size) must all hold on one run, and a text match counts only when every run it touches meets them. Conditions on
+  different sides of an `or` match on their own.
 
 `edit.replaceMatch {find, replace?, matchCase?, wholeWord?, id, start, end}` replaces that one match with `replace`
 as one undo step and returns `{id, start, end, replaced}`, with `start` and `end` the replacement's bytes. Bytes that
@@ -28975,30 +28977,36 @@ with `count` the matches and `replaced` those that did not already read as `repl
 nothing changes, no undo step is recorded. An empty `find` is an error in all three.
 
 For multi-condition searches across text and vector art (backing the Advanced Search & Replace panel), use
-`edit.search {query}`, `edit.searchSelect {query, index?}` (no undo step; selects all matches or `index % matched`, returning `ids` for matches and `selectedIds` for those actually selected after lock protection), or
-the structured form `edit.findReplace {query, replace?}` (returning `{matched, updated, skipped}`; no undo step is
+`edit.search {query}`, `edit.searchSelect {query, index?}` (no undo step; it selects all matches, or the one at
+`index % matched`, and returns `ids` for the matches and `selectedIds` for those it selected, which leaves out locked and
+hidden art), or the structured form `edit.findReplace {query, replace?}` (returning `{matched, updated, skipped}`; no undo step is
 recorded when `replace` is omitted, set to `{"kind": "none"}`, or when nothing changes; otherwise all changes commit in
 one undo step; `query` cannot be combined with the legacy parameters above). `query` is
 `{scope?: {kind: "document"|"selection"} | {kind: "artboard", index}, conditions: [{field, op, value}], joiners?: ["and"|"or"], includeLockedHidden?: bool, roots?: [id]}`
-with 1 to 3 conditions and `joiners.len() == conditions.len() - 1` (`and` binds tighter than `or`). Fields and their
+with 1 to 5 conditions and `joiners.len() == conditions.len() - 1` (`and` binds tighter than `or`). Fields and their
 accepted operators are `text` (`contains`, `equals`, `startsWith`, `regex`), `fillColor` and `strokeColor` (`is`,
 `isNot`, `near`), `strokeWeight`, `opacity` and `fontSize` (`eq`, `ne`, `gt`, `lt`), `font` and `type` (`is`, `isNot`),
 and `name` (`contains`, `equals`). `value` is
 `{kind: "text", pattern, matchCase?, wholeWord?}`, `{kind: "color", color: color|null, tolerance?}` (accepting hex
 strings, RGB arrays, untagged color objects, tagged panel colors, or `null`; the untagged objects are
-`{"c":..,"m":..,"y":..,"k":..}`, `{"gray":..}` and `{"l":..,"a":..,"b":..}` — an untagged `{"r":..,"g":..,"b":..}`
+`{"c":..,"m":..,"y":..,"k":..}`, `{"gray":..}` and `{"l":..,"a":..,"b":..}`; an untagged `{"r":..,"g":..,"b":..}`
 object is not accepted, so give RGB as a hex string, an array or a tagged `{"model": "rgb", ..}` object), or
 `{kind: "number"|"font"|"name"|"objectType"|"path", value}`. Type's `objectType` values are exactly `path`,
 `pointText`, `areaText`, `group`, `image` and `compoundPath`. For path filters, use `kind: "path"` with `value` set to
 `{"mode":"all"}`, `{"mode":"openClosed","closed":bool}`, `{"mode":"compound","compound":bool}`,
 `{"mode":"pointCount","min"?:n,"max"?:n}` or `{"mode":"length","min"?:pt,"max"?:pt}`. `replace` is
-`{kind: "none"}`, a text/style/shape action `{kind: "text"|"fillColor"|"strokeColor"|"strokeWeight"|"opacity"|"font"|"fontSize"|"name"|"shape", value}`, where fillColor and strokeColor also accept `value: {swatch, tint?}` to keep a global or spot swatch link (`shape`
+`{kind: "none"}` or an action
+`{kind: "text"|"fillColor"|"strokeColor"|"strokeWeight"|"opacity"|"font"|"fontSize"|"name"|"shape", value}`, where
+`fillColor` and `strokeColor` also accept `value: {swatch, tint?}`, with `tint` a number from 0 to 100, to keep a global
+or spot swatch link. A `text` action replaces the text that the conditions match: the hits of the text conditions, the
+runs that meet the style conditions, or the whole text for an object that other conditions match. `shape`
 takes a template node id and fits a copy into each matched object's bounds; the template itself is left
 unchanged, and matches inside or containing the template are skipped and counted. Targets that are clipping paths,
 graph-owned marks, or groups with locked or hidden descendants are skipped and counted. Children of a compound path
 are skipped when the template is not a plain path. A request whose estimated copies exceed 250,000 objects is
 rejected before editing. Copies retain internal connector, clipping, mask, trace and fitted-type references. A regex
-that can match an empty string is rejected. Empty numeric condition and replacement fields are errors; the panel shows
+that can match an empty string or that compiles to more than 2 MiB is rejected, and a search whose regexes run for more
+than 2 seconds ends with an error. Empty numeric condition and replacement fields are errors; the panel shows
 the error and disables Replace All until a number is entered.
 
 ```json

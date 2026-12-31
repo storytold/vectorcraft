@@ -1,3 +1,17 @@
-Search & Replace requires style conditions on text to match the same run, remaps clipping paint bounds when it copies a shape template, preserves each target's clipping role and skips shape targets inside or above the template tree. Tests: `text_and_style_conditions_must_match_the_same_run`, `shape_replacement_remaps_clip_paint_bounds_to_copied_children`, `shape_replacement_preserves_target_clipping_roles` and `shape_replacement_skips_ancestors_and_descendants_of_template` in `crates/engine/src/cmd/search_replace.rs`.
+The Advanced Search & Replace panel finds and changes objects and text by one to five conditions. `and` binds tighter than
+`or`, and removing a condition between an `and` and an `or` keeps the `or`. The structured forms of `edit.search`,
+`edit.searchSelect` and `edit.findReplace` take the same queries.
 
-Search accepts at most three conditions. Shape replacement skips groups with protected descendants, graph-owned art and clipping paths; counts copied objects against a hard cap; measures symbol instances by their art; and skips descendant matches after replacing an ancestor. Copies use the document's connector-aware re-id path and remap internal connector, trace, clipping, mask and fitted-type references. Search filters locked guide paths and locked-artboard containers consistently; Find Next clears mesh-point picks. Numeric blanks and empty-match regexes report errors, captured templates remain document-scoped, and the MCP reference documents accepted operators, type values and path-filter forms. Tests cover three-condition limits, empty regex/numeric fields, guide and artboard locks, protected shape descendants, connector remapping, clipping-child skips and repeated group replacement.
+In a group of conditions joined with `and`, the style conditions on text must hold on one run, and a text match counts only
+when every run it touches meets them. A replacement changes the runs and the text that the conditions match, and the whole
+text of an object that other conditions match. A regular expression that can match an empty string, compiles to more than
+2 MiB or runs for more than 2 seconds is an error.
+
+Shape replacement skips clipping paths, graph-owned art, groups with protected descendants, and targets inside or above the
+template, and it skips descendant matches after replacing an ancestor. It counts copied objects against a hard cap and
+measures symbol instances by their art. Copies keep their internal connector, trace, clipping, mask, blend and fitted-type
+references. A captured shape is dropped when another document becomes active and at File > Revert.
+
+The panel replaces the Advanced Find & Replace Art panel. A saved workspace that has the old panel opens without it.
+`art.find`, `art.replace` and `art.used` stay as commands. They search by caps, joins, overprint, blend mode, graphic
+style, note, tint, swatch link and gradient color, and add to or remove from the selection, which the panel does not.
