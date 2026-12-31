@@ -3027,9 +3027,9 @@ fn objects_are_placed_by_reading_each_container_once() {
     plain.extend([group, l, NodeId(9999)]);
     let containers_read = |ids: &[NodeId]| {
         drawn::PLACING_READS.set(0);
-        (held_by_placing_blend(&d, ids.iter().copied()), drawn::PLACING_READS.get())
+        (held_by_placing_blends(&d, ids.iter().copied()), drawn::PLACING_READS.get())
     };
-    assert_eq!(containers_read(&plain), (false, 2), "the layer and the group");
+    assert_eq!(containers_read(&plain), (vec![], 2), "the layer and the group");
     assert!(HeldKeys::of(&d, plain.iter().copied()).is_empty());
     assert_eq!(drawn_transforms(&d, plain.iter().copied()), vec![]);
 
@@ -3037,12 +3037,12 @@ fn objects_are_placed_by_reading_each_container_once() {
     let (blend, key, inside) = (d.alloc_id(), d.alloc_id(), [d.alloc_id(), d.alloc_id()]);
     let keys = vec![lead, Arc::new(Node::group(key, vec![bar(inside[0], 30.0), bar(inside[1], 40.0)])), bar(d.alloc_id(), 230.0)];
     d.insert(Some(l), 0, Node::new(blend, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
-    assert!(!held_by_placing_blend(&d, [blend]), "the layer holds the blend itself");
+    let mixed = plain.iter().copied().chain([blend, key]).chain(inside);
+    assert_eq!(held_by_placing_blends(&d, mixed), [key, inside[0], inside[1]], "the layer holds the blend itself");
     let mut moved = drawn_transforms(&d, plain.iter().copied().chain([blend, key]).chain(inside));
     moved.sort_by_key(|(id, _)| *id);
     assert_eq!(moved, [key, inside[0], inside[1]].map(|id| (id, drawn_transform(&d, id))));
     for id in [key, inside[0], inside[1]] {
-        assert!(held_by_placing_blend(&d, plain.iter().copied().chain([id])), "{id:?}");
         assert!(!HeldKeys::of(&d, plain.iter().copied().chain([id])).is_empty(), "{id:?}");
     }
 }

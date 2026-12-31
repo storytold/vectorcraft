@@ -54,14 +54,7 @@ impl Document {
             return (0, 0);
         }
         let own = size_of::<Document>() + ALLOC + ARC;
-        let mut w = Walk {
-            docs: [self, other],
-            seen: [None, None],
-            bytes: [own, own],
-            counted: Default::default(),
-            in_place: vec![],
-            elsewhere: Default::default(),
-        };
+        let mut w = Walk { docs: [self, other], seen: [None, None], bytes: [own, own], counted: Default::default(), unentered: Default::default() };
         w.list(&self.layers, &other.layers);
         for i in 0..self.symbols.len().max(other.symbols.len()) {
             match (self.symbols.get(i), other.symbols.get(i)) {
@@ -99,10 +92,9 @@ impl Document {
                 }
             }
         }
-        let ([mut a, mut b], [in_a, in_b], [only_a, only_b]) = (w.bytes, w.counted, w.elsewhere);
-        let in_place = || w.in_place.iter().copied().flatten().map(Arc::as_ref);
-        a += in_a.bytes_besides(&in_b, in_place().chain(only_b));
-        b += in_b.bytes_besides(&in_a, in_place().chain(only_a));
+        let ([mut a, mut b], [in_a, in_b], [rest_a, rest_b]) = (w.bytes, w.counted, w.unentered);
+        a += in_a.bytes_besides(&in_b, rest_b.into_iter().flatten().map(Arc::as_ref));
+        b += in_b.bytes_besides(&in_a, rest_a.into_iter().flatten().map(Arc::as_ref));
         a += self.lists_bytes() + self.resources_bytes(other);
         b += other.lists_bytes() + other.resources_bytes(self);
         (a, b)
@@ -203,11 +195,9 @@ struct Walk<'a> {
     bytes: [usize; 2],
     /// For each side, what the nodes entered on it can share.
     counted: [Counted; 2],
-    /// The nodes that both sides hold in the same place, which the walk didn't enter, in runs of siblings.
-    in_place: Vec<&'a [Arc<Node>]>,
-    /// For each side, the other nodes that it shares with the other side, which the walk didn't enter on it.
-    /// With `in_place` and the nodes entered, they are all the art of that side.
-    elsewhere: [Vec<&'a Node>; 2],
+    /// For each side, the nodes that the walk didn't enter on it, since the other side holds them too, in runs of
+    /// siblings and in the order of its document. With the nodes entered, they are all the art of that side.
+    unentered: [Vec<&'a [Arc<Node>]>; 2],
 }
 
 /// Hashes addresses.
@@ -327,7 +317,6 @@ impl<'a> Walk<'a> {
         let (a_mid, a_tail) = a_rest.split_at(a_rest.len().saturating_sub(tail));
         let (b_mid, b_tail) = b_rest.split_at(b_rest.len().saturating_sub(tail));
         self.pairs(a.get(..head).unwrap_or_default(), b.get(..head).unwrap_or_default());
-        self.pairs(a_tail, b_tail);
         for i in 0..a_mid.len().max(b_mid.len()) {
             match (a_mid.get(i), b_mid.get(i)) {
                 (Some(x), Some(y)) if same(x, y) => self.pair(x, y),
@@ -337,6 +326,7 @@ impl<'a> Walk<'a> {
                 }
             }
         }
+        self.pairs(a_tail, b_tail);
     }
 
     /// [`Self::pair`] for each place of `a` and `b`. A run of unchanged nodes is noted as one.
@@ -349,7 +339,7 @@ impl<'a> Walk<'a> {
                 continue;
             }
             let (run, rest) = a.split_at(unchanged);
-            self.in_place.push(run);
+            self.unentered.iter_mut().for_each(|runs| runs.push(run));
             (a, b) = (rest, b.get(unchanged..).unwrap_or_default());
         }
     }
@@ -358,7 +348,7 @@ impl<'a> Walk<'a> {
     /// both nodes and what under them isn't shared when they are versions of the same object.
     fn pair(&mut self, a: &'a Arc<Node>, b: &'a Arc<Node>) {
         if Arc::ptr_eq(a, b) {
-            self.in_place.push(std::slice::from_ref(a));
+            self.unentered.iter_mut().for_each(|runs| runs.push(std::slice::from_ref(a)));
             return;
         }
         if a.id != b.id {
@@ -389,8 +379,8 @@ impl<'a> Walk<'a> {
     /// doesn't hold.
     fn alone(&mut self, side: usize, n: &'a Arc<Node>) {
         if self.other_holds(side, n) {
-            if let Some(elsewhere) = self.elsewhere.get_mut(side) {
-                elsewhere.push(n);
+            if let Some(runs) = self.unentered.get_mut(side) {
+                runs.push(std::slice::from_ref(n));
             }
             return;
         }
@@ -1081,6 +1071,33 @@ mod tests {
         };
         assert!(added_past(1) < anchors, "the path is reached");
         assert!(added_past(2 * anchors / Counted::BYTES_PER_LOOK) >= anchors, "the looks end before the path");
+    }
+
+    /// The search goes through the unchanged objects in the order of the document: a copy of the changed path that
+    /// the edit brought to the front of the tree is found before the looks end in the layer after it.
+    #[test]
+    fn the_search_reads_a_moved_copy_in_its_new_place() {
+        const POINTS: usize = 4000;
+        let anchors = POINTS * size_of::<Anchor>();
+        let path = PathData::single(SubPath::new(vec![Anchor::corner(kurbo::Point::ZERO); POINTS], true));
+        let mut before = doc_with_rects(0);
+        let front = before.layers[0].id;
+        let back = before.alloc_id();
+        before.layers.push(Arc::new(Node::layer(back, "Back", crate::LayerColor::Preset(1))));
+        let mut woven = Node::group(before.alloc_id(), vec![]);
+        woven.extras_mut().intertwine_tiers = vec![PathData::default(); 2 * anchors / Counted::BYTES_PER_LOOK];
+        before.insert(Some(back), usize::MAX, woven).unwrap();
+        let ids = [before.alloc_id(), before.alloc_id()];
+        for id in ids {
+            before.insert(Some(back), usize::MAX, Node::path(id, path.clone(), Appearance::default_art())).unwrap();
+        }
+        let mut after = before.clone();
+        after.node_mut(ids[0]).unwrap().transform(Affine::translate((5.0, 0.0)), false);
+        let copy = after.remove(ids[1]).unwrap();
+        Arc::make_mut(&mut after.layers[0]).children_mut().unwrap().push(copy);
+        assert_eq!(after.parent_of(ids[1]), Some(front));
+        let own = before.retained_bytes_each(&after).0;
+        assert!(own < anchors, "{own} bytes: the moved copy holds the anchors of the path as it was");
     }
 
     /// An object given the appearance of one that didn't change shares it, whatever its size.

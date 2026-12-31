@@ -275,10 +275,10 @@ pub(crate) fn refresh(app: &mut VectorcraftApp, ctx: &egui::Context) {
     refresh_or_hold_back(app, ctx, false);
 }
 
-/// [`refresh`], with the answers of the commands' checks when it rebuilt the model. Without a rebuild there are none, and
-/// the caller asks the commands: the answers of an earlier rebuild can be older than the app.
+/// [`refresh`], with the answers of the commands' checks that the last rebuild got, in this call or earlier in the frame.
+/// They hold for the app now, since what they depend on ([`rows_key`]) is as it was at that rebuild. Each rebuild's
+/// answers are given once: a second call without a rebuild gets none, and its caller asks the commands again.
 pub(super) fn refreshed_checks(app: &mut VectorcraftApp, ctx: &egui::Context) -> Checks {
-    app.menus.checks = Checks::default();
     refresh(app, ctx);
     std::mem::take(&mut app.menus.checks)
 }

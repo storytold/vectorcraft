@@ -22,7 +22,7 @@ use crate::{
 
 mod corner_axes;
 mod drawn;
-pub use drawn::{HeldKeys, drawn_as_stored, drawn_document, drawn_object, drawn_transforms, held_by_placing_blend, outermost, placed_within};
+pub use drawn::{HeldKeys, drawn_as_stored, drawn_document, drawn_object, drawn_transforms, held_by_placing_blends, outermost, placed_within};
 use drawn::{lineage, places_keys};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

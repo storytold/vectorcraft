@@ -1230,11 +1230,13 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
                     rows.push(Arc::new(row_to_copy(d, *id)?));
                 }
                 let mut nodes = vec![];
+                let mut outlines = Default::default();
                 // A copied layer's ruler guides are copied with it, and a copied connector is attached to
                 // the objects copied with it.
-                for (id, mut n) in ids.iter().zip(d.reid_connector_parts(&rows)) {
+                for ((id, mut n), freed) in ids.iter().zip(d.reid_connector_parts(&rows)).zip(&copies) {
                     // A copy outside the live object or compound path the row is in has its text wrap.
-                    if let Some(wrap) = d.parent_of(*id).and_then(|from| super::textwrap::wrap_to_take_along(d, *id, from, parent)) {
+                    let from = d.parent_of(*id).filter(|_| *freed);
+                    if let Some(wrap) = from.and_then(|from| super::textwrap::wrap_to_take_along_among(d, *id, from, parent, &mut outlines)) {
                         n.extras_mut().wrap = Some(wrap);
                     }
                     // A copy of a path of a compound path has the compound path's look.

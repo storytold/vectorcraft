@@ -489,9 +489,9 @@ impl Placed {
         let mut leaving = super::textwrap::Leaving::new(d, to);
         ids.iter()
             .map(|&id| {
-                let live = leaving.live_from(id);
-                let wrap = live.and_then(|from| super::textwrap::wrap_to_take_along_among(d, id, from, to, &mut outlines));
-                Self { id, from: d.parent_of(id), wrap, freed: live.is_some() }
+                let Some((from, freed)) = leaving.from(id) else { return Self { id, from: None, wrap: None, freed: false } };
+                let wrap = if freed { super::textwrap::wrap_to_take_along_among(d, id, from, to, &mut outlines) } else { None };
+                Self { id, from: Some(from), wrap, freed }
             })
             .collect()
     }

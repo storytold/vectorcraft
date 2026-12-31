@@ -63,11 +63,11 @@ thread_local! {
     pub(crate) static PLACING_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Whether a blend that can draw its keys away from where they are stored holds an object of `ids`. When none
-/// does, the canvas draws all of `ids` where they are stored.
-pub fn held_by_placing_blend(doc: &Document, ids: impl IntoIterator<Item = NodeId>) -> bool {
+/// The objects of `ids`, in their order, that a blend which can draw its keys away from where they are stored
+/// holds at any depth. The canvas draws the others where they are stored.
+pub fn held_by_placing_blends(doc: &Document, ids: impl IntoIterator<Item = NodeId>) -> Vec<NodeId> {
     let mut placing = Placing::new(doc);
-    ids.into_iter().any(|id| placing.holds(id))
+    ids.into_iter().filter(|id| placing.holds(*id)).collect()
 }
 
 /// `n` with the keys of every blend in it, itself included, where the blends draw them: `None` when

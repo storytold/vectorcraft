@@ -296,6 +296,8 @@ pub(crate) struct ExtentUse {
 }
 
 impl ExtentUse {
+    /// `extent` for the objects at `paths`, the Repeaters in them and in the linked masks of the compounds around them
+    /// included. An `extent` other than [`RepeaterExtent::Own`] stays as it is.
     pub(crate) fn of(doc: &Document, paths: &IdMap<Vec<usize>>, extent: RepeaterExtent) -> Self {
         let RepeaterExtent::Own(unset) = extent else { return Self { extent, undecided: None, counts_by_default: false } };
         let (mut counts, mut undecided) = (false, false);

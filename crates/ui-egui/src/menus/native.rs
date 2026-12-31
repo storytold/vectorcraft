@@ -68,7 +68,7 @@ pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
     app.services.native_menu = Some(menu);
 }
 
-/// The model brought up to date, and [`stated`] with the answers its rebuild got: each command's check runs once for both.
+/// The model brought up to date, and [`stated`] with the answers its last rebuild got: each command's check runs once for both.
 fn read(app: &mut VectorcraftApp, ctx: &egui::Context) -> MenuBar {
     let mut checks = refreshed_checks(app, ctx);
     stated(app, &mut checks)
@@ -155,7 +155,12 @@ mod tests {
         }
         let can_group = |bar: &MenuBar| bar.menus.iter().any(|menu| is_enabled(&menu.children, "object.group"));
         assert!(can_group(&bar), "the selected rectangles can be grouped");
+        // The frame's start rebuilds the model before its input, and the system menus are read at the frame's end.
         app.run("select.none", json!({})).unwrap();
-        assert!(!can_group(&read(&mut app, &ctx)), "nothing is selected to group");
+        crate::menus::model::refresh(&mut app, &ctx);
+        crate::menus::state::WHY_OFF_ASKED.with_borrow_mut(Vec::clear);
+        let bar = read(&mut app, &ctx);
+        assert!(!crate::menus::state::WHY_OFF_ASKED.take().iter().any(|id| id == "object.group"), "asked again");
+        assert!(!can_group(&bar), "nothing is selected to group");
     }
 }

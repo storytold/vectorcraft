@@ -5276,6 +5276,11 @@ mod tests {
             AppearanceItem::Stroke(crate::StrokeLayer { plate_source: Some(Box::new(source)), ..crate::StrokeLayer::new(Paint::None, 1.0) })
         };
         assert!(plain(&|n| n.appearance.items.push(plate())).breaks_pattern_placement(&before));
+        let fill_plate = plain(&|n| {
+            let AppearanceItem::Fill(fill) = &mut n.appearance.items[0] else { panic!("the square has a fill") };
+            fill.plate_source = Some(Box::new(Paint::Pattern { pattern: "Dots".into(), xf: infinite }));
+        });
+        assert!(fill_plate.breaks_pattern_placement(&before));
         let type_path = plain(&|n| {
             let mut t = crate::TextObject::point(Point::ZERO, "A", crate::CharStyle::default());
             t.type_path_paint = Some(Box::new(Appearance { items: vec![plate()], ..Default::default() }));

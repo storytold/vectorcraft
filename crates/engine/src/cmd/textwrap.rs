@@ -430,21 +430,25 @@ pub(crate) struct Leaving<'a> {
 }
 
 impl<'a> Leaving<'a> {
+    /// For objects of `d` that go to container `to` (`None`: into no container of the document), before the move.
     pub(crate) fn new(d: &'a Document, to: Option<NodeId>) -> Self {
         Self { d, to, known: IdMap::default() }
+    }
+    /// The container of object `id`, and whether the object leaves a live object or compound path with it.
+    /// `None` for a top-level layer.
+    pub(crate) fn from(&mut self, id: NodeId) -> Option<(NodeId, bool)> {
+        let from = self.d.parent_of(id)?;
+        let live = *self.known.entry(from).or_insert_with(|| {
+            #[cfg(test)]
+            CONTAINERS_LEFT.with(|c| c.set(c.get() + 1));
+            leaves_live_object(self.d, from, self.to)
+        });
+        Some((from, live))
     }
     /// The container of object `id` when the object leaves a live object or compound path with it. An object
     /// for which this is `None` takes no text wrap options along ([`wrap_to_take_along`]).
     pub(crate) fn live_from(&mut self, id: NodeId) -> Option<NodeId> {
-        let from = self.d.parent_of(id)?;
-        self.known
-            .entry(from)
-            .or_insert_with(|| {
-                #[cfg(test)]
-                CONTAINERS_LEFT.with(|c| c.set(c.get() + 1));
-                leaves_live_object(self.d, from, self.to)
-            })
-            .then_some(from)
+        self.from(id).and_then(|(from, live)| live.then_some(from))
     }
 }
 

@@ -122,11 +122,13 @@ impl Paths {
     pub(crate) fn node_in<'a>(&self, layers: &'a [Arc<Node>], id: NodeId) -> Option<&'a Node> {
         self.placed_in(layers, id).map(|(_, node)| node)
     }
-    /// The id of the node that holds the node [`Paths::node_in`] finds, `Some(None)` for a top-level layer.
+    /// The id of the node that holds the node [`Paths::node_in`] finds: `Some(None)` for a top-level layer, and `None`
+    /// when `node_in` finds no node, so the caller has to look the id up another way.
     pub(crate) fn parent_in(&self, layers: &[Arc<Node>], id: NodeId) -> Option<Option<NodeId>> {
         self.placed_in(layers, id).map(|(parent, _)| parent.map(|p| p.id))
     }
-    /// The node of [`Paths::node_in`] after the node that holds it, `None` for a top-level layer.
+    /// The node of [`Paths::node_in`] and, before it, the node that holds it: `Some((None, node))` for a top-level layer.
+    /// `None` as for `node_in`.
     fn placed_in<'a>(&self, layers: &'a [Arc<Node>], id: NodeId) -> Option<(Option<&'a Node>, &'a Node)> {
         let mut cur = (*self.table.ids.get(&id)?)?;
         let mut steps = [0u32; NODE_IN_DEPTH];

@@ -619,6 +619,23 @@ fn node_lookups_copy_no_index_path() {
     agree(&d, &nested, "nested");
 }
 
+/// The lookup cache gives no parent for an object in more groups than it follows, and [`Document::parent_of`] finds it
+/// along the object's index path.
+#[test]
+fn the_parent_of_a_deeply_nested_object_is_found() {
+    let mut d = Document::new(100.0, 100.0);
+    let layer = d.layers[0].id;
+    let groups: Vec<_> = (0..40).map(|_| d.alloc_id()).collect();
+    let leaf = d.alloc_id();
+    let path = Node::path(leaf, shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art());
+    let nested = groups.iter().rev().fold(path, |inner, id| Node::group(*id, vec![Arc::new(inner)]));
+    d.insert(Some(layer), 0, nested).unwrap();
+    assert!(d.node(leaf).is_some());
+    let around: Vec<_> = groups.iter().copied().chain([leaf]).map(|id| d.parent_of(id)).collect();
+    let expected: Vec<_> = [layer].iter().chain(&groups).copied().map(Some).collect();
+    assert_eq!(around, expected);
+}
+
 /// Copies of one document that each add the same object, as the previews of a drag do from the document at the press,
 /// find that object where a walk finds it. The first copy walks the tree once for it and the later copies do not walk,
 /// and [`Document::node`] finds it without copying an index path.
