@@ -1609,6 +1609,28 @@ mod tests {
         }
     }
 
+    /// The copies of a member that each carry its shadow keep the image that the member's fill turns, as the
+    /// group reshapes them: with a Transform effect of the group and with Offset Path.
+    #[test]
+    fn copies_of_a_member_that_carry_a_shadow_turn_the_image_of_its_fill() {
+        let shadow = fx("stylize.dropShadow", json!({"x": 3, "y": 1, "blur": 2}));
+        let own = vec![shadow, transform(json!({"moveH": 50, "copies": 1}))];
+        let turned = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 90}))];
+        for (what, around, x) in [("moved", transform(json!({"moveH": 5})), 5.0), ("offset", fx("path.offsetPath", json!({"offset": 2})), 0.0)] {
+            let mut g = group(json!({}), own.clone(), fill(), turned.clone());
+            g.appearance.effects = vec![around];
+            let art = drawn_container(None, &g).unwrap();
+            let made = paths(&art);
+            let [copy, original] = made.as_slice() else { panic!("{what}: {} paths", made.len()) };
+            for (image, right) in [(original, 0.0), (copy, 50.0)] {
+                assert_eq!(ids(image), [crate::RASTERIZE, "distort.transform"], "{what}");
+                // A quarter turn about the center of the copy, (20, 18) or (70, 18).
+                assert_near(placed(image, (30.0 + right, 26.0)), (28.0 + right + x, 8.0), what);
+            }
+            assert_eq!(carrying(&art, "stylize.dropShadow").len(), 2, "{what}: one shadow for each copy");
+        }
+    }
+
     /// A path beside type in a group with a fill of its own keeps the place of its image in each copy that a
     /// Transform effect makes of a group around that one, also when the copies carry a raster effect.
     #[test]

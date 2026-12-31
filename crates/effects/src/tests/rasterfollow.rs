@@ -3641,23 +3641,125 @@ fn copies_of_a_shaper_group_whose_objects_share_an_id_turn_about_its_faces() {
     assert!(rects_close(&got, &want), "{got:?}, not {want:?}");
 }
 
-/// A group or Shaper group with a linked opacity mask keeps the shadow listed before its copying
-/// Transform effect, and it paints once around all the copies. With the mask unlinked, each copy
-/// carries the shadow.
+/// `n` with an opacity mask of a 50 pt square, which has the id 260.
+fn masked_by_square(mut n: Node, linked: bool) -> Node {
+    let mask = vectorcraft_doc::OpacityMask { linked, ..vectorcraft_doc::OpacityMask::new(square(260, vec![]), true) };
+    n.extras_mut().mask = Some(Box::new(mask));
+    n
+}
+
+/// The bounds of the art of the opacity mask of `n`.
+fn mask_bounds(n: &Node) -> Option<Rect> {
+    n.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds())
+}
+
+/// Each copy of a group or Shaper group with an opacity mask, linked or unlinked, carries the shadow
+/// listed before its copying Transform effect, and none paints around all the copies. Baked, the one
+/// mask stays where it is, around all the copies.
 #[test]
-fn a_linked_opacity_mask_keeps_one_shadow_around_a_groups_copies() {
+fn each_copy_of_a_group_with_an_opacity_mask_carries_the_shadow() {
     let effects = || vec![shadow(10.0, 0.0, 4.0), transform(json!({"moveH": 100, "copies": 2}))];
     for (name, g) in [("group", group(255, vec![square(256, vec![])], effects())), ("Shaper group", shaper(250, effects()))] {
-        for (linked, outer, shadows) in [(true, 2, 1), (false, 1, 3)] {
-            let mut g = g.clone();
-            let mask = vectorcraft_doc::OpacityMask { linked, ..vectorcraft_doc::OpacityMask::new(square(260, vec![]), true) };
-            g.extras_mut().mask = Some(Box::new(mask));
-            assert_eq!(crate::outer_effects(&g).len(), outer, "{name}, linked {linked}");
+        for linked in [true, false] {
+            let what = format!("{name}, linked {linked}");
+            let g = masked_by_square(g.clone(), linked);
+            assert_eq!(crate::outer_effects(&g).len(), 1, "{what}");
             let art = crate::evaluate_container(None, &g).unwrap();
-            assert_eq!(raster_effects(&art.appearance.effects).len(), usize::from(linked), "{name}, linked {linked}: around the copies");
-            assert_eq!(shadows_in(&art).len(), shadows, "{name}, linked {linked}");
+            assert!(raster_effects(&art.appearance.effects).is_empty(), "{what}: around the copies");
+            assert!(near(&shadows_in(&art), &[(10.0, 0.0); 3]), "{what}: {:?}", shadows_in(&art));
+            let b = baked(g);
+            assert!(near(&shadows_in(&b), &[(10.0, 0.0); 3]), "{what}, baked: {:?}", shadows_in(&b));
+            assert!(rects_close(&[mask_bounds(&b).unwrap()], &[Rect::new(0.0, 0.0, 50.0, 50.0)]), "{what}, baked: {:?}", mask_bounds(&b));
         }
     }
+}
+
+/// Each copy of a path, an image, a symbol instance or a live object with an opacity mask, linked or
+/// unlinked, carries the shadow listed before its copying Transform effect, scaled with that copy. A
+/// baked path keeps its one mask where it is, around all the copies.
+#[test]
+fn each_copy_of_an_object_with_an_opacity_mask_carries_the_shadow() {
+    let effects = || vec![shadow(10.0, 0.0, 4.0), transform(json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1}))];
+    let want = [(20.0, 0.0), (10.0, 0.0)];
+    let (placed, art) = instance(262, effects());
+    let mut objects = vec![("path", square(261, effects()), None), ("instance", placed, Some(art)), ("image", image(263, effects()), None)];
+    objects.extend(live_objects("with-an-opacity-mask", &effects()).into_iter().map(|(kind, n)| (kind, n, None)));
+    for (name, n, symbol) in objects {
+        for linked in [true, false] {
+            let what = format!("{name}, linked {linked}");
+            let n = masked_by_square(n.clone(), linked);
+            assert!(crate::copies_carry_raster(&n), "{what}");
+            assert_eq!(crate::outer_effects(&n).len(), 1, "{what}");
+            let drawn = shadows_in(&crate::reshape(None, &n, symbol.as_ref()).unwrap());
+            assert!(near(&drawn, &want), "{what}: {drawn:?}");
+        }
+    }
+    let n = masked_by_square(square(261, effects()), true);
+    let expanded = expand_outlined(None, &n, None).unwrap();
+    assert!(near(&shadows_in(&expanded), &want), "expanded: {:?}", shadows_in(&expanded));
+    let b = baked(n);
+    assert!(near(&shadows_in(&b), &want), "baked: {:?}", shadows_in(&b));
+    assert!(rects_close(&[mask_bounds(&b).unwrap()], &[Rect::new(0.0, 0.0, 50.0, 50.0)]), "baked: {:?}", mask_bounds(&b));
+}
+
+/// The Transform effect of a group moves the copies of a member with their shadows and the member's
+/// linked opacity mask, and leaves an unlinked mask where it is.
+#[test]
+fn a_group_moves_the_copies_of_a_masked_member_with_their_shadows() {
+    let effects = || vec![shadow(10.0, 0.0, 4.0), transform(json!({"moveH": 100, "copies": 1}))];
+    for (linked, at) in [(true, 30.0), (false, 0.0)] {
+        let member = masked_by_square(square(264, effects()), linked);
+        let g = group(265, vec![member], vec![transform(json!({"moveH": 30}))]);
+        let art = node_in(&crate::evaluate_container(None, &g).unwrap(), 264);
+        assert!(near(&shadows_in(&art), &[(10.0, 0.0); 2]), "linked {linked}: {:?}", shadows_in(&art));
+        let bounds = [art.geometric_bounds().unwrap(), mask_bounds(&art).unwrap()];
+        let want = [Rect::new(30.0, 0.0, 180.0, 50.0), Rect::new(at, 0.0, at + 50.0, 50.0)];
+        assert!(rects_close(&bounds, &want), "linked {linked}: {bounds:?}, not {want:?}");
+    }
+}
+
+/// The Crop Marks of an object with a linked opacity mask go around all its copies, and each copy in the
+/// object that is drawn inside them carries the shadow. Use Preview Bounds measures the object so, a path
+/// and a group: the copy at 200 % is 75..175 across, and its shadow is 20 pt to its right.
+#[test]
+fn each_copy_of_a_masked_object_with_crop_marks_is_drawn_and_measured_with_the_shadow() {
+    let copying = || transform(json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1}));
+    let lists = [vec![crop_marks(), shadow(10.0, 0.0, 0.0), copying()], vec![shadow(10.0, 0.0, 0.0), copying(), crop_marks()]];
+    for (i, effects) in lists.into_iter().enumerate() {
+        for n in [square(266, effects.clone()), group(266, vec![square(267, vec![])], effects)] {
+            let what = format!("list {i}, group {}", n.children().is_some());
+            let n = masked_by_square(n, true);
+            assert!(!crate::copies_carry_raster(&n), "{what}: the marks are around all the copies");
+            let unmarked = crate::without_outer_crop_marks(&n);
+            assert!(!crate::has_crop_marks(&unmarked), "{what}");
+            assert!(crate::copies_carry_raster(&unmarked), "{what} without its marks");
+            let art = crate::crop_marks_art(None, &n).unwrap();
+            assert_eq!(mask_bounds(&art), mask_bounds(&n), "{what}: the mask is around the object and its marks");
+            let object = art.children().and_then(|members| members.first()).unwrap();
+            assert!(object.extras().mask.is_none(), "{what}");
+            let drawn = shadows_in(&evaluated(object));
+            assert!(near(&drawn, &[(20.0, 0.0), (10.0, 0.0)]), "{what}: {drawn:?}");
+            let mut d = Document::new(800.0, 800.0);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, n).unwrap();
+            let seen = crate::preview::bounds_of(&d, &[NodeId(266)], true).unwrap();
+            assert!(rects_close(&[seen], &[Rect::new(0.0, -25.0, 195.0, 75.0)]), "{what}, measured: {seen:?}");
+        }
+    }
+}
+
+/// Crop Marks after the copies of a group with a linked opacity mask go around the group's own fill as its
+/// own turn draws it on each copy: 0..50 across, and 75..175 across and -25..75 down.
+#[test]
+fn crop_marks_of_a_masked_group_go_around_its_reshaped_fill_on_each_copy() {
+    let copying = transform(json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1}));
+    let effects = vec![shadow(10.0, 0.0, 0.0), copying, crop_marks()];
+    let n = with_row(group(268, vec![square(269, vec![])], effects), false, vec![transform(json!({"rotate": 45}))]);
+    let (first, second) = (25.0 * std::f64::consts::SQRT_2, 50.0 * std::f64::consts::SQRT_2);
+    let all = Rect::new(25.0 - first, 25.0 - second, 125.0 + second, 25.0 + second);
+    let d = Document::new(800.0, 800.0);
+    let marks = marks_in(&crate::crop_marks_art(Some(&d), &masked_by_square(n, true)).unwrap());
+    assert!(rects_close(&marks, &[framed(all, 1.0)]), "{marks:?}, not around {all:?}");
 }
 
 /// The evaluated art of a Shaper group with no raster effect holds only what is drawn and is no
@@ -7327,9 +7429,9 @@ fn a_live_object_keeps_its_shadow_when_the_first_copy_reservation_fails() {
 
 /// A live object without a raster effect before its copies draws them as the plain group does, with a
 /// shadow listed after the Transform effect once around them. One whose Transform effect makes no
-/// copies, or that has a linked opacity mask, visible Crop Marks or Vector Halftone, a visible
-/// Rasterize effect or color adjustment before the copies, or a visible 3D effect after them, keeps
-/// its shadow around all of its art. Hidden ones do not count.
+/// copies, or that has visible Crop Marks or Vector Halftone, a visible Rasterize effect or color
+/// adjustment before the copies, or a visible 3D effect after them, keeps its shadow around all of its
+/// art. Hidden ones do not count.
 #[test]
 fn a_live_object_without_raster_effects_before_its_copies_keeps_the_others_around_them() {
     let copied = || transform(json!({"moveH": 100, "copies": 1}));
@@ -7358,11 +7460,6 @@ fn a_live_object_without_raster_effects_before_its_copies_keeps_the_others_aroun
                 assert_eq!(crate::copies_carry_raster(&n), !visible, "{kind}, {id} after the copies, visible {visible}");
             }
         }
-    }
-    for (kind, mut n) in live_objects("without-raster-effects", &[shadow(10.0, 0.0, 0.0), copied()]) {
-        assert!(crate::copies_carry_raster(&n), "{kind}");
-        n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(430, vec![]), true)));
-        assert!(!crate::copies_carry_raster(&n), "{kind} with a linked mask");
     }
 }
 
@@ -7452,17 +7549,173 @@ fn copies_of_area_type_in_perspective_leave_its_frame_out() {
     assert_eq!(painted(vec![shadow(10.0, 0.0, 4.0), copies()]), (plain, 2), "the letters alone, with a shadow on each copy");
 }
 
-/// Type with a fill whose own geometry effects reshape it keeps one set of raster effects around
-/// all the copies.
+/// Each copy of type with a fill whose own geometry effects reshape it carries the shadow listed before
+/// the copies. In perspective, one shadow goes around all of them.
 #[test]
-fn type_with_a_reshaped_fill_keeps_one_shadow_around_its_copies() {
+fn each_copy_of_type_with_a_reshaped_fill_carries_the_shadow() {
     let effects = vec![shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 100, "copies": 1}))];
-    let mut filled = type_node(98, effects.clone());
+    let mut filled = type_node(98, effects);
     filled.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer {
         effects: vec![fx("path.offsetPath", json!({"offset": 2}))],
         ..vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK))
     }));
-    assert_eq!(crate::outer_effects(&filled).len(), 2);
+    assert_eq!(crate::outer_effects(&filled).len(), 1);
+    assert_eq!(crate::outer_effects(&in_perspective(filled.clone())).len(), 2, "in perspective");
+    if !fonts() {
+        eprintln!("the drawn type skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+        return;
+    }
+    let art = crate::reshape(None, &filled, None).unwrap();
+    assert!(near(&shadows_in(&art), &[(10.0, 0.0); 2]), "{:?}", shadows_in(&art));
+}
+
+/// The box of each path that is painted in `art`, from left to right.
+fn painted_boxes(art: &Node) -> Vec<Rect> {
+    let mut boxes = vec![];
+    art.walk(&mut |m| {
+        let painted = m.children().is_none() && !m.appearance.items.is_empty();
+        boxes.extend(m.geometric_bounds().filter(|_| painted));
+    });
+    boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    boxes
+}
+
+/// Each copy of a path or compound path whose fill has geometry effects of its own carries the shadow
+/// listed before the copies, and those effects reshape the fill of each copy about that copy: drawn,
+/// baked and measured with Use Preview Bounds.
+#[test]
+fn each_copy_of_a_path_with_a_reshaped_fill_carries_the_shadow() {
+    let copying = || vec![shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 100, "copies": 1}))];
+    let turned = 25.0 * (std::f64::consts::SQRT_2 - 1.0);
+    let rows = [("offset", fx("path.offsetPath", json!({"offset": 10})), 10.0), ("turn", transform(json!({"rotate": 45})), turned)];
+    for (what, row, more) in rows {
+        let mut path = square(501, copying());
+        path.appearance.items[0].effects_mut().push(row);
+        let part = Node::path(NodeId(502), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default());
+        let mut compound = Node::new(NodeId(501), NodeKind::Compound { children: vec![Arc::new(part)], rule: FillRule::NonZero });
+        compound.appearance = path.appearance.clone();
+        for (kind, n) in [("path", path), ("compound path", compound)] {
+            let what = format!("{kind}, {what}");
+            assert!(crate::copies_carry_raster(&n), "{what}");
+            assert_eq!(crate::outer_effects(&n).len(), 1, "{what}");
+            let drawn = shadows_in(&crate::reshape(None, &n, None).unwrap());
+            assert!(near(&drawn, &[(10.0, 0.0); 2]), "{what}: {drawn:?}");
+            let b = baked(n.clone());
+            assert!(near(&shadows_in(&b), &[(10.0, 0.0); 2]), "{what}, baked: {:?}", shadows_in(&b));
+            let boxes = painted_boxes(&b);
+            let want = [Rect::new(-more, -more, 50.0 + more, 50.0 + more), Rect::new(100.0 - more, -more, 150.0 + more, 50.0 + more)];
+            assert!(rects_close(&boxes, &want), "{what}, baked: {boxes:?}");
+            let mut d = Document::new(400.0, 400.0);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, n).unwrap();
+            let seen = crate::preview::bounds_of(&d, &[NodeId(501)], true).unwrap();
+            assert!(rects_close(&[seen], &[Rect::new(-more, -more, 160.0 + more, 50.0 + more)]), "{what}, measured: {seen:?}");
+        }
+    }
+}
+
+/// Each copy of a path whose stroke has a Transform effect of its own carries the shadow listed before the
+/// copies, and that effect moves the stroke of each copy after the copy is placed: drawn and baked.
+#[test]
+fn each_copy_of_a_path_with_a_reshaped_stroke_carries_the_shadow() {
+    let effects = vec![shadow(10.0, 0.0, 0.0), transform(json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1}))];
+    let n = one_row(square(507, effects), true, vec![transform(json!({"moveH": 5}))]);
+    assert!(crate::copies_carry_raster(&n));
+    let b = baked(n.clone());
+    for (how, art) in [("drawn", crate::reshape(None, &n, None).unwrap()), ("baked", b.clone())] {
+        assert!(near(&shadows_in(&art), &[(20.0, 0.0), (10.0, 0.0)]), "{how}: {:?}", shadows_in(&art));
+    }
+    let boxes = painted_boxes(&b);
+    assert!(rects_close(&boxes, &[Rect::new(5.0, 0.0, 55.0, 50.0), Rect::new(80.0, -25.0, 180.0, 75.0)]), "{boxes:?}");
+}
+
+/// The own Transform effect of a fill turns each copy that carries a shadow after the copy is stretched,
+/// with and without Transform Patterns or Scale Strokes & Effects.
+#[test]
+fn a_fills_own_transform_turns_each_stretched_copy_that_carries_a_shadow() {
+    let half = |w: f64, h: f64| (w + h) * std::f64::consts::FRAC_1_SQRT_2;
+    for option in [json!({"rotate": 45}), json!({"rotate": 45, "patterns": true}), json!({"rotate": 45, "strokes": true})] {
+        let what = option.to_string();
+        let mut n = square(506, vec![shadow(10.0, 0.0, 0.0), transform(json!({"scaleH": 300, "moveH": 200, "copies": 1}))]);
+        n.appearance.items[0].effects_mut().push(transform(option));
+        let boxes = painted_boxes(&baked(n));
+        assert_eq!(boxes.len(), 2, "{what}: {boxes:?}");
+        for (b, side) in boxes.iter().zip([half(50.0, 50.0), half(150.0, 50.0)]) {
+            assert!((b.width() - side).abs() < 0.05 && (b.height() - side).abs() < 0.05, "{what}: {b:?}, not {side}");
+        }
+    }
+}
+
+/// Zig Zag after the 101 copies of a path that carry a shadow is left out when the copies that the
+/// fill's own Transform effect makes of each denser path pass the effect budget, and runs otherwise.
+#[test]
+fn an_effect_after_copies_that_carry_a_shadow_counts_what_a_paths_own_fill_makes() {
+    let ridges = || fx("distort.zigZag", json!({"size": 1, "ridges": 8, "points": "corner"}));
+    let square_anchors = shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)).anchor_count();
+    for (own, runs) in [(100, true), (1000, false)] {
+        let mut n = square(507, vec![shadow(1.0, 0.5, 0.0), transform(json!({"moveV": 60, "copies": 100})), ridges()]);
+        n.appearance.items[0].effects_mut().push(transform(json!({"moveH": 1, "copies": own})));
+        let art = crate::reshape(None, &n, None).unwrap();
+        assert_eq!(shadows_in(&art).len(), 101, "{own}: every copy, with its shadow");
+        let mut anchors = vec![];
+        art.walk(&mut |m| anchors.extend(m.path_data().map(|path| path.anchor_count())));
+        assert_eq!(anchors, vec![if runs { square_anchors * 9 } else { square_anchors }; 101], "{own}");
+    }
+}
+
+/// Convert to Rectangle on a fill draws one rectangle around the copies that a Transform effect before the
+/// shadow makes, in each copy that carries the shadow: baked and expanded.
+#[test]
+fn expand_appearance_keeps_earlier_copies_together_for_a_fills_geometry_effect() {
+    let mut n =
+        square(508, vec![transform(json!({"moveH": 100, "copies": 1})), shadow(10.0, 0.0, 0.0), transform(json!({"moveV": 100, "copies": 1}))]);
+    n.appearance.items[0].effects_mut().push(fx("convertToShape.rectangle", json!({"relative": true, "extraW": 0, "extraH": 0})));
+
+    let expanded = expand_outlined(None, &n, None).unwrap();
+    let mut expanded_boxes = vec![];
+    expanded.walk(&mut |piece| {
+        if piece.children().is_none() {
+            let baked_piece = crate::bake_type_appearance(None, piece);
+            expanded_boxes.extend(painted_boxes(baked_piece.as_ref().unwrap_or(piece)));
+        }
+    });
+    let mut baked_boxes = painted_boxes(&baked(n));
+    baked_boxes.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+    expanded_boxes.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+
+    let want = [Rect::new(0.0, 0.0, 150.0, 50.0), Rect::new(0.0, 100.0, 150.0, 150.0)];
+    assert!(rects_close(&baked_boxes, &want), "baked: {baked_boxes:?}");
+    assert!(rects_close(&expanded_boxes, &want), "expanded: {expanded_boxes:?}");
+}
+
+/// The geometry effects of a member's own fill run before those of the group around it, also when each
+/// copy of the member carries a shadow: the group doubles the offset fills.
+#[test]
+fn a_group_scales_the_reshaped_fills_of_a_members_copies() {
+    let mut member = square(503, vec![shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 100, "copies": 1}))]);
+    member.appearance.items[0].effects_mut().push(fx("path.offsetPath", json!({"offset": 10})));
+    let g = group(504, vec![member], vec![doubled()]);
+    let art = crate::evaluate_container(None, &g).unwrap();
+    let boxes = painted_boxes(&art);
+    assert_eq!(boxes.len(), 2);
+    assert!(boxes.iter().all(|b| (b.width() - 140.0).abs() < 0.05 && (b.height() - 140.0).abs() < 0.05), "{boxes:?}");
+    assert_eq!(shadows_in(&art).len(), 2, "one shadow for each copy");
+}
+
+/// With Crop Marks, one shadow stays around all the copies of an object whose fill has geometry effects of
+/// its own, also in the object that is drawn inside the marks.
+#[test]
+fn crop_marks_keep_one_shadow_around_the_copies_of_a_path_with_a_reshaped_fill() {
+    let mut n = square(505, vec![shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 100, "copies": 1})), crop_marks()]);
+    n.appearance.items[0].effects_mut().push(fx("path.offsetPath", json!({"offset": 10})));
+    assert!(!crate::copies_carry_raster(&n));
+    let mut d = Document::new(400.0, 400.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n.clone()).unwrap();
+    let art = crate::crop_marks_art(Some(&d), &n).unwrap();
+    let object = art.children().and_then(|members| members.first()).unwrap();
+    assert!(!crate::has_crop_marks(object));
+    assert_eq!(crate::outer_effects(object).len(), 2, "the shadow stays with the effects around the copies");
 }
 
 /// Type whose own fill's Transform effect makes copies is drawn as its outlines, and each copy
@@ -7669,7 +7922,8 @@ fn each_copy_of_type_an_image_or_a_symbol_instance_carries_its_fills_shadow() {
 
 /// The copies of an object's solids carry its shadow or SVG filter when a Transform effect listed
 /// after both the 3D effect and the shadow or filter makes them, and the object's effects tell what
-/// its built solids do. Crop Marks are drawn above all the solids, so the copies have none.
+/// its built solids do, with a linked opacity mask too. Crop Marks are drawn above all the solids, so the
+/// copies have none.
 #[test]
 fn an_objects_effects_tell_whether_its_copied_solids_carry_its_shadow() {
     let solid = || fx("threeD.extrude", json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0}));
@@ -7697,7 +7951,8 @@ fn an_objects_effects_tell_whether_its_copied_solids_carry_its_shadow() {
         let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
         let path = Node::path(NodeId(7), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
         let group = Node::group(NodeId(8), vec![Arc::new(path.clone())]);
-        for (kind, mut n) in [("a path", path), ("a group", group)] {
+        let masked = masked_by_square(path.clone(), true);
+        for (kind, mut n) in [("a path", path), ("a group", group), ("a path with a linked opacity mask", masked)] {
             n.appearance.effects = effects.clone();
             assert_eq!(crate::solids_may_carry_raster(&n), carries, "{kind}, {what}");
             let (art, around) = crate::finish_solids(None, crate::solid_art(&n).unwrap_or_else(|| Node::group(NodeId(9), vec![])));

@@ -10395,12 +10395,12 @@ the shape of an earlier merge, also after an original shape has moved.
 When a Shaper Group's own Transform effect makes copies, each copy holds the faces and strokes the group draws and
 carries the raster effects listed before that effect, such as Drop Shadow. A group with a fill or stroke of its own and a
 geometry effect listed after the copies keeps one set of raster effects around all of them instead. So does a group with
-a visible Rasterize effect also listed before that Transform effect, and one with a linked opacity mask,
+a visible Rasterize effect also listed before that Transform effect, and one with
 Vector Halftone, a live-effect plug-in that paints (also one on a fill or stroke of the group's own), a
 perspective, or both Crop Marks and a painted fill or stroke with geometry effects of its own. The copies of the
 solids that a 3D effect of the group or of any other object draws carry
 those raster effects too, and each shadow is drawn once. On any object with a 3D effect, a visible Rasterize
-effect also listed before that Transform effect, a linked opacity mask, or a live-effect plug-in
+effect also listed before that Transform effect or a live-effect plug-in
 that paints listed after the 3D effect keeps one set of raster effects around all the copies of the solids instead. The
 group's
 Pathfinder effects combine those faces and strokes and leave the original shapes out. `effect.expandAppearance` on a
@@ -10427,7 +10427,7 @@ opacity masks and inline graphics in type do not change the areas.
 
 A geometry effect on an Intertwine group itself reshapes the objects and the parts drawn over others together, as it does
 in the plain group Object › Expand makes. The group's raster effects draw around all of that art, but each copy that a
-Transform effect makes carries the ones listed before that effect, unless the group has a linked opacity mask, visible
+Transform effect makes carries the ones listed before that effect, unless the group has visible
 Crop Marks, a visible Vector Halftone or a visible live-effect plug-in that paints, a visible 3D effect listed after that
 Transform effect, or a visible Rasterize effect or
 color adjustment, such as Brightness/Contrast, also listed before that Transform effect. Expand Appearance and vector
@@ -11558,7 +11558,7 @@ already walks Image Trace. Short agent entry points:
   path in each copy, except that a painted row with a Transform effect that has Random on becomes the art it draws; the
   command is refused when that row's effects cannot be applied in full. Copies carry no raster effect when
   none is visible before the Transform effect or on a painted row, when a visible Rasterize effect is listed before it, or on a
-  shape with a linked opacity mask, a 3D effect, Vector Halftone, a live-effect plug-in that paints
+  shape with both a linked opacity mask and Crop Marks, a 3D effect, Vector Halftone, a live-effect plug-in that paints
   (also one on a painted row), a perspective, or both Crop Marks and a painted row with geometry effects of its own.
   The brush art then goes
   around all of such copies at once, and the shape stays editable. When Transform Patterns or Scale Strokes & Effects
@@ -17447,11 +17447,11 @@ directly and names it by its `id`; an `xml` that isn't one such filter is an err
 or group's own Transform effect with copies is drawn on each copy, its user space moved, turned, reflected and scaled
 with the copy; one listed after it is drawn once around all the copies. A copy's filter `scale` stops at 0.001 and
 1000, so a filter with `scale` 600 on a 200% copy runs at 1000. One filter runs around all the copies instead when the
-object has a linked opacity mask, a 3D effect on a fill or stroke or listed after the Transform effect,
-Vector Halftone, or a painted fill or stroke with
-geometry effects of its own; when a path, group, layer, blend, envelope, repeat, gradient mesh, Intertwine group or
-placed document has a live-effect plug-in that paints; when an effect that copies
-do not carry is also listed before the Transform effect (a color adjustment there recolors all the copies once, and each
+object has a 3D effect on a fill or stroke or listed after the Transform effect,
+or Vector Halftone; when an image, a symbol instance, type with inline graphics or in perspective, or a path,
+compound path or type with Crop Marks has a painted fill or stroke with geometry effects of its own; when a path, group, layer, blend, envelope,
+repeat, gradient mesh, Intertwine group or placed document has a live-effect plug-in that paints; when an effect that
+copies do not carry is also listed before the Transform effect (a color adjustment there recolors all the copies once, and each
 still has its filter, except on a blend, envelope, repeat, gradient mesh, Intertwine group or placed document, where one
 filter runs around the copies); when type or a symbol instance in perspective has Crop Marks listed there; when a blend,
 envelope, repeat, gradient mesh, Intertwine group or placed document has Crop Marks; and on a Shaper Group with a
