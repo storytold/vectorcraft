@@ -4038,8 +4038,9 @@ fn a_shaper_group_in_stored_art_follows_the_new_route_of_its_connector() {
     let dot = made(s.execute("symbol.new", &json!({"name": "Dot", "ids": [square.0]})).unwrap());
     let frame = rect(&mut s, 30.0, 10.0, 30.0, 60.0);
     let wire = wire_to_right(&mut s, [20, 40], dot);
-    // The scribble takes the face above the connector away.
-    let scribble = json!({"points": [[35, 15], [55, 30]], "ids": [frame.0, wire.0]});
+    // The scribble takes the face above the connector away. It ends 2 pt above the connector, within its
+    // tolerance: an object that a scribble does not come near stays out of the group.
+    let scribble = json!({"points": [[35, 15], [55, 38]], "ids": [frame.0, wire.0]});
     let shaper = made(s.execute("shaper.scribble", &scribble).unwrap());
     s.execute("symbol.new", &json!({"name": "Hub", "ids": [dot.0, shaper.0]})).unwrap();
     // The right end of the faces and strokes, which is that of the connector, and their ids.

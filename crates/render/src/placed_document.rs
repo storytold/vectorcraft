@@ -3281,8 +3281,8 @@ mod tests {
         }
     }
 
-    /// The stroke of a layer whose Preview is off reaches past the crop only where Layer Options do not count.
-    /// Measured for one of the two, both are remembered.
+    /// The shadow of a layer whose Preview is off reaches past the crop only where Layer Options do not count:
+    /// in outline, the layer draws without its effects. Measured for one of the two, both are remembered.
     #[test]
     fn what_a_layer_without_preview_draws_past_the_crop_is_remembered_for_layer_options() {
         use vectorcraft_color::{Color, Paint};
@@ -3297,7 +3297,8 @@ mod tests {
         let id = file.layers[0].id;
         file.insert(Some(id), 0, Node::path(NodeId(3), craft_geom::shapes::rectangle(frame), look)).unwrap();
         let layer = Arc::make_mut(&mut file.layers[0]);
-        layer.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0).into();
+        let params = serde_json::json!({"x": 14, "y": 10, "blur": 1, "opacity": 100});
+        layer.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
         let NodeKind::Layer { preview, .. } = &mut layer.kind else { panic!("a layer") };
         *preview = false;
         let art = Node::group(NodeId(90), vec![file.layers[0].clone()]);
@@ -3307,14 +3308,13 @@ mod tests {
         prime(&p, blob.bytes.clone(), (file, art, frame));
         let read = read_cached_file(&p, &blob.bytes).expect("the read");
         let mode = |options: bool| LayerMode { options, ..LayerMode::EXPORT }.enter();
-        let stroked = |past: PastBitmap| past.painted.is_some_and(|b| b.x1 > 43.0);
         {
             let _mode = mode(false);
-            assert!(stroked(past_bitmap(&p, &read)), "measured without Layer Options");
+            assert!(past_bitmap(&p, &read).painted.is_some_and(|b| b.x1 > 53.0), "measured without Layer Options");
         }
         for options in [false, true] {
             let _mode = mode(options);
-            assert_eq!(stroked(remembered_past(&p).unwrap()), !options, "remembered with Layer Options {options}");
+            assert_eq!(remembered_past(&p).unwrap().painted.is_some(), !options, "remembered with Layer Options {options}");
         }
     }
 
