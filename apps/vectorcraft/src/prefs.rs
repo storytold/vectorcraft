@@ -100,7 +100,7 @@ pub(crate) fn load_prefs(app: &mut VectorcraftApp, store: &SharedSettings<AppSet
     let ui = store.lock().get().ui.clone();
     app.ui = ui.sanitized();
     vectorcraft_ui_egui::prefs_dialog::restore(app);
-    vectorcraft_ui_egui::workspaces::sync_units(app);
+    vectorcraft_ui_egui::workspaces::sync_options(app);
 }
 
 /// The status message when none of the saved preferences could be read.

@@ -1199,7 +1199,7 @@ impl Session {
             tool_paints: self.tool_paints(!self.fill_active) || armed_for_tool,
             appearance_item: self.appearance_item(),
             constrain_angle: self.prefs.constrain_angle,
-            keyboard_increment: self.prefs.keyboard_increment,
+            keyboard_increment: self.keyboard_increment(),
             freeform_point: if self.tool.id() == "eyedropper" { self.pick_freeform_point() } else { self.selected_freeform_point() },
             raster_sample: self.prefs.eyedropper.sample_size,
             preview_bounds: self.prefs.use_preview_bounds,

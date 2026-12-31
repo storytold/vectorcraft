@@ -968,8 +968,8 @@ impl VectorcraftApp {
         prefs_dialog::apply_prefs_resets(self);
         // And an export preset deleted outside `Self::run` is applied nowhere.
         panels::asset_export::drop_deleted_presets(self);
-        // Interface state loaded or merged from another window this frame brings its workspace's units.
-        crate::workspaces::sync_units(self);
+        // Interface state loaded or merged from another window this frame brings its workspace's units and options.
+        crate::workspaces::sync_options(self);
         // Last, so the messages of this frame count as the start's while its work goes on.
         crate::start_notices::poll(self);
     }

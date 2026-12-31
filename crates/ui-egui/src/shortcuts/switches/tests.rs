@@ -253,6 +253,33 @@ fn a_command_that_sets_or_saves_a_held_view_setting_uses_its_own_value() {
     assert_eq!(app.ui.workspaces.records.values().map(|record| record.rulers).collect::<Vec<_>>(), [own]);
 }
 
+/// A workspace that sets Smart Guides saves its own value while a key inverts it, and the workspace left for another
+/// keeps that value too.
+#[test]
+fn a_workspace_with_a_held_view_setting_keeps_its_own_value() {
+    let row = held_view("view.smartGuides");
+    let (mut app, ctx) = app_with_f(&row);
+    assert!(app.ui.view.smart_guides);
+    app.run("window.workspace.setOptions", json!({"smartGuides": true})).unwrap();
+    fire(&mut app, &ctx, &row, FirePhase::Press);
+    assert!(!app.ui.view.smart_guides);
+    app.run("window.workspace.new", json!({"name": "Mine"})).unwrap();
+    assert_eq!(app.ui.workspaces.records.values().map(|record| record.options.smart_guides).collect::<Vec<_>>(), [Some(true)]);
+    fire(&mut app, &ctx, &row, FirePhase::Release);
+    fire(&mut app, &ctx, &row, FirePhase::Press);
+    assert!(!app.ui.view.smart_guides);
+    crate::workspaces::save_from_dialog(&mut app, "Mine").unwrap();
+    assert_eq!(app.ui.workspaces.records.values().map(|record| record.options.smart_guides).collect::<Vec<_>>(), [Some(true)]);
+    fire(&mut app, &ctx, &row, FirePhase::Release);
+    fire(&mut app, &ctx, &row, FirePhase::Press);
+    assert!(!app.ui.view.smart_guides);
+    app.run("window.workspace", json!({"name": "Painting"})).unwrap();
+    assert!(app.ui.view.smart_guides, "the shared value");
+    fire(&mut app, &ctx, &row, FirePhase::Release);
+    app.run("window.workspace", json!({"name": "Mine"})).unwrap();
+    assert!(app.ui.view.smart_guides, "the workspace's value");
+}
+
 #[test]
 fn a_batch_that_sets_a_held_preference_keeps_the_change() {
     let key = "selectInsideUnfilledShapes";

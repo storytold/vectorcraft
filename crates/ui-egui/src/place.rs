@@ -119,9 +119,9 @@ pub struct PlaceState {
     /// The Place dialog's lines about its files while they are read off the UI thread: the
     /// dialog's files, and the lines once they are read.
     reading_lines: Option<(Value, std::sync::mpsc::Receiver<Vec<String>>)>,
-    /// The destination canvas limit used for the current dialog's dimensions, even after the
+    /// The destination canvas limit and General unit used for the current dialog's dimensions, even after the
     /// worker completed.
-    line_limit: Option<f64>,
+    line_key: Option<(f64, vectorcraft_doc::Unit)>,
     /// The files of the loaded place cursor ask for their import options when clicked or dragged
     /// (the Place dialog loaded it with Show Import Options on).
     queue_asks: bool,
@@ -497,8 +497,8 @@ fn with_importer(mut file: Value, p: &Value) -> Value {
 /// Import Options set to `show` when given, else as last chosen.
 fn open_dialog(app: &mut VectorcraftApp, files: Vec<Value>, show: Option<bool>) {
     let Some(dialogs) = app.dialogs() else { return };
-    let units = app.session.active().map(|d| d.doc.units).unwrap_or_default();
-    let info = lines(app, &files, units);
+    let key = line_key(app);
+    let info = lines(app, &files, key);
     let one_object = app.session.active().is_some_and(|d| d.selection.objects.len() == 1);
     let linked: Vec<bool> = files.iter().map(|f| is_document_file(app, f)).collect();
     let options =
@@ -536,7 +536,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         }
         Some(_) => {
             app.place.reading_lines = None;
-            app.place.line_limit = None;
+            app.place.line_key = None;
             app.place.picked.clear();
         }
         None => {}
@@ -595,12 +595,16 @@ fn source(app: &VectorcraftApp, file: &Value) -> Option<Value> {
     Some(with_importer(json!({ "name": name, "dataBase64": vectorcraft_format::base64_encode(bytes) }), file))
 }
 
+/// The canvas limit and General unit used to read and format the Place dialog's dimensions.
+fn line_key(app: &VectorcraftApp) -> (f64, vectorcraft_doc::Unit) {
+    (app.session.active().map_or(vectorcraft_engine::MAX_COORD, |st| st.doc.coord_limit()), app.session.general_unit())
+}
+
 /// The Place dialog's line about each of `files`, read at once, or where the files the user places
 /// are read off the UI thread ([`crate::placing::available`]) on a thread of its own: the lines are
 /// then empty until [`fill_lines`] shows them.
-fn lines(app: &mut VectorcraftApp, files: &[Value], units: vectorcraft_doc::Unit) -> Vec<String> {
-    let limit = app.session.active().map_or(vectorcraft_engine::MAX_COORD, |st| st.doc.coord_limit());
-    app.place.line_limit = Some(limit);
+fn lines(app: &mut VectorcraftApp, files: &[Value], (limit, units): (f64, vectorcraft_doc::Unit)) -> Vec<String> {
+    app.place.line_key = Some((limit, units));
     app.place.reading_lines = None;
     if crate::placing::available(app) {
         let sources: Vec<Option<Value>> = files.iter().map(|f| source(app, f)).collect();
@@ -638,10 +642,9 @@ fn lines(app: &mut VectorcraftApp, files: &[Value], units: vectorcraft_doc::Unit
 /// The open Place dialog's lines `info` about its `files` once they have been read off the UI
 /// thread ([`lines`]) → whether they are still being read.
 pub(crate) fn fill_lines(app: &mut VectorcraftApp, files: &[Value], info: &mut Vec<String>) -> bool {
-    let limit = app.session.active().map_or(vectorcraft_engine::MAX_COORD, |st| st.doc.coord_limit());
-    if app.place.line_limit.is_some_and(|previous| previous != limit) {
-        let units = app.session.active().map(|st| st.doc.units).unwrap_or_default();
-        *info = lines(app, files, units);
+    let key = line_key(app);
+    if app.place.line_key.is_some_and(|previous| previous != key) {
+        *info = lines(app, files, key);
     }
     let Some((read_files, read)) = &app.place.reading_lines else { return false };
     if *read_files != json!(files) {
@@ -717,7 +720,7 @@ pub fn confirm(app: &mut VectorcraftApp, files: Vec<Value>, options: PlaceOption
     app.ui.place_link = link;
     app.ui.place_import_options = ask;
     app.place.reading_lines = None;
-    app.place.line_limit = None;
+    app.place.line_key = None;
     let r = match &sources[..] {
         [one] => {
             let mut p = one.clone();
@@ -1626,6 +1629,35 @@ pub fn control_bar_details(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> bool 
 #[cfg(test)]
 mod source_identity_tests {
     use super::*;
+
+    /// Place shows the effective General unit for both completed and pending reads.
+    #[test]
+    fn place_dimensions_follow_the_effective_general_unit() {
+        use vectorcraft_testkit::pdf::{PdfPage, pdf};
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"units": "Points"})).unwrap();
+        let bytes = pdf(&[PdfPage::new(72.0, 36.0, "0 g 0 0 10 10 re f")], None);
+        app.place.picked.push(("size.pdf".into(), bytes));
+        let files = [json!({"name": "size.pdf"})];
+        let key = line_key(&app);
+        let mut info = lines(&mut app, &files, key);
+        assert_eq!(info, ["PDF (72 pt × 36 pt)"]);
+
+        app.run("window.workspace.setOptions", json!({"general": "inches"})).unwrap();
+        assert!(!fill_lines(&mut app, &files, &mut info));
+        assert_eq!(info, ["PDF (1 in × 0.5 in)"]);
+
+        app.placing.off_the_ui_thread = true;
+        let key = line_key(&app);
+        info = lines(&mut app, &files, key);
+        assert_eq!(info, [""]);
+        app.run("window.workspace.setOptions", json!({"general": "millimeters"})).unwrap();
+        wait_lines(&mut app);
+        fill_lines(&mut app, &files, &mut info);
+        wait_lines(&mut app);
+        assert!(!fill_lines(&mut app, &files, &mut info));
+        assert_eq!(info, ["PDF (25.4 mm × 12.7 mm)"]);
+    }
 
     /// The OK of import options that a click of the cursor asked for runs within the roots the cursor was loaded
     /// in, unless its caller has roots; another place's OK runs as its caller does.

@@ -1158,9 +1158,9 @@ pub(crate) const KEY_ONLY_UI: [&str; 15] = [
 /// UI commands that only answer when they run with no params, so a click or a key press, which drops
 /// the answer, does nothing: nine queries (the lists of shortcuts, shortcut conflicts, toolbars,
 /// workspaces, tutorials, matching fonts, Quick Actions, printers and a printer's options), and the
-/// setters of the workspace's units, the Layers panel's Filter, the Color panel, the Color Wheel
+/// setters of the workspace's units and options, the Layers panel's Filter, the Color panel, the Color Wheel
 /// panel, the Retype panel's samples and the controls under the tools, each with a [`stand_in`].
-pub(crate) const UI_ANSWERS: [&str; 15] = [
+pub(crate) const UI_ANSWERS: [&str; 16] = [
     "shortcuts.list",
     "shortcuts.conflicts",
     "window.toolbar.list",
@@ -1171,6 +1171,7 @@ pub(crate) const UI_ANSWERS: [&str; 15] = [
     "print.printers",
     "print.printerOptions",
     "window.workspace.setUnits",
+    "window.workspace.setOptions",
     "ui.layersFilter",
     "ui.colorPanel",
     "ui.colorWheel",
@@ -1191,7 +1192,7 @@ pub(crate) const UI_ANSWERS: [&str; 15] = [
 /// Export As, the last two on their format; Export CSS asks where to write the CSS; Save Document
 /// runs File › Save; Edit Mockup shows the Mockup panel, which has its values; and Eyedropper
 /// Options opens the Eyedropper tool's options. The rest can't be given a shortcut, and stand in
-/// on a saved toolbar button: Set Workspace Units opens Workspace Options; Toolbar: Show Controls
+/// on a saved toolbar button: Set Workspace Units and Set Workspace Options open Workspace Options; Toolbar: Show Controls
 /// opens the All Tools drawer, whose Show section has the controls; and the settings of the Layers, Color, Color Wheel and Retype panels show their panel.
 pub(crate) fn stand_in(id: &str) -> Option<craft::keymap::CommandRef> {
     let (command, params) = match id {
@@ -1232,7 +1233,7 @@ pub(crate) fn stand_in(id: &str) -> Option<craft::keymap::CommandRef> {
         "document.save" => ("file.save", Value::Null),
         "object.mockup.set" => ("window.panel", json!({"panel": crate::panels::mockup::ID})),
         "eyedropper.setOptions" => ("tool.options", json!({"tool": "eyedropper"})),
-        "window.workspace.setUnits" => ("window.workspace.options", Value::Null),
+        "window.workspace.setUnits" | "window.workspace.setOptions" => ("window.workspace.options", Value::Null),
         "toolbar.show" => ("window.editToolbar", Value::Null),
         "ui.layersFilter" => ("window.panel", json!({"panel": "layers"})),
         "ui.colorPanel" => ("window.panel", json!({"panel": "color"})),
@@ -1702,6 +1703,18 @@ fn migrate_dialog_set(keymap: &mut Keymap, sets: &mut Profiles) {
     }
 }
 
+/// After deleting the set in use, select the shared set and copy its shortcuts to the dialog.
+/// If the shared set is missing, keep the default set selected by the deletion as the shared set.
+fn leave_deleted_set(keymap: &mut Keymap, sets: &mut Profiles, shared: &mut String, before: &[String]) {
+    if sets.names(&BUILTINS).len() >= before.len() {
+        return;
+    }
+    if sets.select(shared, &BUILTINS).is_err() {
+        sets.active_name(&BUILTINS).clone_into(shared);
+    }
+    keymap.set_overrides(sets.active_overrides(&BUILTINS).clone());
+}
+
 /// Keyboard Shortcuts for this pass, while it is open: the review or the set waiting for it, the
 /// dialog, and what it reports.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
@@ -1759,9 +1772,13 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         )))
     });
     read_keyed_value_commands(keymap);
+    let names = sets.names(&BUILTINS);
     let before_show = sets.active_name(&BUILTINS).to_string();
     let outcome = with_env(ui, |env| env.words = words, |ui| dialog(keymap, sets, hold, &options).show(ui, state)).outcome;
     if sets.active_name(&BUILTINS) != before_show {
+        if let Some(shared) = &mut app.ui.shared_options.shortcut_set {
+            leave_deleted_set(keymap, sets, shared, &names);
+        }
         migrate_dialog_set(keymap, sets);
     }
     // Keep Both of a newer default is written into the set. A set chosen or imported in this pass is pinned in the next.
@@ -1782,6 +1799,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     if state.is_open() {
         app.shortcuts_dialog = Some(current);
     }
+    crate::workspaces::options::follow_renamed_set(&mut app.ui, &names);
     match outcome {
         Some(Outcome::Ok) => {
             if let Err(e) = save_hold_setting(app, &setting) {
@@ -1902,7 +1920,7 @@ fn text_param(p: &Value, key: &str) -> Result<Option<String>, String> {
 }
 
 /// The commands that change the sets wait while Keyboard Shortcuts is open: it edits them.
-fn dialog_closed(app: &VectorcraftApp) -> Result<(), String> {
+pub(crate) fn dialog_closed(app: &VectorcraftApp) -> Result<(), String> {
     if app.shortcuts_dialog.is_some() { Err("Keyboard Shortcuts is open: change the shortcuts there".into()) } else { Ok(()) }
 }
 
@@ -2408,13 +2426,20 @@ fn select_set(app: &mut VectorcraftApp, name: &str) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
-/// `shortcuts.preset {name}`: a built-in set becomes the one in use.
+/// `shortcuts.preset {name}`: selects a built-in set or keeps the set in use in place of a missing set.
 fn preset(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let name = text_param(p, "name")?;
-    match name.as_deref().map(set_name).filter(|n| PRESETS.contains(n)) {
-        Some(n) => select_set(app, n),
-        None => Err(format!("unknown preset (one of {})", PRESETS.join(", "))),
+    let name = name.as_deref().map(set_name);
+    let replaces_missing =
+        name == Some(app.ui.shortcut_sets.active_name(&BUILTINS)) && crate::workspaces::options::missing_shortcut_set(&app.ui).is_some();
+    let Some(name) = name.filter(|n| replaces_missing || PRESETS.contains(n)) else {
+        return Err(format!("unknown preset (one of {})", PRESETS.join(", ")));
+    };
+    let result = select_set(app, name)?;
+    if replaces_missing {
+        app.ui.workspace_options.shortcut_set = Some(name.to_owned());
     }
+    Ok(result)
 }
 
 /// `shortcuts.export {path?}`: the set in use as craft-keymap JSON, written to `path` or a picked
@@ -2622,6 +2647,34 @@ mod tests {
     /// Overrides of entry keys, in VectorCraft's spelling.
     fn overrides(entries: Value) -> Overrides {
         stored::from_value(entries)
+    }
+
+    /// Deleting the set in use puts the shared set in use. Deleting the shared set next puts the default set in use
+    /// and keeps the workspace's configured name.
+    #[test]
+    fn a_deleted_workspace_set_leaves_the_shared_one_in_use() {
+        let bindings = overrides(json!({"object.group": "F8"}));
+        let mut shared = "Shared".to_owned();
+        let mut sets = Profiles::default();
+        sets.save_as(&shared, bindings.clone(), &BUILTINS).unwrap();
+        sets.save_as("Own", Overrides::new(), &BUILTINS).unwrap();
+        let mut keymap = keymap_with(Overrides::new());
+        let before = sets.names(&BUILTINS);
+        sets.rename("Own", "Mine", &BUILTINS).unwrap();
+        leave_deleted_set(&mut keymap, &mut sets, &mut shared, &before);
+        assert_eq!((sets.active_name(&BUILTINS), keymap.overrides()), ("Mine", &Overrides::new()));
+        sets.delete("Mine", &BUILTINS).unwrap();
+        leave_deleted_set(&mut keymap, &mut sets, &mut shared, &before);
+        assert_eq!((sets.active_name(&BUILTINS), keymap.overrides(), shared.as_str()), ("Shared", keymap_with(bindings).overrides(), "Shared"));
+        let before = sets.names(&BUILTINS);
+        sets.delete("Shared", &BUILTINS).unwrap();
+        leave_deleted_set(&mut keymap, &mut sets, &mut shared, &before);
+        assert_eq!((sets.active_name(&BUILTINS), shared.as_str()), (PRESETS[0], PRESETS[0]));
+        assert_eq!(keymap.overrides(), sets.active_overrides(&BUILTINS));
+        let mut ui = crate::UiState { shortcut_sets: sets, ..Default::default() };
+        ui.workspace_options.shortcut_set = Some("Mine".to_owned());
+        ui.shared_options.shortcut_set = Some(shared);
+        assert_eq!(crate::workspaces::options::current(&ui).shortcut_set.as_deref(), Some("Mine"));
     }
 
     /// A valid set padded past the shared file limit must not become acceptable after JSON
@@ -3762,7 +3815,15 @@ mod tests {
             assert_eq!(default_of(id), None, "{id}");
         }
         // The settings that only a toolbar button stands in for can't be given a shortcut at all.
-        for id in ["window.workspace.setUnits", "toolbar.show", "ui.layersFilter", "ui.colorPanel", "ui.colorWheel", "retype.preview"] {
+        for id in [
+            "window.workspace.setUnits",
+            "window.workspace.setOptions",
+            "toolbar.show",
+            "ui.layersFilter",
+            "ui.colorPanel",
+            "ui.colorWheel",
+            "retype.preview",
+        ] {
             assert!(entry(id).is_none(), "{id}");
             assert!(stand_in(id).is_some(), "{id}");
         }
