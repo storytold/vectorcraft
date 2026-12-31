@@ -452,6 +452,7 @@ impl VectorcraftApp {
     }
 
     /// [`Self::with_automation_roots`] for an app that stays where it is.
+    /// `None` leaves the roots that are in force.
     pub fn set_automation_roots(&mut self, roots: Option<Arc<AutomationRoots>>) {
         let Some(roots) = roots else { return };
         self.automation_roots = Some(roots);

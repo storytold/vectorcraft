@@ -672,8 +672,8 @@ mod tests {
         assert_eq!(name("ui"), "ui");
     }
 
-    /// The stack of the thread that the window runs on in the test below. On Windows the first thread reserves 1 MB by
-    /// default, and the event loop and the graphics driver take their share of it.
+    /// The stack size of the thread the window runs on in the test below. This limit is well under the 1 MB that a
+    /// Windows program reserves for its first thread by default and far under the 8 MB the app reserves.
     const WINDOW_STACK: usize = 640 << 10;
 
     /// The window starts, draws a document with its usual panels, saves the preferences and reads them again on a small
@@ -716,6 +716,8 @@ mod tests {
             let (_, _, again) = start();
             assert_eq!(again.ui.help_bar, app.ui.help_bar, "the next start reads the change");
             assert_ne!(again.ui.help_bar, AppSettings::default().ui.help_bar);
+            let without_store = start_app(Session::new(), Services::default(), None);
+            assert_eq!(without_store.ui.help_bar, AppSettings::default().ui.help_bar);
         };
         std::thread::scope(|s| std::thread::Builder::new().stack_size(WINDOW_STACK).spawn_scoped(s, window).unwrap().join().unwrap());
     }
