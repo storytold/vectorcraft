@@ -1947,6 +1947,35 @@ fn a_variable_read_just_before_a_function_body_closes_ends_the_own_save_as() {
     }
 }
 
+/// Each script writes a file on the line given, by a receiver found in another way.
+#[test]
+fn writes_are_found_through_each_form_of_receiver() {
+    let cases: [(&str, usize); _] = [
+        ("var f = new File(p), d = {saveAs: function () {}};\nthis.d['saveAs'] = app.activeDocument.saveAs;\nd.saveAs(f);\n", 3),
+        ("var f = new File(p), d;\nchoose();\nd.exportVariables(f);\nfunction choose() { d = app.activeDocument; }\n", 3),
+        ("var o = new PrintOptions(); o.jobOptions.file = new File(p);\napp['documents'].Draft.print(o);\n", 2),
+        ("var f = new File(p);\nfunction save(d) { d = app.activeDocument;\nd.saveAs(f); }\nsave();\n", 3),
+        ("var f = new File(p), d = app.activeDocument, o = {};\nif (d in o) {}\nd.saveAs(f);\n", 3),
+        ("var f = new File(p), d = app.activeDocument;\nfor (var i = 0; i < 2; i++) {\nd.saveAs(f);\nd = app.documents[i]; }\n", 3),
+        ("var f = new File(p), d = {saveAs: function () {}};\nfunction own(d) { d.saveAs(f); }\nown(app.activeDocument);\n", 2),
+        ("var f = new File(p), a = app;\na.documents[0].saveAs(f);\n", 2),
+    ];
+    for (source, line) in cases {
+        let r = report(source);
+        let lines = feature(&r, "file.write").map_or(&[][..], |f| f.lines.as_slice());
+        assert!(lines.contains(&line), "{source}: {lines:?}");
+    }
+}
+
+/// A file made in the call itself is read by `app.open`, and a length read in brackets is no document.
+#[test]
+fn an_inline_file_is_read_and_a_length_in_brackets_is_no_document() {
+    let r = report("app.open(new File(p));\n");
+    assert_eq!(feature(&r, "file.read").map(|f| f.lines.as_slice()), Some(&[1][..]));
+    let r = report("var o = new PrintOptions(); o.jobOptions.file = new File(p);\napp['documents'][('length')].print(o);\n");
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), None);
+}
+
 /// `$.global.local.saveAs = …` in a function whose parameter is named `local` replaces the global
 /// variable's method; the parameter alone leaves the outer literal's `saveAs` the script's own.
 #[test]

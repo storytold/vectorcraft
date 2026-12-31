@@ -1184,8 +1184,9 @@ fn user_classes(e: XNode, generated: Option<(&str, usize)>) -> Vec<String> {
     out
 }
 
-/// The elements that become objects, whose `data-*` attributes are kept.
-const OBJECT_ELEMENTS: &[&str] = &["g", "a", "use", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "image"];
+/// The elements that become objects, whose `data-*` attributes, classes and other applications'
+/// attributes are kept.
+const OBJECT_ELEMENTS: &[&str] = &["g", "a", "use", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "image", "text"];
 
 /// The most `data-*` attributes kept per element (the file is untrusted).
 const MAX_DATA: usize = 64;

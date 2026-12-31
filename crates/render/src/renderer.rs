@@ -294,6 +294,7 @@ impl Renderer {
             mounted_proof_art: None,
             mounted_proof_source_art: None,
             hairline: 1.0,
+            beside_strip: None,
             stacks: None,
             stacked: None,
             piece_clip: None,

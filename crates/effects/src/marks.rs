@@ -46,10 +46,16 @@ pub(crate) fn has_carried_crop_marks(n: &Node) -> bool {
 
 /// `n` without the Crop Marks effects whose marks go around its whole art
 /// ([`has_outer_crop_marks`]). Those that its copies carry stay among its effects, as they count
-/// against the limits on copied art ([`without_carried_marks`] takes them out of the art).
+/// against the limits on copied art ([`without_carried_marks`] takes them out of the art). With
+/// a painted fill or stroke that has geometry effects of its own, the copies of an object other than a
+/// group or layer carry no raster effects, as with the marks
+/// ([`vectorcraft_doc::NodeExtras::copies_together`]).
 pub fn without_outer_crop_marks(n: &Node) -> Node {
     let from = outer_marks(n).map_or(usize::MAX, |(_, from)| from);
     let mut object = n.clone();
+    if crate::reshape::rows_hold_copies(n) {
+        object.extras_mut().copies_together = true;
+    }
     let mut listed = 0..;
     object.appearance.effects.retain(|e| listed.next().is_some_and(|i| i < from) || e.id != CROP_MARKS);
     object
@@ -795,6 +801,10 @@ fn drawn_bounds(d: &Document, n: &Node, (at, from): (usize, usize)) -> Option<Op
     let symbols = d.symbol_boxes();
     let mut source = n.clone();
     source.visible = true;
+    if crate::reshape::rows_hold_copies(n) {
+        // The object is drawn inside the marks with its raster effects around all the copies.
+        source.extras_mut().copies_together = true;
+    }
     let effects = &n.appearance.effects;
     // The effects before `end` place the object. Without Transform Objects, an effect moves none.
     let moves = |e: &Effect| places(e) && !crate::reshape::makes_copies(e) && crate::distort::TransformOptions::of(&e.params).objects;

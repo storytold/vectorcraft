@@ -26,6 +26,26 @@ fn pastes(id: &str, params: &Value, reply: &Value) -> bool {
     }
 }
 
+/// The reply of the Image Trace that `id` made: the command's own, or that of the first of its trace steps with
+/// notes, else of its first trace step. `None` without a trace, and for a batch that undoes its steps.
+fn trace_reply<'a>(id: &str, params: &'a Value, v: &'a Value) -> Option<&'a Value> {
+    let traces = |id: &str| matches!(id, "imageTrace.make" | "imageTrace.makeAndExpand");
+    let steps = match id {
+        "command.batch" if params["discard"] != true => params["commands"].as_array()?,
+        "actionStudio.play" => v["stepCommands"].as_array()?,
+        _ => return traces(id).then_some(v),
+    };
+    let results = v["results"].as_array()?;
+    let traced: Vec<&Value> = results
+        .iter()
+        .zip(steps)
+        .filter(|(_, step)| step.as_str().or_else(|| step["command"].as_str()).is_some_and(traces))
+        .map(|(result, _)| result)
+        .collect();
+    let with_notes = traced.iter().find(|result| result["warnings"].as_array().is_some_and(|notes| !notes.is_empty()));
+    with_notes.or(traced.first()).copied()
+}
+
 /// The warnings and notes of the reply `v` that the status bar shows. `cut.export`
 /// lists its encoding's warnings, which a cut file written once the replace question is answered reports here, and Use
 /// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. Engine open,
@@ -256,6 +276,31 @@ fn a_clean_played_paste_clears_only_the_previous_paste_warning() {
     app.status("New status");
     app.clear_command_status(id, &params, &clean_paste);
     assert_eq!(app.ui.status, "New status");
+}
+
+/// A batch or a played action reports the first of its trace steps that has notes. A trace step without notes
+/// is reported too, since it clears an earlier trace's message. A batch that undoes its steps reports none.
+#[cfg(test)]
+#[test]
+fn a_batch_reports_the_notes_of_its_trace_steps() {
+    use serde_json::json;
+
+    let clean = json!({"paths": 4, "warnings": []});
+    let noted = json!({"paths": 3, "warnings": ["Trace note"]});
+    let other = json!({"paths": 2, "warnings": ["Not a trace"]});
+    let ids = ["cut.preview", "imageTrace.make", "imageTrace.makeAndExpand"];
+    let batch = |discard: bool| json!({"discard": discard, "commands": ids.map(|id| json!({"command": id}))});
+    for (results, expected) in
+        [([&other, &clean, &noted], Some(&noted)), ([&other, &noted, &clean], Some(&noted)), ([&other, &clean, &clean], Some(&clean))]
+    {
+        let reply = json!({"results": results, "stepCommands": ids});
+        assert_eq!(trace_reply("command.batch", &batch(false), &reply), expected);
+        assert_eq!(trace_reply("actionStudio.play", &json!({"id": 1}), &reply), expected);
+        assert_eq!(trace_reply("command.batch", &batch(true), &reply), None);
+    }
+    assert_eq!(trace_reply("imageTrace.make", &Value::Null, &noted), Some(&noted));
+    let no_trace = json!({"results": [other], "stepCommands": ["cut.preview"]});
+    assert_eq!(trace_reply("actionStudio.play", &Value::Null, &no_trace), None);
 }
 
 /// A batch keeps warnings from completed commands and skips the list from `cut.preview`.
@@ -651,12 +696,16 @@ impl VectorcraftApp {
         // A command that changes the document the Home screen covers (a panel's or the toolbar's control, an agent)
         // shows the document again.
         let covered = menus::covered_document(self);
+        let cleared_picks = (id == "command.batch").then(|| panels::tabs::picks_batch_clears(self, &params));
         let mut ended = Vec::new();
         let result = self.run_now(id, params, for_download, saving_draft, &mut ended);
         // A refused command changed no setting, so the keys that are still down keep inverting theirs.
         crate::shortcuts::switches::after_command(self, &ended, result.is_err());
         self.note_clipboard_import();
         menus::reveal_changed(self, covered);
+        if let Some(cleared) = cleared_picks.filter(|_| result.is_ok()) {
+            panels::tabs::retire_picks(self, cleared);
+        }
         panels::tabs::retire_replaced_pick(self);
         panels::links::drop_stale_picks(self);
         panels::three_d::drop_stale_pick(self);
@@ -899,8 +948,9 @@ impl VectorcraftApp {
         match &r {
             Err(e) => self.set_command_error(id, e),
             Ok(v) => {
-                if matches!(id, "imageTrace.make" | "imageTrace.makeAndExpand") {
-                    self.show_trace_notes(v);
+                // A warning of the reply or of one of its steps takes the place of these notes below.
+                if let Some(traced) = trace_reply(id, &params, v) {
+                    self.show_trace_notes(traced);
                 }
                 // A renamed spot color swatch stays the Color Guide's base; a deleted one ends the link.
                 panels::color_guide::after_command(self, id, &params, v, spot_base);

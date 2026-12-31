@@ -584,6 +584,10 @@ impl Tool for ParametricShapeTool {
         Cursor::ParametricShape
     }
 
+    fn hover_object(&self, cx: &ToolContext, p: Point, _mods: Mods) -> Option<crate::HoverTarget> {
+        self.snap.hover_object(cx, p)
+    }
+
     fn hover_ended(&mut self, _cx: &ToolContext) {
         if self.drag.is_none() {
             self.snap.clear();

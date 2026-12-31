@@ -95,7 +95,7 @@ fn has_text(event: &Event) -> bool {
 
 /// Whether a paste event's `text` is the clipboard's text `held`. The hosts turn the line ends of a paste event's text
 /// from CRLF to LF.
-fn is_held(text: &str, held: &[u8]) -> bool {
+pub(crate) fn is_held(text: &str, held: &[u8]) -> bool {
     text.as_bytes() == held || std::str::from_utf8(held).is_ok_and(|held| held.replace("\r\n", "\n") == text)
 }
 
@@ -136,11 +136,8 @@ impl VectorcraftApp {
         if self.clipboard_publishing.is_pending() {
             return self.field_paste_text();
         }
-        let held = self.unwritten_copy_unchecked().and_then(|copy| copy.held).filter(|held| is_held(&delivered, held));
-        // With the clipboard's own line ends, which the check compares.
-        let compared = held.map_or_else(|| delivered.clone(), |held| String::from_utf8_lossy(held).into_owned());
-        let unchanged = held.is_some();
-        self.event_paste_text(Some(compared))?;
+        let unchanged = self.unwritten_copy_unchecked().and_then(|copy| copy.held).is_some_and(|held| is_held(&delivered, held));
+        self.event_paste_text(Some(delivered.clone()))?;
         // Another app can copy the same text between the check of the change counter and the read.
         self.drop_replaced_copy();
         let Some(copy) = self.unwritten_copy_unchecked() else { return Ok(Some(delivered)) };
