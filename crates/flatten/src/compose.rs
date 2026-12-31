@@ -1045,7 +1045,7 @@ impl Builder<'_> {
         largest.truncate(BACKGROUNDS);
         // A rectangle is covered by those before it only, so one of two equal ones stays.
         let covered = |i: usize| bounds(i).is_some_and(|b| largest.iter().take_while(|(k, _)| *k != i).any(|(_, over)| over.union(b) == *over));
-        let shapes = painting().filter(|&i| !covered(i)).take_while(|_| !vectorcraft_doc::cancel::is_cancelled());
+        let shapes = painting().take_while(|_| !vectorcraft_doc::cancel::is_cancelled()).filter(|&i| !covered(i));
         let (mut silhouette, mut loose) = (PathData::default(), vec![]);
         for outline in shapes.map(|i| self.outline(i)) {
             if !outline.exact {

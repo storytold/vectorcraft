@@ -4226,8 +4226,8 @@ fn split<const N: usize>(
 }
 
 /// `art` rendered over `rect` at `ppi`: over white with the white the art doesn't cover taken out
-/// again, or over nothing with Preserve Alpha. The image and its clip reach a pixel further, and the
-/// pixels on the edges it shares with the regions over it lose the paper that shows between the
+/// again, or over nothing with Preserve Alpha. The image and its clip reach a pixel further, except that
+/// the outline of the painted pixels can clip art with many contours ([`Raster::painted`]). The pixels on the edges it shares with the regions over it lose the paper that shows between the
 /// objects that meet there ([`SharedPixels::mend`](super::underlap::SharedPixels::mend)). An opaque image in a CMYK document holds the art's ink
 /// amounts (a CMYK TIFF), so its CMYK colours keep their numbers (#2160). So does one
 /// of [`FlattenOptions::ink_images`], clipped to the pixels the art covers; other images are PNGs.
@@ -4255,9 +4255,6 @@ fn draw_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Aroun
     let dense_anchors = clip.as_ref().filter(|c| around.outlines_art && c.subpaths.len() > MAX_GROWN_CONTOURS).map(PathData::anchor_count);
     let left_out = vectorcraft_render::made_art_left_out();
     let (mut raster, coverage_bands) = draw_image(doc, art, rect, ppi, around, o)?;
-    if vectorcraft_render::made_art_left_out() != left_out {
-        return Err(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
-    }
     // The painted pixels of all the art lie in its outline, so the simpler of the two clips the image.
     let replaces_clip = |painted: &PathData| dense_anchors.is_some_and(|anchors| painted.anchor_count() <= anchors);
     if gapped {
@@ -4266,6 +4263,10 @@ fn draw_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Aroun
         && raster.painted.is_none()
     {
         raster.painted = painted_pixels(doc, art, rect, ppi, coverage_bands, OUTLINE_CORNERS.min(anchors), o)?.filter(replaces_clip);
+    }
+    // Checked after the pixels are traced, which draws the art again.
+    if vectorcraft_render::made_art_left_out() != left_out {
+        return Err(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
     }
     if !raster.painted.as_ref().is_some_and(replaces_clip) {
         raster.clip = clip.map(|c| grown_clip(c, 1.0 / raster_scale(rect, ppi), po::Join::Miter));
@@ -6391,7 +6392,8 @@ fn keeps_images_over_paper(doc: &Document, o: &FlattenOptions, pages: &[Rect]) -
     for l in &doc.layers {
         let found = l.try_walk(&mut |n| {
             if let NodeKind::Image(im) = &n.kind {
-                if im.pixels.is_some() || !over_white.looked_at(&im.key) {
+                // A color mask can show an image of another key.
+                if im.pixels.is_some() || ![&im.key, &doc.shown_image(n, im).key].into_iter().all(|key| over_white.looked_at(key)) {
                     return ControlFlow::Break(());
                 }
                 images += 1;
@@ -12150,7 +12152,8 @@ mod tests {
     }
 
     /// The outline of the painted pixels clips an image whose art has more contours than its clip can
-    /// have. It leaves the gap in the art open. The outline of the art clips an image with fewer.
+    /// have. It leaves the gap in the art open. The outline of the art clips an image with fewer, and a
+    /// clip that does not outline all the art stays.
     #[test]
     fn an_image_of_art_with_many_contours_is_clipped_to_its_pixels() {
         let row = |y: u32, columns: u32| {
@@ -12159,18 +12162,18 @@ mod tests {
                 shapes::rectangle(Rect::new(x, y, x + 1.0, y + 1.0)).subpaths
             })
         };
-        for (columns, by_pixels) in [(10, false), (60, true)] {
+        for (columns, outlines_art, by_pixels) in [(10, true, false), (60, true, true), (60, false, false)] {
             // Two blocks of squares with 10 pt between them.
             let squares = (0..50).filter(|y| !(20..30).contains(y)).flat_map(|y| row(y, columns));
             let path = PathData::new(squares.collect());
-            assert_eq!(path.subpaths.len() > MAX_GROWN_CONTOURS, by_pixels);
+            assert_eq!(path.subpaths.len() > MAX_GROWN_CONTOURS, columns == 60);
             let mut d = Document::new(100.0, 100.0);
             let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
             let art = Node::path(d.alloc_id(), path.clone(), look);
             let rect = path.bounds().unwrap();
-            let around = || Around { clip: Some(path.clone()), outlines_art: true, ..Default::default() };
+            let around = Around { clip: Some(path), outlines_art, ..Default::default() };
 
-            let r = render_raster(&d, &[art], rect, 72.0, Some(around()), &FlattenOptions::default()).unwrap();
+            let r = render_raster(&d, &[art], rect, 72.0, Some(around), &FlattenOptions::default()).unwrap();
 
             assert_eq!((r.clip.is_none(), r.painted.is_some()), (by_pixels, by_pixels), "{columns} columns");
             let outline = r.clip.or(r.painted).unwrap().to_bezpath();
