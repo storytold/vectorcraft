@@ -2566,8 +2566,9 @@ pub fn max_generated() -> usize {
 }
 
 /// What `run` gives when [`max_generated`] is `limit`, or [`MAX_GENERATED`] when that is less. The
-/// limit holds for the whole process, as an export can use more threads than this one, so only one
-/// test at a time can run with it (the `generated-limit` feature, dev-dependencies only).
+/// limit holds for the whole process, as an export can use more threads than this one, so it also
+/// changes what the tests beside this one make. A unit test that uses it runs in a process of its own
+/// (the `generated-limit` feature, dev-dependencies only).
 #[cfg(feature = "generated-limit")]
 pub fn with_max_generated<T>(limit: usize, run: impl FnOnce() -> T) -> T {
     struct Restore(usize);
@@ -3425,7 +3426,8 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// only their overrides show included ([`crate::SymbolBoxes::shown_art`]), grown by
 /// [`crate::SymbolBoxes::scaled_brush_pad`]. In boxes made
 /// by [`crate::SymbolBoxes::without_art_strokes`], the outsets in the art do not count, and the pad
-/// does. The strokes of a blend's steps count where they reach past those of its keys
+/// does. Those made by [`crate::SymbolBoxes::beside_brush_art`] leave out the miter spikes of brushed
+/// strokes. The strokes of a blend's steps count where they reach past those of its keys
 /// ([`crate::blend::steps_outset`]). The paint of a group or layer adds to that of the type, compound
 /// shapes, clip groups and live objects in it, which it goes round, and not to that of paths, images
 /// and symbol instances ([`Node::visual_of_measured_members`]). Unpainted Repeater boundary subtrees
@@ -3458,9 +3460,10 @@ pub(crate) fn max_outset_enveloped(nodes: &[Arc<Node>], symbols: Option<&crate::
 /// `around` is what the objects around the nodes do to the corners of the brushed art in them.
 fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: Option<bool>, outer: f64, around: Reshaping) -> f64 {
     let brush_room = symbols.is_some_and(|s| s.leaves_brush_room());
+    let beside_brush_art = symbols.is_some_and(|s| s.measures_beside_brush_art());
     let mut o = 0.0f64;
     for c in nodes {
-        let own = c.appearance.outset();
+        let own = if beside_brush_art { c.appearance.outset_beside_brush_art() } else { c.appearance.outset() };
         let (art, turns) = match &c.kind {
             NodeKind::Repeat(r) => (r.repeated(), r.turns_copies()),
             NodeKind::Blend { children, spec } => (children.as_slice(), spec.turns_steps()),
