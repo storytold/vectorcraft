@@ -28381,7 +28381,7 @@ An unmatched letter ends the current run, so one row can produce several objects
 processing limit are excluded. Only images selected themselves are read, not images inside a selected group.
 An image that is not editable (including through hidden or locked groups and layers), a distorted image, an image
 with its own opacity mask or effects, and an image in a clipped or masked group or layer or a group or layer with
-effects are not read: `imagesNotRead` lists them, and when nothing else is selected the command stops with an error
+effects are not read: `imagesNotRead` lists them, also in the replies of `type.retypeFonts`, `type.retypeScan` and `type.retypeSimilar`, and when nothing else is selected the command stops with an error
 that says so. At most 4,096 ink parts of one image are grouped;
 past that, whole rows from the bottom are left out and `truncated` is set. The row cutoff follows nearby stacked parts, punctuation pairs and the lower letters that supply raised-mark
 context. Parts sharing a taller letter's reading row do not use raised-mark context from the row below. Baseline punctuation does not extend a row downward. It can leave out extra rows to keep related parts together.
@@ -29992,8 +29992,9 @@ When two versions of a font are loaded,
 only the version its family and style name gives is compared, which is the version that choosing the font sets. The
 fonts rank by how many shapes each matches, then by the mean distance left after fitting, then by family and style
 name. `count` is a whole number from 1 to 96 (default 10); any other value is an error. The reply is
-`{fonts: [{family, style, matched}], shapes, more, truncated, installed}`: `matched` is the number of shapes the
-font matches, `shapes` the number of shapes compared, `more` is true when more fonts match than `count`, and
+`{fonts: [{family, style, matched}], shapes, more, imagesNotRead, truncated, installed}`: `matched` is the number of shapes the
+font matches, `shapes` the number of shapes compared, `more` is true when more fonts match than `count`,
+`imagesNotRead` lists the selected images that are not read, as for `type.retype`, and
 `truncated` is true when shapes past the limits of `type.retype` were left out or near matching ran out of comparisons. Shapes that `type.retype` would keep as
 outlines because of their paint still count. A font whose glyphs match the shapes only as combining marks is not
 listed. The command does not change the document and records no undo step. With no searchable outline or readable placed image selected it
@@ -30110,13 +30111,14 @@ and the list stays as it is until then. Choosing another script stops a search F
 background. After a search in Japanese the panel lists no similar fonts to download, as the
 letter shapes they are found by are Latin.
 
-`retype.list {}` → `{searched, fonts: [{family, style, matched}], shapes, more, truncated, installedSkipped, script, size, text, similar}`. `similar`
+`retype.list {}` → `{searched, fonts: [{family, style, matched}], shapes, more, imagesNotRead, truncated, installedSkipped, script, size, text, similar}`. `similar`
 is described under [Similar fonts to download](#similar-fonts-to-download). `script` is what the Script menu shows. `searched` is
 false until a search runs and after a reset. `shapes` counts the shapes the fonts were compared with: those of every word in
 the group picked in the [scan mode](#retype-scan-mode), those of the marquee picked, or all of the selection's when no word was found. `truncated` is true when the last search left out shapes past the limits
 of `type.retype` (2,048 shapes, 16 nested groups) or ran out of comparisons; the panel then says that some shapes or fonts were not compared.
 `installedSkipped` counts the installed fonts that the search this list comes from, of the selection or of the marquee, did not
 fully compare, being past its limits (`installed.skipped` of `type.retypeScan`); the panel shows the count when it is not 0.
+`imagesNotRead` lists the selected images that this search did not read; the panel shows how many there are when there are any.
 `size` is `small`, `medium` or `large`, and `text` is the samples' text (empty for a generic sample). The panel menu's Small, Medium and Large items and the sample field run
 `retype.preview {size?, text?}`. `text` holds at most 100 characters; any other value of either key is an error and
 changes nothing. Reset Retype Panel in the panel menu runs `retype.reset {}`, which clears the list and keeps the script, size
@@ -30136,8 +30138,8 @@ make a group. A word is found when one of its shapes matches a letter or a digit
 a rectangle, or a filled circle. The other
 shapes that match a glyph join the word beside them. When no such word is found, any shapes that match a glyph count. The
 reply is `{groups: [{areas: [[x0, y0, x1, y1]], shapes, members, fonts: [{family, style, matched}], more}], shapes,
-truncated, installed}`: the areas are in document points, the largest first, and the group with the largest area comes
-first. `members` tells which shapes are in the group: each shape has a number, from 0 in paint order, with the letters in an
+imagesNotRead, truncated, installed}`: the areas are in document points, the largest first, and the group with the largest area comes
+first. `imagesNotRead` lists the selected images that are not read, with `area` only those that reach into it. `members` tells which shapes are in the group: each shape has a number, from 0 in paint order, with the letters in an
 image's other ink right after those in its first. With `area`, the outlines and the parts in an image's first ink that reach
 into it from outside come after all the others. Letters of an image
 that touch, and outlined letters united into one contour, count one each in `shapes`, and the shape they make has one number.
@@ -30212,7 +30214,7 @@ key is let go.
 ## Similar fonts to download
 
 `type.retypeSimilar {count?}` lists font families that are not here and whose letters look like the selected outlined
-text, or like the lettering in selected readable placed images → `{fonts: [{family, style, source, likeness}], truncated}`, the
+text, or like the lettering in selected readable placed images → `{fonts: [{family, style, source, likeness}], imagesNotRead, truncated}`, the
 closest first, ten unless `count` (1 to 50) says otherwise. The desktop app has a table of the shapes of the Latin letters and
 digits of about 2,800 families from Google Fonts, Noto and Craft Fonts. For each family, the table measures the
 available upright and italic faces nearest Regular and Bold weight. The returned `style` is the face's own name,

@@ -2751,6 +2751,31 @@ fn image_readable(d: &Document, n: &Node) -> bool {
         })
 }
 
+/// Whether the convex `quad`, its corners in order, and `area` share more than an edge: no side of either has them on
+/// its two sides.
+fn quad_overlaps(quad: &[Point; 4], area: Rect) -> bool {
+    let corners = [Point::new(area.x0, area.y0), Point::new(area.x1, area.y0), Point::new(area.x1, area.y1), Point::new(area.x0, area.y1)];
+    let range = |points: &[Point; 4], axis: Vec2| {
+        let along = points.iter().map(|p| p.to_vec2().dot(axis));
+        along.fold((f64::INFINITY, f64::NEG_INFINITY), |(least, most), at| (least.min(at), most.max(at)))
+    };
+    let apart = |axis: Vec2| {
+        let ((from, to), (area_from, area_to)) = (range(quad, axis), range(&corners, axis));
+        to <= area_from || area_to <= from
+    };
+    let sides = quad.iter().zip(quad.iter().cycle().skip(1)).map(|(a, b)| *b - *a).filter(|side| side.hypot2() > 0.0);
+    let mut axes = sides.map(|side| Vec2::new(-side.y, side.x)).chain([Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)]);
+    !axes.any(apart)
+}
+
+/// The selected placed images among `roots` that are not read ([`image_readable`]), in their order: with an `area`,
+/// those that reach into it.
+fn images_not_read(d: &Document, roots: &[NodeId], area: Option<Rect>) -> Vec<NodeId> {
+    let reaches = |n: &Node| area.is_none_or(|area| n.image_corners().is_some_and(|quad| quad_overlaps(&quad, area)));
+    let not_read = |n: &Node| matches!(n.kind, NodeKind::Image(_)) && !image_readable(d, n) && reaches(n);
+    roots.iter().copied().filter(|id| d.node(*id).is_some_and(not_read)).collect()
+}
+
 /// The shapes `type.retype` compares for the selected `roots` of `d`, in paint order: the outlined
 /// shapes, and the letters traced at `threshold` from the selected placed images (with `None`, the
 /// images that are read are not traced and give no shape), those of each image followed by its letters
@@ -2780,7 +2805,7 @@ fn retype_pieces_in(d: &Document, roots: &[NodeId], threshold: Option<u8>, area:
     // Selected images traced, the selected images that are not read, and the id the next letter
     // traced from one takes.
     let mut images = 0usize;
-    let mut not_read = vec![];
+    let not_read = images_not_read(d, roots, area);
     // Letters are no objects: their ids start past every object's.
     let mut next_letter = d.peek_next_id();
     for r in roots {
@@ -2828,8 +2853,6 @@ fn retype_pieces_in(d: &Document, roots: &[NodeId], threshold: Option<u8>, area:
                         places.push((pieces.len(), others.len() - before));
                     }
                 }
-            } else {
-                not_read.push(n.id);
             }
             barrier = true;
             continue;
