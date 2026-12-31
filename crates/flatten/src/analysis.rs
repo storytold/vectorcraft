@@ -1285,17 +1285,7 @@ impl Scratch {
                     return n.clone();
                 };
                 failed_bakes = Some(failures);
-                // A distorted Repeater expands to the group carrying its boundary's effects, which
-                // run before the Repeater's own.
-                let distortion = expanded.appearance.effects.clone();
-                let mut carried = carry(&self.doc, n, expanded, self.clipping);
-                if !distortion.is_empty() {
-                    carried.appearance.effects = distortion;
-                    effects::take_live_effects(&self.doc, &mut carried, n, self.clipping || n.is_clipping_path());
-                }
-                // As in [`instance_group`].
-                effects::settle_raised_copies(&mut carried);
-                Some(carried)
+                Some(carried_live_art(&self.doc, n, expanded, self.clipping))
             }
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
                 let brushed = n
@@ -1552,13 +1542,15 @@ impl Scratch {
     }
 
     /// The patterns under `prefix` that `g`, the art of a placed file, can paint with, itself or through
-    /// the file's brushes, symbols and other patterns. Hidden art counts too.
+    /// the file's brushes, symbols and other patterns. Hidden art counts too, but not a disabled opacity
+    /// mask, which draws nothing.
     fn painted_tiles(&self, g: &Node, prefix: &str) -> BTreeSet<String> {
         use std::borrow::Cow;
         use vectorcraft_doc::placed_document::brushed_strokes;
-        use vectorcraft_doc::swatches::{visit_node_paints, walk_with_masks};
+        use vectorcraft_doc::swatches::{graph_paints, node_paints, override_paints};
 
         use crate::outline::StrokeBrush;
+        use crate::spots::{own_symbols, walk_with_enabled_masks};
 
         let mut pattern_art = HashMap::new();
         for pattern in &self.doc.patterns {
@@ -1577,25 +1569,20 @@ impl Scratch {
         let (mut symbols, mut brushes) = (HashSet::new(), HashSet::new());
         let mut pending = vec![Cow::Borrowed(g)];
         while let Some(n) = pending.pop() {
-            let mut tiles = vec![];
-            visit_node_paints(&n, &mut |paint| {
-                if let super::Paint::Pattern { pattern, .. } = paint
-                    && pattern.starts_with(prefix)
-                    && names.insert(pattern.clone())
-                {
-                    tiles.push(pattern.clone());
+            walk_with_enabled_masks(&n, &mut |c| {
+                for paint in node_paints(c).chain(override_paints(c)).chain(graph_paints(c)) {
+                    if let super::Paint::Pattern { pattern, .. } = paint
+                        && pattern.starts_with(prefix)
+                        && names.insert(pattern.clone())
+                    {
+                        pending.extend(pattern_art.get(pattern.as_str()).copied().into_iter().flatten().map(|a| Cow::Borrowed(&**a)));
+                    }
                 }
-            });
-            pending.extend(tiles.iter().filter_map(|name| pattern_art.get(name.as_str()).copied()).flatten().map(|a| Cow::Borrowed(&**a)));
-            let shown = vectorcraft_doc::art_symbol_references(&n, true);
-            pending.extend(
-                shown
-                    .into_iter()
-                    .filter(|name| symbols.insert((*name).to_owned()))
-                    .filter_map(|name| symbol_art.get(name).copied())
-                    .map(Cow::Borrowed),
-            );
-            walk_with_masks(&n, &mut |c| {
+                for name in own_symbols(c) {
+                    if symbols.insert(name.to_owned()) {
+                        pending.extend(symbol_art.get(name).copied().map(Cow::Borrowed));
+                    }
+                }
                 for stroke in brushed_strokes(c) {
                     let Some(name) = &stroke.brush else { continue };
                     if !brushes.insert((stroke.brush_placement.clone(), name.clone())) {
@@ -1850,13 +1837,9 @@ fn paints_pattern_of(n: &Node, names: &BTreeSet<String>, drawn: Drawn) -> bool {
         || runs.iter().any(|r| named(&r.style.fill) || (r.style.stroke_width > 0.0 && named(&r.style.stroke)))
 }
 
-/// Whether art contains visible object or paint effects, including in opacity masks.
+/// Whether art contains visible object or paint effects, including in enabled opacity masks.
 fn holds_visible_effects(n: &Node) -> bool {
-    let mut found = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
-        found |= visible_fx(&n.appearance.effects) || n.appearance.items.iter().any(|i| visible_fx(i.effects()));
-    });
-    found
+    any_with_drawn_masks(n, &|n| visible_fx(&n.appearance.effects) || n.appearance.items.iter().any(|i| visible_fx(i.effects())))
 }
 
 /// Whether `n`, art of `d`, has pattern fills whose tile art has transparency that `o`
@@ -3293,12 +3276,15 @@ fn settle_piece(
             restore_visibility(Arc::make_mut(child), hidden);
         }
     }
-    fn pair(n: &mut Node, sources: &mut impl Iterator<Item = (NodeId, bool)>, copies: &mut Vec<(NodeId, NodeId)>) {
+    /// A type object: its id, whether its first paragraph goes on from another frame, and its
+    /// [`vectorcraft_doc::TextObject::first_para_lead`].
+    type Source = (NodeId, bool, Option<char>);
+    fn pair(n: &mut Node, sources: &mut impl Iterator<Item = Source>, copies: &mut Vec<(NodeId, NodeId)>) {
         let id = n.id;
         if let NodeKind::Text(t) = &mut n.kind
-            && let Some((source, continues)) = sources.next()
+            && let Some((source, continues, lead)) = sources.next()
         {
-            t.first_para_continues = continues;
+            (t.first_para_continues, t.first_para_lead) = (continues, lead);
             copies.push((source, id));
         }
         for c in n.children_mut().into_iter().flatten() {
@@ -3326,7 +3312,7 @@ fn settle_piece(
     let mut sources = vec![];
     piece.walk(&mut |c| {
         if let NodeKind::Text(t) = &c.kind {
-            sources.push((c.id, t.first_para_continues));
+            sources.push((c.id, t.first_para_continues, t.first_para_lead));
         }
     });
     *piece = d.reid_drawn(piece.clone());
@@ -3439,7 +3425,7 @@ fn outline_parts(
             let mut piece = Node { visible: text.visible, locked: text.locked, ..d.reid_drawn(outlines) };
             // Lay out the text piece as part of the original paragraph.
             if let (NodeKind::Text(source), NodeKind::Text(t)) = (&c.kind, &mut piece.kind) {
-                t.first_para_continues = source.first_para_continues;
+                (t.first_para_continues, t.first_para_lead) = (source.first_para_continues, source.first_para_lead);
             }
             if region {
                 out.wrap_dropped |= piece.take_text_wrap(text);
@@ -3573,6 +3559,21 @@ pub fn carry_with_wrap(doc: &Document, from: &Node, mut to: Node, clipping: bool
     to.stand_in_for(from);
     effects::take_group_effects(doc, &mut to, from, || clipping || from.is_clipping_path());
     (to, dropped)
+}
+
+/// `expanded`, the group that live object `n` of `doc` is evaluated into, with what [`carry`] gives it. A
+/// distorted Repeater expands to the group carrying its boundary's effects, which run before the
+/// Repeater's own. `clipping` is that of [`carry`].
+pub(super) fn carried_live_art(doc: &Document, n: &Node, expanded: Node, clipping: bool) -> Node {
+    let distortion = expanded.appearance.effects.clone();
+    let mut carried = carry(doc, n, expanded, clipping);
+    if !distortion.is_empty() {
+        carried.appearance.effects = distortion;
+        effects::take_live_effects(doc, &mut carried, n, clipping || n.is_clipping_path());
+    }
+    // As in [`instance_group`].
+    effects::settle_raised_copies(&mut carried);
+    carried
 }
 
 /// The keys of `doc`'s images that have see-through pixels (an alpha channel that isn't opaque
@@ -5552,6 +5553,34 @@ mod tests {
             let bounds = sc.refused_tile_bounds(&art, in_knockout);
             let shown = [left, right].map(|half| bounds.iter().any(|b| b.intersect(half).area() > 0.0));
             assert_eq!(shown, shows, "{what}, in a knockout group: {in_knockout}");
+        }
+    }
+
+    /// A placed file does not paint with a pattern that only a disabled opacity mask shows, itself or through
+    /// a symbol.
+    #[test]
+    fn a_disabled_mask_paints_no_tiles() {
+        use vectorcraft_doc::pattern::pattern_paint;
+        use vectorcraft_doc::{OpacityMask, PatternDef, Symbol};
+
+        for in_symbol in [false, true] {
+            for disabled in [false, true] {
+                let mut d = Document::new(40.0, 40.0);
+                let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+                let tile = black_square(&mut d, rect);
+                d.patterns.push(PatternDef::new("file/Tile", vec![Arc::new(tile)]));
+                let mut painted = black_square(&mut d, rect);
+                painted.appearance = Appearance::basic(pattern_paint("file/Tile"), vectorcraft_color::Paint::None, 0.0).into();
+                if in_symbol {
+                    d.symbols.push(Symbol { name: "file/Badge".into(), art: Arc::new(painted), dynamic: false });
+                    painted = instance(&mut d, "file/Badge");
+                }
+                let mut art = black_square(&mut d, rect);
+                art.extras_mut().mask = Some(Box::new(OpacityMask { disabled, ..OpacityMask::new(painted, true) }));
+                let names = Scratch::new(d, Default::default()).painted_tiles(&art, "file/");
+                let want: BTreeSet<String> = (!disabled).then(|| "file/Tile".to_owned()).into_iter().collect();
+                assert_eq!(names, want, "in a symbol: {in_symbol}, disabled: {disabled}");
+            }
         }
     }
 

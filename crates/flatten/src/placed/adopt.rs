@@ -348,13 +348,15 @@ fn canon(dst: &Document, parts: &[Arc<Node>]) -> ArtTrees {
     canon_parts(dst, parts, |own, parts| parts.iter().map(|n| own.reid_with_connectors(n)).collect())
 }
 
-/// [`canon`] with the connectors of the art attached to the objects among `parts`
-/// ([`Document::reid_connector_parts`]), as `dst` copies symbol and pattern art in.
+/// [`canon`] with the connectors of the art attached to the objects among `parts`, and with the paragraphs
+/// that go on from another frame ([`Document::reid_stored_parts`]), as `dst` copies the art of symbols and
+/// patterns in.
 fn canon_linked(dst: &Document, parts: &[Arc<Node>]) -> ArtTrees {
-    canon_parts(dst, parts, Document::reid_connector_parts)
+    canon_parts(dst, parts, Document::reid_stored_parts)
 }
 
-/// [`canon`] with the objects of `parts` copied by `copy` into a document of their own.
+/// [`canon`] with the objects of `parts` copied by `copy` into a document of their own, and the art of their
+/// opacity masks by [`Document::reid_stored`].
 fn canon_parts(dst: &Document, parts: &[Arc<Node>], copy: impl Fn(&mut Document, &[Arc<Node>]) -> Vec<Node>) -> ArtTrees {
     let mut own = canon_document(dst, parts.iter().map(|n| &**n));
     let whole = Arc::new(Node::group(NodeId(0), parts.to_vec()));
@@ -363,7 +365,7 @@ fn canon_parts(dst: &Document, parts: &[Arc<Node>], copy: impl Fn(&mut Document,
             let copies = copy(&mut own, tree.children().map_or(&[][..], Vec::as_slice));
             Node::group(NodeId(0), copies.into_iter().map(Arc::new).collect())
         } else {
-            own.reid_with_connectors(&tree)
+            own.reid_stored(&tree)
         };
         clear_layout_caches(&mut copied);
         numbered_by_place(Arc::new(copied))
@@ -487,11 +489,13 @@ fn same_brush(dst: &Document, ours: &Brush, theirs: &Brush) -> bool {
 }
 
 /// Do graph designs `a` and `b` draw the same, with their connectors attached to the same objects of
-/// the art, whatever ids it has ([`canon_linked`])?
+/// the art, whatever ids it has? A graph starts the first paragraph of the type in a design's art, but not in
+/// the opacity masks there ([`Document::reid_connector_parts`]), so only the masks are compared by the
+/// paragraphs that go on from another frame.
 fn same_design(dst: &Document, a: &GraphDesign, b: &GraphDesign) -> bool {
     let linked = |design: &GraphDesign| {
         let art = settled_one(&design.art, &mut vectorcraft_doc::live::max_generated());
-        canon_linked(dst, std::slice::from_ref(&art))
+        canon_parts(dst, std::slice::from_ref(&art), Document::reid_connector_parts)
     };
     Arc::ptr_eq(&a.art, &b.art) || linked(a).same(&linked(b))
 }
@@ -2030,7 +2034,7 @@ pub(super) fn adopt_beside(
             let room = if def.dynamic { &mut dynamic_room } else { &mut remaining };
             let refused = super::settle_random_parts(std::slice::from_mut(&mut def.art), room);
             random_blend_refused |= refused && !def.dynamic;
-            def.art = Arc::new(dst.reid_with_connectors(&def.art));
+            def.art = Arc::new(dst.reid_stored(&def.art));
             dst.symbols.push(def);
             SymbolOptions::of(src, old).give(dst, new);
         }
@@ -2053,7 +2057,7 @@ pub(super) fn adopt_beside(
                 refs(Arc::make_mut(a), &mut masks, &mut rename);
             }
             random_blend_refused |= super::settle_random_parts(&mut def.art, &mut remaining);
-            def.art = dst.reid_connector_parts(&def.art).into_iter().map(Arc::new).collect();
+            def.art = dst.reid_stored_parts(&def.art).into_iter().map(Arc::new).collect();
             dst.patterns.push(def);
         }
     }

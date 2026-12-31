@@ -26,7 +26,8 @@ use crate::{DocState, Session};
 /// those.
 pub const PICKED_ART: &str = "pickedArt";
 /// The commands that paint or fade the gradient mesh points their `meshPoints` param lists, and note them for a replay.
-pub const PAINTS_MESH_POINTS: [&str; 4] = ["paint.setFill", "paint.lastColor", "paint.sampleColor", "transparency.set"];
+pub const PAINTS_MESH_POINTS: [&str; 6] =
+    ["library.use", "paint.lastColor", "paint.sampleColor", "paint.setFill", "swatch.library.add", "transparency.set"];
 
 /// The params that hold one object id, and those that hold a list of them.
 const ID_KEYS: [&str; 2] = ["id", "member"];

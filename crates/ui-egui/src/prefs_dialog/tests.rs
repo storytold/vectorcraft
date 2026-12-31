@@ -359,6 +359,126 @@ fn opening_at_a_setting_scrolls_to_its_row() {
     assert!(panel.in_view(label), "the row is in view");
 }
 
+/// `edit.preferences` with a setting shows its page with the keyboard focus on its control, which the search field has
+/// otherwise.
+#[test]
+fn the_command_opens_at_a_setting_with_the_focus_on_its_control() {
+    use craft::ui::contract::Role;
+    let mut panel = crate::tests::panel_harness::Panel::showing(app(), show);
+    panel.room(egui::vec2(900.0, 700.0));
+    panel.frame();
+    panel.app().run("edit.preferences", json!({"setting": "keyboardIncrement"})).unwrap();
+    for _ in 0..60 {
+        panel.frame();
+    }
+    assert_eq!(page(&panel.app()), Some("General"));
+    assert!(panel.focused_role("Keyboard Increment", Role::SPIN_BUTTON));
+}
+
+/// A page given by the command or by the `__category` field, also the page of the setting itself, cancels a move to a
+/// setting that no pass has shown yet.
+#[test]
+fn a_given_page_cancels_queued_focus_on_a_setting() {
+    use craft::ui::contract::Role;
+    for by_field in [false, true] {
+        let mut a = app();
+        open(&mut a, Some("General"));
+        let mut panel = crate::tests::panel_harness::Panel::showing(a, show);
+        panel.room(egui::vec2(900.0, 700.0));
+        panel.frame();
+        panel.app().run("edit.preferences", json!({"setting": "keyboardIncrement"})).unwrap();
+        if by_field {
+            set_field(&mut panel.app(), "__category", json!("General")).unwrap();
+        } else {
+            panel.app().run("edit.preferences", json!({"category": "General"})).unwrap();
+        }
+        for _ in 0..60 {
+            panel.frame();
+        }
+        assert_eq!(page(&panel.app()), Some("General"), "by field: {by_field}");
+        assert!(!panel.focused_role("Keyboard Increment", Role::SPIN_BUTTON), "by field: {by_field}");
+    }
+}
+
+/// A dimmed setting scrolls into view and takes no focus.
+#[test]
+fn the_command_shows_a_dimmed_setting_without_the_focus() {
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "showToolTips", "value": false})).unwrap();
+    let label = spec("showToolCards").expect("a preference").label;
+    let mut panel = crate::tests::panel_harness::Panel::showing(a, show);
+    panel.room(egui::vec2(900.0, 700.0));
+    panel.frame();
+    panel.app().run("edit.preferences", json!({"setting": "showToolCards"})).unwrap();
+    for _ in 0..60 {
+        panel.frame();
+    }
+    assert!(panel.in_view(label), "the row is in view");
+    assert!(!panel.focused(label));
+}
+
+#[test]
+fn the_command_refuses_a_setting_it_cannot_show() {
+    let mut a = app();
+    for params in [
+        json!({"setting": "nothing"}),
+        json!({"setting": "hostSaveInPlace"}),
+        json!({"setting": 7}),
+        json!({"setting": "keyboardIncrement", "category": "General"}),
+        json!({"settting": "keyboardIncrement"}),
+        json!({"category": "nothing"}),
+        json!({"category": false}),
+        json!(["keyboardIncrement"]),
+    ] {
+        assert!(a.run("edit.preferences", params.clone()).is_err(), "{params}");
+        assert!(!is_open(&a), "{params}");
+    }
+}
+
+/// The command goes to a page or a setting of a window that is open and keeps the edits in it. A given page or setting
+/// clears the search. A refused call leaves the window as it is.
+#[test]
+fn the_command_keeps_the_edits_of_an_open_window() {
+    use craft::ui::patterns::preferences::PrefValue;
+    let mut a = app();
+    open(&mut a, Some("General"));
+    set_in_window(&mut a, "alignPushTogether", PrefValue::Bool(true));
+    for (params, shown, search) in [
+        (json!({"category": "units"}), "Units", ""),
+        (json!({"setting": "rotationLevelGuides"}), "Smart Guides", ""),
+        (json!({}), "Smart Guides", "rulers"),
+    ] {
+        set_field(&mut a, "__search", json!("rulers")).unwrap();
+        a.run("edit.preferences", params.clone()).unwrap();
+        assert_eq!(page(&a), Some(shown), "{params}");
+        assert_eq!(field(&a, "__search"), json!(search), "{params}");
+        assert_eq!(field(&a, "alignPushTogether"), json!(true), "{params}");
+    }
+    assert!(a.run("edit.preferences", json!({"category": "nothing"})).is_err());
+    assert_eq!(page(&a), Some("Smart Guides"));
+    assert_eq!(field(&a, "__search"), json!("rulers"));
+}
+
+/// A pick in the command search turns on or off only check boxes that no other setting dims and that act at once. With
+/// every check box off and no unit in picas, each check box that is dimmed, or whose help says that it applies at the
+/// next start, is one that opens its page instead.
+#[test]
+fn a_check_box_that_may_not_act_does_not_flip_from_the_search() {
+    let mut a = app();
+    open(&mut a, Some("General"));
+    let off: Vec<(String, Value)> = switches().map(|(spec, ..)| (spec.key.to_string(), json!(false))).collect();
+    set_fields(&mut a, &off).unwrap();
+    let next_start = model::applies_at_start();
+    let mut waits = |key: &str| row_state(&mut a, key).is_some_and(|(enabled, help)| !enabled || help.is_some_and(|help| help.contains(&next_start)));
+    let waiting: Vec<&str> = switches().map(|(spec, ..)| spec.key).filter(|key| waits(key)).collect();
+    for key in ["showToolCards", "invertTextSelection", "lowLatencyDrawing"] {
+        assert!(waiting.contains(&key), "{key}: {waiting:?}");
+    }
+    let flipped: Vec<&&str> = waiting.iter().filter(|key| flips(key)).collect();
+    assert!(flipped.is_empty(), "{flipped:?}");
+    assert!(flips("showToolTips") && !flips("touchWorkspace") && !flips("keyboardIncrement"));
+}
+
 /// Each number row shows the decimals its setting needs, with its own step and unit. A value saved with more decimals
 /// than its field shows is kept exactly when the field takes and loses the keyboard focus and Apply runs. A value out
 /// of range from `ui.dialog.set`, `prefs.set` or `prefs.import` changes nothing, with another edit pending too.
