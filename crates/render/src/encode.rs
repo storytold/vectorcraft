@@ -486,8 +486,8 @@ pub fn output_bounds_as_held(doc: &Document) -> Option<Rect> {
 
 /// [`output_bounds`] of `doc` with the placed files its art shows read first
 /// ([`crate::placed_document::read_drawn_files`]), as drawing the output reads them: the page of an
-/// export is then the same before and after the document is drawn. All of them stay read until it is
-/// measured, however many they are.
+/// export is then the same before and after the document is drawn. They stay read until it is measured,
+/// within the limit of [`KeptReads`](vectorcraft_doc::placed_document::KeptReads).
 pub fn read_output_bounds(doc: &Document) -> Option<Rect> {
     let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let doc = &*doc.without_template_sublayers();

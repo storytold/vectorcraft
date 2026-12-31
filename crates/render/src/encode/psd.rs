@@ -819,9 +819,10 @@ impl Parts<'_> {
             return Ok(());
         }
         let (below, lost) = (self.below.len(), self.lost.len());
+        let _kept = (!n.visible).then(vectorcraft_doc::placed_document::KeptReads::begin);
         if !n.visible {
             // The merged image doesn't draw it, so the files placed in it are read here, before what
-            // blends in it is measured ([`Self::over`]).
+            // blends in it is measured ([`Self::over`]), and stay read for that.
             self.base.layers = vec![Arc::new(Node { visible: true, ..n.clone() })];
             crate::placed_document::read_drawn_files(&super::template_sublayers_drawn(&self.base));
         }

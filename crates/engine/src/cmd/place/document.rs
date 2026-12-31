@@ -1330,7 +1330,10 @@ fn is_whole(read: &ReadDocument, depth: usize, seen: &mut BTreeMap<(String, Stri
             return true;
         }
         seen.insert(file, depth);
-        let inner = || self::read(&p, &full_bytes(&p, read.doc.images.get(&p.key)?)?);
+        let inner = || {
+            let bytes = full_bytes(&p, read.doc.images.get(&p.key)?)?;
+            read_cached_same_file(&p, &bytes).or_else(|| self::read(&p, &bytes))
+        };
         seen.len() <= MAX_PLACED_READS && inner().is_some_and(|inner| is_whole(&inner, depth + 1, seen))
     })
 }

@@ -3937,7 +3937,7 @@ fn read_drawn_files_reads_the_files_of_brush_art_and_leaves_out_hidden_ones() {
 }
 
 /// A document that shows more files than stay read is measured with all of them read: the brush art of the
-/// first file and of the last one both count, and drawing it before does not change the size.
+/// first file and of the last one both count, also when it is measured again.
 #[test]
 fn output_is_measured_with_every_file_read_past_the_limit() {
     let _serial = serial();
