@@ -404,6 +404,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("rotationTickStep", "This angle spaces ticks in both directions from the drag start. The gap opposite the start can be uneven."),
     ("rotationShiftStep", "Shift uses this step from the drag start. The Parametric Shape rotation handle counts from upright."),
     (
+        "rotationCtrlAxisLock",
+        "While you drag with the Rotate tool, hold Ctrl to lock the line from the reference point to the pointer to the nearest horizontal or vertical direction. With this off, Ctrl does not change the rotation.",
+    ),
+    (
         "rotationLevelGuides",
         "While you rotate art by dragging, snaps the turn to one that lines two anchors up horizontally or vertically, and shows a line through them.",
     ),

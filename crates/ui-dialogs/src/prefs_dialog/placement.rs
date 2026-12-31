@@ -252,6 +252,7 @@ pub const PREF_PLACEMENT: &[Page] = &[
                     "constructionAngles",
                     "typePathAngleTicks",
                     "rotationAngleTicks",
+                    "rotationCtrlAxisLock",
                     "rotationTickStep",
                     "rotationShiftStep",
                     "rotationLevelGuides",

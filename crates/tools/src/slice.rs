@@ -74,10 +74,12 @@ fn snap(draw: &mut DrawSnap, cx: &ToolContext, p: Point, phase: Phase) -> (Point
     if let Some(g) = nearest(true, p.x) {
         q.x = g.pos;
         ov.clear();
+        draw.forget_object();
     }
     if let Some(g) = nearest(false, p.y) {
         q.y = g.pos;
         ov.clear();
+        draw.forget_object();
     }
     (q, ov)
 }
@@ -100,6 +102,11 @@ impl Tool for SliceTool {
 
     fn busy(&self) -> bool {
         self.start.is_some()
+    }
+
+    /// None where a ruler guide takes the corner.
+    fn hover_object(&self, cx: &ToolContext, p: Point, _mods: Mods) -> Option<crate::HoverTarget> {
+        self.snap.hover_object(cx, p)
     }
 
     fn hover_ended(&mut self, _cx: &ToolContext) {
@@ -457,6 +464,21 @@ mod tests {
             Action::Preview(c, v) if c == "object.slice.create" => Some(v.clone()),
             _ => None,
         })
+    }
+
+    #[test]
+    fn the_hover_object_is_the_one_the_first_corner_lands_on() {
+        let (mut doc, rect) = doc_with_rect();
+        let (selection, paint) = (Selection::default(), paint());
+        let named = |doc: &Document| {
+            let context = cx(doc, &selection, &paint);
+            let mut tool = SliceTool::default();
+            tool.pointer(&context, &ev(PointerKind::Move, 98.0, 102.0));
+            tool.hover_object(&context, Point::new(98.0, 102.0), Mods::default()).map(|h| h.id)
+        };
+        assert_eq!(named(&doc), Some(rect));
+        doc.add_ruler_guide(&Guide::new(true, 97.0));
+        assert_eq!(named(&doc), None, "the ruler guide takes the corner");
     }
 
     #[test]
