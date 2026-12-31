@@ -1574,15 +1574,18 @@ fn a_cut_brush_stroke_is_reported_for_the_images_that_show_it() {
     vectorcraft_brush::restore_strokes_cut(before.1);
 }
 
+/// A page with one brushed line, from x = 10 to 60 along y = 20, whose copies reach the stroke limit.
 #[cfg(test)]
 pub(super) fn scatter_stroke_at_limit() -> Document {
     use craft_geom::{Anchor, PathData, SubPath, shapes};
-    use vectorcraft_brush::{Brush, BrushKind, DOC_KEY, Scatter};
+    use vectorcraft_brush::{Brush, BrushKind, DOC_KEY, Scatter, restore_strokes_cut, stroke_pieces, strokes_cut};
     use vectorcraft_doc::color::{Color, Paint};
     use vectorcraft_doc::{Appearance, AppearanceItem, OpacityMask, StrokeLayer};
 
     let mut doc = Document::new(100.0, 100.0);
-    let mut stamp = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default_art());
+    // Without a stroke the stamp is 1 pt wide, so its copies are 0.2 pt apart: the line has room for 250, the limit for 200.
+    let filled = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut stamp = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), filled);
     // The unlinked, disabled mask contributes anchors without moving or painting them.
     let anchors = (0..10_000).map(|i| Anchor::corner((f64::from(i % 100) / 100.0, f64::from(i / 100) / 100.0).into())).collect();
     let mask = Node::path(NodeId(0), PathData::single(SubPath::new(anchors, false)), Appearance::default_art());
@@ -1590,9 +1593,13 @@ pub(super) fn scatter_stroke_at_limit() -> Document {
     let brush = Brush { name: "Scatter".into(), kind: BrushKind::Scatter(Scatter { art: stamp, spacing: (20.0, 20.0), ..Default::default() }) };
     let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
     stroke.brush = Some(brush.name.clone());
-    doc.unknown.insert(DOC_KEY.into(), json!([brush]));
 
     let path = PathData::single(SubPath::new(vec![Anchor::corner((10.0, 20.0).into()), Anchor::corner((60.0, 20.0).into())], false));
+    let before = strokes_cut();
+    stroke_pieces(&doc, &brush, &path.to_bezpath(), &stroke);
+    assert_eq!(strokes_cut() - before, 1, "the stroke reaches its limit");
+    restore_strokes_cut(before);
+    doc.unknown.insert(DOC_KEY.into(), json!([brush]));
     let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
     let id = doc.alloc_id();
     doc.insert(Some(doc.layers[0].id), 0, Node::path(id, path, appearance)).unwrap();
@@ -1615,6 +1622,62 @@ fn partial_web_slices_report_only_their_cut_brush_strokes() {
     assert!(warnings(Rect::new(0.0, 50.0, 100.0, 100.0)).is_empty());
     assert_eq!(warnings(Rect::new(0.0, 0.0, 100.0, 50.0)), [STROKE_CUT]);
     restore_strokes_cut(before.1);
+}
+
+/// How often each of two exports in a row reports the cut stroke of [`scatter_stroke_at_limit`], by format.
+/// `art` gives the object that shows the stroke in its place.
+#[cfg(test)]
+fn cut_stroke_reports(art: impl FnOnce(&mut Document, Arc<Node>) -> Node) -> [(&'static str, [usize; 2]); 4] {
+    let mut doc = scatter_stroke_at_limit();
+    let line = doc.layers[0].children().unwrap()[0].clone();
+    let shown = Arc::new(art(&mut doc, line));
+    *Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap() = vec![shown];
+    let mut session = Session::new();
+    session.add_document(doc, None);
+    ["svg", "pdf", "eps", "png"].map(|format| {
+        let reports = [(); 2].map(|()| {
+            let reply = session.execute("document.serialize", &json!({ "format": format })).unwrap();
+            reply["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(vectorcraft_brush::STROKE_CUT)).count()
+        });
+        (format, reports)
+    })
+}
+
+/// Each export of a cut brush stroke reports it once, whatever an earlier export of the document kept.
+#[cfg(test)]
+#[test]
+fn each_export_reports_a_cut_brush_stroke_once() {
+    let reports = cut_stroke_reports(|_, line| Arc::unwrap_or_clone(line));
+    assert_eq!(reports, [("svg", [1, 1]), ("pdf", [1, 1]), ("eps", [1, 1]), ("png", [1, 1])]);
+}
+
+/// Each export of a symbol whose art holds a cut brush stroke reports it once.
+#[cfg(test)]
+#[test]
+fn each_export_reports_a_cut_brush_stroke_in_a_symbol_once() {
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let reports = cut_stroke_reports(|doc, line| {
+        doc.symbols.push(Symbol { name: "Line".into(), art: line, dynamic: false });
+        Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Line".into(), xf: craft_geom::Affine::IDENTITY })
+    });
+    assert_eq!(reports, [("svg", [1, 1]), ("pdf", [1, 1]), ("eps", [1, 1]), ("png", [1, 1])]);
+}
+
+/// Each export of a pattern whose tile holds a cut brush stroke reports it once.
+#[cfg(test)]
+#[test]
+fn each_export_reports_a_cut_brush_stroke_in_a_pattern_tile_once() {
+    use vectorcraft_doc::color::Paint;
+    use vectorcraft_doc::{Appearance, PatternDef};
+
+    let reports = cut_stroke_reports(|doc, line| {
+        let page = doc.artboards[0].rect;
+        doc.patterns.push(PatternDef { tile: page, ..PatternDef::new("Tile", vec![line]) });
+        let fill = Paint::Pattern { pattern: "Tile".into(), xf: Default::default() };
+        Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(page), Appearance::basic(fill, Paint::None, 0.0))
+    });
+    assert_eq!(reports, [("svg", [1, 1]), ("pdf", [1, 1]), ("eps", [1, 1]), ("png", [1, 1])]);
 }
 
 /// Collect warnings for missing images, Rasterize resolution, and stroke lobes. The caller adds those for contour

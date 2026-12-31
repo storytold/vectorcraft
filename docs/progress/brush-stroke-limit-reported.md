@@ -22,5 +22,7 @@ Tests include
 `partial_web_slices_report_only_their_cut_brush_strokes`, `slice_measurement_restores_brush_cut_count`,
 `pattern_tiles_replay_brush_cuts_when_cached`, `kept_brush_art_counts_its_cut_again`,
 `measuring_brush_art_counts_no_cut`, `flatten_warning_overlap_counts_no_cut_brush_stroke`,
-`a_search_of_brush_art_counts_no_cut_stroke` and
+`a_search_of_brush_art_counts_no_cut_stroke`, `each_export_reports_a_cut_brush_stroke_once`,
+`each_export_reports_a_cut_brush_stroke_in_a_symbol_once`,
+`each_export_reports_a_cut_brush_stroke_in_a_pattern_tile_once` and
 `scatter_stops_after_the_first_refused_copy`.

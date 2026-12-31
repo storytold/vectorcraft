@@ -7203,7 +7203,8 @@ fn objects_without_anchors_count_toward_the_limit_of_a_stroke() {
     let mut members = vec![Arc::new(rect_art(10.0, 4.0))];
     members.extend((0..20).map(|_| instance()));
     let [_, (_, brush), _] = brushes_of(&Node::group(NodeId(0), members));
-    let path = line(0.0, 0.0, 100.0, 0.0);
+    // An instance of a missing symbol measures 20 pt square, so the copies are 20 pt apart.
+    let path = line(0.0, 0.0, 200.0, 0.0);
     let copies = |anchors: usize| {
         let mut values = ContourValues { anchors, ..Default::default() };
         contour_pieces(&doc, &brush, &path, &path, &stroke(1.0), &mut values).len()
