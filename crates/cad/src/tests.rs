@@ -3146,6 +3146,31 @@ fn symbol_art_effects_are_written_where_they_draw() {
     assert!((starts[0] - starts[1]).abs() < 1e-6, "{starts:?}");
 }
 
+/// Symbols nested 8 deep are written without a warning, and those nested deeper are left out with one. An
+/// instance that deep of a symbol the document lacks gives no warning.
+#[test]
+fn symbols_nested_too_deep_are_left_out_with_a_warning() {
+    for (depth, missing, written, warned) in [(8, false, 1, false), (9, false, 0, true), (9, true, 0, false)] {
+        let mut d = doc_with(|d| {
+            let top = format!("s{}", depth - 1);
+            vec![Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: top, xf: Affine::IDENTITY })]
+        });
+        let mut art = path(&mut d, shapes::line((10.0, 10.0).into(), (20.0, 10.0).into()), Paint::None, Paint::solid(Color::BLACK), 1.0);
+        for i in 0..depth {
+            let name = format!("s{i}");
+            let next = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.clone(), xf: Affine::IDENTITY });
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name, art: Arc::new(std::mem::replace(&mut art, next)) });
+        }
+        if missing {
+            d.symbols.remove(0);
+        }
+        let out = export(&d, &opts(&d)).unwrap();
+        let what = format!("{depth} deep, the innermost symbol missing: {missing}");
+        assert_eq!(entities(&out).len(), written, "{what}");
+        assert_eq!(out.warnings.iter().any(|w| w == crate::scene::NESTED), warned, "{what}: {:?}", out.warnings);
+    }
+}
+
 #[test]
 fn symbols_fanning_out_into_empty_symbols_stop_at_the_symbol_budget() {
     // Five levels of 100 instances of the level below, ending in an empty symbol: 10^10 empty

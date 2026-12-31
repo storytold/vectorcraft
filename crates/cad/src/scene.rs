@@ -486,6 +486,8 @@ const MAX_POINTS: usize = if cfg!(test) { 100_000 } else { 4_000_000 };
 const MAX_FLATTEN_SEGMENTS: usize = 4 * MAX_POINTS;
 
 const SYMBOLS_LEFT_OUT: &str = "symbols placed inside symbols hold too many objects for DXF: the instances past that were left out";
+/// The warning for symbol instances past [`MAX_NEST`].
+pub(crate) const NESTED: &str = "symbols nested more than 8 deep in symbols and brush art are left out";
 
 /// Do the dashes of `d` start at the start of their pattern, as a linetype's do? A pattern of
 /// odd length repeats twice in its linetype.
@@ -870,7 +872,7 @@ impl<'a> Scene<'a> {
                     // Spent: no more instances are looked at, so what's left costs nothing.
                     self.warn(SYMBOLS_LEFT_OUT);
                 } else if let Some(sym) = doc.symbols.iter().find(|s| &s.name == symbol)
-                    && self.nest < MAX_NEST
+                    && self.fits_nesting()
                 {
                     // Symbols holding instances of symbols are written in full for each instance,
                     // empty or not: every instance's art counts against one budget for the export.
@@ -927,6 +929,16 @@ impl<'a> Scene<'a> {
         if off && !written && self.cropped == cropped {
             self.count_cropped(n);
         }
+    }
+
+    /// Whether the art of one more symbol can be written inside the art being written: not past
+    /// [`MAX_NEST`], with a warning.
+    fn fits_nesting(&mut self) -> bool {
+        let fits = self.nest < MAX_NEST;
+        if !fits {
+            self.warn(NESTED);
+        }
+        fits
     }
 
     /// The art that live object `n` is written as, with the fills and strokes of the groups in it as
