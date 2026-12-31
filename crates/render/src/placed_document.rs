@@ -2145,6 +2145,13 @@ pub fn read_drawn_files(doc: &Document) {
             }
         }
     }
+    let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
+    // Keep cached root bytes available while reading nested files.
+    for p in &drawn_placements(doc, None, false) {
+        if let Some(blob) = doc.images.get(&p.key) {
+            let _ = vectorcraft_doc::placed_document::full_bytes_cached(p, blob);
+        }
+    }
     read(doc, None, 0, &mut HashSet::new());
 }
 
@@ -2372,7 +2379,8 @@ const PAST_BITMAPS_KEPT: usize = 1024;
 type PastKey = (String, String, u64, bool);
 
 /// The [`PastKey`] of `p`'s file here: equal files in two folders, and the reads of two callers, can show
-/// different linked files, and Layer Options can leave out the effects of a layer.
+/// different linked files, and with Layer Options ([`LayerMode::options`]) a layer whose Preview is off
+/// paints without its effects and past its clip.
 fn past_key(p: &PlacedDocument) -> PastKey {
     use vectorcraft_doc::placed_document::{caller_number, link_folder};
     let options = LayerMode::now().is_some_and(|m| m.options);
@@ -3178,6 +3186,45 @@ mod tests {
             past_bitmap(p, read);
         }
         assert_eq!(reads.each_ref().map(|(p, _)| remembered_past(p).map(|past| past.blends)), [Some(true), Some(false)]);
+    }
+
+    /// What the art of a file paints past its crop is found again for a frame with the other Layer Options
+    /// setting: a layer whose Preview is off paints past its clip on screen, and an export clips it.
+    #[test]
+    fn what_a_file_paints_past_its_crop_follows_the_layer_options() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let _serial = serial();
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let page = |id, x: f64, fill| {
+            let shape = craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 20.0));
+            Arc::new(Node::path(NodeId(id), shape, Appearance::basic(fill, Paint::None, 0.0)))
+        };
+        let mut layer = Node::layer(NodeId(2), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+        let NodeKind::Layer { children, clip, preview, .. } = &mut layer.kind else { panic!("a layer") };
+        *children = vec![page(3, 0.0, Paint::None), page(4, 500.0, Paint::solid(Color::BLACK))];
+        (*clip, *preview) = (true, false);
+        let mut file = Document::new(40.0, 20.0);
+        file.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Outlined".into(), art: Arc::new(layer) });
+        let instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Outlined".into(), xf: Affine::IDENTITY });
+        // Files with a layer that has effects of its own are measured.
+        let mut shadowed = Node::group(NodeId(6), vec![page(7, 0.0, Paint::solid(Color::BLACK))]);
+        let params = serde_json::json!({"x": 14, "y": 10, "blur": 1, "opacity": 100});
+        shadowed.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        let art = Node::group(NodeId(1), vec![Arc::new(shadowed), Arc::new(instance)]);
+        let key = "past-layer-options";
+        let p = PlacedDocument { bounding: true, ..linked_placement(key, "/art/options.vectorcraft") };
+        let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+        vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (file, art, frame));
+        let mut host = Document::new(100.0, 100.0);
+        host.images.insert(key.into(), blob);
+
+        for options in [false, true, false] {
+            let _mode = LayerMode { options, ..LayerMode::EXPORT }.enter();
+            let painted = painted_past_crop(&host, &p).expect("the shadow reaches past the crop");
+            assert_eq!(painted.x1 > 500.0, options, "with Layer Options {options}: {painted:?}");
+        }
     }
 
     /// The stroke of a layer whose Preview is off reaches past the crop only where Layer Options do not count.

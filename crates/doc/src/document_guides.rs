@@ -1140,6 +1140,13 @@ impl Document {
         self.set_densities_where(art, |n| self.node(n.id).is_none_or(|on_layer| same_set(on_layer, n)))
     }
 
+    /// [`Self::set_densities_in`] for `art` given for a brush, which can be art that no command made: a set with
+    /// the id of one on a layer has its density only while it holds instances of the same symbols too.
+    pub fn set_densities_for_brush(&self, art: &Node) -> BTreeMap<NodeId, serde_json::Value> {
+        let has_own = |n: &Node| self.node(n.id).is_none_or(|on_layer| same_set(on_layer, n) && set_members(on_layer) == set_members(n));
+        self.set_densities_where([art], has_own)
+    }
+
     fn set_densities_where<'a>(
         &self,
         art: impl IntoIterator<Item = &'a Node>,

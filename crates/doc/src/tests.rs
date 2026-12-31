@@ -1099,6 +1099,25 @@ fn stored_art_gets_symbol_sets_of_its_own() {
     assert!(d.with_own_symbol_sets(&Node::group(a, vec![]), &given).is_none());
 }
 
+/// Art for a brush with the ids of a symbol set on a layer has the density of that set only when it holds
+/// instances of the same symbols.
+#[test]
+fn a_set_for_a_brush_has_the_density_of_a_set_of_the_same_symbols() {
+    let set_of = |symbol: &str| {
+        let instance = Node::new(NodeId(501), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let mut set = Node::group(NodeId(500), vec![Arc::new(instance)]);
+        set.name = Some(SYMBOL_SET.into());
+        set
+    };
+    let mut d = Document::new(100.0, 100.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, set_of("Dot")).unwrap();
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"500": 2.0}));
+    let own = [(NodeId(500), serde_json::json!(2.0))].into_iter().collect();
+    assert_eq!(d.set_densities_for_brush(&set_of("Dot")), own);
+    assert!(d.set_densities_for_brush(&set_of("Star")).is_empty());
+}
+
 /// A symbol set in a key of a blend with random Transform effects keeps its id in stored art. It gets the density
 /// given for it, but not over another density under that id or for another object of the document with it, also
 /// not for a set of another symbol whose instances have the same ids and places.
