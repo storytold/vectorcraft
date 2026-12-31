@@ -273,6 +273,55 @@ fn required_ligatures_only_split_across_codes() {
     assert_eq!(drawn_at(joined).len(), 1);
 }
 
+/// In one string, letters of separate codes are placed one by one and those of one code stay joined, also where
+/// the string is set in several pieces.
+#[test]
+fn a_ligature_of_one_code_stays_beside_letters_of_separate_codes() {
+    let setup = required_ligature_setup();
+    // Lam and alef joined at the left, then alef and lam.
+    for moves in ["20 20 20", "20 300 20"] {
+        let r = read(&format!("{setup} 10 20 moveto (\\312\\310\\311) [{moves}] xshow"));
+        let mut drawn: Vec<(char, f64)> = texts(&r).iter().flat_map(drawn_at).collect();
+        drawn.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let [(joined, _), (alef, left), (lam, right)] = drawn.as_slice() else { panic!("{moves}: {drawn:?}") };
+        assert_eq!((*joined, *alef, *lam), ('\u{0644}', '\u{0627}', '\u{0644}'), "{moves}");
+        let apart = if moves == "20 20 20" { 20.0 } else { 300.0 };
+        assert!((right - left - apart).abs() < 0.05, "{moves}: {drawn:?}");
+    }
+}
+
+/// Type at a code whose glyph name says no character has the code's own letter, with a warning that counts as a
+/// loss when the type or its outline is painted. Measuring it, and a name of a code that shows nothing, give none.
+#[test]
+fn glyph_names_that_say_no_character_are_noted_where_type_shows() {
+    use super::text::UNREAD_NAMES;
+    let names = "dup 200 /nosuchglyph put dup 201 /controlHT put dup 202 /.notdef put dup 32 /nosuchblank put";
+    let cases = [
+        // The code is that of a space.
+        ("( ) show", 1),
+        ("(A ) [20 3 20 0] xyshow", 1),
+        ("( ) stringwidth pop pop", 0),
+        ("(\\310) show", 1),
+        ("(A\\310) [20 20] xshow", 1),
+        ("(\\310) false charpath fill", 1),
+        ("(\\310) stringwidth pop pop", 0),
+        ("(\\310) false charpath newpath", 0),
+        // The second code stays on the baseline and has no paint.
+        ("{pop pop nulldevice} (A ) kshow", 0),
+        ("{pop pop nulldevice} (A\\310) kshow", 0),
+        // The second code moves across the baseline and is not painted.
+        ("{pop pop 0 5 rmoveto nulldevice} (A\\310) kshow", 0),
+        ("{pop pop 0 5 rmoveto nulldevice} (\\310A) kshow", 1),
+        ("(A) show", 0),
+        ("(A\\311) show", 0),
+        ("(A\\312) show", 0),
+    ];
+    for (shown, notes) in cases {
+        let r = helvetica_with(names, &format!("10 20 moveto {shown} 0 0 5 5 rectfill"));
+        assert_eq!(r.warnings.iter().filter(|w| w.as_str() == UNREAD_NAMES).count(), notes, "{shown}: {:?}", r.warnings);
+    }
+}
+
 /// Measure exactly the advances used by the outlines of reordered text.
 #[test]
 fn reordered_stringwidth_agrees_with_charpath() {

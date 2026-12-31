@@ -1005,7 +1005,7 @@ impl Interp<'_> {
     fn set_type(&mut self, s: &[u8], at: Point, draw: Draw) -> Res<Vec2> {
         self.spend(s.len() as u64)?;
         self.with_named_chars(s, |it, codes| {
-            it.note_drawn(Unsure { unread_name: codes.unread_name, ..Unsure::default() }, draw);
+            it.note_drawn(Unsure { unread_name: !codes.unread_names.is_empty(), ..Unsure::default() }, draw);
             let typed = Typed::of(&codes.text, &codes.codes, false);
             if typed.in_place {
                 return it.set_type_part(&typed, at, draw);
@@ -1056,7 +1056,7 @@ impl Interp<'_> {
     /// their codes' names), none for the name of a character that never shows
     /// ([`super::glyph_list::never_shows`]), else the code read as Latin-1. Control characters are left out.
     fn named_chars(&mut self, s: &[u8], extra: &mut usize) -> Res<Decoded> {
-        let mut codes = Decoded { text: String::with_capacity(s.len()), codes: Vec::with_capacity(s.len()), unread_name: false };
+        let mut codes = Decoded { text: String::with_capacity(s.len()), codes: Vec::with_capacity(s.len()), unread_names: vec![] };
         let latin = |code: u8| Some(char::from(code)).filter(|c| !c.is_control());
         let Some(font) = self.g.font.clone() else {
             for &code in s {
@@ -1092,7 +1092,9 @@ impl Interp<'_> {
                     // The name says a character, but none that shows.
                     None if glyph_char(n).is_some() => codes.push(value, None),
                     None => {
-                        codes.unread_name |= !super::glyph_list::names_nothing(n);
+                        if !super::glyph_list::names_nothing(n) {
+                            codes.unread_names.push(codes.codes.len());
+                        }
                         codes.push(value, latin(code));
                     }
                 },
@@ -1183,10 +1185,7 @@ impl Interp<'_> {
                 break;
             }
             self.spend(layout_work(typed.text.len()))?;
-            // Each range can end two runs, and each run has a copy of the style and its paint.
-            let run = size_of::<vectorcraft_doc::TextRun>() + run_paint_bytes(t);
-            self.spend_bytes(run.saturating_mul(joined.len().saturating_mul(2) + 1))?;
-            t.runs = with_feature(std::mem::take(&mut t.runs), &joined, feature);
+            t.runs = with_feature(self, std::mem::take(&mut t.runs), &joined, feature)?;
             *layout = if unkerned { self.lay_out(t)? } else { vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t) };
             split = true;
         }
@@ -1217,10 +1216,7 @@ impl Interp<'_> {
             let codes = plain_codes(glyphs, s);
             return self.show_chars(plain, &codes, s, spacing);
         }
-        self.with_named_chars(s, |it, codes| {
-            it.note_drawn(Unsure { unread_name: codes.unread_name, ..Unsure::default() }, Draw::Fill);
-            it.show_chars(None, codes, s, spacing)
-        })
+        self.with_named_chars(s, |it, codes| it.show_chars(None, codes, s, spacing))
     }
 
     /// `glyphshow` of glyph `name`, which says characters `text`, in a font that isn't a Type 3 font:
@@ -1279,8 +1275,12 @@ impl Interp<'_> {
             None => None,
         };
         let widths: Option<Vec<Option<f64>>> = plain.map(|(_, glyphs)| glyphs.iter().map(|g| Some(g.width)).collect());
-        let made = Made { draw: Draw::Fill, shown: &mut vec![] };
-        self.show_codes(codes, widths.as_deref().map(|of| Widths { of, kept: kept.as_deref() }), spacing, false, s, made).map(drop)
+        let mut shown = vec![];
+        let made = Made { draw: Draw::Fill, shown: &mut shown };
+        let result = self.show_codes(codes, widths.as_deref().map(|of| Widths { of, kept: kept.as_deref() }), spacing, false, s, made).map(drop);
+        let unread_in = |r: &Range<usize>| codes.unread_names.get(codes.unread_names.partition_point(|i| *i < r.start)).is_some_and(|i| *i < r.end);
+        self.out.warn_unsure(Unsure { unread_name: shown.iter().any(unread_in), ..Unsure::default() });
+        result
     }
 
     /// Whether some of `glyphs` in font program `data` stand for no character, so that only their
@@ -1464,17 +1464,22 @@ impl Interp<'_> {
         // Nothing shows on the null device (`nulldevice`, a Type 3 glyph only measured);
         // `charpath` adds the outlines there too.
         let mut painted = draw == Draw::Path || paints || (!self.g.paint.is_none() && !self.g.null);
-        // Codes without a character are missing where the string shows.
-        shown.extend(codes.codes.iter().enumerate().filter(|(_, (_, n))| painted && !across && *n == 0).map(|(i, _)| i..i + 1));
         let line = CodeLine { at, vertical, widths, moves: &moves, xf };
-        let made = Made { draw, shown };
         let pushed = if across {
-            self.place_codes_across(codes, line, appearances, made, &mut painted)?
-        } else if painted && !text.trim().is_empty() {
-            drop(appearances);
-            self.place_code_stretches(line, (t, natural, typed), shading, made)?
+            self.place_codes_across(codes, line, appearances, Made { draw, shown }, &mut painted)?
         } else {
-            0
+            let visible = appearances.into_visibility(draw);
+            // Codes without a character, and unread names read as spaces, count where they have paint.
+            for (i, &(_, n)) in codes.codes.iter().enumerate() {
+                if (n == 0 || codes.is_unread(i)) && visible.get(i).copied().unwrap_or(painted) {
+                    shown.push(i..i + 1);
+                }
+            }
+            if painted && !text.trim().is_empty() {
+                self.place_code_stretches(line, (t, natural, typed), shading, &visible, Made { draw, shown })?
+            } else {
+                0
+            }
         };
         if let Some(after) = self.out.drawn.get_mut(start..) {
             after.rotate_right(pushed);
@@ -1505,7 +1510,7 @@ impl Interp<'_> {
                 let visible = draw == Draw::Path || (!interp.g.paint.is_none() && !interp.g.null);
                 *painted |= visible;
                 if !visible || c.trim().is_empty() {
-                    return Ok(visible && n == 0);
+                    return Ok(visible && (n == 0 || codes.is_unread(i)));
                 }
                 let (mut t, ..) = interp.set_text_in(&Typed::of(&c, &[(0, n)], vertical), pen, vertical)?;
                 if draw == Draw::Path {
@@ -1543,6 +1548,7 @@ impl Interp<'_> {
         line: CodeLine<'_>,
         set: (TextObject, Vec<f64>, Typed<'_>),
         shading: Option<(DictRef, Affine)>,
+        visible: &[bool],
         made: Made,
     ) -> Res<usize> {
         let CodeLine { vertical, widths, moves, xf, .. } = line;
@@ -1610,16 +1616,24 @@ impl Interp<'_> {
             if lead != Vec2::ZERO {
                 t.xf = Affine::translate(xf * Point::new(lead.x, lead.y) - xf * Point::ZERO) * t.xf;
             }
-            if draw == Draw::Path {
+            let added = if draw == Draw::Path {
                 self.type_path(&t)?;
                 // The path has only the outlines of the type.
                 self.unalloc(kept_bytes);
-                shown.push(stretch.codes);
+                true
             } else if self.push_type(t, shading.clone())? {
                 pushed += 1;
-                shown.push(stretch.codes);
+                true
             } else {
                 self.unalloc(kept_bytes);
+                false
+            };
+            if added {
+                if visible.is_empty() {
+                    shown.push(stretch.codes);
+                } else {
+                    shown.extend(stretch.codes.filter(|&i| visible.get(i) == Some(&true)).map(|i| i..i + 1));
+                }
             }
         }
         Ok(pushed)
@@ -1902,11 +1916,17 @@ fn ligatures_across_codes(typed: &Typed, layout: &TextLayout) -> Vec<Range<usize
 
 /// `runs` with OpenType feature `feature` added to the characters in `ranges`, which are in order and
 /// don't overlap.
-fn with_feature(runs: Vec<vectorcraft_doc::TextRun>, ranges: &[Range<usize>], feature: &str) -> Vec<vectorcraft_doc::TextRun> {
+fn with_feature(
+    interp: &mut Interp<'_>,
+    runs: Vec<vectorcraft_doc::TextRun>,
+    ranges: &[Range<usize>],
+    feature: &str,
+) -> Res<Vec<vectorcraft_doc::TextRun>> {
     let mut out = Vec::with_capacity(runs.len() + ranges.len() * 2);
     let mut ranges = ranges.iter().peekable();
     let mut at = 0;
     for run in runs {
+        let copied = size_of::<vectorcraft_doc::TextRun>() + paint_bytes(&run.style.fill);
         let end = at + run.text.len();
         let mut from = at;
         while from < end {
@@ -1916,6 +1936,7 @@ fn with_feature(runs: Vec<vectorcraft_doc::TextRun>, ranges: &[Range<usize>], fe
                 Some(r) => (r.start.min(end), false),
                 None => (end, false),
             };
+            interp.spend_bytes(copied)?;
             let mut style = run.style.clone();
             if inside {
                 style.features.push(feature.into());
@@ -1926,7 +1947,7 @@ fn with_feature(runs: Vec<vectorcraft_doc::TextRun>, ranges: &[Range<usize>], fe
         }
         at = end;
     }
-    out
+    Ok(out)
 }
 
 /// How far type at size `size` in a font of matrix `f1`, laid out as `layout`, moves the current point (user
@@ -2041,6 +2062,11 @@ pub(super) struct KernAppearances {
 impl KernAppearances {
     pub(super) fn new() -> Self {
         Self { states: VecDeque::new(), room: Live::new(0) }
+    }
+
+    /// Release the captured states and keep whether each code has paint or adds an outline.
+    fn into_visibility(self, draw: Draw) -> Vec<bool> {
+        self.states.into_iter().map(|state| draw == Draw::Path || (!state.paint.is_none() && !state.null)).collect()
     }
 
     /// Keep the state that `interp` is in for the next letter.
@@ -3254,7 +3280,7 @@ impl Widths<'_> {
 
 /// What [`Interp::show_codes`] makes of codes: it draws them as `draw` says and adds to `shown` the
 /// codes of each text object or outline once it is made, so they are known also when it fails later,
-/// and each code without a character that would show.
+/// and each code that would show and has no character or a glyph name that says none.
 struct Made<'a> {
     draw: Draw,
     shown: &'a mut Vec<Range<usize>>,
