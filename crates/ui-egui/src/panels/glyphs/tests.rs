@@ -101,6 +101,28 @@ fn a_color_bitmap_is_drawn_in_its_own_colors() {
     }
 }
 
+/// A bitmap that type leaves out for its compressed metadata gives the outline in the text color, as
+/// type draws it. One whose pixels do not decode leaves the cell clear, as type draws nothing for it.
+#[test]
+fn an_unreadable_bitmap_is_shown_as_type_draws_it() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, COLOUR_PPEM, colour_bitmap_font_as, solid_png};
+    let good = solid_png(COLOUR_PPEM.into(), COLOUR_LARGE);
+    // The signature (8 bytes) and the IHDR chunk (25 bytes).
+    let (header, rest) = good.split_at(33);
+    let metadata = [header, &[0, 0, 0, 2], b"zTXt", &[0; 6], rest].concat();
+    for sbix in [true, false] {
+        let family = format!("Metadata Emoji {sbix}");
+        let mut app = browsing(&family, colour_bitmap_font_as(&family, sbix, &metadata));
+        let (own, image) = drawn_cell(&mut app, COLOUR_CHAR);
+        assert!(own && shows_color(&image, INK), "{family}: the outline in the text color");
+        let family = format!("Cut Emoji {sbix}");
+        let mut app = browsing(&family, colour_bitmap_font_as(&family, sbix, header));
+        let (own, image) = drawn_cell(&mut app, COLOUR_CHAR);
+        assert!(own, "{family}");
+        assert_eq!(image, ColorImage::filled([128, 128], Color32::TRANSPARENT), "{family}: a clear cell");
+    }
+}
+
 /// A glyph of COLR layers is drawn in the font's palette, and its layer in the foreground color in the text color.
 #[test]
 fn a_layered_glyph_is_drawn_in_the_palette_and_the_text_color() {

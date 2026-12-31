@@ -58,7 +58,9 @@ fn art_image(art: &Node, at: Affine, px: u32) -> ColorImage {
 /// decoded pixels are not kept: a scroll through an emoji font reads thousands of glyphs once each. A
 /// bitmap that does not decode leaves the square clear, as type draws nothing for it.
 fn bitmap_image(image: &GlyphImage, at: Affine, px: u32) -> ColorImage {
-    let Ok(decoded) = craft_image_codecs::decode_as(craft_image_codecs::Format::Png, &image.blob.bytes) else { return blank(px) };
+    // The pixels as they are stored, which the glyph's size and place are for.
+    let options = craft_image_codecs::DecodeOptions { keep_orientation: true, ..Default::default() };
+    let Ok(decoded) = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Png, &image.blob.bytes, &options) else { return blank(px) };
     let (width, height) = (decoded.width() as usize, decoded.height() as usize);
     let pixels = decoded.to_rgba8();
     let pixels = pixels.as_chunks::<4>().0;
@@ -162,5 +164,25 @@ mod tests {
         assert_eq!(one.pixels, [Color32::from_rgba_premultiplied(100, 50, 25, 128)], "half covered in the one color");
         let cut = bitmap_image(&glyph, Affine::translate((-1.0, 0.0)), 2);
         assert_eq!(cut.pixels, [Color32::TRANSPARENT; 4], "the opaque column lies outside the cell");
+    }
+
+    /// A PNG glyph keeps its red and blue halves in their stored places even with EXIF orientation 3.
+    #[test]
+    fn a_bitmap_keeps_its_stored_orientation() {
+        use image::ImageEncoder as _;
+
+        let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+        let mut png = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+        // A little-endian TIFF directory with one SHORT entry: Orientation (0x0112) = 3.
+        let exif = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x03\0\0\0\0\0\0\0";
+        encoder.set_exif_metadata(exif.to_vec()).unwrap();
+        encoder.write_image(&[red, blue, red, blue].concat(), 2, 2, image::ExtendedColorType::Rgba8).unwrap();
+        let upright = craft_image_codecs::decode_as(craft_image_codecs::Format::Png, &png).unwrap();
+        assert_eq!(upright.to_rgba8(), [blue, red, blue, red].concat(), "default decoding swaps the halves");
+
+        let glyph = GlyphImage { blob: vectorcraft_doc::ImageBlob::png(png), width: 2, height: 2, xf: Affine::IDENTITY };
+        let drawn = bitmap_image(&glyph, Affine::IDENTITY, 2);
+        assert_eq!(drawn.pixels, [Color32::RED, Color32::BLUE, Color32::RED, Color32::BLUE]);
     }
 }
