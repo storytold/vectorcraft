@@ -682,11 +682,16 @@ fn a_light_letter_that_goes_on_past_the_art_around_an_area_is_told_from_the_pape
             let light = match cut {
                 "L" => l(140, 170, 260, 276),
                 "bar" => l(140, 260, 260, 266),
-                // It leaves by the top and by the right, and the corner between them is dark.
-                "corner" => (410..416).contains(&x) && y < 180 || x >= 410 && (174..180).contains(&y),
+                // It reaches into the area, leaves the art by the top and by the right, and the corner between them is dark.
+                "corner" => (336..342).contains(&x) && y < 256 || x >= 336 && (250..256).contains(&y),
                 _ => false,
             };
-            let cross = cross || matches!(cut, "band" | "corner") && (320..500).contains(&x) && (100..200).contains(&y);
+            let band = match cut {
+                "band" => 100..200,
+                "corner" => 100..286,
+                _ => 0..0,
+            };
+            let cross = cross || (320..500).contains(&x) && band.contains(&y);
             let light = light || whole_letter && l(290, 296, 310, 276);
             // A shape with a hole, so that the light pixels are read for letters.
             let in_square = |from: u32, to: u32| (from..to).contains(&x) && (from..to).contains(&y);

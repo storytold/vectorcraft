@@ -872,10 +872,13 @@ fn a_light_letter_on_no_ground_at_the_edge_of_a_crop_is_reported_among_clear_pix
     let mut ring = Rect::new(30.0, 30.0, 50.0, 50.0).to_path(0.1);
     ring.extend(Rect::new(35.0, 35.0, 45.0, 45.0).to_path(0.1).iter());
     let bar = Rect::new(0.0, 10.0, 3.0, 30.0).to_path(0.1);
+    // White paper with a clear hole. It covers a corner of the crop.
+    let mut paper = Rect::new(0.0, 0.0, 58.0, 58.0).to_path(0.1);
+    paper.extend(Rect::new(8.0, 8.0, 16.0, 16.0).to_path(0.1).iter());
     // `cut`: the letter goes on past the crop, as one across the sides of the area and of its margin does.
     for cut in [false, true] {
         let keep = |b: Rect| InCrop { whole: !cut || b.x0 >= 1.0, goes_on: cut && b.x0 < 1.0, across: b.x0 < 1.0, ..InCrop::WHOLE };
-        for (ground, part, across) in [(CLEAR, &letter, true), (CLEAR, &bar, false), (WHITE, &letter, false)] {
+        for (ground, part, across) in [(CLEAR, &letter, true), (CLEAR, &bar, false), (CLEAR, &paper, false), (WHITE, &letter, false)] {
             let raster = Raster::from_fn(60, 60, |_, _| ground);
             let found = inks::letters_from_outlines(&raster, Ink::dark(128), &[ring.clone()], vec![part.clone()], keep).unwrap();
             assert_eq!((found.groups.len(), found.across), (0, across), "{ground:?}, cut {cut}: {part:?}");

@@ -381,16 +381,17 @@ fn letters_inner(
             continue;
         }
         let lies = keep(part.bounds);
+        let beside = (lies.goes_on || lies.across && ground.is_none()).then(|| Beside::of(&part, inside));
         if lies.goes_on {
             out.goes_on = true;
-            let beside = Beside::of(&part, inside);
-            out.cut_letter |= beside == Beside::Letter;
-            cut_solid |= beside == Beside::Solid;
+            out.cut_letter |= beside == Some(Beside::Letter);
+            cut_solid |= beside == Some(Beside::Solid);
             // Such a letter is reported also when the crop does not hold all of it.
-            out.across |= clear && lies.across && part.may_be_letter();
+            out.across |= clear && lies.across && beside != Some(Beside::Paper) && part.may_be_letter();
         }
         if lies.whole {
-            if lies.across {
+            // Paper with a clear hole or corner is no letter across the side.
+            if lies.across && beside != Some(Beside::Paper) {
                 crossing.insert(ground);
             }
             by_ground.entry(ground).or_default().push(part.path);
