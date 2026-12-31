@@ -939,7 +939,9 @@ fn values_that_cannot_cross_are_named_and_shared_ones_can() {
     let cases = [
         ("var a = {}; a.a = a; vc.run('shape.rectangle', a);", "RangeError|TypeError"),
         ("var a = {}, c = a; for (var i = 0; i < 100; i++) { c.n = {}; c = c.n; } vc.run('shape.rectangle', a);", "RangeError|TypeError"),
-        ("vc.run('shape.rectangle', {x: 1/0});", "RangeError|TypeError"),
+        ("vc.run('shape.rectangle', {x: 1/0});", ".x is not a finite number"),
+        ("vc.run('shape.rectangle', {x: NaN});", ".x is not a finite number"),
+        ("vc.run('command.batch', {commands: [{command: 'shape.rectangle', params: {x: -1/0}}]});", ".x is not a finite number"),
         ("vc.run('shape.rectangle', {x: function () {}});", "RangeError|TypeError"),
         ("vc.run('shape.rectangle', 7);", "TypeError"),
         ("vc.run(7);", "TypeError"),
