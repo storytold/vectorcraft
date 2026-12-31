@@ -1194,8 +1194,9 @@ impl Targets {
 
     /// Targets for dragging the direct-selected anchors of `sel` (and its objects selected as a
     /// whole): the other art, its path segments too, and the anchors and segments that stay put on
-    /// the paths being reshaped (their bounds move along, so they are no targets). A single anchor
-    /// also keeps to the extensions of the straight segments it ends (#2120).
+    /// the paths being reshaped (their bounds move along, so they are no targets). A selected segment
+    /// changes with the drag and is no target either. A single anchor also keeps to the extensions of
+    /// the straight segments it ends (#2120).
     pub fn for_anchor_drag<'a>(art: impl Into<SnapArt<'a>>, sel: &Selection) -> Self {
         let art = art.into();
         let doc = art.doc;
@@ -1204,7 +1205,8 @@ impl Targets {
         let (mut anchors, mut segments) = (BUDGET, BUDGET);
         // With several anchors moving, the one under the pointer is not known here, and the
         // others' extensions don't run through it.
-        let single = sel.objects.len() <= 1 && sel.anchors.values().map(|s| s.len()).sum::<usize>() == 1;
+        let with_moving = sel.objects.iter().filter(|id| sel.anchors.get(id).is_none_or(|set| !set.is_empty())).count();
+        let single = with_moving <= 1 && sel.anchors.values().map(|s| s.len()).sum::<usize>() == 1;
         // A path inside another selected object, such as a path in a selected group, moves whole
         // with that object, so none of its anchors or segments stay put.
         let selected: HashSet<NodeId> = sel.objects.iter().copied().collect();
@@ -1213,11 +1215,12 @@ impl Targets {
             let Some(path) = crate::drawn::path(doc, *id) else { continue };
             for (si, sp) in path.subpaths.iter().enumerate() {
                 let moving = |ai: usize| set.contains(&(si, ai));
+                let picked = |seg: usize| sel.segments.get(id).is_some_and(|picked| picked.contains(&(si, seg)));
                 for a in sp.anchors.iter().enumerate().filter(|(ai, _)| !moving(*ai)).map(|(_, a)| a.p).take(anchors) {
                     t.push_anchor(a);
                     anchors -= 1;
                 }
-                t.push_segments(sp, moving, &mut segments);
+                t.push_segments(sp, |seg| picked(seg) || moving(seg) || moving((seg + 1) % sp.anchors.len()), &mut segments);
                 if single {
                     t.push_extensions(sp, moving);
                 }
@@ -1242,15 +1245,14 @@ impl Targets {
         }
     }
 
-    /// The segments of `sp` that stay put while the anchors `moving` accepts move, as targets, at
-    /// most `budget` of them (counted down).
-    fn push_segments(&mut self, sp: &SubPath, moving: impl Fn(usize) -> bool, budget: &mut usize) {
-        let n = sp.anchors.len();
+    /// The segments of `sp` that stay put, those that `changes` does not accept, as targets, at most `budget` of them
+    /// (counted down).
+    fn push_segments(&mut self, sp: &SubPath, changes: impl Fn(usize) -> bool, budget: &mut usize) {
         for seg in 0..sp.segment_count() {
             if *budget == 0 {
                 return;
             }
-            if moving(seg) || moving((seg + 1) % n) {
+            if changes(seg) {
                 continue;
             }
             self.segments.push(segment_target(sp, seg));

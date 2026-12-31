@@ -55,7 +55,7 @@ mod pictures;
 mod text_options;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -69,15 +69,17 @@ use vectorcraft_doc::{Document, ImageBlob, ImageObject, Knockout, LinkInfo, Node
 pub(crate) use vectorcraft_engine_art::placed;
 pub(crate) use vectorcraft_flatten::placed::{adopt, symbols};
 use vectorcraft_flatten::placed::{clip_paints, clip_path, limit_placed};
-pub(super) use vectorcraft_flatten::placed::{copies, holds_art};
+pub(super) use vectorcraft_flatten::placed::{copies, holds_art, settle_random};
 use vectorcraft_import::psdsource::PsdSource;
 use vectorcraft_pdf::CropTo;
+use vectorcraft_render::effects::ClipRoom;
 use vectorcraft_text_import::{doc, docx, rtf, text};
 
 use super::clipboard::{layer_has_look, layer_looks};
 use super::fileio::dxfimport::KeptXrefs;
 pub(crate) use super::fileio::ppi::pt_per_px;
 use super::fileio::{self, Format, LoadOptions, RasterImage, Read, Reader, Reading};
+use super::library::layers::{FLOWS_BETWEEN_LAYERS, join_layers};
 use super::{
     CommandSpec, Result, Session, always, bad, bool_or, check_numbers, check_switches, cmd, finite_numbers, has_doc, object_param, str_param,
     switch_or,
@@ -166,6 +168,16 @@ enum Art {
     },
 }
 
+impl Art {
+    /// Settles the vector nodes' random effects and returns whether a blend's random keys stayed live.
+    fn settle_random(&mut self) -> bool {
+        match self {
+            Self::Vector { nodes, .. } => settle_random(nodes),
+            _ => false,
+        }
+    }
+}
+
 struct Loaded {
     /// The file name (the placed object's name).
     name: String,
@@ -188,6 +200,8 @@ struct LaidOut {
     images: Vec<(NodeId, String)>,
     /// The color settings each linked image's inks go through when they become RGB.
     inks: BTreeMap<String, InkSource>,
+    /// The paths of the linked images left unread past the size limit they share.
+    left: BTreeSet<String>,
 }
 
 /// A PSD or PSB file's slices, embedded with `importSlices`: their rectangles over the natural box
@@ -236,8 +250,8 @@ pub const KEPT_FILES: &str = "files of the placed art couldn't be read again, so
 
 /// Gives the art of `loaded`, a drawing read from `path`, the linked images that `first`, the same file read
 /// before, shows and `loaded` has only placeholders of, or another file of the same name in the place of one
-/// that is gone. Removes their missing-image notes and warns if `through` would give their inks other colors →
-/// whether it gives any images back.
+/// that is gone. Removes their missing-image notes and their names from the warning of files left unread, and
+/// warns if `through` would give their inks other colors → whether it gives any images back.
 fn keep_images(loaded: &mut Loaded, first: Loaded, through: &Cms, path: Option<&str>) -> bool {
     let (Some(board), Some(first_board)) = (&loaded.board, &first.board) else { return false };
     let (Art::Vector { src, nodes, .. }, Art::Vector { src: mut was, nodes: shown, .. }) = (&mut loaded.art, first.art) else { return false };
@@ -249,24 +263,37 @@ fn keep_images(loaded: &mut Loaded, first: Loaded, through: &Cms, path: Option<&
     src.layers = std::mem::take(nodes).into_iter().map(Arc::new).collect();
     was.layers = shown.into_iter().map(Arc::new).collect();
     let mut links = super::links::unread(src);
-    let notes = fileio::dxfimport::missing_image_notes(&links.missing);
+    // An image left unread past the size limit has no missing-image note of its own.
+    let mut unread = BTreeSet::new();
+    src.visit_images(|n, im| unread.extend(im.link.as_ref().filter(|link| board.left.contains(&link.path)).map(|_| n.id.0)));
+    let missing_notes = |rows: &[Value]| {
+        let is_unread = |row: &Value| row["ids"].as_array().into_iter().flatten().filter_map(Value::as_u64).any(|id| unread.contains(&id));
+        let missing: Vec<Value> = rows.iter().filter(|row| !is_unread(row)).cloned().collect();
+        fileio::dxfimport::missing_image_notes(&missing)
+    };
+    let notes = missing_notes(&links.missing);
     let source = |id: NodeId| paths.get(&id).and_then(|path| named.get(path)).into_iter().flatten().copied();
     let restored = super::links::give_back(src, &was, source, &mut links, true, path);
-    *nodes = std::mem::take(&mut src.layers).into_iter().map(Arc::unwrap_or_clone).collect();
-    if restored.is_empty() {
-        return false;
+    if !restored.is_empty() {
+        super::links::name_still_left(src, &board.left, &mut loaded.warnings);
     }
+    let layers = std::mem::take(&mut src.layers);
+    let natural = (!restored.is_empty()).then(|| restored_image_bounds(src, &layers));
+    *nodes = layers.into_iter().map(Arc::unwrap_or_clone).collect();
+    let Some((natural, approximated)) = natural else { return false };
     // A restored image can have a clipping path, which its placeholder is drawn without.
-    let natural = placed_bounds(&src.without_template_sublayers().symbol_boxes(), nodes, false);
-    if let Some(natural) = natural.filter(|r| r.width() > 0.0 || r.height() > 0.0) {
+    if let Some(natural) = natural {
         loaded.natural = natural;
+    }
+    if approximated && !loaded.warnings.iter().any(|w| w == OPENED_CLIP_BOUNDS) {
+        loaded.warnings.push(OPENED_CLIP_BOUNDS.into());
     }
     // Two files of one name in different folders have the same note: one is dropped for each file given back.
     let mut dropped: HashMap<String, usize> = HashMap::new();
     for note in notes {
         *dropped.entry(note).or_default() += 1;
     }
-    for left in fileio::dxfimport::missing_image_notes(&links.missing) {
+    for left in missing_notes(&links.missing) {
         dropped.entry(left).and_modify(|n| *n = n.saturating_sub(1));
     }
     loaded.warnings.retain(|w| match dropped.get_mut(w) {
@@ -459,7 +486,7 @@ pub(super) fn read_doc(file: FileSource<'_>, reading: &Reading<'_>) -> Result<Re
 /// frame 36 pt inside the artboard, as File › Place sets it.
 fn read_text_file(kind: TextFile, file: FileSource<'_>, reading: &Reading<'_>) -> Result<Read> {
     let name = fileio::file_name(reading.name);
-    let (story, warnings) = kind.story(file, reading.options.text, OPEN)?;
+    let (story, mut warnings) = kind.story(file, reading.options.text, OPEN)?;
     // The RTF reader places what it reads of a file cut short; File › Open refuses it as damaged.
     if matches!(kind, TextFile::Rtf) && !rtf::is_complete(rtf::bytes(file, OPEN)?) {
         return Err(bad(OPEN, format!("`{name}` is damaged: it ends inside an RTF group")));
@@ -469,7 +496,8 @@ fn read_text_file(kind: TextFile, file: FileSource<'_>, reading: &Reading<'_>) -
     }
     let mut doc = Document::new(TEXT_DOCUMENT.0, TEXT_DOCUMENT.1);
     let frame = text_frame(doc.artboards.first().map(|a| a.rect));
-    let node = story_node(&mut doc, story, frame)?;
+    let (node, random_blend_refused) = story_node(&mut doc, story, frame)?;
+    vectorcraft_flatten::placed::note_random_blend_refused(&mut warnings, random_blend_refused);
     let node = placed(node, Affine::translate(frame.origin().to_vec2()));
     let layer = doc.layers.first().map(|l| l.id);
     doc.insert(layer, usize::MAX, node)?;
@@ -683,7 +711,7 @@ fn read_placed_vector(
         vectorcraft_cad::hpgl::ReadError::Source(e) => e.into(),
         vectorcraft_cad::hpgl::ReadError::Plot(why) => bad(cmd, why),
     })?;
-    Ok(VectorRead { doc: i.document, warnings: i.warnings, format: of.format, images: None, inks: BTreeMap::new() })
+    Ok(VectorRead { doc: i.document, warnings: i.warnings, format: of.format, images: None, inks: BTreeMap::new(), left: BTreeSet::new() })
 }
 
 /// The options that `file.place`'s params `p` give the reader of a file. A drawing is fitted to the
@@ -768,9 +796,10 @@ fn check_crop(crop: CropTo, cmd: &str) -> Result<()> {
 }
 
 /// The art `a` of the VectorCraft document or the PDF page `name`, placed without a link.
-fn editable_copy(name: String, format: &'static Format, a: document::DocumentArt) -> Loaded {
+fn editable_copy(name: String, format: &'static Format, mut a: document::DocumentArt) -> Loaded {
+    let warnings = a.take_warnings();
     let art = Art::Vector { src: Box::new(a.doc), nodes: a.nodes, clip: a.clip };
-    Loaded { name, format, art, natural: a.frame, warnings: a.warnings, link: None, board: None }
+    Loaded { name, format, art, natural: a.frame, warnings, link: None, board: None }
 }
 
 /// Whether the file `name`, which starts with `head`, is placed by `file.place`'s params `p` as a linked
@@ -1005,6 +1034,7 @@ struct VectorRead {
     /// For a drawing that lands where the artboard it was laid out on does, the images of [`LaidOut`].
     images: Option<Vec<(NodeId, String)>>,
     inks: BTreeMap<String, InkSource>,
+    left: BTreeSet<String>,
 }
 
 /// Reads the vector art of `of` for command `cmd`. Of the open options, only those of a DXF or DWG drawing
@@ -1042,13 +1072,13 @@ fn read_vector(of: &VectorFile<'_>, dxf: vectorcraft_cad::ImportOptions, anchore
         l.warnings.extend(fileio::dxfimport::missing_image_notes(&links.missing));
         super::links::anchor_missing_relative(&mut l.doc, super::links::LinkBase::file(path));
     }
-    Ok(VectorRead { doc: l.doc, warnings: l.warnings, format: l.format, images, inks: links.inks })
+    Ok(VectorRead { doc: l.doc, warnings: l.warnings, format: l.format, images, inks: links.inks, left: links.left })
 }
 
 /// The objects of `read` that placing the file `name` puts on the canvas: with `crop`, those of `page`
 /// within its artboard.
 fn place_vector(p: &Value, cmd: &str, name: String, read: VectorRead, page: usize, crop: bool) -> Result<Loaded> {
-    let VectorRead { mut doc, mut warnings, format, images, inks } = read;
+    let VectorRead { mut doc, mut warnings, format, images, inks, left } = read;
     let drawing = fileio::importer::is_drawing(format.id);
     doc.drop_edit_modes();
     // Native editing data stores the page fill as metadata, rather than a layer object.
@@ -1058,7 +1088,7 @@ fn place_vector(p: &Value, cmd: &str, name: String, read: VectorRead, page: usiz
     {
         doc = filled;
     }
-    let board = doc.artboards.first().zip(images).map(|(a, images)| LaidOut { rect: a.rect, images, inks });
+    let board = doc.artboards.first().zip(images).map(|(a, images)| LaidOut { rect: a.rect, images, inks, left });
     if matches!(format.id, "svg" | "svgz") {
         group_styled_layers(&mut doc, true, &mut warnings);
     }
@@ -1081,14 +1111,19 @@ fn place_vector(p: &Value, cmd: &str, name: String, read: VectorRead, page: usiz
         let bounds = if frame.is_none() { placed_bounds(&symbols, &nodes, matches!(format.id, "svg" | "svgz")) } else { None };
         (nodes, frame, bounds)
     } else {
-        let n = doc.artboards.len();
-        let pages = if n == 1 { "page" } else { "pages" };
-        let board = doc.artboards.get(page - 1).map(|a| a.rect).ok_or_else(|| bad(cmd, format!("page {page}: `{name}` has {n} {pages}")))?;
+        let board = doc.artboards.get(page - 1).map(|a| a.rect).ok_or_else(|| no_page(cmd, page, &name, doc.artboards.len()))?;
         // An EPS file's art is whatever lies on the artboard.
-        let (nodes, bounds) = on_artboard(&symbols, &layers, board, crop);
+        let (nodes, bounds, approximated) = on_artboard(&symbols, &layers, board, crop);
+        if approximated {
+            warnings.push(OPENED_CLIP_BOUNDS.into());
+        }
         (nodes, crop.then_some(board), bounds)
     };
     let natural = clip.or(bounds).filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| no_art(cmd, &format!("`{name}`"), &warnings))?;
+    let (nodes, flows_between_layers) = join_layers(&doc, &layers, nodes);
+    if flows_between_layers {
+        warnings.push(FLOWS_BETWEEN_LAYERS.to_owned());
+    }
     Ok(Loaded { name, format, art: Art::Vector { src: Box::new(doc), nodes, clip }, natural, warnings, link: None, board })
 }
 
@@ -1155,9 +1190,13 @@ fn svg_measurement_art(node: &Node, painted: bool) -> Option<Cow<'_, Node>> {
 /// `params`, as art to place: its objects in paint order, guides left out, in a group whose natural
 /// box is the bounds of what they draw. The placed group is embedded and its image links are kept.
 fn plugin_art(name: String, src: PlacedFile<'_>, plugin: &vectorcraft_plugins::Plugin, p: &Value, cmd: &str) -> Result<Loaded> {
-    let (format, mut doc, warnings) = fileio::importer::read_for_place(src, plugin, p, cmd)?;
+    let (format, mut doc, mut warnings) = fileio::importer::read_for_place(src, plugin, p, cmd)?;
     let layers = std::mem::take(&mut doc.layers);
     let nodes: Vec<Node> = layers.iter().flat_map(|l| layer_objects(l, false)).collect();
+    let (nodes, flows_between_layers) = join_layers(&doc, &layers, nodes);
+    if flows_between_layers {
+        warnings.push(FLOWS_BETWEEN_LAYERS.to_owned());
+    }
     let natural = shown_bounds(&doc.without_template_sublayers().symbol_boxes(), &nodes)
         .filter(|r| r.width() > 0.0 || r.height() > 0.0)
         .ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
@@ -1188,11 +1227,12 @@ pub(crate) fn document_group(st: &crate::DocState, name: &str, warnings: &[Strin
             *node = kept;
         }
     }
+    let (nodes, flows_between_layers) = join_layers(&doc, &layers, nodes);
     let svg = matches!(fileio::extension(name).as_str(), "svg" | "svgz");
     let natural = placed_bounds(&doc.without_template_sublayers().symbol_boxes(), &nodes, svg)
         .filter(|r| r.width() > 0.0 || r.height() > 0.0)
         .ok_or_else(|| no_art(cmd, &format!("`{name}`"), warnings))?;
-    Ok(DocumentGroup { name: name.to_string(), src: Box::new(doc), nodes, natural })
+    Ok(DocumentGroup { name: name.to_string(), src: Box::new(doc), nodes, natural, flows_between_layers })
 }
 
 /// An open document's art, ready to join another document ([`document_group`]).
@@ -1203,44 +1243,117 @@ pub(crate) struct DocumentGroup {
     src: Box<Document>,
     nodes: Vec<Node>,
     natural: Rect,
+    /// Whether its type can flow around a wrap object that was on another layer ([`join_layers`]).
+    flows_between_layers: bool,
 }
 
 /// Add `group` to the active document at the top of the layer new art goes to, centered on the first
 /// artboard as File › Place centers art without `at`, as an undo step named `label`. The group and
-/// the objects `placed_before` are selected.
+/// the objects `placed_before` are selected. Returns the group's id and the warnings of placing it: type
+/// that can flow around an object of another layer, and a blend whose random keys stayed live.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn add_group(s: &mut Session, label: &str, group: DocumentGroup, placed_before: &[NodeId], cmd: &str) -> Result<NodeId> {
-    let DocumentGroup { name, mut src, mut nodes, natural } = group;
+pub(crate) fn add_group(s: &mut Session, label: &str, group: DocumentGroup, placed_before: &[NodeId], cmd: &str) -> Result<(NodeId, Vec<String>)> {
+    let DocumentGroup { name, mut src, mut nodes, natural, flows_between_layers } = group;
     let st = s.doc()?;
     let parent = st.target_parent()?;
     let center = st.doc.artboards.first().map(|a| a.rect.center()).unwrap_or_default();
     let m = Affine::translate(center - natural.center());
     let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
+    let random_blend_refused = settle_random(&mut nodes);
     if !crate::sanity::rect_in_range(m.transform_rect_bbox(retained_bounds(&src, &nodes, natural))) {
         return Err(bad(cmd, "placed art lies outside the canvas"));
     }
     symbols::fit(&mut src, &mut nodes, m, cmd)?;
-    s.edit(label, |d, sel| {
-        let node = placed(vector_group(d, *src, nodes, None, name, cmd)?, m);
+    let (id, random_blend_refused) = s.edit(label, |d, sel| {
+        let (group, definition_blend_refused) = vector_group(d, *src, nodes, None, name, cmd)?;
+        let node = placed(group, m);
         let id = d.insert(parent, usize::MAX, node)?;
         sel.set(placed_before.iter().copied().filter(|id| d.node(*id).is_some()).chain([id]));
-        Ok(id)
-    })
+        Ok((id, random_blend_refused || definition_blend_refused))
+    })?;
+    let mut warnings: Vec<String> = flows_between_layers.then(|| FLOWS_BETWEEN_LAYERS.to_owned()).into_iter().collect();
+    vectorcraft_flatten::placed::note_random_blend_refused(&mut warnings, random_blend_refused);
+    Ok((id, warnings))
 }
 
 /// `natural` grown to the geometric bounds of every object in `nodes`, art of `src`, and in their
 /// opacity masks.
 fn retained_bounds(src: &Document, nodes: &[Node], natural: Rect) -> Rect {
     let symbols = src.symbol_boxes();
-    let mut retained = natural;
-    for node in nodes {
-        vectorcraft_doc::swatches::walk_with_masks(node, &mut |node| {
-            if let Some(bounds) = node.geometric_bounds_with(&symbols) {
-                retained = retained.union(bounds);
-            }
-        });
-    }
+    nodes.iter().fold(natural, |retained, node| with_bounds_of(&symbols, node, retained))
+}
+
+/// `retained` grown to the geometric bounds of `node`, of every object in it and in their opacity
+/// masks.
+fn with_bounds_of(symbols: &SymbolBoxes, node: &Node, mut retained: Rect) -> Rect {
+    vectorcraft_doc::swatches::walk_with_masks(node, &mut |node| {
+        if let Some(bounds) = node.geometric_bounds_with(symbols) {
+            retained = retained.union(bounds);
+        }
+    });
     retained
+}
+
+/// The [`retained_bounds`] of `nodes`, art of `src` that `m` places clipped to `clip`. When they reach
+/// past the canvas, the objects of a group that lie beside the clip and past the canvas are taken out of
+/// it ([`take_out_far`]), with a warning.
+fn fitted_bounds(src: &Document, nodes: &mut [Node], clip: Option<Rect>, natural: Rect, m: Affine, warnings: &mut Vec<String>) -> Rect {
+    let fits = |bounds: Rect| crate::sanity::rect_in_range(m.transform_rect_bbox(bounds));
+    let retained = retained_bounds(src, nodes, natural);
+    let Some(board) = clip.filter(|_| !fits(retained)) else { return retained };
+    let drawn = src.without_template_sublayers();
+    let placed: Vec<Arc<Node>> = nodes.iter().cloned().map(Arc::new).collect();
+    let past = vectorcraft_render::effects::clip_copies_pass_limit(&drawn, &placed);
+    let measure = PlacementMeasure::new(&drawn, &placed, past);
+    let symbols = measure.symbols().unwrap_or_else(|| drawn.symbol_boxes());
+    let stored = src.symbol_boxes();
+    let on_board = |n: &Arc<Node>| lies_on(&symbols, &measure.art(n, false), board);
+    let within = |n: &Node| fits(with_bounds_of(&stored, n, natural));
+    let groups = nodes.iter_mut().filter(|n| matches!(n.kind, NodeKind::Group { clip: false, .. }));
+    match groups.map(|group| take_out_far(group, &on_board, &within)).sum::<usize>() {
+        0 => return retained,
+        1 => warnings.push("1 object beside the artboard was left out: it would lie outside the canvas".into()),
+        n => warnings.push(format!("{n} objects beside the artboard were left out: they would lie outside the canvas")),
+    }
+    retained_bounds(src, nodes, natural)
+}
+
+/// Takes the objects that are neither `on_board` nor `within` the canvas out of `group`, and out of the
+/// groups and sublayers in it that are on the board, do not clip and have no look that depends on all
+/// their objects ([`paints_as_one`]) → how many. What an object draws, its effects included, decides
+/// whether it is on the board, so any group in `group` that draws nothing there is taken out whole, as
+/// one object. When none of the objects of `group` is on the board, it keeps them all, and so does a
+/// live group, such as a graph or a Live Paint group, whose objects are the parts of one object.
+fn take_out_far(group: &mut Node, on_board: &impl Fn(&Arc<Node>) -> bool, within: &impl Fn(&Node) -> bool) -> usize {
+    if super::flatten::is_live_group(group) {
+        return 0;
+    }
+    let Some(children) = group.children_mut() else { return 0 };
+    let shown: Vec<bool> = children.iter().map(on_board).collect();
+    if !shown.contains(&true) {
+        return 0;
+    }
+    let held = children.len();
+    let mut shown = shown.into_iter();
+    let mut inside = 0;
+    children.retain_mut(|child| {
+        let shown = shown.next() == Some(true);
+        if within(child) {
+            return true;
+        }
+        let plain = matches!(child.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. }) && !paints_as_one(child);
+        if shown && plain {
+            inside += take_out_far(Arc::make_mut(child), on_board, within);
+        }
+        shown
+    });
+    held - children.len() + inside
+}
+
+/// Whether the fills, strokes or effects of `n` itself, a group or layer, draw: they can fit the bounds of
+/// all its objects, and an effect can draw an object elsewhere than it lies.
+fn paints_as_one(n: &Node) -> bool {
+    n.appearance.paints_members() || n.appearance.effects.iter().any(|e| e.visible)
 }
 
 /// A PSD or PSB file's layers, read as `document.open` reads them into `doc`, as art to place: an
@@ -1381,16 +1494,18 @@ pub(crate) fn pdf_art(
     // The page placed is a PDF import's only one, with one layer; the editing data's art is
     // whatever lies on the artboard.
     let index = if alone { index } else { 0 };
-    let n = doc.artboards.len();
-    let pages = if n == 1 { "page" } else { "pages" };
-    let board = doc.artboards.get(index).map(|a| a.rect).ok_or_else(|| bad(cmd, format!("page {page}: `{name}` has {n} {pages}")))?;
+    let board = doc.artboards.get(index).map(|a| a.rect).ok_or_else(|| no_page(cmd, page, &name, doc.artboards.len()))?;
     let pages = if alone { &layers[..] } else { layers.get(index..=index).unwrap_or_default() };
-    let (nodes, bounds) = on_artboard(&symbols, pages, board, !bounding);
+    let (nodes, bounds, approximated) = on_artboard(&symbols, pages, board, !bounding);
+    if approximated {
+        warnings.push(OPENED_CLIP_BOUNDS.into());
+    }
+    let (nodes, flows_between_layers) = join_layers(&doc, pages, nodes);
     let clip = (!bounding).then_some(board);
     let frame = clip.or(bounds);
     let frame = frame.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
     let source_layers = if alone && base.is_none() { layers } else { vec![] };
-    Ok(document::DocumentArt { doc, nodes, clip, frame, warnings, editing_data: alone, source_layers })
+    Ok(document::DocumentArt { doc, nodes, clip, frame, warnings, editing_data: alone, source_layers, flows_between_layers })
 }
 
 /// A thumbnail document of the requested zero-based page, with the same artwork and frame as File Place.
@@ -1444,47 +1559,154 @@ fn exported_bounds(symbols: &SymbolBoxes, n: Arc<Node>) -> Option<Rect> {
     vectorcraft_render::encode::drawn_layout_bounds(symbols, &n)
 }
 
-/// The placeable art of `layers` that lies on `board`, as [`layer_objects`] gives it, and without
-/// `cropped` the bounds of what its objects draw. An object lies on it when its drawn bounds
-/// ([`exported_bounds`]) do, or, for an object that draws nothing, its visual bounds. A clipping
-/// layer stays whole. With `cropped`, for art clipped to `board`, so does a layer whose own fills,
-/// strokes or effects draw: they can fit the bounds of all its objects and draw on `board` from
-/// beside it. The bounds leave out what those fills, strokes and effects of a layer that doesn't
-/// clip add: the size of a linked file placed at its art's bounds is stored, and other bounds would
-/// scale its art.
-fn on_artboard(symbols: &SymbolBoxes, layers: &[Arc<Node>], board: Rect, cropped: bool) -> (Vec<Node>, Option<Rect>) {
-    let on_board = |n: &Arc<Node>| {
-        let b = exported_bounds(symbols, Arc::clone(n)).or_else(|| n.visual_bounds_with(symbols));
-        b.is_some_and(|b| b.intersect(board).area() > 0.0 || board.contains(b.origin()))
-    };
-    let (mut art, mut bounds) = (vec![], None);
+/// Whether `n` lies on `board`: its drawn bounds ([`exported_bounds`]) do, or, for an object that draws
+/// nothing, its visual bounds.
+fn lies_on(symbols: &SymbolBoxes, n: &Arc<Node>, board: Rect) -> bool {
+    let b = exported_bounds(symbols, Arc::clone(n)).or_else(|| n.visual_bounds_with(symbols));
+    b.is_some_and(|b| b.intersect(board).area() > 0.0 || board.contains(b.origin()))
+}
+
+/// Opens groups and layers in `n` whose clipping paths make copies so they show all their members.
+/// Keeps each path as an ordinary member in place ([`opened_clip`]), or keeps clipping by its region while
+/// `room` holds the copies where an effect places the art by its box. `painted`: whether a layer around `n`
+/// paints its shape. Returns whether any changed.
+fn open_copied_clips(n: &mut Arc<Node>, painted: bool, room: &ClipRoom) -> bool {
+    vectorcraft_render::effects::open_copied_clips(n, painted, room, &|painted, clip| opened_clip(painted, clip))
+}
+
+/// Clipping path `clip` to measure as an ordinary member once it is open: without its copies, unless it paints
+/// or a group or layer that holds it paints its shape (`painted`). The placed art draws those copies.
+fn opened_clip(painted: bool, clip: &Node) -> Node {
+    use vectorcraft_render::effects::{clip_without_copies, drawn_clip};
+    drawn_clip(painted, clip).unwrap_or_else(|| clip_without_copies(clip))
+}
+
+/// The warning for a frame measured with clipping paths open ([`on_artboard`]).
+const OPENED_CLIP_BOUNDS: &str = "Placement bounds were approximated with clipping paths open because their copies exceeded the object limit";
+
+/// A document that a placement is measured in, before and after its copying clips are open.
+struct OpenedClips {
+    before: Document,
+    opened: Document,
+    /// What the regions of clipping paths in the objects placed can still be made of.
+    room: ClipRoom,
+}
+
+impl OpenedClips {
+    /// Opens copying clips in the symbols and placed files used to measure placement.
+    fn new(doc: &Document, layers: &[Arc<Node>]) -> Self {
+        let mut doc = doc.clone();
+        doc.layers = layers.to_vec();
+        let before = doc.with_placed_art().into_owned();
+        let room = ClipRoom::new(vectorcraft_doc::live::max_generated());
+        let opened = vectorcraft_render::effects::layers_with_open_clips(&before, layers, &room, &|painted, clip| opened_clip(painted, clip));
+        Self { before, opened, room }
+    }
+}
+
+/// Opens copying clips in the art and resources used to measure a placement.
+struct PlacementMeasure {
+    clips: Option<OpenedClips>,
+}
+
+impl PlacementMeasure {
+    fn new(doc: &Document, layers: &[Arc<Node>], past: bool) -> Self {
+        Self { clips: past.then(|| OpenedClips::new(doc, layers)) }
+    }
+
+    /// The boxes of the symbols with copying clips open. `None` when the clips stay as they are.
+    fn symbols(&self) -> Option<SymbolBoxes<'_>> {
+        self.clips.as_ref().map(|clips| clips.opened.symbol_boxes())
+    }
+
+    /// The bounds of what `n` draws, with `n` added to `framed` when it draws something. `painted` as in
+    /// [`open_copied_clips`].
+    fn frame(&self, symbols: &SymbolBoxes, n: Arc<Node>, painted: bool, framed: &mut Vec<Arc<Node>>) -> Option<Rect> {
+        let bounds = exported_bounds(symbols, self.art(&n, painted))?;
+        framed.push(n);
+        Some(bounds)
+    }
+
+    /// Whether the bounds of the `framed` objects were measured with a clip open.
+    fn approximates(&self, framed: Vec<Arc<Node>>) -> bool {
+        self.clips.as_ref().is_some_and(|clips| vectorcraft_render::encode::shows_copied_clip(&clips.before, framed))
+    }
+
+    fn art(&self, n: &Arc<Node>, painted: bool) -> Arc<Node> {
+        let Some(clips) = &self.clips else { return n.clone() };
+        let mut art = n.clone();
+        open_copied_clips(&mut art, painted, &clips.room);
+        art
+    }
+}
+
+/// Measures the placement frame after restoring its linked images. The last value is as in [`on_artboard`].
+fn restored_image_bounds(doc: &Document, layers: &[Arc<Node>]) -> (Option<Rect>, bool) {
+    let drawn = doc.without_template_sublayers();
+    let past = vectorcraft_render::effects::clip_copies_pass_limit(&drawn, layers);
+    let measure = PlacementMeasure::new(&drawn, layers, past);
+    let symbols = measure.symbols().unwrap_or_else(|| drawn.symbol_boxes());
+    let mut framed = vec![];
+    let bounds = layers.iter().fold(None, |acc, n| craft_geom::union_opt(acc, measure.frame(&symbols, n.clone(), false, &mut framed)));
+    let bounds = bounds.filter(|r| r.width() > 0.0 || r.height() > 0.0);
+    (bounds, bounds.is_some() && measure.approximates(framed))
+}
+
+/// The placeable art of `layers` that lies on `board` ([`lies_on`]), as [`layer_objects`] gives it, and
+/// without `cropped` the bounds of what its objects draw. A clipping layer stays whole. With `cropped`,
+/// for art clipped to `board`, so does a layer whose own fills, strokes or effects draw: they can fit
+/// the bounds of all its objects and draw on `board` from beside it ([`fitted_bounds`] takes out what
+/// reaches past the canvas). The bounds leave out what those fills, strokes and effects of a layer that
+/// doesn't clip add: the size of a linked file placed at its art's bounds is stored, and other bounds
+/// would scale its art. When the copies in the clipping paths do not fit in the limit on generated objects,
+/// objects are measured with those paths open ([`open_copied_clips`]); the last value is whether an
+/// object that the bounds hold shows such a path.
+fn on_artboard(symbols: &SymbolBoxes, layers: &[Arc<Node>], board: Rect, cropped: bool) -> (Vec<Node>, Option<Rect>, bool) {
+    let past = vectorcraft_render::effects::clip_copies_pass_limit(symbols.document(), layers);
+    on_artboard_with_clip_limit(symbols, layers, board, cropped, past)
+}
+
+/// Measures placeable art with copying clips open when `past` is true.
+fn on_artboard_with_clip_limit(
+    symbols: &SymbolBoxes,
+    layers: &[Arc<Node>],
+    board: Rect,
+    cropped: bool,
+    past: bool,
+) -> (Vec<Node>, Option<Rect>, bool) {
+    let measure = PlacementMeasure::new(symbols.document(), layers, past);
+    let opened_symbols = measure.symbols();
+    let symbols = opened_symbols.as_ref().unwrap_or(symbols);
+    let on_board = |n: &Arc<Node>, painted: bool| lies_on(symbols, &measure.art(n, painted), board);
+    let (mut art, mut bounds, mut framed) = (vec![], None, vec![]);
     for layer in layers.iter().filter(|l| placeable(l)) {
         let clips = matches!(layer.kind, NodeKind::Layer { clip: true, .. });
-        let paints = layer.appearance.paints_members() || layer.appearance.effects.iter().any(|e| e.visible);
-        let nodes = if clips || (cropped && paints) {
-            if !on_board(layer) {
+        // The copies of a clipping path whose shape the layer paints draw, though nothing else paints them.
+        let painted = layer.appearance.items.iter().any(vectorcraft_render::effects::draws);
+        let nodes = if clips || (cropped && paints_as_one(layer)) {
+            if !on_board(layer, false) {
                 continue;
             }
             layer_objects(layer, false)
         } else {
             let mut kept = Node::clone(layer);
             if let Some(children) = kept.children_mut() {
-                children.retain(on_board);
+                children.retain(|c| on_board(c, painted));
             }
             layer_objects(&Arc::new(kept), false)
         };
         if !cropped {
             let drawn = if !clips && layer_looks(layer) {
                 let objects = nodes.iter().flat_map(|group| group.children().into_iter().flatten());
-                objects.fold(None, |acc, n| craft_geom::union_opt(acc, exported_bounds(symbols, Arc::clone(n))))
+                objects.fold(None, |acc, n| craft_geom::union_opt(acc, measure.frame(symbols, n.clone(), painted, &mut framed)))
             } else {
-                shown_bounds(symbols, &nodes)
+                nodes.iter().fold(None, |acc, n| craft_geom::union_opt(acc, measure.frame(symbols, Arc::new(n.clone()), false, &mut framed)))
             };
             bounds = craft_geom::union_opt(bounds, drawn);
         }
         art.extend(nodes);
     }
-    (art, bounds)
+    (art, bounds, measure.approximates(framed))
 }
 
 /// The placeable art of the top-level layer `layer`, without guides ([`art_with_guides`]): its
@@ -1715,8 +1937,11 @@ fn without_left_out(n: &Node, keep_guides: bool) -> Option<Node> {
     Some(n)
 }
 
-/// The art as one object of `d` (its resources added), at its natural size and position.
-fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
+/// The art as one object of `d` (its resources added), at its natural size and position, and whether a
+/// blend's random keys stayed live in a copied definition or in a picture of a story. The caller settles
+/// the vector nodes' random effects before building. Fits vector symbols to the placement when given.
+fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>, placement: Option<Affine>) -> Result<(Node, bool)> {
+    let mut picture_blend_refused = false;
     let mut node = match l.art {
         Art::Image(img, clip) => {
             let (sx, sy) = pt_per_px(img.ppi);
@@ -1753,19 +1978,26 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
                 None => image,
             }
         }
-        Art::Text(t) => story_node(d, t, l.natural)?,
+        Art::Text(t) => {
+            let (story, refused) = story_node(d, t, l.natural)?;
+            picture_blend_refused = refused;
+            story
+        }
         Art::Document(s, link, bounding) => document::node(d, &s, link, bounding),
-        Art::Vector { src, nodes, clip } => {
-            let mut node = vector_group(d, *src, nodes, clip, l.name, PLACE)?;
+        Art::Vector { mut src, mut nodes, clip } => {
+            if let Some(m) = placement {
+                symbols::fit(&mut src, &mut nodes, m, PLACE)?;
+            }
+            let (mut node, definition_blend_refused) = vector_group(d, *src, nodes, clip, l.name, PLACE)?;
             // The transfer modes of a QuickDraw picture mix its own drawings, not the art it is placed over.
             node.isolate = l.format.id == "pict" && blends(&node);
-            return Ok(node);
+            return Ok((node, definition_blend_refused));
         }
     };
     // Clipping paths go on top of the art they clip, as in an opened document.
     node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     node.name = Some(l.name);
-    Ok(node)
+    Ok((node, picture_blend_refused))
 }
 
 /// Whether `node` or an object in it has a blending mode other than Normal.
@@ -1776,10 +2008,11 @@ fn blends(node: &Node) -> bool {
 }
 
 /// `nodes`, art of `src`, as one group of `d` named `name` (its resources added), clipped to `clip`
-/// when given. Its threaded frames are threads of `d` ([`copies`]).
-fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip: Option<Rect>, name: String, cmd: &str) -> Result<Node> {
+/// when given. The caller settles the nodes' random effects before grouping. Its threaded frames are threads of `d`
+/// ([`copies`]). Also returns whether a blend's random keys stayed live in a copied definition.
+fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip: Option<Rect>, name: String, cmd: &str) -> Result<(Node, bool)> {
     super::colormgmt::place_colors(d, &mut src, &mut nodes);
-    adopt::adopt(d, &src, &mut nodes, cmd)?;
+    let (_, definition_blend_refused) = adopt::adopt(d, &src, &mut nodes, cmd)?;
     let (mut children, threads) = copies(d, &nodes, &src.text_threads);
     d.text_threads.extend(threads);
     if let Some(r) = clip {
@@ -1789,15 +2022,17 @@ fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip:
     // Clipping paths go on top of the art they clip, as in an opened document.
     node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     node.name = Some(name);
-    Ok(node)
+    Ok((node, definition_blend_refused))
 }
 
-/// `story` as area type of `d` filling `frame`, its pictures' symbols added to `d`. An error, with `d` as
-/// it was, when a long story needs more memory than is free.
-fn story_node(d: &mut Document, mut story: text::Story, frame: Rect) -> Result<Node> {
+/// `story` as area type of `d` filling `frame`, its pictures' symbols added to `d`, and whether a blend's
+/// random keys stayed live in a picture. An error, with `d` as it was, when a long story needs more memory
+/// than is free.
+fn story_node(d: &mut Document, mut story: text::Story, frame: Rect) -> Result<(Node, bool)> {
     story.check_memory()?;
-    pictures::place(std::mem::take(&mut story.pictures), d, &mut story.runs, &story.paras, frame)?;
-    Ok(Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(story, frame, &d.setup)))))
+    let random_blend_refused = pictures::place(std::mem::take(&mut story.pictures), d, &mut story.runs, &story.paras, frame)?;
+    let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(story, frame, &d.setup))));
+    Ok((node, random_blend_refused))
 }
 
 // ---------- file.place ----------
@@ -2445,6 +2680,11 @@ fn no_art(cmd: &str, what: &str, warnings: &[String]) -> EngineError {
     bad(cmd, if warnings.is_empty() { none } else { format!("{none}: {}", warnings.join("; ")) })
 }
 
+/// The error of command `cmd` for `page`, which the file `name` with `n` pages does not have.
+fn no_page(cmd: &str, page: usize, name: &str, n: usize) -> EngineError {
+    if n == 1 { bad(cmd, format!("page {page}: `{name}` has {n} page")) } else { bad(cmd, format!("page {page}: `{name}` has {n} pages")) }
+}
+
 fn place(s: &mut Session, p: &Value) -> Result<Value> {
     let read = match s.place_hand_off.take() {
         Some(read) => {
@@ -2578,6 +2818,25 @@ impl ParentState {
     }
 }
 
+/// `node`, the art of a file, placed by `m` for `parent` of `d`, where it becomes the clipping path when
+/// `clips`. `vector` is the format of a file whose objects it has. Those of a document that Link can place
+/// look as the placed document would, with a warning for strokes that can't.
+fn placed_in(
+    d: &mut Document,
+    node: Node,
+    m: Affine,
+    (parent, clips): (Option<NodeId>, bool),
+    vector: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> Result<Node> {
+    if !matches!(vector, Some("vectorcraft" | "template" | "pdf" | "ai" | "ait" | "eps" | "ps")) {
+        return Ok(placed(node, m));
+    }
+    let (node, strokes_kept) = vectorcraft_flatten::placed::place_new_art(d, (parent, clips), node, m)?;
+    vectorcraft_flatten::placed::note_strokes_kept(warnings, strokes_kept);
+    Ok(node)
+}
+
 /// Place the file `read` holds in the active document.
 fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     let PlaceRead { job, mut loaded, slices: read_slices, .. } = read;
@@ -2646,9 +2905,10 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         (None, None) if let (Some(src), Some(to)) = (&loaded.board, target) => Affine::translate((to.x0 - src.rect.x0, to.y1 - src.rect.y1)),
         (None, None) => Affine::translate(place_center(&st.doc, at) - natural.center()),
     };
+    let random_blend_refused = loaded.art.settle_random();
     let mut retained = natural;
-    match &loaded.art {
-        Art::Vector { src, nodes, .. } => retained = retained_bounds(src, nodes, natural),
+    match &mut loaded.art {
+        Art::Vector { src, nodes, clip } => retained = fitted_bounds(src, nodes, *clip, natural, m, &mut loaded.warnings),
         Art::Image(image, _) => {
             let (sx, sy) = pt_per_px(image.ppi);
             retained = retained.union(Rect::new(0.0, 0.0, f64::from(image.width) * sx, f64::from(image.height) * sy));
@@ -2706,9 +2966,6 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         n => warnings.push(format!("{n} slices would lie outside the canvas and were left out")),
     }
     let measure_svg_art = matches!(format, "svg" | "svgz") && matches!(&loaded.art, Art::Vector { clip: None, .. });
-    if let Art::Vector { src, nodes, .. } = &mut loaded.art {
-        symbols::fit(src, nodes, m, PLACE)?;
-    }
     let vector = matches!(loaded.art, Art::Vector { .. });
     let (id, size, slice_ids) = s.edit("Place", |d, sel| {
         // Read before the replaced object goes: whether it is the clipping path of its clip.
@@ -2722,15 +2979,17 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
             }
             None => None,
         };
-        let mut node = placed(build(d, loaded, link)?, m);
-        if let Some((old_image, (_, q, _))) = distorted {
-            node = with_corners(node, q).ok_or_else(|| super::xform::distorted_image_error(PLACE, old_image))?;
-        }
+        let (node, definition_blend_refused) = build(d, loaded, link, Some(m))?;
+        vectorcraft_flatten::placed::note_random_blend_refused(&mut warnings, random_blend_refused || definition_blend_refused);
         let (into, index) = match replaced {
             Some(at) => at,
             None if template => (Some(template_layer(d, below, &name)?), usize::MAX),
             None => (parent, usize::MAX),
         };
+        let mut node = placed_in(d, node, m, (into, clipped_by.is_some()), vector.then_some(format), &mut warnings)?;
+        if let Some((old_image, (_, q, _))) = distorted {
+            node = with_corners(node, q).ok_or_else(|| super::xform::distorted_image_error(PLACE, old_image))?;
+        }
         if let Some(what) = super::intertwine::refused_in(d, into, &node) {
             return Err(bad(PLACE, format!("{what} can't be intertwined")));
         }
@@ -3060,15 +3319,17 @@ pub(crate) fn plate_names(blob: &vectorcraft_doc::ImageBlob, warnings: &mut Vec<
 
 /// `l` rendered as a PNG at most `px` (≤ [`MAX_THUMBNAIL`]) pixels on its longer side, base64; an
 /// image that can't be decoded is missing from it, with the note added to `warnings`.
-fn thumbnail_png(l: Loaded, px: f64, warnings: &mut Vec<String>) -> Result<String> {
+fn thumbnail_png(mut l: Loaded, px: f64, warnings: &mut Vec<String>) -> Result<String> {
     let natural = l.natural;
     let mut d = Document::new(natural.width().max(1.0), natural.height().max(1.0));
     let layer = d.layers.first().map(|l| l.id);
-    let node = build(&mut d, l, None)?;
+    let random_blend_refused = l.art.settle_random();
+    let (node, definition_blend_refused) = build(&mut d, l, None, None)?;
     d.insert(layer, 0, node)?;
     let k = px.clamp(1.0, MAX_THUMBNAIL) / natural.width().max(natural.height()).max(1e-9);
     let failed = vectorcraft_render::decode_failures();
     let png = vectorcraft_render::Renderer::new().render_region(&d, natural, k, false).to_png().map_err(EngineError::Other)?;
+    vectorcraft_flatten::placed::note_random_blend_refused(warnings, random_blend_refused || definition_blend_refused);
     warnings.extend(super::rasterfx::undecoded_warning(failed).map(String::from));
     Ok(vectorcraft_format::base64_encode(&png))
 }
@@ -3169,6 +3430,219 @@ mod tests {
     use vectorcraft_doc::Appearance;
 
     use super::*;
+
+    /// Placement uses open copying clips for the artboard query and the frame when copies exceed the limit.
+    #[test]
+    fn placement_opens_copying_clips_for_bounds_past_the_limit() {
+        let mut doc = Document::new(200.0, 100.0);
+        let paint = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        let mut clip = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        clip.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: json!({"moveH": 25, "copies": 2}),
+            visible: true,
+        });
+        let extent = Rect::new(0.0, 0.0, 100.0, 10.0);
+        let member = Node::path(doc.alloc_id(), shapes::rectangle(extent), paint.clone());
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clip), Arc::new(member)]);
+        group.set_clips(true);
+        let outside = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(120.0, 0.0, 130.0, 10.0)), paint);
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, group.clone()).unwrap();
+        doc.insert(Some(layer), 1, outside).unwrap();
+
+        let symbols = doc.symbol_boxes();
+        let board = Rect::new(50.0, 0.0, 60.0, 10.0);
+        let placed = |cropped| on_artboard_with_clip_limit(&symbols, &doc.layers, board, cropped, true);
+        assert_eq!(placed(false), (vec![group.clone()], Some(extent), true));
+        assert_eq!(placed(true), (vec![group], None, false));
+    }
+
+    /// Opening a marked clipping path keeps its fill, the copies that the fill paints and its place among the
+    /// members. An artboard that only a copy meets takes the group.
+    #[test]
+    fn placement_keeps_the_only_fill_on_the_board_when_opening_a_clip() {
+        let mut doc = Document::new(200.0, 100.0);
+        let extent = Rect::new(20.0, 0.0, 30.0, 10.0);
+        let fill = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        let mut clip = Node::path(doc.alloc_id(), shapes::rectangle(extent), fill);
+        clip.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: json!({"moveH": 25, "copies": 2}),
+            visible: true,
+        });
+        clip.set_clipping_path(true);
+        let hidden = |id, x| {
+            let mut n = Node::path(id, shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default());
+            n.visible = false;
+            n
+        };
+        let before = hidden(doc.alloc_id(), 60.0);
+        let after = hidden(doc.alloc_id(), 80.0);
+        let order = [before.id, clip.id, after.id];
+        let copying = clip.appearance.effects.clone();
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(before), Arc::new(clip), Arc::new(after)]);
+        group.set_clips(true);
+        doc.insert(Some(doc.layers[0].id), 0, group.clone()).unwrap();
+
+        // The copies lie at 45 and 70 pt, where the other artboards are.
+        for board in [extent, Rect::new(45.0, 0.0, 55.0, 10.0), Rect::new(72.0, 0.0, 78.0, 10.0)] {
+            let placed = |cropped| on_artboard_with_clip_limit(&doc.symbol_boxes(), &doc.layers, board, cropped, true);
+            let (art, bounds, opened) = placed(false);
+            assert_eq!((art, opened), (vec![group.clone()], true), "{board:?}");
+            let bounds = bounds.unwrap();
+            assert!((bounds.x0 - 20.0).abs() < 1e-6 && (bounds.x1 - 80.0).abs() < 1e-6, "{bounds:?}");
+            assert_eq!(placed(true), (vec![group.clone()], None, false), "{board:?}");
+        }
+        let mut measured = Arc::new(group);
+        assert!(open_copied_clips(&mut measured, false, &ClipRoom::new(100)));
+        assert!(!measured.clips());
+        let members = measured.children().unwrap();
+        assert_eq!(members.iter().map(|n| n.id).collect::<Vec<_>>(), order);
+        assert!(!members[1].is_clipping_path());
+        assert_eq!(members[1].appearance.effects, copying);
+    }
+
+    /// The copies of a clipping path without paint count when its group, or one around that, paints its shape,
+    /// and only then.
+    #[test]
+    fn placement_keeps_the_copies_of_a_clip_that_its_group_paints() {
+        let fill = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        let mut clip = Node::path(NodeId(1), shapes::rectangle(Rect::new(20.0, 0.0, 30.0, 10.0)), Appearance::default());
+        let copies = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 25, "copies": 2}), visible: true };
+        clip.appearance.effects.push(copies.clone());
+        let plain = Appearance::default();
+        for (look, around, kept) in [(&fill, &plain, vec![copies.clone()]), (&plain, &fill, vec![copies]), (&plain, &plain, vec![])] {
+            let mut group = Node::group(NodeId(2), vec![Arc::new(clip.clone())]);
+            group.appearance = look.clone().into();
+            group.set_clips(true);
+            let mut outer = Node::group(NodeId(3), vec![Arc::new(group)]);
+            outer.appearance = around.clone().into();
+            let mut outer = Arc::new(outer);
+            assert!(open_copied_clips(&mut outer, false, &ClipRoom::new(100)));
+            let group = &outer.children().unwrap()[0];
+            assert_eq!(group.children().unwrap()[0].appearance.effects, kept);
+        }
+    }
+
+    /// An artboard that only a copy of a clipping path reaches keeps the clip group when its layer paints the
+    /// shape of that path, and not otherwise.
+    #[test]
+    fn placement_keeps_a_clip_group_whose_copies_its_layer_paints_on_the_artboard() {
+        let fill = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        let mut doc = Document::new(200.0, 100.0);
+        let mut clip = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 0.0, 30.0, 10.0)), Appearance::default());
+        let copies = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 25, "copies": 2}), visible: true };
+        clip.appearance.effects.push(copies);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clip)]);
+        group.set_clips(true);
+        let id = group.id;
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+        // The second copy lies at 70 pt.
+        let board = Rect::new(72.0, 0.0, 78.0, 10.0);
+        for (look, kept) in [(fill, vec![id]), (Appearance::default(), vec![])] {
+            Arc::make_mut(&mut doc.layers[0]).appearance = look.into();
+            let (art, ..) = on_artboard_with_clip_limit(&doc.symbol_boxes(), &doc.layers, board, false, true);
+            let mut groups = vec![];
+            art.iter().for_each(|n| n.walk(&mut |n| groups.extend(n.clips().then_some(n.id))));
+            assert_eq!(groups, kept);
+        }
+    }
+
+    /// The frame counts as approximate only when an object in it shows a clip that was opened: not one in a
+    /// hidden layer or a hidden object, nor a Repeat source that no placement draws or in a Repeat without
+    /// placements.
+    #[test]
+    fn placement_bounds_are_approximate_only_when_an_opened_clip_is_shown() {
+        let mut doc = Document::new(200.0, 100.0);
+        let extent = Rect::new(0.0, 0.0, 100.0, 10.0);
+        let fill = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        let square = |id| Node::path(id, shapes::rectangle(extent), fill.clone());
+        // Without paint, so that no copies are measured.
+        let mut clip = Node::path(doc.alloc_id(), shapes::rectangle(extent), Appearance::default());
+        for _ in 0..4 {
+            clip.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                params: json!({"moveH": 25, "copies": 100}),
+                visible: true,
+            });
+        }
+        let mut clipped = Node::group(doc.alloc_id(), vec![Arc::new(clip), Arc::new(square(doc.alloc_id()))]);
+        clipped.set_clips(true);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Clipped".into(), art: Arc::new(clipped.clone()) });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY });
+        let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "", Default::default());
+        text.runs = vec![vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Clipped"), Default::default())];
+        let inline = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        let (layer, plain) = (doc.layers[0].id, square(doc.alloc_id()));
+        doc.insert(Some(layer), 0, plain).unwrap();
+
+        let file = vectorcraft_doc::PlacedDocument {
+            link: LinkInfo::new("clipped.vectorcraft"),
+            key: "placed-with-opened-clip".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.0,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", vec![48]);
+        let art = Node::group(NodeId(0), vec![Arc::new(clipped.clone())]);
+        vectorcraft_doc::placed_document::prime(&file, blob.bytes.clone(), (Document::new(100.0, 100.0), art, Rect::new(0.0, 0.0, 100.0, 100.0)));
+        doc.images.insert(file.key.clone(), blob);
+        let file = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(file)));
+
+        // A Template Repeat that draws one of its two sources.
+        let mut repeat = |plain: &str, copied: &str| {
+            let named = |n: Node, name: &str| Arc::new(Node { name: Some(name.into()), ..n });
+            let sources = vec![named(square(doc.alloc_id()), plain), named(clipped.clone(), copied)];
+            let mut r = vectorcraft_doc::RepeatSpec::repeater(sources, Arc::new(square(doc.alloc_id())));
+            let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut r.kind else { panic!("expected a Repeater") };
+            grid.geometry = vectorcraft_doc::repeater::RepeaterGeometry::Template;
+            let area = vectorcraft_doc::repeater_template::TemplateArea { name: "Shown".into(), bounds: extent };
+            grid.template = vectorcraft_doc::repeater_template::RepeaterTemplate::new(vec![area]).map(Box::new);
+            Node::new(doc.alloc_id(), NodeKind::Repeat(r))
+        };
+        let (plain_shown, copied_shown) = (repeat("Shown", "Unused"), repeat("Unused", "Shown"));
+
+        // A Repeater with an empty boundary places nothing.
+        let empty = Node::path(doc.alloc_id(), craft_geom::PathData::default(), Appearance::default());
+        let unplaced = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(clipped.clone())], Arc::new(empty));
+        assert_eq!(unplaced.instances(Some(&doc)), 0);
+        let unplaced = Node::new(doc.alloc_id(), NodeKind::Repeat(unplaced));
+
+        // The steps of a blend can show a hidden member of a key.
+        let member = Node { visible: false, ..clipped.clone() };
+        let key = Node::group(doc.alloc_id(), vec![Arc::new(square(doc.alloc_id())), Arc::new(member)]);
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+        let children = vec![Arc::new(key), Arc::new(square(doc.alloc_id()))];
+        let blended = Node::new(doc.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) });
+
+        let shown = [(clipped, true), (instance, true), (inline, true), (file, true), (copied_shown, true), (blended, true)];
+        for (shown, copied) in shown.into_iter().chain([(plain_shown, false), (unplaced, false)]) {
+            let within = Node::group(doc.alloc_id(), vec![Arc::new(square(doc.alloc_id())), Arc::new(shown)]);
+            for (layer_visible, visible) in [(true, true), (true, false), (false, true)] {
+                let mut within = within.clone();
+                Arc::make_mut(&mut within.children_mut().unwrap()[1]).visible = visible;
+                let mut layer = Node::clone(&doc.layers[0]);
+                layer.id = doc.alloc_id();
+                layer.visible = layer_visible;
+                *layer.children_mut().unwrap() = vec![Arc::new(within)];
+                let layers = [doc.layers[0].clone(), Arc::new(layer)];
+
+                assert!(vectorcraft_render::effects::clip_copies_pass_limit(&doc, &layers));
+                let (_, bounds, placed) = on_artboard(&doc.symbol_boxes(), &layers, extent, false);
+                let (restored, restored_opened) = restored_image_bounds(&doc, &layers);
+                let shows = layer_visible && visible;
+                let expected = shows && copied;
+                assert_eq!((placed, restored_opened), (expected, expected), "copied: {copied}, layer: {layer_visible}, object: {visible}");
+                if !shows {
+                    assert_eq!((bounds, restored), (Some(extent), Some(extent)));
+                }
+            }
+        }
+    }
 
     /// In a clip group whose marked clipping path lies above its members, a hidden object or a guide
     /// below the path is not taken for the path, nor the path for art.

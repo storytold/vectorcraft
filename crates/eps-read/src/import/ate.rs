@@ -24,7 +24,7 @@
 //! `%AI3_TemplateBox` ([`type_center`]). A story without a layout has its point type's anchor at its
 //! frame's point. See [`Story::place`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_eps::ai_lex::{Lexer, Tok};
@@ -32,14 +32,14 @@ use craft_geom::path::measured_arclen;
 use craft_geom::{Affine, PathData, Point, Rect};
 use kurbo::{BezPath, CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveDeriv, PathEl, PathSeg, QuadBez};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::text::MAX_AKI;
+use vectorcraft_doc::text::{MAX_AKI, round_drawn_length};
 use vectorcraft_doc::{
     Burasagari, CharPosition, CharStyle, Composer, DocSetup, HyphenationOptions, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap,
     LineJoin, Mojikumi, Node, NodeId, NodeKind, OpticalSpacing, ParaDirection, ParaStyle, PathAlign, PathEffect, SingleWordJustify, TabAlign,
     TabStop, TextKind, TextObject, TextRun, TextStyleDef,
 };
 
-use super::ai::{MAX_AI_ART_COORD, TypePaint};
+use super::ai::{MAX_AI_ART_COORD, PaintRoom, TypePaint};
 
 pub mod mojikumi;
 mod names;
@@ -681,7 +681,7 @@ pub const MAX_TABS: usize = 1024;
 pub const MAX_TAB_POSITION: f64 = 100_000.0;
 /// Most tab stops a story's paragraphs take in all: a paragraph style's stops are copied into
 /// every paragraph that has them. The paragraphs past it take the default stops, with a warning.
-const MAX_STORY_TABS: usize = 1 << 20;
+pub const MAX_STORY_TABS: usize = 1 << 20;
 /// The warning when [`MAX_TABS`] or [`MAX_STORY_TABS`] leaves tab stops out, or [`held_leader`] the
 /// end of a leader. The text matches the warning in `ai/legacy_text.rs`.
 pub(crate) const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
@@ -690,15 +690,6 @@ pub(crate) const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were
 /// without control characters.
 pub fn held_leader(text: &str) -> String {
     text.chars().take(TabStop::MAX_LEADER).filter(|c| !c.is_control()).collect()
-}
-
-/// How [`Story::made_node`] makes a text object.
-#[derive(Clone, Copy)]
-struct Making {
-    /// A blank story in an area frame or on a path is made too.
-    blank_frame: bool,
-    /// Its characters take their gradients.
-    gradients: bool,
 }
 
 /// The text of one story, in the units of the text document.
@@ -753,6 +744,8 @@ struct Style {
     style_name: Option<String>,
     /// The font its record names, as the fonts the app has set it ([`DocFont::font`]).
     font: Option<Font>,
+    /// The record's name is longer than is read ([`DocFont::cut`]).
+    font_name_cut: bool,
     size: f64,
     /// `None`: auto.
     leading: Option<f64>,
@@ -927,8 +920,10 @@ type Font = (String, String, Option<String>, Option<String>);
 /// A font of a text document's font list, as its record (a `CoolTypeFont`) names it.
 #[derive(Debug, Default)]
 struct DocFont {
-    /// Key 0: the PostScript name.
+    /// Key 0: the full PostScript name for font and page-width lookups.
     name: String,
+    /// The record's name exceeds the limit for names copied into styles ([`super::ai::font_name`]).
+    cut: bool,
     /// Key 5, when the record keeps it: the font's version string (name ID 5), which tells installed
     /// copies of one font apart.
     version: Option<String>,
@@ -942,10 +937,11 @@ struct DocFont {
 }
 
 impl DocFont {
-    /// The font type set in this record's font takes: the installed copy it names
-    /// ([`super::text::document_font_kept`]).
+    /// Resolves the installed font by its full name and limits the fallback name that styles copy.
     fn font(&self) -> &Font {
-        self.font.get_or_init(|| super::text::document_font_kept(&self.name, self.version.as_deref(), self.widths.as_deref()))
+        self.font.get_or_init(|| {
+            super::text::document_font_with_fallback(&self.name, self.version.as_deref(), self.widths.as_deref(), super::ai::font_name(&self.name))
+        })
     }
 }
 
@@ -1071,6 +1067,27 @@ impl Texts {
         Texts { paints, ..self }
     }
 
+    /// What `f` makes from the stories, the type it makes being measured and dropped: the paints that
+    /// type takes leave the file's room as it was ([`TypePaint::measured`]).
+    pub(super) fn measured<T>(&self, f: impl FnOnce() -> T) -> T {
+        match self.paints.values().next() {
+            Some(paint) => paint.measured(f),
+            None => f(),
+        }
+    }
+
+    /// The room that the file has now for the paints of its type. `None` without such paints.
+    pub(super) fn paint_room(&self) -> Option<PaintRoom> {
+        self.paints.values().next().map(|paint| paint.paint_room())
+    }
+
+    /// Puts that room back to `room` ([`Self::paint_room`]), where the type made since is dropped.
+    pub(super) fn set_paint_room(&self, room: Option<PaintRoom>) {
+        if let (Some(paint), Some(room)) = (self.paints.values().next(), room) {
+            paint.set_paint_room(room);
+        }
+    }
+
     /// The text document with `default_black`, the black of the document it is read into, as the
     /// colour of characters whose fill is on but has no paint that can be read. It is RGB black
     /// until this sets it.
@@ -1101,38 +1118,83 @@ impl Texts {
     /// The named character sheets with the attributes ([`CHAR_STYLE_ATTRS`]) that each and the
     /// sheets it is based on set ([`set_by`]), at the values type in the style has and the scales
     /// [`Self::paragraph_style_defs`] takes, in data that VectorCraft wrote or not (`own_data`).
-    pub(super) fn character_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64, own_data: bool) -> Vec<TextStyleDef> {
-        let inherits_weight = self.styles_inherit_weights(own_data) && (own_data || !self.paragraphs_turn_strokes_off());
+    pub(super) fn character_style_defs(
+        &self,
+        scale: f64,
+        own_scales: &HashMap<String, f64>,
+        unlinked: f64,
+        own_data: bool,
+        notes: &mut Vec<String>,
+    ) -> Vec<TextStyleDef> {
+        let weights: Vec<_> = self.para_sheets.iter().map(|sheet| ParaWeight::of(&self.para_characters(Some(sheet)))).collect();
+        let [turned_off, given] = [ParaWeight::TurnedOff, ParaWeight::Given].map(|weight| weights.contains(&Some(weight)));
+        // Any paragraph style can be under a character style. Where some give a weight, a style that sets one itself
+        // would hide it, so only the styles of type over a stroke turned off do.
+        let over = if turned_off && given { self.char_sheets_over_stroke_off() } else { HashSet::new() };
+        let inherits = [false, true].map(|turned_off| self.styles_inherit_weights(own_data, turned_off));
         self.char_sheets
             .iter()
             .zip(&self.char_style_names)
-            .filter_map(|(sheet, name)| {
+            .enumerate()
+            .filter_map(|(index, (sheet, name))| {
+                let inherits_weight = inherits[usize::from(turned_off && (!given || over.contains(&index)))];
                 let name = name.as_ref()?;
                 let set = set_by(sheet, &self.char_sheets, MAX_SHEETS_BASED_ON, "6", |s| sheet_index(based_on_char(s), &self.char_sheets));
                 let style = self.character_style(Some(sheet), MAX_SHEETS_BASED_ON, &[]);
                 let own_scale = scale * style_scale(name, NORMAL_CHAR_STYLE, own_scales, unlinked);
                 let normal = name == NORMAL_CHAR_STYLE;
-                let attrs = set_char_attrs(style, &set, own_scale, scale, normal, inherits_weight && !normal)?;
+                let attrs = set_char_attrs(style, &set, own_scale, scale, normal, inherits_weight && !normal, notes)?;
                 (!attrs.is_empty() || !normal).then(|| TextStyleDef::new(name, attrs))
             })
             .collect()
     }
 
-    /// Does a style whose sheet gives a stroke without a weight leave the weight to the styles under it? In
-    /// other apps' files Normal's sheet gives such type a weight that the Normal style has only with a stroke
-    /// ([`set_char_attrs`]): without one, the style gets the weight itself.
-    fn styles_inherit_weights(&self, own_data: bool) -> bool {
-        own_data || self.style(None).stroke.is_some()
+    /// The places of the character sheets that type has in paragraphs that turn its stroke off
+    /// ([`ParaWeight::TurnedOff`]), in any story.
+    fn char_sheets_over_stroke_off(&self) -> HashSet<usize> {
+        let turned_off = |run: Option<&Val>| ParaWeight::of(&self.para_characters(run)) == Some(ParaWeight::TurnedOff);
+        // Characters past the last paragraph run have the Normal paragraph style's attributes.
+        let normal = turned_off(None);
+        let mut found = HashSet::new();
+        for story in &self.stories {
+            let Some(text) = story.get("0").and_then(|s| s.get("0")).and_then(Val::str) else { continue };
+            let (Some(paras), Some(runs)) = (run_entries(story, "5"), run_entries(story, "6")) else { continue };
+            let mut paras = paras.into_iter().filter(|(n, _)| *n > 0).map(|(n, run)| (n, turned_off(run)));
+            let (mut left, mut off) = paras.next().unwrap_or((usize::MAX, normal));
+            // Runs stop at the end of the text, and the last one takes what is left of it ([`Self::char_runs`]).
+            let (mut remaining, last) = (text.chars().count(), runs.len().saturating_sub(1));
+            for (at, (n, run)) in runs.into_iter().enumerate() {
+                let mut rest = if at == last { remaining } else { n.min(remaining) };
+                remaining -= rest;
+                let sheet = run.and_then(|run| sheet_index(based_on_char(run), &self.char_sheets));
+                while rest > 0 {
+                    if left == 0 {
+                        (left, off) = paras.next().unwrap_or((usize::MAX, normal));
+                    }
+                    found.extend(sheet.filter(|_| off));
+                    let piece = rest.min(left);
+                    (rest, left) = (rest - piece, left - piece);
+                }
+            }
+        }
+        found
     }
 
-    /// Does a paragraph sheet turn the stroke of its type off without the weight 0? The style then sets that
-    /// weight ([`set_char_attrs`]), but stroked type over it has the one that the sheets give, so a character
-    /// style with a stroke has to set it.
-    fn paragraphs_turn_strokes_off(&self) -> bool {
-        self.para_sheets
-            .iter()
-            .filter_map(|sheet| sheet.get("5")?.get("32"))
-            .any(|characters| matches!(characters.get("57"), Some(Val::Bool(false))) && characters.get("63").and_then(Val::num) != Some(0.0))
+    /// Does a style whose sheet gives a stroke without a weight leave the weight to the styles under it? In
+    /// other apps' files Normal's sheet gives such type a weight that the Normal style may lack
+    /// ([`Self::normal_style_has_weight`]): the style then gets the weight itself. So it does over a paragraph
+    /// style that takes the weight of the Normal style away (`turned_off`: [`ParaWeight::TurnedOff`] of one that
+    /// is under it, or can be).
+    fn styles_inherit_weights(&self, own_data: bool, turned_off: bool) -> bool {
+        let normal = self.normal_style_has_weight();
+        if turned_off { own_data && !normal } else { own_data || normal }
+    }
+
+    /// Does the Normal character style set the stroke weight ([`set_char_attrs`])? It does with a stroke, when its
+    /// sheet gives the stroke or the weight: one that only the document's defaults give isn't in the style.
+    fn normal_style_has_weight(&self) -> bool {
+        let given = self.char_sheets.first().and_then(|sheet| sheet.get("6"));
+        given.is_some_and(|set| ["54", "57", "63"].iter().any(|key| set.get(key).is_some())) && self.style(None).stroke.is_some()
     }
 
     /// The unique named paragraph styles with the attributes ([`PARA_STYLE_ATTRS`]) that each and
@@ -1142,9 +1204,18 @@ impl Texts {
     /// for those its sheet doesn't set. A duplicate name is not safely applicable. The character
     /// attributes that the sheets set (key 32) are read as those of a character sheet are
     /// ([`set_char_attrs`]), at the values type in the paragraph style alone has.
-    pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64, own_data: bool) -> Vec<TextStyleDef> {
+    pub(super) fn paragraph_style_defs(
+        &self,
+        scale: f64,
+        own_scales: &HashMap<String, f64>,
+        unlinked: f64,
+        own_data: bool,
+        notes: &mut Vec<String>,
+    ) -> Vec<TextStyleDef> {
         let normal = self.para(None);
-        let inherits_weight = self.styles_inherit_weights(own_data);
+        // A paragraph style is over the Normal one alone.
+        let turned_off = ParaWeight::of(&self.para_characters(None)) == Some(ParaWeight::TurnedOff);
+        let inherits_weight = self.styles_inherit_weights(own_data, turned_off);
         let single_word = |para: &Para| para_style(para, 1.0).justification.single_word;
         self.para_sheets
             .iter()
@@ -1172,7 +1243,7 @@ impl Texts {
                 if !characters.is_empty() {
                     let given = self.para_characters(Some(sheet));
                     let style = self.character_style(None, 0, &given);
-                    def.char_attrs = set_char_attrs(style, &characters, own_scale, scale, false, inherits_weight).unwrap_or_default();
+                    def.char_attrs = set_char_attrs(style, &characters, own_scale, scale, false, inherits_weight, notes).unwrap_or_default();
                 }
                 Some(def)
             })
@@ -1312,7 +1383,7 @@ impl Texts {
         }
         let doc = names::numbered(read(&bytes)?);
         // Records of one name and version share their answer.
-        let mut answers: HashMap<(String, Option<String>), Arc<std::sync::OnceLock<Font>>> = HashMap::new();
+        let mut answers: HashMap<(&str, Option<&str>), Arc<std::sync::OnceLock<Font>>> = HashMap::new();
         let fonts = doc
             .get("0")?
             .get("1")?
@@ -1322,12 +1393,14 @@ impl Texts {
             .map(|f| {
                 let record = f.get("0").and_then(|f| f.get("0"));
                 let text = |k: &str| record.and_then(|r| r.get(k)).and_then(Val::str);
-                let name = text("0").unwrap_or_default().to_string();
-                let version = text("5").and_then(record_version).map(str::to_string);
-                let font = answers.entry((name.clone(), version.clone())).or_default().clone();
-                DocFont { name, version, widths: None, font }
+                let name = text("0").unwrap_or_default();
+                let cut = super::ai::font_name(name).len() < name.len();
+                let version = text("5").and_then(record_version);
+                let font = answers.entry((name, version)).or_default().clone();
+                DocFont { name: name.to_string(), cut, version: version.map(str::to_string), widths: None, font }
             })
             .collect();
+        drop(answers);
         let main = doc.get("1")?;
         main.get("1")?;
         main.get("2")?;
@@ -1535,11 +1608,8 @@ impl Texts {
         // The story's paragraph runs (key 5) or character runs (key 6): the characters of each and its
         // entry, or one without an entry over the whole text.
         let entries = |key: &str| -> Option<Vec<Entry<'_>>> {
-            let list = s.get("0")?.get(key).and_then(|p| p.get("0")).map(Val::list).unwrap_or_default();
-            if list.is_empty() {
-                return Some(vec![(text.chars().count(), None)]);
-            }
-            list.iter().map(|run| Some((run.get("1").and_then(Val::num)? as usize, run.get("0").and_then(|r| r.get("0"))))).collect()
+            let runs = run_entries(s, key)?;
+            Some(if runs.is_empty() { vec![(text.chars().count(), None)] } else { runs })
         };
         let mut budget = MAX_STORY_TABS;
         let mut tabs_left_out = false;
@@ -1751,6 +1821,7 @@ impl Texts {
         Style {
             style_name,
             font: font.map(|f| f.font().clone()),
+            font_name_cut: font.is_some_and(|f| f.cut),
             size,
             leading: if on("4") { None } else { num("5").filter(|v| *v > 0.0 && *v < 1e5) },
             tracking: num("8").filter(|v| v.abs() < 1e5).unwrap_or(0.0),
@@ -2937,25 +3008,19 @@ impl Story {
     }
 
     /// The story as the text object of its frame `frame` (`to_doc` takes the art's units onto the
-    /// document), or `None` for a story of only spaces and line ends, or a frame [`frame_turn`]
-    /// refuses. The first frame of threaded type holds the whole story, and the others no text.
+    /// document, or into a symbol's space for type in a symbol), or `None` for a story of only spaces
+    /// and line ends, or a frame [`frame_turn`] refuses. The first frame of threaded type holds the
+    /// whole story, and the others no text.
     pub(super) fn node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine) -> Option<Node> {
-        self.made_node(id, frame, template, to_doc, Making { blank_frame: false, gradients: true })
-    }
-
-    /// [`Self::node`] for type in a symbol, with its gradients' characters in the colours key 0 of
-    /// their paints keeps. Gradients are placed in the document ([`Texts::with_paints`]), which type
-    /// in a symbol's space isn't drawn in.
-    pub(super) fn symbol_node(&self, id: NodeId, frame: usize, template: (f64, f64), to_symbol: Affine) -> Option<Node> {
-        self.made_node(id, frame, template, to_symbol, Making { blank_frame: false, gradients: false })
+        self.made_node(id, frame, template, to_doc, false)
     }
 
     /// For a blank story (nothing but spaces and line ends) in an area frame or on a path, an empty
-    /// text object with that frame or path, as [`Self::node`] would make it, or [`Self::symbol_node`]
-    /// with `in_symbol`, as VectorCraft's Type tool keeps such an empty frame (#85, #154). Its text is
-    /// the story's, spaces kept. `None` for any other story or frame.
-    pub(super) fn blank_frame_node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine, in_symbol: bool) -> Option<Node> {
-        self.is_blank().then(|| self.made_node(id, frame, template, to_doc, Making { blank_frame: true, gradients: !in_symbol })).flatten()
+    /// text object with that frame or path, as [`Self::node`] would make it, as VectorCraft's Type
+    /// tool keeps such an empty frame (#85, #154). Its text is the story's, spaces kept. `None` for any
+    /// other story or frame.
+    pub(super) fn blank_frame_node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine) -> Option<Node> {
+        self.is_blank().then(|| self.made_node(id, frame, template, to_doc, true)).flatten()
     }
 
     /// Has a run of the file gone without the paint of its art style for want of room (so far:
@@ -3030,8 +3095,8 @@ impl Story {
             .all(|length| area_length_fits(length * scale))
     }
 
-    /// [`Self::node`], made as `making` says.
-    fn made_node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine, making: Making) -> Option<Node> {
+    /// [`Self::node`], with `blank_frame` for a blank story in an area frame or on a path too.
+    fn made_node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine, blank_frame: bool) -> Option<Node> {
         let kind = self.frames.get(frame)?;
         let threaded = frame > 0;
         let (scale, turn) = frame_turn(kind, threaded)?;
@@ -3080,7 +3145,7 @@ impl Story {
         };
         // A blank story isn't made here: the page may still have type for its object. What is left
         // of one, an area frame or a path, is made by [`Self::blank_frame_node`].
-        if text.trim().is_empty() && !threaded && !(making.blank_frame && !matches!(kind, TextKind::Point)) {
+        if text.trim().is_empty() && !threaded && !(blank_frame && !matches!(kind, TextKind::Point)) {
             return None;
         }
         // The text document measures in the art's units too: the document's scale carries its
@@ -3100,12 +3165,11 @@ impl Story {
         // it leaves the room for paints to others. A blank story's frame can be left alone in the
         // document, so it keeps its pattern and swatch, whose copies are only names.
         let flows = threaded && !self.is_blank();
-        let gradients = making.gradients && !threaded;
         // Automatic kerning sets East Asian characters on their proportional widths; a run without any
         // has nothing to set on them.
         let style = |st: &Style, text: &str| CharStyle {
             proportional_metrics: st.auto_kerning == AutoKerning::Metrics && text.chars().any(vectorcraft_text::is_cjk),
-            ..char_style(st, scale, to_text, |p| !flows && (gradients || !p.is_gradient()))
+            ..char_style(st, scale, to_text, |p| !flows && !(threaded && p.is_gradient()))
         };
         for (n, st) in &self.runs {
             let to = from.saturating_add(*n).min(chars.len());
@@ -3327,6 +3391,11 @@ impl Story {
     /// object counts them again)?
     pub(super) fn tabs_left_out(&self) -> bool {
         self.tabs_left_out.get()
+    }
+
+    /// Is a run set in a font whose name is cut short ([`DocFont::cut`])?
+    pub(super) fn font_names_cut(&self) -> bool {
+        self.runs.iter().any(|(_, s)| s.font_name_cut)
     }
 
     /// Does a paragraph have a Kinsoku set VectorCraft doesn't have ([`Para::kinsoku_custom`])?
@@ -3729,6 +3798,33 @@ fn set_by<'a>(sheet: &'a Val, sheets: &'a [Val], max: usize, attributes: &str, b
     set
 }
 
+/// What the character attributes that a paragraph gives its type say of the weight of a stroke.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ParaWeight {
+    /// They turn the stroke off without the weight 0. The style then sets that weight ([`set_char_attrs`]), but
+    /// stroked type over it has the one that the sheets give, so a style with a stroke over it has to set the weight.
+    TurnedOff,
+    /// They give a weight, which a style with a stroke alone over them leaves to them.
+    Given,
+}
+
+impl ParaWeight {
+    /// That of the attributes `given`, the nearest first ([`Texts::para_characters`]). `None` when they say nothing of it.
+    fn of(given: &[&Val]) -> Option<Self> {
+        given.iter().find_map(|c| {
+            let weight = c.get("63").and_then(Val::num);
+            let turned_off = matches!(c.get("57"), Some(Val::Bool(false))) && weight != Some(0.0);
+            if turned_off { Some(Self::TurnedOff) } else { weight.map(|_| Self::Given) }
+        })
+    }
+}
+
+/// The paragraph runs (key 5) or character runs (key 6) of the story `story`: the characters of each and its entry.
+fn run_entries<'a>(story: &'a Val, key: &str) -> Option<Vec<Entry<'a>>> {
+    let list = story.get("0")?.get(key).and_then(|p| p.get("0")).map(Val::list).unwrap_or_default();
+    list.iter().map(|run| Some((run.get("1").and_then(Val::num)? as usize, run.get("0").and_then(|r| r.get("0"))))).collect()
+}
+
 /// The attributes ([`CHAR_STYLE_ATTRS`]) that a style sets whose sheets hold the character attributes
 /// `set`, at the values of `style`, type in the style, with its lengths scaled by `scale` on a page of
 /// scale `page`. `normal`: the style is `[Normal Character Style]`. `inherits_weight`: a stroke that they
@@ -3741,6 +3837,7 @@ fn set_char_attrs(
     page: f64,
     normal: bool,
     inherits_weight: bool,
+    notes: &mut Vec<String>,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
     // The definition holds what the style and the ones it is based on set. A paint that only
     // the defaults give isn't in it, so it takes none of the file's room for paints.
@@ -3799,6 +3896,10 @@ fn set_char_attrs(
     {
         attrs.insert("stroke_width".into(), width.clone());
     }
+    let note = super::ai::FONT_NAMES_CUT;
+    if style.font_name_cut && attrs.contains_key("font_family") && !notes.iter().any(|n| n == note) {
+        notes.push(note.into());
+    }
     Some(attrs)
 }
 
@@ -3818,10 +3919,29 @@ fn sheet_index(value: Option<&Val>, sheets: &[Val]) -> Option<usize> {
     (n >= 0.0 && n < sheets.len() as f64 && n.fract() == 0.0).then_some(n as usize)
 }
 
+/// Takes the noise of the multiplication out of the lengths among the attributes `attrs` of a text style
+/// ([`round_drawn_length`]), as type that takes a scale into its lengths has them
+/// ([`TextObject::take_scale`]).
+pub(super) fn tidy_style_lengths(attrs: &mut serde_json::Map<String, serde_json::Value>) {
+    let tidy = |v: &mut serde_json::Value| {
+        if let Some(length) = v.as_f64() {
+            *v = serde_json::json!(round_drawn_length(length));
+        }
+    };
+    for key in
+        ["size", "leading", "baseline_shift", "stroke_width", "left_indent", "right_indent", "first_line_indent", "space_before", "space_after"]
+    {
+        attrs.get_mut(key).into_iter().for_each(tidy);
+    }
+    attrs.get_mut("hyphenation").and_then(|options| options.get_mut("zone")).into_iter().for_each(tidy);
+    let stops = attrs.get_mut("tabs").and_then(serde_json::Value::as_array_mut);
+    stops.into_iter().flatten().filter_map(|stop| stop.get_mut("position")).for_each(tidy);
+}
+
 /// The own scale the text style `name` is defined at: the one `own_scales` gives it
-/// ([`linked_own_scales`]), or else `unlinked`. Where `unlinked` isn't 1, type keeps the lengths of
-/// the data and is drawn larger by its matrix; the Normal style `normal` of the catalog `name` is in,
-/// which new type starts in, is at the document's size there whatever type is in it.
+/// ([`linked_own_scales`]), or else `unlinked`. Where `unlinked` isn't 1, the document is drawn that
+/// many times as large as its data; the Normal style `normal` of the catalog `name` is in, which new
+/// type starts in, is at the document's size there whatever type is in it.
 fn style_scale(name: &str, normal: &str, own_scales: &HashMap<String, f64>, unlinked: f64) -> f64 {
     let starts = unlinked != 1.0 && name == normal;
     own_scales.get(name).copied().filter(|_| !starts).unwrap_or(unlinked)
@@ -3888,7 +4008,7 @@ mod tests {
         assert_eq!(linked_own_scales([(2.0, &text)], true).get(NORMAL_CHAR_STYLE), Some(&2.0));
     }
 
-    /// Where type keeps the lengths of the data, only the Normal style of a style's own catalog is at
+    /// In a document drawn larger than its data, only the Normal style of a style's own catalog is at
     /// the document's size whatever type is in it: a style that has the other catalog's Normal name is
     /// at the scale of the type in it, as any other is.
     #[test]
@@ -3899,6 +4019,27 @@ mod tests {
             assert_eq!(style_scale(other, normal, &linked, 10.0), 1.0);
             assert_eq!(style_scale(other, normal, &HashMap::new(), 10.0), 10.0);
         }
+    }
+
+    /// The lengths of a text style lose the noise of a multiplication, those of its hyphenation zone and
+    /// tab stops too, and its other numbers stay as they are.
+    #[test]
+    fn the_lengths_of_a_scaled_text_style_have_no_noise() {
+        let noisy = 1.1 * 3.0;
+        assert_ne!(noisy, 3.3);
+        let style = |length: f64| {
+            serde_json::json!({
+                "size": length, "leading": length, "baseline_shift": length, "stroke_width": length,
+                "left_indent": length, "right_indent": length, "first_line_indent": length,
+                "space_before": length, "space_after": length,
+                "hyphenation": {"zone": length, "hyphen_limit": 3},
+                "tabs": [{"position": length, "align_on": "."}, {"position": 36.0}],
+                "tracking": noisy, "font_family": "Any"
+            })
+        };
+        let mut attrs = style(noisy);
+        tidy_style_lengths(attrs.as_object_mut().unwrap());
+        assert_eq!(attrs, style(3.3));
     }
 
     /// The records of a text document's font list that name one font share the widths the file's
@@ -4025,7 +4166,7 @@ mod tests {
             let runs = texts.stories[0].get("0").and_then(|s| s.get("5")).and_then(|p| p.get("0")).unwrap().list();
             let read: Vec<_> = runs.iter().map(|run| para_style(&texts.para(run.get("0").and_then(|r| r.get("0"))), 1.0).justify).collect();
             assert_eq!(read, paras, "{creator} {mark}");
-            let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, creator == own);
+            let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, creator == own, &mut vec![]);
             let defined: Vec<_> = defs.iter().map(|def| def.attrs.get("justify").cloned()).collect();
             assert_eq!(defined, [Some(serde_json::json!(normal)), Some(serde_json::json!(JustifyRight)), None], "{creator} {mark}");
         }
@@ -4039,7 +4180,7 @@ mod tests {
         let options = |normal: &str, own: &str, own_data| {
             let sheets = [("Normal", format!("/5 << {normal} >>")), ("Body", format!("/5 << {own} >> /6 0"))];
             let texts = with_para_sheets("", &sheets.each_ref().map(|(name, rest)| (*name, rest.as_str())), "");
-            let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, own_data);
+            let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, own_data, &mut vec![]);
             let body = defs.iter().find(|def| def.name == "Body").unwrap();
             body.attrs.get("justification").map(|j| serde_json::from_value::<JustificationOptions>(j.clone()).unwrap().single_word)
         };
@@ -4337,7 +4478,7 @@ mod tests {
         }
         let bare = with_para_sheets("", &[("Normal", "/5 << >>")], "/0 0");
         assert_eq!(settings(&bare, "/5 << >> /6 0"), (false, false, Composer::EveryLine));
-        let styles = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false);
+        let styles = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false, &mut vec![]);
         let quote = styles.iter().find(|s| s.name == "Quote").unwrap();
         assert_eq!((&quote.attrs["roman_hanging"], &quote.attrs["composer"]), (&json!(true), &json!("everyLine")));
         assert!(!quote.attrs.contains_key("kurikaeshi_moji_shori"));
@@ -4447,7 +4588,7 @@ mod tests {
         assert_eq!(style(b"/5 << >> /6 0").style_name, None);
         assert_eq!(style(b"/5 << /2 19 >>").style_name, None);
 
-        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false);
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false, &mut vec![]);
         let heading = defs.iter().find(|def| def.name == "Heading").unwrap();
         assert_eq!(heading.attrs.get("left_indent"), Some(&serde_json::json!(8.0)));
         assert_eq!(heading.attrs.get("first_line_indent"), Some(&serde_json::json!(2.0)));
@@ -4458,7 +4599,7 @@ mod tests {
 
         let mut texts = texts;
         texts.bound_named_paragraph_tabs(1);
-        let names: Vec<_> = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false).into_iter().map(|def| def.name).collect();
+        let names: Vec<_> = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false, &mut vec![]).into_iter().map(|def| def.name).collect();
         assert_eq!(names, [NORMAL_PARA_STYLE, "Heading"]);
         let parent = texts.para(Some(&read(b"/5 << >> /6 2").unwrap()));
         assert!(parent.style_name.is_none());
@@ -4506,7 +4647,7 @@ mod tests {
             ("Empty", "/5 << /2 3 /32 << >> >> /6 0"),
         ];
         let texts = with_para_sheets("/1 14 /38 4 /61 1", &sheets, "/32 << /38 0 >>");
-        let defs = texts.paragraph_style_defs(2.0, &HashMap::new(), 1.0, false);
+        let defs = texts.paragraph_style_defs(2.0, &HashMap::new(), 1.0, false, &mut vec![]);
         let red = json!(Paint::solid(Color::cmyk(0.0, 0.5, 0.5, 0.0)));
         let given: Vec<_> = defs.iter().map(|def| (def.name.as_str(), json!(def.char_attrs))).collect();
         assert_eq!(
@@ -4527,17 +4668,17 @@ mod tests {
             assert_eq!(json!(def.attrs), json!({"left_indent": 6.0}), "{}", def.name);
         }
         // In VectorCraft's own data the weight is that of the styles under it.
-        let own_defs = texts.paragraph_style_defs(2.0, &HashMap::new(), 1.0, true);
+        let own_defs = texts.paragraph_style_defs(2.0, &HashMap::new(), 1.0, true, &mut vec![]);
         assert_eq!((own_defs[3].name.as_str(), json!(own_defs[3].char_attrs)), ("Outlined", json!({"stroke": red})));
 
         let sheets = [("Normal", "/5 << /32 << /4 false /5 20 /38 0 >> >>")];
         let texts = with_para_sheets("/1 14 /4 true", &sheets, "/32 << /4 false /5 12 /38 0 >>");
-        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false);
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false, &mut vec![]);
         assert_eq!(json!(defs[0].char_attrs), json!({"leading": 20.0}));
 
         let sheets = [("Normal", "/5 << /32 << /19 false /23 true >> >>")];
         let texts = with_para_sheets("/19 true", &sheets, "/32 << /19 false >>");
-        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false);
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false, &mut vec![]);
         assert_eq!(json!(defs[0].char_attrs), json!({"features": ["frac"]}));
         let normal = Val::Num(0.0);
         let runs = texts.char_runs(&[(4, None)], &[(4, Some(&normal))], 4);
@@ -4650,7 +4791,7 @@ mod tests {
                 mojikumi_sets: vec![],
                 scripts: Scripts::default(),
             };
-            texts.character_style_defs(2.0, &HashMap::new(), 1.0, own_data)
+            texts.character_style_defs(2.0, &HashMap::new(), 1.0, own_data, &mut vec![])
         };
         let defs = |normal: &str, sheets: &[(&str, String)]| defs_in(false, normal, sheets);
         let d = DocSetup::default();
@@ -4765,8 +4906,48 @@ mod tests {
             let mut texts = with_para_sheets(weighed, &[("Normal", ""), ("Plain", plain.as_str())], "/32 << /38 0 >>");
             texts.char_sheets.push(read(format!("/0 (Own) /5 0 /6 << {stroke} >>").as_bytes()).unwrap());
             texts.char_style_names.push(Some("Own".to_string()));
-            let read_defs = texts.character_style_defs(2.0, &HashMap::new(), 1.0, false);
+            let read_defs = texts.character_style_defs(2.0, &HashMap::new(), 1.0, false, &mut vec![]);
             assert_eq!(read_defs.last().map(|def| json!(def.attrs)), Some(attrs), "{off}");
+        }
+        // So does a paragraph style over a Normal paragraph style that does that. Both set the weight where only the
+        // document's defaults give Normal's stroke and weight, which the Normal style then lacks.
+        let (set, left) = (json!({"stroke": red, "stroke_width": 6.0}), json!({"stroke": red}));
+        for (defaults, normal, normal_paragraph, attrs) in [
+            ("", weighed, "/57 false", &set),
+            ("", weighed, "/57 false /63 0", &left),
+            ("", weighed, "/8 20", &left),
+            (weighed, "", "/8 20", &set),
+            (weighed, "/63 3", "/8 20", &left),
+            (weighed, "/57 true", "/8 20", &left),
+        ] {
+            let under = format!("/5 << /32 << {normal_paragraph} >> >>");
+            let own = format!("/5 << /32 << {stroke} >> >> /6 0");
+            let mut texts = with_para_sheets(normal, &[("Normal", under.as_str()), ("Own", own.as_str())], "/32 << /38 0 >>");
+            texts.defaults = read(format!("/1 12 {defaults}").as_bytes()).unwrap();
+            texts.char_sheets.push(read(format!("/0 (Own) /5 0 /6 << {stroke} >>").as_bytes()).unwrap());
+            texts.char_style_names.push(Some("Own".to_string()));
+            let characters = texts.character_style_defs(2.0, &HashMap::new(), 1.0, false, &mut vec![]);
+            let paragraphs = texts.paragraph_style_defs(2.0, &HashMap::new(), 1.0, false, &mut vec![]);
+            let what = format!("{defaults}, {normal}, {normal_paragraph}");
+            assert_eq!(characters.last().map(|def| json!(def.attrs)).as_ref(), Some(attrs), "{what}");
+            assert_eq!(paragraphs.last().map(|def| json!(def.char_attrs)).as_ref(), Some(attrs), "{what}");
+        }
+        // Beside a paragraph style that gives a weight, only type in the style over a stroke turned off makes it set the
+        // weight. The first paragraph is Heavy and the second Off. The last run takes the rest of the text.
+        for (text, runs, attrs) in [
+            ("ab", "<< /0 << /0 1 >> /1 1 >>", &set),
+            ("ab", "<< /0 << /0 1 >> /1 1 >> << /0 << /0 0 >> /1 1 >>", &left),
+            ("ab", "<< /0 << /0 0 >> /1 1 >> << /0 << /0 1 >> /1 1 >>", &set),
+            ("a", "<< /0 << /0 1 >> /1 2 >>", &left),
+        ] {
+            let sheets = [("Normal", ""), ("Heavy", "/5 << /32 << /63 5 >> >> /6 0"), ("Off", "/5 << /32 << /57 false >> >> /6 0")];
+            let mut texts = with_para_sheets(weighed, &sheets, "/32 << /38 0 >>");
+            let paras = "<< /0 << /0 1 >> /1 1 >> << /0 << /0 2 >> /1 1 >>";
+            texts.stories = vec![read(format!("/0 << /0 ({text}) /5 << /0 [ {paras} ] >> /6 << /0 [ {runs} ] >> >>").as_bytes()).unwrap()];
+            texts.char_sheets.push(read(format!("/0 (Own) /5 0 /6 << {stroke} >>").as_bytes()).unwrap());
+            texts.char_style_names.push(Some("Own".to_string()));
+            let characters = texts.character_style_defs(2.0, &HashMap::new(), 1.0, false, &mut vec![]);
+            assert_eq!(characters.last().map(|def| json!(def.attrs)).as_ref(), Some(attrs), "{text}, {runs}");
         }
 
         // Normal's own Tate-chu-yoko and rotated baseline direction are the document's.
@@ -5314,7 +5495,7 @@ mod tests {
             ..patterned_texts().with_paints(HashMap::from([("Anon 1".to_string(), type_paint(tiny))]))
         };
         for (scale, has_fill) in [(1.0, true), (10.0, false)] {
-            let defs = texts.character_style_defs(scale, &HashMap::new(), 1.0, false);
+            let defs = texts.character_style_defs(scale, &HashMap::new(), 1.0, false, &mut vec![]);
             assert_eq!(defs.len(), 1, "{scale}");
             assert_eq!(defs[0].attrs.get("size").and_then(serde_json::Value::as_f64), Some(8.0 * scale), "{scale}");
             assert_eq!(defs[0].attrs.contains_key("fill"), has_fill, "{scale}: {:?}", defs[0].attrs);
@@ -5418,18 +5599,18 @@ mod tests {
                 assert!((t.xf * at - to_doc * want).hypot() < 1e-9, "{frame:?}: {at:?}");
             }
         }
-        // Type in a symbol's space takes the colour of key 0, and its other paints as they are.
+        // The empty frame of a blank story keeps the gradient as type does, and both keep another paint.
         let mut st = story("type", &[0.0], &Para::default());
         let stroke_paint = Some(type_paint(dots_at((1.0, 2.0))));
         st.runs[0].1 = Style { stroke: Some(Color::BLACK), stroke_paint, ..texts.style(Some(&run)) };
         let mut blank = story("   ", &[0.0], &Para::default());
         blank.frames = vec![FrameKind::Area(area_segments(), AreaFrame::default(), NO_MATRIX)];
         blank.runs[0].1 = st.runs[0].1.clone();
-        let made =
-            [st.symbol_node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY), blank.blank_frame_node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY, true)];
+        let made = [st.node(NodeId(1), 0, (0.0, 0.0), to_doc), blank.blank_frame_node(NodeId(1), 0, (0.0, 0.0), to_doc)];
         for node in made {
             let Some(NodeKind::Text(t)) = node.map(|n| n.kind) else { panic!("not type") };
-            assert_eq!(t.runs[0].style.fill, Paint::solid(Color::gray(1.0)));
+            let Paint::Gradient(g) = &t.runs[0].style.fill else { panic!("{:?}", t.runs[0].style.fill) };
+            assert!((t.xf * g.geom.unwrap().start - to_doc * from).hypot() < 1e-9, "{:?}", g.geom);
             assert!(matches!(&t.runs[0].style.stroke, Paint::Pattern { pattern, .. } if pattern == "Dots"), "{:?}", t.runs[0].style.stroke);
         }
         let unplaceable = Affine::new([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]);
@@ -5458,6 +5639,7 @@ mod tests {
                 &HashMap::new(),
                 1.0,
                 false,
+                &mut vec![],
             );
             assert_eq!(defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Title"]);
             (defs[0].attrs.get("fill").cloned(), defs[0].attrs.get("stroke").cloned())
@@ -5474,7 +5656,8 @@ mod tests {
         let title = format!("/0 (Title) /6 << /53 {} >>", black("Dots"));
         let char_sheets = vec![read(b"/0 (Normal)").unwrap(), read(title.as_bytes()).unwrap()];
         let char_style_names = style_names(&char_sheets, NORMAL_CHAR_STYLE);
-        let defs = Texts { char_sheets, char_style_names, paints, ..patterned_texts() }.character_style_defs(1.0, &HashMap::new(), 1.0, false);
+        let texts = Texts { char_sheets, char_style_names, paints, ..patterned_texts() };
+        let defs = texts.character_style_defs(1.0, &HashMap::new(), 1.0, false, &mut vec![]);
         assert_eq!(defs.len(), 1);
         assert!(!dots.left_out(), "nor of a pattern");
     }
@@ -5498,7 +5681,7 @@ mod tests {
             // Only the style asked about has a name, so only it is defined.
             let char_style_names = (0..sheets.len()).map(|i| (i == style).then(|| "Style".to_string())).collect();
             let texts = Texts { char_sheets, char_style_names, ..patterned_texts() }.with_paints(HashMap::from([("Ink".to_string(), paint)]));
-            let defs = texts.character_style_defs(1.0, &HashMap::new(), 1.0, false);
+            let defs = texts.character_style_defs(1.0, &HashMap::new(), 1.0, false, &mut vec![]);
             assert_eq!(defs.len(), 1);
             let mut notes = vec![];
             texts.note_paints_left_out(&mut notes);
@@ -5534,7 +5717,7 @@ mod tests {
             let mut blank = story("   ", &[0.0], &Para::default());
             blank.frames = st.frames.clone();
             blank.runs[0].1.fill_paint = Some(type_paint(paint.clone()));
-            let Some(NodeKind::Text(t)) = blank.blank_frame_node(NodeId(1), 1, (0.0, 0.0), Affine::IDENTITY, false).map(|n| n.kind) else {
+            let Some(NodeKind::Text(t)) = blank.blank_frame_node(NodeId(1), 1, (0.0, 0.0), Affine::IDENTITY).map(|n| n.kind) else {
                 panic!("a blank frame")
             };
             assert_eq!(t.runs[0].style.fill, paint);
@@ -6662,6 +6845,7 @@ mod tests {
                 Style {
                     style_name: None,
                     font: None,
+                    font_name_cut: false,
                     size,
                     leading: None,
                     tracking: 0.0,
@@ -7409,6 +7593,34 @@ mod tests {
             assert_eq!(read_run("「かな」\r", key), read, "{key:?}");
         }
         assert_eq!(read_run("Kana\r", Some(1.0)), (false, None, false));
+    }
+
+    /// Font records resolve by their full names, while runs keep the fallback from the first 256 bytes.
+    #[test]
+    fn a_long_font_name_is_cut_short_in_the_runs_it_sets() {
+        use crate::import::tests_native::{native_with_text, text_document};
+        for (length, kept) in [(256, 256), (257, 256), (100_000, 256)] {
+            let name = "x".repeat(length);
+            let other = format!("{}-Bold", &name[..kept]);
+            let records = format!("<< /0 << /0 << /0 ({name}) >> >> >> << /0 << /0 << /0 ({other}) >> >> >>");
+            let mut document =
+                text_document(&[("Harbor\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]).replacen("<< /0 << /0 << /0 (Helvetica) >> >> >>", &records, 1);
+            while native_with_text("", &document).contains("\n%>\n") {
+                document.push('\n');
+            }
+            let texts = Texts::read(native_with_text("", &document).as_bytes()).unwrap();
+            let [first, second] = texts.fonts.as_slice() else { panic!("expected two font records") };
+            assert_eq!(first.name, name);
+            assert_eq!(second.name, other);
+            assert!(!Arc::ptr_eq(&first.font, &second.font), "distinct names resolve separately");
+            assert_eq!(first.font(), second.font(), "both fallbacks use the same capped name");
+            let story = texts.story(0).unwrap();
+            assert_eq!(story.font_names_cut(), length > kept, "{length} bytes");
+            let node = story.node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY).unwrap();
+            let NodeKind::Text(t) = &node.kind else { panic!("not text") };
+            let families: Vec<usize> = t.runs.iter().map(|r| r.style.font_family.len()).collect();
+            assert_eq!(families, [kept], "{length} bytes");
+        }
     }
 
     /// A document written by name (version 11) keeps its lines' ends and spaces as one written by

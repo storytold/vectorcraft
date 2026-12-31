@@ -1,15 +1,21 @@
 use super::convert::{MADE_UP_ID, href};
-use super::layers::{INKSCAPE, marked_layer};
+use super::layers::{GUIDE_LAYER, INKSCAPE, marked_layer};
 use super::{
-    Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, SVG_NS, XNode, css, css_transform, files, outlined,
-    roxmltree, server_transform, symbol_units, vector_effect,
+    Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, SVG_NS, XNode, css, css_transform, depth, files,
+    outlined, roxmltree, server_transform, symbol_units, vector_effect,
 };
 use crate::export::KnockoutMark;
 use std::collections::hash_map::Entry;
 
+mod empty_layers;
 mod id_styles;
 mod shown_links;
 pub(super) use id_styles::{root_style, styles_room, styles_room_after};
+mod zero_size;
+use zero_size::{Room, ZeroSize};
+
+/// The warning for elements that one entity makes and that need different attributes.
+pub(super) const ONE_LOOK: &str = "art that an XML entity repeats has the same look in each place";
 
 /// What usvg would lose, found in the XML before it runs ([`prepass`]).
 #[derive(Default)]
@@ -45,6 +51,11 @@ pub(super) struct Found {
     pub(super) scripts: Vec<String>,
     /// Ids of the `<g>` elements marked as layers ([`marked_layer`]).
     pub(super) sublayers: HashSet<String>,
+    /// The id of the clip path that keeps layers in the tree while clipping away all their art.
+    pub(super) empty_layer_clip: Option<String>,
+    /// The numbers on the `<g>` elements of the layers that saved guides name by number
+    /// ([`GUIDE_LAYER`]), by the element's id.
+    pub(super) guide_marks: HashMap<String, String>,
     /// The marks on the `<g>` elements of knockout groups ([`KNOCKOUT`](crate::export::KNOCKOUT)) in
     /// a file that is as our export wrote it, by the element's id. For those in a `<symbol>`, whose
     /// ids usvg drops, by the id of the `<mask>` that [`mark_in_symbol`] gives them.
@@ -61,28 +72,49 @@ pub(super) struct Found {
     pub(super) warnings: Vec<String>,
 }
 
-/// Changes to the SVG text: `(range, replacement)`, an empty range inserting.
+/// Declarations added to the `style` of an element ([`Edits::style`]).
+#[derive(Clone)]
+struct AddedStyle {
+    /// The element they are for: of those that an entity repeats, the first that is given one.
+    of: roxmltree::NodeId,
+    /// Where they go.
+    at: usize,
+    /// Does the element have a `style` attribute?
+    has_style: bool,
+    /// The declarations, XML-escaped.
+    declarations: String,
+}
+
+/// Changes to the SVG text: `(range, replacement)`, an empty range inserting. An element in the value of an
+/// entity is written once for all the elements that the entity makes of it, so it is known here by where it
+/// starts in the text.
 #[derive(Clone, Default)]
 pub(crate) struct Edits {
     list: Vec<(std::ops::Range<usize>, String)>,
     /// These edits assign tracking IDs, and put elements in groups with one ([`Wrap`]).
     id_edits: Vec<(std::ops::Range<usize>, String)>,
-    /// The ids made up so far, by element.
-    ids: HashMap<roxmltree::NodeId, String>,
+    /// The ids made up so far, by where the element starts.
+    ids: HashMap<usize, String>,
     /// The numbers `n` of the `{MADE_UP_ID}n` the file names (as an element's id, in a style
     /// sheet's `#id` selector or in a `#id` link to no element), read when the first id is made up.
     taken: Option<HashSet<usize>>,
     /// The number the next made-up id is tried with: the numbers below it are made up or taken.
     next: usize,
-    /// Declarations added to elements' `style`s, by element: (where they go, whether the element
-    /// has a `style` attribute, the declarations, XML-escaped).
-    styles: HashMap<roxmltree::NodeId, (usize, bool, String)>,
+    /// Declarations added to elements' `style`s, by where the element starts.
+    styles: HashMap<usize, AddedStyle>,
     /// The properties whose declaration in `styles` takes the place of all others for the element
     /// ([`id_styles::preserve_within`] leaves those out).
     replaced: HashSet<(roxmltree::NodeId, &'static str)>,
-    /// Where [`Edits::once`] has put a text, and what for.
-    placed: HashSet<(usize, String)>,
-    /// The bytes of the texts [`Edits::once`] left out.
+    /// Where [`Edits::once`] has put a text and what for, with the text's place in `list`.
+    placed: HashMap<(usize, String), usize>,
+    /// What the rules of each kind set on the first of the elements that start at a place ([`Edits::compare`]).
+    compared: HashMap<(usize, &'static str), String>,
+    /// Did [`Edits::once`] leave out a text that differs from the one written, or [`Edits::compare`] find
+    /// declarations that differ?
+    differs: bool,
+    /// Have the rules gone in the elements' `style`s, with the sheets emptied ([`id_styles::preserve_within`])?
+    moved: bool,
+    /// The bytes of the texts [`Edits::once`] and [`Edits::style`] left out.
     again: usize,
 }
 
@@ -110,7 +142,7 @@ impl Edits {
         if let Some(id) = n.attribute("id").filter(|id| !id.is_empty()) {
             return id.to_string();
         }
-        if let Some(id) = self.ids.get(&n.id()) {
+        if let Some(id) = self.ids.get(&n.range().start) {
             return id.clone();
         }
         let id = self.made_up(n.document());
@@ -121,7 +153,7 @@ impl Edits {
                 self.id_edits.push((at..at, format!(" id=\"{id}\"")));
             }
         }
-        self.ids.insert(n.id(), id.clone());
+        self.ids.insert(n.range().start, id.clone());
         id
     }
 
@@ -141,8 +173,26 @@ impl Edits {
     /// Set attribute `name` of element `n` (in `svg`) to `value` (XML-escaped already).
     pub(crate) fn set(&mut self, svg: &str, n: XNode, name: &str, value: &str) {
         match n.attributes().find(|a| a.name() == name && a.namespace().is_none()) {
-            Some(a) => self.list.push((a.range_value(), value.to_string())),
-            None => self.insert(tag_name_end(svg, n), format!(" {name}=\"{value}\"")),
+            Some(a) => self.set_value(a, value),
+            None => self.add(svg, n, name, format!(" {name}=\"{value}\"")),
+        }
+    }
+
+    /// Write `text`, the attribute `name` that element `n` (in `svg`) doesn't have, in its start tag.
+    pub(super) fn add(&mut self, svg: &str, n: XNode, name: &str, text: String) {
+        let at = tag_name_end(svg, n);
+        self.once(at, name, at..at, text);
+    }
+
+    /// Put the elements `text` at the end of what element `n` (in `svg`) holds.
+    fn append_in(&mut self, svg: &str, n: XNode, text: &str) {
+        let range = n.range();
+        let written = svg.get(range.clone()).unwrap_or_default();
+        if !n.has_children() && written.ends_with("/>") {
+            let name = svg.get(range.start + 1..tag_name_end(svg, n)).unwrap_or_default();
+            self.replace(range.end - 2..range.end, format!(">{text}</{name}>"));
+        } else if let Some(end) = written.rfind("</") {
+            self.insert(range.start + end, text.to_string());
         }
     }
 
@@ -155,37 +205,70 @@ impl Edits {
     /// where an entity may repeat it: only the first of the texts for one `what` at one place is written.
     /// [`Edits::apply_counting`] counts the others.
     pub(super) fn once(&mut self, at: usize, what: &str, range: std::ops::Range<usize>, text: String) {
-        if self.placed.insert((at, what.to_string())) {
-            self.list.push((range, text));
-        } else {
-            self.again += text.len();
+        match self.placed.entry((at, what.to_string())) {
+            Entry::Vacant(place) => {
+                place.insert(self.list.len());
+                self.list.push((range, text));
+            }
+            Entry::Occupied(place) => {
+                self.differs |= self.list.get(*place.get()).is_some_and(|(_, written)| *written != text);
+                self.again += text.len();
+            }
         }
     }
 
     /// Set the value of attribute `a` to `value` (XML-escaped already).
     pub(crate) fn set_value(&mut self, a: roxmltree::Attribute, value: &str) {
-        self.list.push((a.range_value(), value.to_string()));
+        let range = a.range_value();
+        if range.is_empty() {
+            // Nothing is replaced, so a second text would go beside the first.
+            self.once(range.start, "", range, value.to_string());
+        } else {
+            self.list.push((range, value.to_string()));
+        }
     }
 
     /// Add the declaration `decl` (XML-escaped already) to the `style` of element `n` (in `svg`),
-    /// after the ones already there (so it wins over them and over style sheet rules).
+    /// after the ones already there (so it wins over them and over style sheet rules). What several of the
+    /// elements that an entity repeats are given is written once.
     fn style(&mut self, svg: &str, n: XNode, decl: &str) {
         let written = n.attributes().find(|a| a.name() == "style" && a.namespace().is_none());
-        let (_, _, decls) = self.styles.entry(n.id()).or_insert_with(|| match written {
-            Some(a) => (a.range_value().end, true, String::new()),
-            None => (tag_name_end(svg, n), false, String::new()),
+        let added = self.styles.entry(n.range().start).or_insert_with(|| AddedStyle {
+            of: n.id(),
+            at: written.map_or_else(|| tag_name_end(svg, n), |a| a.range_value().end),
+            has_style: written.is_some(),
+            declarations: String::new(),
         });
-        // usvg reads nothing of a `style` that starts with a `;`.
-        if !decls.is_empty() || written.is_none_or(|a| !a.value().trim().is_empty()) {
-            decls.push(';');
+        if added.of != n.id() && holds_declarations(&added.declarations, decl) {
+            self.again += decl.len();
+            return;
         }
-        decls.push_str(decl);
+        // usvg reads nothing of a `style` that starts with a `;`.
+        if !added.declarations.is_empty() || written.is_none_or(|a| !a.value().trim().is_empty()) {
+            added.declarations.push(';');
+        }
+        added.declarations.push_str(decl);
     }
 
-    /// Is something replaced twice, by different texts (where an entity stands for the element)?
+    /// Note the `declarations` that the rules of a `kind` set on element `n`: a conflict when they differ from
+    /// those of another element that the same entity makes, as the text holds one `style` for both.
+    fn compare(&mut self, n: XNode, kind: &'static str, declarations: &str) {
+        let start = n.range().start;
+        if start >= n.document().root_element().range().start {
+            return;
+        }
+        match self.compared.entry((start, kind)) {
+            Entry::Vacant(first) => {
+                first.insert(declarations.to_string());
+            }
+            Entry::Occupied(first) => self.differs |= first.get() != declarations,
+        }
+    }
+
+    /// Is something replaced or added twice, by different texts (where an entity stands for the element)?
     pub(super) fn conflict(&self) -> bool {
         let mut made = HashMap::new();
-        self.list.iter().filter(|(r, _)| !r.is_empty()).any(|(r, text)| made.insert(r.start, text).is_some_and(|other| other != text))
+        self.differs || self.list.iter().filter(|(r, _)| !r.is_empty()).any(|(r, text)| made.insert(r.start, text).is_some_and(|other| other != text))
     }
 
     /// The bytes of the texts replaced and inserted, for edits that are given up.
@@ -201,7 +284,7 @@ impl Edits {
         let most = max_style_parts();
         let past = |text: &str| text.len() > most && attribute_parts(text) > most;
         // Additions to existing attributes left here are on elements no rule matched.
-        self.list.iter().skip(first).any(|(_, text)| past(text)) || self.styles.values().any(|(_, has_style, text)| !*has_style && past(text))
+        self.list.iter().skip(first).any(|(_, text)| past(text)) || self.styles.values().any(|added| !added.has_style && past(&added.declarations))
     }
 
     /// `svg` with the edits made; overlapping ones and ranges off character boundaries are
@@ -214,12 +297,14 @@ impl Edits {
     /// repeats, past the first time.
     pub(super) fn apply_counting(mut self, svg: &str) -> (Cow<'_, str>, usize) {
         self.list.append(&mut self.id_edits);
-        for (at, has_style, decls) in std::mem::take(&mut self.styles).into_values() {
-            self.insert(at, if has_style { decls } else { format!(" style=\"{}\"", decls.strip_prefix(';').unwrap_or(&decls)) });
+        for AddedStyle { at, has_style, declarations, .. } in std::mem::take(&mut self.styles).into_values() {
+            let text = if has_style { declarations } else { format!(" style=\"{}\"", declarations.strip_prefix(';').unwrap_or(&declarations)) };
+            self.insert(at, text);
         }
         if self.list.is_empty() {
             return (svg.into(), self.again);
         }
+        super::text::quote_for_entities(svg, &mut self.list);
         // Stable: inserts at one place keep their order.
         self.list.sort_by_key(|(r, _)| (r.start, r.end));
         let mut out = String::with_capacity(svg.len() + self.list.iter().map(|(_, t)| t.len()).sum::<usize>());
@@ -236,6 +321,15 @@ impl Edits {
         out.push_str(svg.get(last..).unwrap_or(""));
         (out.into(), again)
     }
+}
+
+/// Does the text `all` of a `style` hold the declarations `some`, from the start of a declaration to the end
+/// of one?
+fn holds_declarations(all: &str, some: &str) -> bool {
+    all.match_indices(some).any(|(at, _)| {
+        let (before, after) = (all.get(..at).unwrap_or_default(), all.get(at + some.len()..).unwrap_or_default());
+        (before.is_empty() || before.ends_with(';')) && (after.is_empty() || after.starts_with(';') || some.ends_with(';'))
+    })
 }
 
 /// The number after each [`MADE_UP_ID`] followed by digits in the attribute values and text of
@@ -266,6 +360,7 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
 ///   nested `<svg>` or `<switch>` goes in a `<g>` recorded for it ([`hidden_objects`]), with up to
 ///   `room` of them in one another;
 /// * shapes with a non-scaling stroke get an id when they have none, recorded ([`vector_effect`]);
+/// * top-level layers that usvg would leave out get what keeps them in its tree ([`empty_layers`]);
 /// * objects with event attributes get an id when they have none, recorded with them
 ///   ([`user_events`]), and the `<script>` links are recorded ([`linked_scripts`]);
 /// * so do objects with attributes in other applications' namespaces ([`foreign`]);
@@ -307,7 +402,11 @@ pub(super) fn prepass<'s>(
     let foreign_attrs = markers.contains("xmlns:") && has_foreign_attributes(xml);
     let attribute_selectors = has_attribute_selectors(xml);
     let ellipses = !attribute_selectors && ["<circle", ":circle", "<ellipse", ":ellipse"].iter().any(|t| markers.contains(t));
-    if !css_transform
+    let zero_size = ZeroSize::find(xml);
+    let empty_clips = empty_layers::empty_clip_paths(markers, xml);
+    if zero_size.is_empty()
+        && !css_transform
+        && empty_clips.is_empty()
         && !not
         && !server_transforms
         && !events
@@ -344,7 +443,8 @@ pub(super) fn prepass<'s>(
         found.mixing = mixing(svg, xml, &mut edits);
     }
     let _ = outlined::reopen(svg, xml, &mut edits, false);
-    let room = room.saturating_sub(shown_links::mark(svg, xml, &mut edits, &mut found, room));
+    let link_depth = shown_links::mark(svg, xml, &mut edits, &mut found, room);
+    let room = room.saturating_sub(link_depth);
     if foreign_attrs {
         found.foreign = foreign_attributes(svg, xml, &mut edits, &mut found.warnings);
     }
@@ -369,7 +469,14 @@ pub(super) fn prepass<'s>(
     if markers.contains("script") {
         found.scripts = linked_scripts(xml, &mut found.warnings);
     }
-    found.sublayers = elements().filter(|g| marked_layer(*g)).filter_map(|g| g.attribute("id")).map(str::to_string).collect();
+    let root_start = xml.root_element().range().start;
+    // An id is not written into the value of an entity, whose quotes it could end.
+    let named = |g: &XNode| g.range().start >= root_start || g.attribute("id").is_some_and(|id| !id.is_empty());
+    found.sublayers = elements().filter(|g| marked_layer(*g)).filter(named).map(|g| edits.id(svg, g)).collect();
+    let guide_layers =
+        elements().filter(|g| g.tag_name().name() == "g" && g.range().start >= root_start).filter_map(|g| Some((g, g.attribute(GUIDE_LAYER)?)));
+    found.guide_marks = guide_layers.map(|(g, mark)| (edits.id(svg, g), mark.to_string())).collect();
+    let room = room.saturating_sub(empty_layers::keep(svg, markers, xml, &empty_clips, &mut edits, &mut found, room));
     if intact {
         found.knockouts = knockout_marks(svg, xml, &mut edits);
     }
@@ -383,6 +490,8 @@ pub(super) fn prepass<'s>(
         found.shared_images = shared_images(xml);
     }
     let (display, non_scaling) = (markers.contains("display"), markers.contains(vector_effect::NON_SCALING));
+    let mut hidden_depth = 0;
+    let mut shown_elsewhere = vec![];
     if display || non_scaling || not {
         let css = css::Styles::new(xml);
         // First: an undisplayed object shown for usvg is shown after these.
@@ -391,12 +500,18 @@ pub(super) fn prepass<'s>(
             not_rules(svg, xml, &css, &mut edits, &mut unlimited);
         }
         if display {
-            hidden_objects(svg, xml, &css, &mut edits, &mut found, room);
+            (hidden_depth, shown_elsewhere) = hidden_objects(svg, xml, &css, &zero_size.svg_ids(), &mut edits, &mut found, room);
         }
         if non_scaling {
             vector_effect::find(svg, xml, &css, &mut edits, &mut found);
         }
     }
+    let room = Room {
+        depth: room.saturating_sub(hidden_depth),
+        limit: super::MAX_ELEMENT_DEPTH.saturating_sub(link_depth + hidden_depth),
+        styles: styles_room(),
+    };
+    found.moves_rules |= zero_size.leave_out(svg, xml, room, &mut edits, &mut found.warnings);
     found.files = files::Files::read(svg, xml, opts, read, &mut edits, &mut found.warnings);
     if !symbols.is_empty() && markers.contains('%') {
         edits.list.extend(symbol_units::rewrites(xml));
@@ -409,7 +524,19 @@ pub(super) fn prepass<'s>(
     }
     let marked = rules_must_move(xml, attribute_selectors, &edits, &found);
     inline_styles(svg, xml, marked, &mut edits, &mut found)?;
+    warn_of_shared_text(xml, &edits, &shown_elsewhere, &mut found.warnings);
     Ok((edits.apply(svg), found))
+}
+
+/// Warns about what `edits` cannot keep of the elements that an entity repeats: `shown_elsewhere`, the hidden
+/// ones ([`hidden_objects`]), and the look of each place.
+fn warn_of_shared_text(xml: &roxmltree::Document, edits: &Edits, shown_elsewhere: &[XNode], warnings: &mut Vec<String>) {
+    if id_styles::leaves_out_any(xml, edits, shown_elsewhere) {
+        warnings.push("hidden art was left out: an XML entity shows it elsewhere too".into());
+    }
+    if edits.differs {
+        warnings.push(ONE_LOOK.into());
+    }
 }
 
 /// Write what the style sheets set in `style` attributes when what is written here could change what
@@ -428,7 +555,8 @@ fn inline_styles(svg: &str, xml: &roxmltree::Document, marked: bool, edits: &mut
     // Only for the texts in what `<use>`s show: keep the sheets if inlining fails or would write a `style`
     // attribute with too many parts. The text import warns when the sheets prevent copying.
     let before = edits.clone();
-    if id_styles::preserve_matches(svg, xml, edits, &mut vec![]).is_err() || edits.has_too_many_style_parts(before.list.len()) {
+    let failed = id_styles::preserve_matches(svg, xml, edits, &mut vec![]).is_err();
+    if failed || edits.has_too_many_style_parts(before.list.len()) {
         *edits = before;
     }
     Ok(())
@@ -523,13 +651,18 @@ pub(super) const UNCLIPPED: &str = "vectorcraft-id-unclipped";
 /// them: usvg leaves out a group whose clip path has nothing to show.
 const OWN_LOOK: &str = "display:inline;visibility:visible;transform:translate(0);clip-path:none";
 
-/// Where the end tag of the root of `xml` (the text `svg`) starts, and the root's prefix, with its `:`. `None` for
-/// a root without an end tag.
+/// Where the end tag of the root of `xml` (the text `svg`) starts, and the root's prefix ([`prefix_of`]).
+/// `None` for a root without an end tag.
 fn end_of_root(svg: &str, xml: &roxmltree::Document) -> Option<(usize, String)> {
     let root = xml.root_element();
     let end = svg.get(..root.range().end)?.rfind("</")?;
-    let name = svg.get(root.range().start + 1..tag_name_end(svg, root)).unwrap_or_default();
-    Some((end, name.rsplit_once(':').map(|(prefix, _)| format!("{prefix}:")).unwrap_or_default()))
+    Some((end, prefix_of(svg, root)))
+}
+
+/// The namespace prefix of element `n` as `svg` writes it, with its `:`; empty for none.
+fn prefix_of(svg: &str, n: XNode) -> String {
+    let name = svg.get(n.range().start + 1..tag_name_end(svg, n)).unwrap_or_default();
+    name.rsplit_once(':').map(|(prefix, _)| format!("{prefix}:")).unwrap_or_default()
 }
 
 /// The ids of the clip paths of the groups export marked as not isolated
@@ -557,15 +690,23 @@ fn mixing(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> HashSet<St
     ids
 }
 
-/// [`mixing`] in an SVG image, `svg`, which has no prepass of its own: its style sheets keep matching what
-/// they matched. The text that takes comes out of `room`, in bytes; `None`, with none left, when it is
-/// more.
-pub(super) fn mixing_in_image(svg: &str, xml: &roxmltree::Document, edits: &mut Edits, room: &mut usize) -> Option<HashSet<String>> {
-    if !svg.contains(crate::export::MIXES) {
-        return Some(HashSet::new());
-    }
-    let ids = mixing(svg, xml, edits);
-    if rules_reach_marks(xml, &ids) {
+/// [`mixing`] and [`ZeroSize`] in an SVG image, `svg`, which has no prepass of its own: its style sheets keep
+/// matching what they matched. The text that takes comes out of `room`, in bytes; `None`, with none left,
+/// when [`mixing`] needs more. When [`ZeroSize`] does, the sheets stay, with a warning about what that can
+/// change. There is room for `depth` more elements around those that nest the deepest, up to `limit`
+/// elements.
+pub(super) fn mixing_in_image(
+    svg: &str,
+    xml: &roxmltree::Document,
+    depth: usize,
+    limit: usize,
+    edits: &mut Edits,
+    room: &mut usize,
+    warnings: &mut Vec<String>,
+) -> Option<HashSet<String>> {
+    let ids = if svg.contains(crate::export::MIXES) { mixing(svg, xml, edits) } else { HashSet::new() };
+    let moves_rules = ZeroSize::find(xml).leave_out(svg, xml, Room { depth, limit, styles: *room }, edits, warnings);
+    if moves_rules || rules_reach_marks(xml, &ids) {
         id_styles::preserve_within(svg, xml, edits, &mut vec![], room).ok()?;
     }
     Some(ids)
@@ -579,10 +720,14 @@ fn has_css_transform(markers: &str) -> bool {
 /// usvg's style sheets drop rules with a `:not()` or `:root` selector (#1557). The properties such rules set
 /// on an element go in its `style` attribute, with the value that wins the cascade there (which
 /// can be another rule's or the attribute's own), so usvg reads what CSS would. Those in
-/// [`Edits::replaced`] have theirs already. The declarations written take their bytes from `room`: `None`, with
-/// none left, when there are too few.
+/// [`Edits::replaced`] have theirs already. A shared style keeps a copy visible where the rule does
+/// not hide it. The declarations take their bytes from `room`: `None`, with none left, when there
+/// are too few.
 fn not_rules(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits: &mut Edits, room: &mut usize) -> Option<()> {
+    let root_start = xml.root_element().range().start;
+    let mut displayed = None;
     for n in xml.descendants().filter(XNode::is_element) {
+        let mut declarations = String::new();
         for (name, value) in css.set_by_not_rules(n) {
             if edits.replaced.contains(&(n.id(), name.as_str())) {
                 continue;
@@ -596,20 +741,36 @@ fn not_rules(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits: &mu
             let left = room.checked_sub(decl.len());
             *room = left.unwrap_or_default();
             left?;
-            edits.style(svg, n, &decl);
+            let start = n.range().start;
+            let hides_visible_copy = name == "display"
+                && value == "none"
+                && start < root_start
+                && displayed
+                    .get_or_insert_with(|| displayed_entities(xml, css, |n| css.own(n, "display").as_deref() == Some("none")))
+                    .contains(&start);
+            if !hides_visible_copy {
+                edits.style(svg, n, &decl);
+            }
+            declarations.push_str(&decl);
+            declarations.push(';');
         }
+        edits.compare(n, ":not()", &declarations);
     }
     Some(())
 }
 
 /// `svg` (its XML `xml`) with what its style sheets set in `style` attributes instead, so that attributes
 /// written later don't change what the selectors match. The text that takes comes out of `room`, in
-/// bytes; `None`, with none left, when it is more. With it, the bytes written again for elements an entity
-/// repeats ([`Edits::apply_counting`]).
+/// bytes; `None`, with none left, when it is more, and `None` when the sheets set something else on elements
+/// that one entity makes. With it, the bytes written again for elements an entity repeats
+/// ([`Edits::apply_counting`]).
 pub(super) fn without_sheets(svg: &str, xml: &roxmltree::Document, warnings: &mut Vec<String>, room: &mut usize) -> Option<(String, usize)> {
     let mut edits = Edits::default();
     not_rules(svg, xml, &css::Styles::new(xml), &mut edits, room)?;
     id_styles::preserve_within(svg, xml, &mut edits, warnings, room).ok()?;
+    if edits.differs {
+        return None;
+    }
     let (text, repeated) = edits.apply_counting(svg);
     Some((text.into_owned(), repeated))
 }
@@ -627,25 +788,94 @@ fn is_drawn(n: XNode) -> bool {
     matches!(n.tag_name().namespace(), None | Some(SVG_NS))
 }
 
+/// Is `n` in an element that only defines something, with no id, on that element or inside it around `n`, that
+/// is one of the names `linked`?
+fn is_unused_definition(n: XNode, linked: &HashSet<&str>) -> bool {
+    for ancestor in n.ancestors() {
+        if ancestor.attributes().any(|a| a.name() == "id" && linked.contains(a.value())) {
+            return false;
+        }
+        if matches!(ancestor.tag_name().name(), "defs" | "symbol" | "clipPath" | "mask" | "marker" | "pattern") {
+            return true;
+        }
+    }
+    false
+}
+
+/// The IDs named by local `href` fragments.
+fn href_ids<'a>(xml: &'a roxmltree::Document) -> HashSet<&'a str> {
+    xml.descendants().filter_map(href).filter_map(|h| h.trim().strip_prefix('#')).collect()
+}
+
+/// The IDs named by URLs in stylesheet declarations.
+fn stylesheet_url_ids(css: &css::Styles) -> impl Iterator<Item = String> {
+    let ids = |decls: &[(String, String, bool)]| decls.iter().flat_map(|(_, value, _)| depth::urls(value)).map(str::to_owned).collect::<Vec<_>>();
+    let (supported, unsupported) = css.of_rules(ids);
+    supported.into_iter().chain(unsupported).flatten()
+}
+
+/// The source positions of entity elements displayed in at least one place. Definitions count
+/// when a link other than an `<a>`, which draws nothing of its target, names them or a group around them. An
+/// element in a hidden one is not displayed, unless a link names it or one between the two.
+fn displayed_entities<'a, 'input>(
+    xml: &'a roxmltree::Document<'input>,
+    css: &css::Styles,
+    mut is_hidden: impl FnMut(XNode<'a, 'input>) -> bool,
+) -> HashSet<usize> {
+    let root = xml.root_element();
+    let in_entity = |n: XNode| n.is_element() && n.range().start < root.range().start;
+    if !root.descendants().any(in_entity) {
+        return HashSet::new();
+    }
+    let sheet_ids: Vec<String> = stylesheet_url_ids(css).collect();
+    let attribute_ids = root.descendants().flat_map(|n| n.attributes()).flat_map(|a| depth::urls(a.value()));
+    let linked = root.descendants().filter(|n| n.tag_name().name() != "a").filter_map(href).filter_map(|h| h.trim().strip_prefix('#'));
+    let referenced: HashSet<&str> = linked.chain(attribute_ids).chain(sheet_ids.iter().map(String::as_str)).collect();
+    let (mut hidden, mut displayed) = (HashSet::new(), HashSet::new());
+    // A parent comes before its children.
+    for n in root.descendants().filter(XNode::is_element) {
+        let is_referenced = n.attribute("id").is_some_and(|id| referenced.contains(id));
+        let in_hidden = !is_referenced && n.parent().is_some_and(|parent| hidden.contains(&parent.id()));
+        if in_hidden || is_hidden(n) {
+            hidden.insert(n.id());
+        } else if in_entity(n) && !is_unused_definition(n, &referenced) {
+            displayed.insert(n.range().start);
+        }
+    }
+    displayed
+}
+
 /// Show the undisplayed objects outside `<defs>` (and the like) for usvg, recording their ids. The
 /// objects in a `<switch>` count too (some apps wrap all their layers in one), and so do those in a
 /// nested `<svg>`. An undisplayed `<svg>` or `<switch>` with objects in it is put in a hidden `<g>`
 /// ([`Showing::wrap`]): at most `room` in one another, which is how much deeper the elements may nest.
-fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits: &mut Edits, found: &mut Found, room: usize) {
-    let linked: HashSet<&str> = xml.descendants().filter_map(href).filter_map(|h| h.strip_prefix('#')).collect();
+/// What is in the `<svg>`s `empty` stays as it is: they show nothing. Gives how many of the `<g>`s are in one
+/// another, and the undisplayed objects that stay as they are because an entity displays them in another place.
+fn hidden_objects<'a, 'input>(
+    svg: &str,
+    xml: &'a roxmltree::Document<'input>,
+    css: &css::Styles,
+    empty: &HashSet<roxmltree::NodeId>,
+    edits: &mut Edits,
+    found: &mut Found,
+    room: usize,
+) -> (usize, Vec<XNode<'a, 'input>>) {
+    let linked = href_ids(xml);
     let root = xml.root_element();
     let texts = (!css.has_not_rules() && css.of_rules(sets_hidden_properties).1.contains(&true)).then(|| id_styles::style_texts(xml));
     let resolver = texts.as_deref().and_then(|texts| id_styles::Resolver::new(xml, texts));
     let mut showing = Showing::new(svg, xml, css, resolver);
+    let displayed = displayed_entities(xml, css, |n| showing.is_hidden(n));
+    let mut shown_elsewhere = vec![];
     // With each element, the room left for the `<g>`s in it, and whether it is in a nested `<svg>`.
     let mut todo: Vec<(XNode, usize, bool)> = root.children().filter(XNode::is_element).map(|n| (n, room, false)).collect();
+    let mut least = room;
     while let Some((n, mut room, nested)) = todo.pop() {
         let tag = n.tag_name().name();
-        if !is_drawn(n) || n.attribute("id").is_some_and(|id| linked.contains(id)) {
+        if !is_drawn(n) || empty.contains(&n.id()) || n.attribute("id").is_some_and(|id| linked.contains(id)) {
             continue;
         }
-        // In an entity's value, where an element is written once for every place that shows it, and what
-        // is added could end the value.
+        // In an entity's value, where an element is written once for every place that shows it.
         let in_entity = n.range().start < root.range().start;
         if in_entity && (nested || tag == "svg") {
             continue;
@@ -656,11 +886,17 @@ fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits
             }
             let Some(inner) = showing.wrap(n, room, edits, found) else { continue };
             room = inner;
+            least = least.min(room);
         }
         if is_holder(n) {
             todo.extend(n.children().filter(XNode::is_element).map(|c| (c, room, nested || tag == "svg")));
         }
-        if OBJECTS.contains(&tag) && showing.is_hidden(n) && showing.show(n, edits, found) {
+        if !OBJECTS.contains(&tag) || !showing.is_hidden(n) {
+            continue;
+        }
+        if in_entity && displayed.contains(&n.range().start) {
+            shown_elsewhere.push(n);
+        } else if showing.show(n, edits, found) {
             found.hidden.insert(edits.id(svg, n));
         }
     }
@@ -679,6 +915,7 @@ fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits
     let wraps = showing.wraps;
     edits.id_edits.extend(wraps.iter().map(|w| (w.range.end..w.range.end, w.close.clone())));
     edits.id_edits.extend(wraps.into_iter().map(|w| (w.range.start..w.range.start, w.open)));
+    (room.saturating_sub(least), shown_elsewhere)
 }
 
 /// How [`hidden_objects`] shows undisplayed elements.
@@ -1118,5 +1355,33 @@ mod tests {
         assert_eq!(TRIED.get(), 55_000);
         assert_eq!(ids.first().map(String::as_str), Some(format!("{MADE_UP_ID}50000").as_str()));
         assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
+    }
+
+    /// The elements an entity repeats are one in the text: what is added to each of them is written once, in
+    /// quotes that don't end the entity's value. Values that differ are a conflict.
+    #[test]
+    fn what_repeated_entities_are_given_is_written_once() {
+        for (value, quote) in [("\"<rect/>\"", '\''), ("'<rect/>'", '"')] {
+            let svg = format!("<!DOCTYPE svg [<!ENTITY r {value}>]><svg xmlns=\"http://www.w3.org/2000/svg\">&r;&r;</svg>");
+            let doc = crate::import::parse(&svg).unwrap();
+            let rects: Vec<XNode> = doc.descendants().filter(|n| n.has_tag_name("rect")).collect();
+            assert_eq!(rects.len(), 2);
+            let edited = |widths: [&str; 2]| {
+                let mut edits = Edits::default();
+                for (n, width) in rects.iter().zip(widths) {
+                    assert_eq!(edits.id(&svg, *n), format!("{MADE_UP_ID}0"));
+                    edits.set(&svg, *n, "width", width);
+                    edits.style(&svg, *n, "fill:red");
+                }
+                (edits.conflict(), edits.apply(&svg).into_owned())
+            };
+            let (conflict, text) = edited(["9", "9"]);
+            let once = |added: &str| text.matches(&added.replace('"', &quote.to_string())).count();
+            let id = format!(" id=\"{MADE_UP_ID}0\"");
+            let counts = [id.as_str(), " width=\"9\"", " style=\"fill:red\""].map(once);
+            assert_eq!((conflict, counts), (false, [1; 3]), "{text}");
+            assert!(crate::import::parse(&text).is_ok(), "{text}");
+            assert!(edited(["9", "8"]).0, "{value}");
+        }
     }
 }

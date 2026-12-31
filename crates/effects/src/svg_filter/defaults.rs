@@ -5,6 +5,8 @@
 //! default's name, and that copy stands in the default's place in the lists. Every default computes
 //! in sRGB (`color-interpolation-filters="sRGB"`), so art a filter passes through keeps its colors.
 
+use std::borrow::Cow;
+
 use vectorcraft_doc::SvgFilter;
 
 /// A default SVG filter: its name (the `<filter>` element's `id`) and the element's XML.
@@ -88,8 +90,9 @@ impl DefaultFilter {
 
 /// A filter of the lists ([`listed`]), and whether it is a default the document does not hold.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Listed {
-    pub filter: SvgFilter,
+pub struct Listed<'a> {
+    /// The document's filter isn't copied: its pictures can be long, and a dialog lists it in every frame.
+    pub filter: Cow<'a, SvgFilter>,
     /// A default the document has no filter named for: applying or editing it adds a copy.
     pub default: bool,
 }
@@ -97,16 +100,16 @@ pub struct Listed {
 /// The filters Effect › SVG Filters and Apply SVG Filter list for a document that holds `held`,
 /// and how many of them come first as the defaults: each default in [`DEFAULT_FILTERS`]' order (the
 /// document's filter of that name in its place), then the document's other filters in their order.
-pub fn listed(held: &[SvgFilter]) -> (Vec<Listed>, usize) {
+pub fn listed(held: &[SvgFilter]) -> (Vec<Listed<'_>>, usize) {
     let mut out: Vec<Listed> = DEFAULT_FILTERS
         .iter()
         .map(|d| match held.iter().find(|f| f.name == d.name) {
-            Some(f) => Listed { filter: f.clone(), default: false },
-            None => Listed { filter: d.to_filter(), default: true },
+            Some(f) => Listed { filter: Cow::Borrowed(f), default: false },
+            None => Listed { filter: Cow::Owned(d.to_filter()), default: true },
         })
         .collect();
     let defaults = out.len();
-    out.extend(held.iter().filter(|f| default_filter(&f.name).is_none()).map(|f| Listed { filter: f.clone(), default: false }));
+    out.extend(held.iter().filter(|f| default_filter(&f.name).is_none()).map(|f| Listed { filter: Cow::Borrowed(f), default: false }));
     (out, defaults)
 }
 
@@ -239,7 +242,9 @@ mod tests {
         assert!(all.iter().all(|l| l.default));
         let mine = SvgFilter { name: "Mine".into(), xml: "<filter id=\"Mine\"><feOffset/></filter>".into() };
         let glow = SvgFilter { name: "Glow".into(), xml: "<filter id=\"Glow\"><feOffset dx=\"1\"/></filter>".into() };
-        let (all, defaults) = listed(&[mine.clone(), glow.clone()]);
+        let held = [mine, glow];
+        let (all, defaults) = listed(&held);
+        let [mine, glow] = held.each_ref().map(Cow::Borrowed);
         assert_eq!((all.len(), defaults), (DEFAULT_FILTERS.len() + 1, DEFAULT_FILTERS.len()));
         let at = DEFAULT_FILTERS.iter().position(|d| d.name == "Glow").unwrap();
         assert_eq!(all[at], Listed { filter: glow, default: false }, "the document's Glow where the default was");

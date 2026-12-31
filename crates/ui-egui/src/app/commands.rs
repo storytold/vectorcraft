@@ -76,6 +76,18 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
 /// The warning that asks for a new selection after a layout refresh ended the Type edit.
 const FONT_RESELECTION: &str = vectorcraft_engine::FONT_REFLOW_SELECTION_WARNING;
 
+fn is_type_reflow_warning(note: &str) -> bool {
+    matches!(note, FONT_RESELECTION | vectorcraft_engine::KEPT_SHAPES | vectorcraft_engine::NOT_WRAPPED_AGAIN)
+}
+
+fn append_unique_warnings<'a>(warnings: &mut Vec<&'a str>, notes: impl IntoIterator<Item = &'a str>) {
+    for note in notes {
+        if !warnings.contains(&note) {
+            warnings.push(note);
+        }
+    }
+}
+
 /// The status bar shows warnings from the reply itself or from the first step that has warnings.
 /// A later font refresh can end the Type edit, so also keep its warning asking for a new selection.
 /// A batch that discards its steps gives no other warning about pasted or placed art.
@@ -92,10 +104,12 @@ fn command_status_warning<'a>(id: &'a str, params: &'a Value, v: &'a Value) -> O
             let (Some(results), Some(steps)) = (v["results"].as_array(), steps) else {
                 return first;
             };
-            // An automatically reported font-selection warning stands beside the batch's first
-            // step warning. A batch's own warning still takes precedence over its steps.
-            let pending_font_warning =
-                first.take_if(|(warnings, _)| v["warning"].as_str() == Some(FONT_RESELECTION) && warnings.as_slice() == [FONT_RESELECTION]);
+            // Pending Type reflow warnings stand beside the first step warning. A batch's own
+            // warning still takes precedence over its steps.
+            let pending_type_warnings = first.take_if(|(warnings, _)| {
+                v["warning"].as_str().is_some_and(|note| note.split("; ").all(is_type_reflow_warning))
+                    && warnings.iter().flat_map(|note| note.split("; ")).all(is_type_reflow_warning)
+            });
             for (result, step) in results.iter().zip(steps) {
                 let source_id = step.as_str().or_else(|| step["command"].as_str()).unwrap_or_default();
                 match &mut first {
@@ -107,22 +121,14 @@ fn command_status_warning<'a>(id: &'a str, params: &'a Value, v: &'a Value) -> O
                     }
                     None => first = reply_warnings(source_id, result).map(|warnings| (warnings, source_id)),
                     Some((warnings, _)) if vectorcraft_engine::refreshes_fonts(source_id) => {
-                        for note in reply_warnings(source_id, result).into_iter().flatten() {
-                            if !warnings.contains(&note) {
-                                warnings.push(note);
-                            }
-                        }
+                        append_unique_warnings(warnings, reply_warnings(source_id, result).into_iter().flatten());
                     }
                     _ => {}
                 }
             }
-            if let Some((pending, source_id)) = pending_font_warning {
+            if let Some((pending, source_id)) = pending_type_warnings {
                 let (warnings, _) = first.get_or_insert_with(|| (Vec::new(), source_id));
-                for note in pending {
-                    if !warnings.contains(&note) {
-                        warnings.push(note);
-                    }
-                }
+                append_unique_warnings(warnings, pending.into_iter().flat_map(|note| note.split("; ")));
             }
             first
         }
@@ -278,34 +284,40 @@ fn a_batch_status_keeps_a_later_font_reselection_warning() {
 
 #[cfg(test)]
 #[test]
-fn a_batch_status_keeps_first_step_warning_with_pending_font_reselection() {
+fn a_batch_status_keeps_first_step_warning_with_pending_type_reflow_warnings() {
     use serde_json::json;
 
-    let warning = "The selected characters moved to another frame when the type was laid out again. Select them again.";
     let params = json!({"commands": [
         {"command": "dataset.select"},
         {"command": "object.expand"},
         {"command": "text.rescanFonts"}
     ]});
-    let mut reply = json!({"warning": warning, "results": [
-        {"warning": "Data Set 1 was applied"},
-        {"warning": "Unrelated later warning"},
-        {"warning": warning}
-    ]});
-    let expected = vec!["Data Set 1 was applied", warning];
-    assert_eq!(command_status_warning("command.batch", &params, &reply), Some((expected.clone(), "dataset.select")));
     let mut app = VectorcraftApp::new(Default::default(), Default::default());
-    let before = app.ui.status_sets;
-    app.report_command_reply_status("command.batch", &params, &reply, before, false);
-    assert_eq!(app.ui.status, expected.join("; "));
-    // Beside what a paste's art lost, too, which else shows as the first note and a count.
-    app.set_command_warning("command.batch", "edit.paste", &expected);
-    assert_eq!(app.ui.status, expected.join("; "));
+    for pending in [
+        &[FONT_RESELECTION][..],
+        &[vectorcraft_engine::KEPT_SHAPES],
+        &[vectorcraft_engine::NOT_WRAPPED_AGAIN],
+        &[FONT_RESELECTION, vectorcraft_engine::KEPT_SHAPES],
+    ] {
+        let mut reply = json!({"warning": pending.join("; "), "results": [
+            {"warning": "Data Set 1 was applied"},
+            {"warning": "Unrelated later warning"},
+            {"warning": pending[0]}
+        ]});
+        let mut expected = vec!["Data Set 1 was applied"];
+        expected.extend_from_slice(pending);
+        assert_eq!(command_status_warning("command.batch", &params, &reply), Some((expected.clone(), "dataset.select")));
+        let before = app.ui.status_sets;
+        app.report_command_reply_status("command.batch", &params, &reply, before, false);
+        assert_eq!(app.ui.status, expected.join("; "));
+        app.set_command_warning("command.batch", "edit.paste", &expected);
+        assert_eq!(app.ui.status, expected.join("; "));
 
-    reply["results"] = json!([{}, {}, {}]);
-    assert_eq!(command_status_warning("command.batch", &params, &reply), Some((vec![warning], "command.batch")));
-    reply["results"][0] = json!({"warning": warning});
-    assert_eq!(command_status_warning("command.batch", &params, &reply), Some((vec![warning], "dataset.select")));
+        reply["results"] = json!([{}, {}, {}]);
+        assert_eq!(command_status_warning("command.batch", &params, &reply), Some((pending.to_vec(), "command.batch")));
+        reply["results"][0] = json!({"warning": pending[0]});
+        assert_eq!(command_status_warning("command.batch", &params, &reply), Some((pending.to_vec(), "dataset.select")));
+    }
 }
 
 #[cfg(test)]
@@ -980,11 +992,10 @@ impl VectorcraftApp {
     }
 
     fn set_command_warning(&mut self, id: &str, source_id: &str, warnings: &[&str]) {
-        // Another app's art can bring many notes: the first and their count, the rest for the hover. A request to
-        // select characters again, which a batch adds, stays in sight.
+        // Paste shows the first note and a count, with the rest on hover. Type reflow warnings stay in sight.
         let paste = source_id.starts_with("edit.paste");
         if paste
-            && !warnings.contains(&FONT_RESELECTION)
+            && !warnings.iter().copied().any(is_type_reflow_warning)
             && let [first, _, ..] = warnings
         {
             let notes = warnings.iter().map(|note| (*note).to_owned()).collect();
@@ -1067,6 +1078,8 @@ impl VectorcraftApp {
         }
         parts.extend(font_warnings);
         self.ui.status = parts.join("; ");
+        // The status bar translates each part by itself, as it does a command's own warnings.
+        self.ui.status_command_warnings = (parts.len() > 1).then(|| (self.ui.status.clone(), parts));
         if self.ui.status.is_empty() {
             self.ui.replace_font_warning = None;
         } else if let Some(warning) = &mut self.ui.replace_font_warning {
@@ -1200,7 +1213,7 @@ impl VectorcraftApp {
     /// runs no preview.
     pub(crate) fn begin_interaction(&mut self, label: &str) -> Result<(), String> {
         let warnings = self.session.begin_interaction_warned(label).map_err(|e| e.to_string())?;
-        self.show_warnings(warnings);
+        self.show_warnings(&warnings);
         Ok(())
     }
 
@@ -1209,14 +1222,25 @@ impl VectorcraftApp {
     /// status bar.
     pub(crate) fn keep_typing(&mut self) -> Result<(), String> {
         let warnings = self.session.keep_typing().map_err(|e| e.to_string())?;
-        self.show_warnings(warnings);
+        self.show_warnings(&warnings);
         Ok(())
     }
 
-    /// Each warning in the status bar in turn, as the tool's status requests show; the last stays.
-    fn show_warnings(&mut self, warnings: Vec<String>) {
-        for w in warnings {
-            self.status(w);
+    /// Show any warnings together in the status bar.
+    pub(crate) fn show_warnings(&mut self, warnings: &[String]) {
+        if !warnings.is_empty() {
+            self.status_with_command_warnings(&warnings.iter().map(String::as_str).collect::<Vec<_>>());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn show_warnings_keeps_each_warning_in_the_status_bar() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    let warnings = ["First warning", "Second warning"].map(String::from);
+    app.show_warnings(&warnings);
+    assert_eq!(app.status_parts(), warnings);
+    app.show_warnings(&[]);
+    assert_eq!(app.status_parts(), warnings);
 }

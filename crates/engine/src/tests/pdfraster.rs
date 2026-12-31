@@ -74,14 +74,22 @@ fn shadow_passes(d: &Document) -> usize {
 
 #[test]
 fn pdf_reuses_isolated_shadows_of_integrally_translated_rectangles() {
-    let mut d = Document::new(240.0, 100.0);
-    for x in [10.0, 60.0, 110.0, 160.0] {
-        let n = rect(&mut d, Rect::new(x, 10.0, x + 24.0, 34.0), Color::rgb(0.25, 0.5, 0.75));
-        add(&mut d, with(n, shadow()));
+    // Scaling a rectangle sets the axes of its connector ports, which draw nothing.
+    for scaled in [false, true] {
+        let mut d = Document::new(240.0, 100.0);
+        for x in [10.0, 60.0, 110.0, 160.0] {
+            let mut n = with(rect(&mut d, Rect::new(x, 10.0, x + 24.0, 34.0), Color::rgb(0.25, 0.5, 0.75)), shadow());
+            if scaled {
+                n.transform(Affine::scale(0.5), false);
+                n.transform(Affine::scale(2.0), false);
+                assert!(n.extras().port_frame.is_some());
+            }
+            add(&mut d, n);
+        }
+        assert_eq!(shadow_passes(&d), 1, "scaled: {scaled}");
+        d.raster_effects_ppi = 300.0;
+        assert_eq!(shadow_passes(&d), 4, "scaled: {scaled}");
     }
-    assert_eq!(shadow_passes(&d), 1);
-    d.raster_effects_ppi = 300.0;
-    assert_eq!(shadow_passes(&d), 4);
 }
 
 fn live_rectangle_shadow_passes(radius: f64) -> usize {
@@ -526,18 +534,34 @@ fn exports_and_print_warn_about_symbols_without_room_for_their_size() {
 }
 
 /// Art made for the sizes of instances has a limit on its anchors apart from the one on its objects:
-/// instances past it keep the art of the symbol.
+/// instances past it keep the art of the symbol. The frame of area type and the areas of an Intertwine
+/// group count as paths do.
 #[test]
 fn art_for_the_sizes_of_instances_has_a_limit_on_anchors() {
-    let mut d = marked(blur());
-    for (i, scale) in [2.0, 3.0, 4.0].into_iter().enumerate() {
-        let one = instance(&mut d, "Mark", Affine::translate((40.0 + 60.0 * i as f64, 100.0)) * Affine::scale(scale));
-        add(&mut d, one);
-    }
-    // Each size holds the four anchors of a square.
-    for (anchors, made) in [(12, 3), (11, 2), (3, 0)] {
-        let flat = with_sized_room((usize::MAX, anchors), || crate::flatten_raster_effects(&d).unwrap());
-        assert_eq!(flat.symbols.iter().filter(|s| s.name.starts_with("Mark ")).count(), made, "room for {anchors} anchors");
+    let square = marked(blur());
+    let mut area_type = marked(blur());
+    let mut text = TextObject::point(Point::ZERO, "Type", CharStyle { size: 4.0, ..CharStyle::default() });
+    text.kind = TextKind::Area { frame: shapes::polygon(Point::ZERO, 10.0, 12, 0.0) };
+    let text = Node::new(area_type.alloc_id(), NodeKind::Text(Box::new(text)));
+    area_type.symbols[0].art = Arc::new(with(text, blur()));
+    let mut intertwined = marked(blur());
+    let mut raised = rect(&mut intertwined, Rect::new(-10.0, -10.0, 5.0, 5.0), Color::BLACK);
+    raised.extras_mut().intertwine = Some(Box::new(shapes::polygon(Point::ZERO, 4.0, 6, 0.0)));
+    raised.extras_mut().intertwine_tiers = vec![shapes::polygon(Point::ZERO, 2.0, 5, 0.0)];
+    let over = rect(&mut intertwined, Rect::new(-5.0, -5.0, 10.0, 10.0), Color::rgb(0.9, 0.2, 0.0));
+    let group = Node::new(intertwined.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(raised), Arc::new(over)] });
+    intertwined.symbols[0].art = Arc::new(with(group, blur()));
+    // The anchors that the art holds at each size: two squares and the areas of both tiers for the group.
+    for (what, mut d, holds) in [("a square", square, 4), ("area type", area_type, 12), ("an Intertwine group", intertwined, 19)] {
+        for (i, scale) in [2.0, 3.0, 4.0].into_iter().enumerate() {
+            let one = instance(&mut d, "Mark", Affine::translate((40.0 + 60.0 * i as f64, 100.0)) * Affine::scale(scale));
+            add(&mut d, one);
+        }
+        for (anchors, made) in [(3 * holds, 3), (3 * holds - 1, 2), (holds - 1, 0)] {
+            let flat = with_sized_room((usize::MAX, anchors), || crate::flatten_raster_effects(&d).unwrap());
+            let sizes = flat.symbols.iter().filter(|s| s.name.starts_with("Mark ")).count();
+            assert_eq!(sizes, made, "{what}, room for {anchors} anchors");
+        }
     }
 }
 
@@ -1278,6 +1302,132 @@ fn pdf_warns_of_a_blended_fill_under_the_objects_inner_glow() {
         let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
         let lost = usize::from(blend != vectorcraft_color::BlendMode::Normal);
         assert_eq!(r.warnings, vec![crate::cmd::rasterfx::BLENDS_LOST; lost], "{blend:?}");
+    }
+}
+
+/// The spot ink of [`stained_blend`].
+fn blend_ink() -> Paint {
+    Paint::Solid { color: Color::rgb(0.8, 0.0, 0.4), swatch: Some("Ink".into()), tint: 1.0 }
+}
+
+/// A document with a spot ink, and a blend of two instances, at `x` and 60 pt to the right of it, of a
+/// symbol painted with `art`. Each instance stains it with the ink at `opacity`.
+fn stained_blend(art: Paint, opacity: f32, x: f64) -> (Document, Node) {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, FillLayer};
+
+    let mut d = Document::new(200.0, 200.0);
+    let swatch = Paint::solid(Color::rgb(0.8, 0.0, 0.4));
+    d.swatches.push(vectorcraft_color::Swatch { name: "Ink".into(), paint: swatch, global: true, spot: true });
+    let mut mark = rect(&mut d, Rect::new(0.0, 0.0, 30.0, 30.0), Color::BLACK);
+    mark.appearance = Appearance::basic(art, Paint::None, 0.0).into();
+    d.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(mark), dynamic: false });
+    let children = [x, x + 60.0].map(|x| {
+        let xf = Affine::translate((x, 80.0));
+        let mut key = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf });
+        key.appearance.items.push(AppearanceItem::Fill(FillLayer { opacity, ..FillLayer::new(blend_ink()) }));
+        Arc::new(key)
+    });
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(1), no_spine: true, ..Default::default() };
+    let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: children.to_vec(), spec: Box::new(spec) });
+    (d, blend)
+}
+
+/// An image made of an image that mixes a stain by the amounts of each ink, here one without room for the
+/// steps of its blend, gives the warning in its place when it keeps the spot ink. A Rasterize effect in
+/// grayscale leaves none of the ink.
+#[test]
+fn an_image_made_of_an_image_with_mixed_inks_warns_of_them() {
+    use crate::cmd::rasterfx::{INKS_MIXED, export_pdf_with_report};
+    use vectorcraft_flatten::testing::with_copied_objects;
+
+    let rasterize = |model: &str| effect(effects::RASTERIZE, json!({"colorModel": model}));
+    let (mut d, blend) = stained_blend(Paint::solid(Color::BLACK), 0.5, 40.0);
+    d.symbols.push(Symbol { name: "Card".into(), art: Arc::new(blend), dynamic: false });
+    let card = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::IDENTITY });
+    // The Transform effect moves the image of the instance, which the effect of the group then draws.
+    let card = with(with(card, rasterize("document")), effect("distort.transform", json!({"moveH": 5})));
+    for (what, around, times) in [("a blur", blur(), 1), ("a grayscale image", rasterize("grayscale"), 0)] {
+        let mut d = d.clone();
+        let group = Node::group(d.alloc_id(), vec![Arc::new(card.clone())]);
+        add(&mut d, with(group, around));
+        let warnings = with_copied_objects(0, || export_pdf_with_report(&d, &Default::default())).unwrap().warnings;
+        assert_eq!(warnings.iter().filter(|w| *w == INKS_MIXED).count(), times, "{what}: {warnings:?}");
+    }
+}
+
+/// A composite print job warns of the images that mix a stain by the amounts of each ink when it prints
+/// spot inks, and not when it prints all colors in sRGB or as a bitmap. The images have no room for the
+/// steps of the blend here.
+#[test]
+fn composite_print_warns_of_mixed_inks_when_it_prints_spot_inks() {
+    use crate::cmd::rasterfx::INKS_MIXED;
+    use vectorcraft_flatten::testing::with_copied_objects;
+
+    let (mut d, blend) = stained_blend(Paint::solid(Color::BLACK), 0.5, 40.0);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    add(&mut d, with(blend, blur()));
+    let mut s = Session::new();
+    s.add_document(d, None);
+    for (what, p, times) in [
+        ("PDF", json!({"format": "pdf"}), 1),
+        ("PostScript", json!({"format": "postscript"}), 1),
+        ("sRGB", json!({"format": "pdf", "documentColors": "srgb"}), 0),
+        ("bitmap", json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true, "bitmapResolution": 72}}}), 0),
+    ] {
+        let warnings = with_copied_objects(0, || s.execute("file.print", &p)).unwrap()["warnings"].clone();
+        let printed = warnings.as_array().unwrap().iter().filter(|w| **w == INKS_MIXED).count();
+        assert_eq!(printed, times, "{what}: {warnings}");
+    }
+}
+
+/// PDF export and print say when an image that they write mixes a partial stain of a symbol by the amounts
+/// of each ink, as in a blend whose steps are past the limit on copied objects. They do not when the image
+/// is off the page, or has the steps of the blend.
+#[test]
+fn pdf_and_print_warn_of_a_blend_whose_stains_mix_two_inks() {
+    use crate::cmd::rasterfx::{INKS_MIXED, export_pdf_with_report};
+    use vectorcraft_flatten::testing::with_copied_objects;
+
+    for (what, art, opacity, x, warned) in [
+        ("half stains", Paint::solid(Color::BLACK), 0.5, 40.0, true),
+        ("full stains", Paint::solid(Color::BLACK), 1.0, 40.0, false),
+        ("half stains in the ink of the art", blend_ink(), 0.5, 40.0, false),
+        ("half stains off the page", Paint::solid(Color::BLACK), 0.5, 2000.0, false),
+    ] {
+        let (mut d, blend) = stained_blend(art, opacity, x);
+        let blend = with(blend, blur());
+
+        // The same art in a symbol that only an opacity mask shows, which prints no ink.
+        let mut masked = d.clone();
+        masked.symbols.push(Symbol { name: "Mask".into(), art: Arc::new(blend.clone()), dynamic: false });
+        let mut shown = rect(&mut masked, Rect::new(20.0, 60.0, 180.0, 140.0), Color::BLACK);
+        let mask = Node::new(masked.alloc_id(), NodeKind::SymbolInstance { symbol: "Mask".into(), xf: Affine::IDENTITY });
+        shown.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+        add(&mut masked, shown);
+
+        add(&mut d, blend);
+        let times = usize::from(warned);
+        let exported = |d: &Document, options: &vectorcraft_pdf::PdfOptions| {
+            let warnings = with_copied_objects(0, || export_pdf_with_report(d, options)).unwrap().warnings;
+            warnings.iter().filter(|w| *w == INKS_MIXED).count()
+        };
+        assert_eq!(exported(&d, &Default::default()), times, "{what}, PDF");
+        let with_steps = export_pdf_with_report(&d, &Default::default()).unwrap().warnings;
+        assert!(!with_steps.iter().any(|w| w == INKS_MIXED), "{what}, PDF with the steps: {with_steps:?}");
+        // A PDF/A file has the ink in process colors.
+        let mut pdf_a = vectorcraft_pdf::PdfOptions { created: Some(0), ..Default::default() };
+        let standard = vectorcraft_pdf::Standard::PdfA2b;
+        (pdf_a.settings.standard, pdf_a.settings.compatibility) = (standard, standard.version());
+        assert_eq!(exported(&d, &pdf_a), 0, "{what}, PDF/A");
+        assert_eq!(exported(&masked, &Default::default()), 0, "{what} in a mask, PDF");
+        let mut s = Session::new();
+        s.add_document(d, None);
+        for format in ["pdf", "postscript"] {
+            let p = json!({"format": format, "settings": {"output": {"mode": "separations"}}});
+            let warnings = with_copied_objects(0, || s.execute("file.print", &p)).unwrap()["warnings"].clone();
+            let printed = warnings.as_array().unwrap().iter().filter(|w| **w == INKS_MIXED).count();
+            assert_eq!(printed, times, "{what}, print as {format}: {warnings}");
+        }
     }
 }
 
@@ -2481,6 +2631,36 @@ fn pdf_writes_sublayers_when_rasterizing_a_clipping_layers_stroke() {
         .map(|n| (n.name.as_deref(), n.visible, !n.children().unwrap().is_empty()))
         .collect();
     assert_eq!(sublayers, [(Some("Visible sublayer"), true, true), (Some("Hidden sublayer"), false, true)]);
+}
+
+/// The image of the shadow of a layer with Knockout Group on leaves its sublayers, a hidden one too, as
+/// layers of the PDF.
+#[test]
+fn pdf_writes_the_sublayers_of_a_knockout_layer_with_a_shadow() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut layer = Node::layer(d.alloc_id(), "Main", vectorcraft_doc::LayerColor::Preset(0));
+    for (name, visible, x) in [("Visible sublayer", true, 60.0), ("Hidden sublayer", false, 100.0)] {
+        let mut sub = Node::layer(d.alloc_id(), name, vectorcraft_doc::LayerColor::Preset(0));
+        sub.visible = visible;
+        let art = rect(&mut d, Rect::new(x, 60.0, x + 20.0, 80.0), Color::BLACK);
+        sub.children_mut().unwrap().push(Arc::new(art));
+        layer.children_mut().unwrap().push(Arc::new(sub));
+    }
+    layer.knockout = vectorcraft_doc::Knockout::On;
+    let layer = with(layer, shadow());
+    d.layers = vec![Arc::new(layer)];
+
+    let mut opts = vectorcraft_pdf::PdfOptions::default();
+    opts.settings.create_layers = true;
+    opts.settings.compression.compress_text = false;
+    let pdf = crate::cmd::rasterfx::export_pdf(&d, &opts).unwrap();
+    // An import puts all art of a knockout group on one layer, so this reads the marks in the content of the
+    // file.
+    let text = String::from_utf8_lossy(&pdf);
+    for (i, name) in ["Main", "Visible sublayer", "Hidden sublayer"].into_iter().enumerate() {
+        assert!(text.contains(&format!("/OC /VCoc{i} BDC ")), "{name} has content");
+    }
+    assert!(!text.contains("/OC /VCoc3 BDC "), "no other layer");
 }
 
 /// An object that only gives a clip group its region, such as a nested clip group, paints nothing, so

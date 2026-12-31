@@ -113,7 +113,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, BezPath, PathData, Point, Rect, Shape, Vec2};
 use serde::Serialize;
 use serde_json::{Value, json};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Scaling, Shared, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Scaling, Shared, StrokeLayer, TransformedMasks};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::wand::{fill_of, stroke_of};
@@ -1021,6 +1021,7 @@ fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut
                 darkened: _,
                 open: _,
                 part: _,
+                measure_for_marks: _,
             } = m;
             give_fields!(a, b, n: paint, opacity, blend, visible, effects, overprint);
         }
@@ -1034,7 +1035,9 @@ fn give_stroke(a: &StrokeLayer, b: &StrokeLayer, m: &StrokeLayer, n: &mut Stroke
         source_inks: _,
         plate_source: _,
         brush_placement: _,
+        brush_space: _,
         measure_in_clip_fill: _,
+        measure_for_marks: _,
         darkened: _,
         paint,
         width,
@@ -1206,7 +1209,7 @@ fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, ctx: &mut GiveContext<'_>
                 if !std::sync::Arc::ptr_eq(p, q) && t.visible && !t.locked && !ctx.mesh_effect.has_direct_placement(ctx.before, t.id) {
                     let target = std::sync::Arc::make_mut(t);
                     if give(p, q, (**mq).clone(), target, ctx, check_slots)? && check_slots {
-                        super::object::keep_pixel_aligned(target, Scaling::default());
+                        super::object::keep_pixel_aligned_with(target, Scaling::default(), ctx.masks);
                     }
                 }
             }
@@ -1237,6 +1240,8 @@ struct GiveContext<'a> {
     mesh_effect: MeshEffect<'a>,
     result: &'a mut Propagation,
     check_outline: &'a OutlineCheck<'a>,
+    /// The opacity masks that the peers of the edit share.
+    masks: &'a mut TransformedMasks,
 }
 
 pub(crate) type OutlineCheck<'a> = dyn Fn(&Node, &Node) -> Result<()> + 'a;
@@ -1378,14 +1383,14 @@ impl GiveContext<'_> {
         if matches!(self.mesh_effect, MeshEffect::Distort(_)) {
             super::xform::warp_affine_node(peer, peer_xf, &|child| !self.protect_child(child, true, true))?;
         } else {
-            peer.transform(peer_xf, scaling);
+            peer.transform_with(peer_xf, scaling, self.masks);
             // Scaling already applies to the peer's own appearance. Pass on any
             // additional edits, such as Make Pixel Perfect rounding the stroke width.
             let mut changed = Changed::between(before, after);
             changed.exclude_transformed_appearance(before, after, xf, scaling);
             changed.apply_properties(placed, peer);
         }
-        super::object::keep_pixel_aligned(peer, Scaling::default());
+        super::object::keep_pixel_aligned_with(peer, Scaling::default(), self.masks);
         keep_protected_children(&original, peer, self, true, true);
         Ok(true)
     }
@@ -1443,7 +1448,7 @@ impl GiveContext<'_> {
 }
 
 /// Transfer point edits by grid index, keeping the peer's untouched geometry and paint.
-fn give_mesh(a: &Node, b: &Node, placed: &Node, n: &mut Node, ctx: &GiveContext<'_>, changed: &mut Changed) -> Result<()> {
+fn give_mesh(a: &Node, b: &Node, placed: &Node, n: &mut Node, ctx: &mut GiveContext<'_>, changed: &mut Changed) -> Result<()> {
     if ctx.geometry_was_edited(n) {
         return Ok(());
     }
@@ -1455,7 +1460,7 @@ fn give_mesh(a: &Node, b: &Node, placed: &Node, n: &mut Node, ctx: &GiveContext<
         if matches!(ctx.mesh_effect, MeshEffect::Distort(_)) {
             super::xform::transform_for_distort(n, peer_xf, &|_| true)?;
         } else {
-            n.transform(peer_xf, scaling);
+            n.transform_with(peer_xf, scaling, ctx.masks);
         }
         changed.exclude_transformed_appearance(a, b, xf, scaling);
         return Ok(());
@@ -1562,23 +1567,25 @@ pub(crate) fn propagate(
         };
     let model = model.clone();
     let back = model_xf.inverse();
+    let mut masks = TransformedMasks::default();
     for (id, xf) in &ge.members {
         if *id == model_id || mesh_effect.has_direct_placement(before, *id) || !editable(d, *id) {
             continue;
         }
         let Some(mut n) = d.node(*id).cloned() else { continue };
         let placement = *xf * back;
-        let mut ctx = GiveContext { before, doc: d, placement, session_id: ge.id, mesh_effect, result: &mut result, check_outline };
+        let mut ctx =
+            GiveContext { before, doc: d, placement, session_id: ge.id, mesh_effect, result: &mut result, check_outline, masks: &mut masks };
         let original = (replay_affine && n.children().is_some()).then(|| n.clone());
         let snap = if let Some(snap) = ctx.apply_mesh_effect(was, &model, &mut n)? {
             snap
         } else {
             let mut placed = model.clone();
-            placed.transform(placement, Scaling::default());
+            placed.transform_with(placement, Scaling::default(), ctx.masks);
             give(was, &model, placed, &mut n, &mut ctx, false)?
         };
         if snap {
-            super::object::keep_pixel_aligned(&mut n, Scaling::default());
+            super::object::keep_pixel_aligned_with(&mut n, Scaling::default(), ctx.masks);
             if let Some(original) = &original {
                 keep_protected_children(original, &mut n, &ctx, false, false);
             }
@@ -1587,13 +1594,38 @@ pub(crate) fn propagate(
             *slot = n;
             result.edited.push(*id);
         }
-        super::object::keep_compound_aligned(d, *id, Scaling::default());
+        super::object::keep_compound_aligned(d, *id, Scaling::default(), &mut masks);
     }
     keep_series_changes(before, d, &result.edited);
-    if matches!(mesh_effect, MeshEffect::Expand(_)) && !result.edited.is_empty() {
-        super::live::check_mesh_document_budget(d)?;
-    }
     Ok(result)
+}
+
+/// Fit the text wraps of the art that an edit made of the selected objects and that Global Edit gave to
+/// the members `spread` ([`super::textwrap_results::fit_spread_wraps`]). After Expand Gradient Mesh, fit
+/// those of the selected meshes and their Global Edit peers to the work limit, make the pieces of the
+/// meshes that lost theirs overlap, then check the saved size of the result.
+pub(crate) fn settle_expanded_art(
+    before: &Document,
+    d: &mut Arc<Document>,
+    mesh_effect: MeshEffect<'_>,
+    selected: &[NodeId],
+    spread: &[NodeId],
+) -> Result<()> {
+    let MeshEffect::Expand(expansion) = mesh_effect else {
+        if spread.is_empty() {
+            return Ok(());
+        }
+        return super::textwrap_results::fit_spread_wraps(before, Arc::make_mut(d), selected, spread);
+    };
+    let doc = Arc::make_mut(d);
+    super::intertwine::fit_freed_wraps(before, doc, selected.iter().chain(spread).copied())?;
+    super::live::overlap_unwrapped_pieces(before, doc, selected, expansion);
+    for id in super::live::overlap_unwrapped_pieces(before, doc, spread, expansion) {
+        if let Some(n) = doc.node_mut(id) {
+            super::object::keep_pixel_aligned(n, Scaling::default());
+        }
+    }
+    super::live::check_mesh_document_budget(d)
 }
 
 /// Store on their graphs what the members `edited`, and the objects in them, took on the paths directly in a graph

@@ -31,8 +31,8 @@ pub use control_bar::{
     AnchorControls, CONTROL_BAR_EDGES, CONTROL_BAR_GROUPS, anchor_buttons, anchor_controls, control_bar, control_bar_placement, read_hidden_groups,
 };
 pub(crate) use control_bar::{
-    BarOpener, BarPopovers, close_hidden_bar_popovers, control_bar_place, control_version, group_on, note_popover_opener, preference_switch, rank,
-    set_control_bar_place,
+    BarOpener, BarPopovers, close_hidden_bar_popovers, control_bar_place, control_version, group_on, keep_control_bar_place, note_popover_opener,
+    preference_switch, rank,
 };
 pub use document_bar::{DOCUMENT_BAR_SLOT, document_bar};
 pub(crate) use document_bar::{document_bar_version, document_bar_visible};
@@ -469,6 +469,58 @@ mod slot_tests {
             let english = version(Lang::EN);
             assert_eq!(version(Lang::EN), english, "document open: {document}, nothing changed");
             assert_ne!(version(german), english, "document open: {document}");
+        }
+    }
+
+    /// The lines along the edges of the title bar, the Control bar, the Help bar and the status bar meet no button of the
+    /// bars, and the status bar's snapping buttons stand on the line of its other buttons.
+    #[test]
+    fn the_lines_along_the_bars_meet_no_button() {
+        const WIDTH: f32 = 1600.0;
+        for contrast in ["standard", "high"] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            app.session.prefs.ui_contrast = contrast.into();
+            let mut panel = Panel::new(app, draw);
+            panel.room(egui::vec2(WIDTH, 500.0));
+            for per_point in [1.0, 1.5, 2.0] {
+                for _ in 0..8 {
+                    panel.paint_at(per_point);
+                }
+                let mut lines: Vec<egui::Rect> = panel
+                    .clipped_shapes()
+                    .iter()
+                    .filter(|(_, shape)| matches!(shape, egui::Shape::LineSegment { .. }))
+                    .map(|(clip, shape)| shape.visual_bounding_rect().intersect(*clip))
+                    .filter(|line| line.width() >= WIDTH && line.height() > 0.0 && line.height() < 2.0)
+                    .collect();
+                lines.sort_by(|a, b| a.top().total_cmp(&b.top()));
+                let [title, control, help, status] = lines[..] else {
+                    panic!("{contrast} contrast at {per_point}: each bar shows one line along it: {lines:?}")
+                };
+                let (home, menu, show) = (panel.rect("Home"), panel.rect("Panel menu"), panel.rect("Show"));
+                let in_order = [home.center().y, title.top(), menu.center().y, control.top(), help.top(), status.top(), show.center().y];
+                assert!(
+                    in_order.is_sorted_by(|a, b| a < b),
+                    "{contrast} contrast at {per_point}: each line stands at the edge of its bar: {in_order:?}"
+                );
+                let snapping = ["Smart Guides", "Smart Guides Options", "Snap to Point", "Snap to Grid", "Snapping"];
+                for name in ["Home", "Panel menu", "Show"].into_iter().chain(snapping) {
+                    for button in panel.rects(name) {
+                        for line in &lines {
+                            assert!(
+                                button.bottom() <= line.top() || button.top() >= line.bottom(),
+                                "{contrast} contrast at {per_point}: the line {line:?} covers a part of {name} at {button:?}"
+                            );
+                        }
+                    }
+                }
+                for name in snapping {
+                    // The Control bar has a control of the same name; the status bar is the lowest one.
+                    let line = panel.rects(name).iter().map(|button| button.center().y).fold(f32::MIN, f32::max);
+                    assert!((show.center().y - line).abs() < 0.5, "{contrast} contrast at {per_point}: {show:?} and {name} at {line}");
+                }
+            }
         }
     }
 

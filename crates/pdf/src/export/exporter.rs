@@ -58,6 +58,20 @@ pub(super) fn art_boxes(doc: &Document) -> SymbolBoxes<'_> {
 }
 
 impl<'a> Exporter<'a> {
+    /// Sets whether overprinting characters are drawn with Darken ([`Self::darken_overprints`]). A
+    /// see-through group then lets them reach the art below it, as it does their fills and strokes.
+    pub(crate) fn set_darken_overprints(&mut self, on: bool) {
+        self.darken_overprints = on;
+        self.count_overprints(on);
+    }
+
+    /// Makes [`Self::symbols`] count overprinting characters as blending when `characters`, and
+    /// overprinting brushed strokes when a plate is drawn ([`Self::brush_plate`]).
+    pub(super) fn count_overprints(&mut self, characters: bool) {
+        let boxes = std::mem::replace(&mut self.symbols, self.doc.symbol_boxes());
+        self.symbols = boxes.with_darkened_characters(characters).with_brush_plate(self.brush_plate.is_some());
+    }
+
     /// An exporter of `doc` writing images as `set` says; layers whose Print option is off are
     /// left out.
     pub(crate) fn new(doc: &'a Document, set: &'a crate::PdfSettings) -> Self {
@@ -135,11 +149,13 @@ impl<'a> Exporter<'a> {
             in_knockout_mask: false,
             mask_objects: 0,
             mask_art_left_out: false,
+            unshown_mask_room: Some(Default::default()),
             overprint: false,
             tiles_overprint: false,
             brush_overprints: false,
             overprint_blends: false,
             inkless_covers: false,
+            inkless_blends: false,
             split_resources: false,
             gradients_in_group: false,
             gradients_cover: None,
@@ -159,6 +175,8 @@ impl<'a> Exporter<'a> {
             inline_depth: 0,
             pattern_depth: 0,
             tile_work: Default::default(),
+            period_copies: Default::default(),
+            period_cells: Default::default(),
             mask_tile_work: Default::default(),
             nested_mask_tiles: 0,
             left_out: HashSet::new(),

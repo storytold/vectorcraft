@@ -570,12 +570,128 @@ fn save_file_is_the_same_call_in_the_app_and_headless() {
     let path = tmp(&dir, "app.vectorcraft");
     let (addr, app) = recording_app();
     let mut remote = Remote::connect(&addr, "test").unwrap();
-    let args = json!({"path": path, "compress": true, "version": 3, "preview": null, "precision": 2, "options": {"preview": true}});
+    let args =
+        json!({"path": path, "compress": true, "version": 3, "preview": null, "precision": 2, "options": {"preview": true}, "acknowledgeLoss": true});
     assert!(!call_tool(&mut remote, "save_file", &args).is_error);
     drop(remote);
     let seen = app.join().unwrap();
     assert_eq!(seen[0]["method"], "app.save");
-    assert_eq!(seen[0]["params"], json!({"path": path, "compress": true, "version": 3, "precision": 2, "options": {"preview": true}, "wait": true}));
+    let want =
+        json!({"path": path, "compress": true, "version": 3, "precision": 2, "options": {"preview": true}, "acknowledgeLoss": true, "wait": true});
+    assert_eq!(seen[0]["params"], want);
+}
+
+/// `save_file` and `export` take `acknowledgeLoss`, which the refusal to replace a file that opened
+/// with losses asks for. A value they don't take is an error, and nothing is written.
+#[test]
+fn save_file_and_export_replace_a_file_that_opened_with_losses_when_told_to() {
+    let dir = TempFolder::new("fileio-lossy");
+    let shapes = r##"<rect width="9" height="9" fill="lab(1 2 3)"/><rect x="20" width="9" height="9" fill="#f00"/>"##;
+    let lossy = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48">{shapes}</svg>"#);
+    // A selection is exported with the answer in `options`.
+    for (tool, name) in [("save_file", "save.svg"), ("export", "export.svg"), ("export", "selection.svg")] {
+        let selection = name == "selection.svg";
+        let path = tmp(&dir, name);
+        std::fs::write(&path, &lossy).unwrap();
+        let answer = |loss: Value| {
+            if selection {
+                json!({"path": path, "selection": true, "options": {"acknowledgeLoss": loss}})
+            } else {
+                json!({"path": path, "acknowledgeLoss": loss})
+            }
+        };
+        // Through the server, whose schema check refuses an argument the tool doesn't list.
+        let mut s = Server::new(Box::new(Headless::new()));
+        let mut call = |tool: &str, args: Value| {
+            s.handle(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}})).unwrap()["result"]
+                .clone()
+        };
+        assert_eq!(call("open_file", json!({"path": path}))["isError"], false);
+        assert_eq!(call("run_command", json!({"command": "select.all"}))["isError"], false);
+        for (loss, says) in [
+            (json!(null), "pass acknowledgeLoss"),
+            (json!(false), "pass acknowledgeLoss"),
+            (json!("true"), "`acknowledgeLoss` must be true"),
+            (json!([1]), "`acknowledgeLoss` must be true"),
+        ] {
+            let r = call(tool, answer(loss.clone()));
+            assert!(r["isError"] == true && r["content"][0]["text"].as_str().unwrap().contains(says), "{name} {loss}: {r}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), lossy, "{name}: nothing is written");
+        let r = call(tool, answer(json!(true)));
+        assert_eq!(r["isError"], false, "{name}: {r}");
+        assert_ne!(std::fs::read_to_string(&path).unwrap(), lossy, "{name}: the file is replaced");
+    }
+    // `save_file` also takes the list of the files whose loss is accepted, and refuses any other.
+    let path = tmp(&dir, "list.svg");
+    std::fs::write(&path, &lossy).unwrap();
+    let mut h = Headless::new();
+    text(&call_tool(&mut h, "open_file", &json!({"path": path})));
+    let source = vectorcraft_engine::cmd::fileio::lossy_source(h.session.doc().unwrap(), &json!({})).unwrap();
+    let accepted = source.lost(&path).unwrap().file;
+    let r = call_tool(&mut h, "save_file", &json!({"path": path, "acknowledgeLoss": [tmp(&dir, "other.svg")]}));
+    assert!(r.is_error && r.content[0]["text"].as_str().unwrap().contains("pass acknowledgeLoss"), "{r:?}");
+    let r = call_tool(&mut h, "save_file", &json!({"path": path, "acknowledgeLoss": [accepted, "list.svg"]}));
+    assert!(r.is_error && r.content[0]["text"].as_str().unwrap().contains("absolute file paths"), "{r:?}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), lossy, "nothing is written");
+    text(&call_tool(&mut h, "save_file", &json!({"path": path, "acknowledgeLoss": [accepted]})));
+    assert_ne!(std::fs::read_to_string(&path).unwrap(), lossy, "the file is replaced");
+    // A file that is not there needs no answer, and a wrong one is still an error: a relative path or
+    // too many paths, and for `export` any list, also in `options`.
+    let new = tmp(&dir, "new.svg");
+    let most = vectorcraft_engine::cmd::fileio::MAX_ACKNOWLEDGED;
+    let too_many = vec![new.as_str(); most + 1];
+    for (tool, args, says) in [
+        ("save_file", json!({"path": new, "acknowledgeLoss": ["new.svg"]}), "absolute file paths"),
+        ("save_file", json!({"path": new, "acknowledgeLoss": too_many}), "absolute file paths"),
+        ("export", json!({"path": new, "acknowledgeLoss": [new]}), "must be true or false"),
+        ("export", json!({"path": new, "options": {"acknowledgeLoss": "true"}}), "must be true or false"),
+        ("export", json!({"path": new, "options": true}), "`options` must be an object"),
+    ] {
+        let r = call_tool(&mut two_boards(), tool, &args);
+        assert!(r.is_error && r.content[0]["text"].as_str().unwrap().contains(says), "{tool}: {r:?}");
+        assert!(!dir.file("new.svg").exists(), "{tool}: nothing is written");
+    }
+    text(&call_tool(&mut two_boards(), "save_file", &json!({"path": new, "acknowledgeLoss": vec![new.as_str(); most]})));
+    assert!(dir.file("new.svg").exists(), "the longest list is accepted");
+}
+
+/// `export` passes `acknowledgeLoss` on for a raster format and for a selection too.
+#[test]
+fn export_passes_acknowledge_loss_for_rasters_and_selections() {
+    let (addr, app) = recording_app();
+    let mut remote = Remote::connect(&addr, "test").unwrap();
+    for args in [
+        json!({"format": "png", "acknowledgeLoss": true}),
+        json!({"format": "png", "selection": true, "acknowledgeLoss": true}),
+        json!({"format": "svg", "selection": true, "acknowledgeLoss": true, "options": {"acknowledgeLoss": false}}),
+        json!({"format": "svg", "selection": true, "acknowledgeLoss": false, "options": {"acknowledgeLoss": true}}),
+        json!({"format": "svg", "selection": true, "acknowledgeLoss": null, "options": {"acknowledgeLoss": true}}),
+        json!({"format": "svg", "selection": true, "acknowledgeLoss": true, "options": null}),
+    ] {
+        assert!(!call_tool(&mut remote, "export", &args).is_error);
+    }
+    // A wrong value is refused here: nothing is sent to an app that may not check it.
+    for (tool, args) in [
+        ("save_file", json!({"path": "new.svg", "acknowledgeLoss": "true"})),
+        ("export", json!({"format": "png", "acknowledgeLoss": "true"})),
+        ("export", json!({"format": "svg", "selection": true, "options": {"acknowledgeLoss": 1}})),
+    ] {
+        let r = call_tool(&mut remote, tool, &args);
+        assert!(r.is_error && r.content[0]["text"].as_str().unwrap().contains("`acknowledgeLoss` must be true"), "{tool} {args}: {r:?}");
+    }
+    drop(remote);
+    let seen: Vec<Value> = app.join().unwrap().into_iter().map(|m| m["params"].clone()).collect();
+    let want = [
+        ("document.export", "png", true),
+        ("document.exportSelection", "png", true),
+        ("document.exportSelection", "svg", true),
+        ("document.exportSelection", "svg", false),
+        ("document.exportSelection", "svg", true),
+        ("document.exportSelection", "svg", true),
+    ]
+    .map(|(command, format, acknowledge_loss)| json!({"command": command, "params": {"format": format, "acknowledgeLoss": acknowledge_loss}}));
+    assert_eq!(seen, want);
 }
 
 /// The app is asked to write the file before it replies (`wait`), even with Background Save on, so a

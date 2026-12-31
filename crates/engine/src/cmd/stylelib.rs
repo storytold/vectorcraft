@@ -14,7 +14,10 @@ use vectorcraft_color::{Paint, cms};
 use vectorcraft_doc::source::Source;
 use vectorcraft_doc::style_libs::{self, STYLE_LIBRARIES, STYLES_EXT, builtin_style_library};
 use vectorcraft_doc::swatches::{graph_paints, node_paints};
-use vectorcraft_doc::{Appearance, AppearanceItem, ClippingPathAt, Document, GraphicStyle, Node, NodeKind, PatternDef, StyleLibrary};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, ArtTrees, ChangedMasks, ClippingPathAt, Document, GraphicStyle, Node, NodeKind, PatternDef, StyleLibrary,
+    same_art_exactly,
+};
 
 use super::clipboard::resources::same_wrapped_now;
 use super::menucmds::squash;
@@ -54,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Graphic Styles",
             ["Window", "Graphic Style Libraries"],
             None,
-            "{library: id or name, name? | names?: [style names in the library] (default: all of it), apply?: false (also apply the first one to `ids` or the selection, as graphicStyle.apply; with nothing selected or targeted and no ids the next object drawn takes it, see appearance.newArt), add?: false (with apply: add its appearance on top, as Alt-click), ids? (with apply, an empty list is refused, as is a library without styles)} copy library styles into the document's Graphic Styles as one undo step (with the apply). A style the document already has (same name and look) isn't added again. If it names a missing brush the library supplies under that name, the style is reused and the brush is restored in the same undo step. A name taken by another style gets a number (\"Halo 2\"). The patterns and brushes they paint with come along, the brushes their pattern tiles' strokes use included (a name taken by another pattern or swatch, by another brush, or by a missing brush that a document stroke names gets a number, including references in type paths, opacity masks, Shaper edits, graphic styles and the art of unused brushes; otherwise, one the document already has under any name is used as it is) → {library, added: [names in the document], existing: [names already there], applied?: name (applied to objects), newArt?: true (set for the next object drawn), warning?: a brush the styles use is in neither the library nor the document, so their strokes are drawn without it, or the type in a pattern keeps its saved Text Wrap shapes, warningDetails?: the same warnings as separate strings}",
+            "{library: id or name, name? | names?: [style names in the library] (default: all of it), apply?: false (also apply the first one to `ids` or the selection, as graphicStyle.apply; with nothing selected or targeted and no ids the next object drawn takes it, see appearance.newArt), add?: false (with apply: add its appearance on top, as Alt-click), ids? (with apply, an empty list is refused, as is a library without styles)} copy library styles into the document's Graphic Styles as one undo step (with the apply). A style the document already has (same name and look, whether or not its colors are linked to swatches) isn't added again. If it names a missing brush the library supplies under that name, the style is reused and the brush is restored in the same undo step. A name taken by another style gets a number (\"Halo 2\"). The patterns and brushes they paint with come along, the brushes their pattern tiles' strokes use included (a name taken by another pattern or swatch, by another brush, or by a missing brush that a document stroke names gets a number, including references in type paths, opacity masks, Shaper edits, graphic styles and the art of unused brushes; otherwise, one the document already has under any name is used as it is) → {library, added: [names in the document], existing: [names already there], applied?: name (applied to objects), newArt?: true (set for the next object drawn), warning?: a brush the styles use is in neither the library nor the document, so their strokes are drawn without it, or the type in a pattern keeps its saved Text Wrap shapes, warningDetails?: the same warnings as separate strings}",
             has_doc,
             add
         ),
@@ -184,31 +187,55 @@ fn bring_pattern(
 }
 
 fn copy_tile_art(d: &mut Document, art: &[Arc<Node>]) -> Vec<Arc<Node>> {
-    art.iter().map(|node| Arc::new(d.reid(node))).collect()
+    d.reid_connector_parts(art).into_iter().map(Arc::new).collect()
 }
 
 fn tile_options(pattern: &PatternDef) -> PatternDef {
     PatternDef { name: String::new(), art: vec![], ..pattern.clone() }
 }
 
-/// `art` as a library holds it, unlinked from swatches and graphic styles, without what does not change its look.
-fn tile_art_for_comparison(art: &[Arc<Node>], doc: Option<&Document>) -> Vec<Arc<Node>> {
-    let mut art = clipping_paths_on_top(&copy_tile_art(&mut Document::new(1.0, 1.0), art));
-    art.iter_mut().for_each(|node| style_libs::unlink_art_with_inks(Arc::make_mut(node), doc));
-    art.iter().map(|node| Arc::new(vectorcraft_doc::comparable_art(node))).collect()
+/// `tile` as a library holds it: detached from its drawing and unlinked from the swatches and graphic
+/// styles of `doc`, wherever each clip keeps its clipping path and whatever ids the objects have
+/// ([`vectorcraft_doc::comparable_art`]).
+fn comparable_tile(tile: &[Arc<Node>], doc: Option<&Document>) -> ArtTrees {
+    let mut d = Document::new(1.0, 1.0);
+    let trees = ArtTrees::of(tile).map_roots(|tile| {
+        // Fitted text binds to the first sibling with the stored id in the original order, so the clipping
+        // paths move after a copy.
+        let bound = clipping_paths_on_top(&copy_tile_art(&mut Document::new(1.0, 1.0), tile));
+        // The objects are numbered again, in one order wherever the clipping paths were: a connector names
+        // its objects by id, also those in another object of the tile.
+        copy_tile_art(&mut d, &bound)
+    });
+    trees.map(|tree, root| {
+        // The art of a mask is a tree of its own, and shows spot inks as a mask does. A connector in it
+        // stays bound to objects of that art, as in a copy of the mask.
+        let copy = if root {
+            let mut copy = Node::clone(&tree);
+            style_libs::unlink_art_with_inks(&mut copy, doc);
+            copy
+        } else {
+            let mut copy = d.reid_with_connectors(&tree);
+            copy.put_clipping_paths_with(ClippingPathAt::Top, &mut ChangedMasks::default());
+            style_libs::unlink_mask_art_with_inks(&mut copy, doc);
+            copy
+        };
+        Arc::new(vectorcraft_doc::comparable_art(&copy))
+    })
 }
 
 /// `art` with each clip's clipping path on top, for comparison: a library file keeps it first.
 fn clipping_paths_on_top(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
     let mut art = art.to_vec();
+    let mut masks = ChangedMasks::default();
     for root in &mut art {
-        Arc::make_mut(root).put_clipping_paths(ClippingPathAt::Top);
+        Arc::make_mut(root).put_clipping_paths_with(ClippingPathAt::Top, &mut masks);
     }
     art
 }
 
 fn same_tile_art(d: &Document, have: &[Arc<Node>], wanted: &[Arc<Node>]) -> bool {
-    tile_art_for_comparison(have, Some(d)) == tile_art_for_comparison(wanted, None)
+    comparable_tile(have, Some(d)).same(&comparable_tile(wanted, None))
 }
 
 /// Compare the options and the artwork a library adds after the artwork is detached from its drawing,
@@ -220,7 +247,7 @@ fn same_tile_art(d: &Document, have: &[Arc<Node>], wanted: &[Arc<Node>]) -> bool
 fn matching_pattern<'a>(d: &'a Document, def: &PatternDef, brushes: &Brushes) -> Option<&'a PatternDef> {
     let wanted = tile_options(def);
     let wanted_key = tile_key(&def.art);
-    let wanted_art = LazyCell::new(|| tile_art_for_comparison(&wanted_key, None));
+    let wanted_art = LazyCell::new(|| comparable_tile(&wanted_key, None));
     let (lacking, whole): (Vec<&PatternDef>, Vec<&PatternDef>) = d
         .patterns
         .iter()
@@ -228,9 +255,9 @@ fn matching_pattern<'a>(d: &'a Document, def: &PatternDef, brushes: &Brushes) ->
         .filter(|p| brushes.match_tile_names(&p.art, &def.art))
         .partition(|p| brushes.restores_tile(&p.art));
     [whole, lacking].into_iter().find_map(|tiles| {
-        let exact = tiles.iter().find(|p| tile_key(&p.art) == wanted_key);
+        let exact = tiles.iter().find(|p| same_art_exactly(&tile_key(&p.art), &wanted_key));
         exact
-            .or_else(|| tiles.iter().find(|p| tile_art_for_comparison(&tile_key(&p.art), Some(d)) == *wanted_art))
+            .or_else(|| tiles.iter().find(|p| comparable_tile(&tile_key(&p.art), Some(d)).same(&wanted_art)))
             .or_else(|| tiles.iter().find(|p| same_wrapped_now(&tile_key(&p.art), &wanted_key, |a, b| same_tile_art(d, a, b))))
             .copied()
     })
@@ -242,7 +269,7 @@ fn same_tile(d: &Document, p: &PatternDef, def: &PatternDef, brushes: &Brushes) 
         return false;
     }
     let (have, wanted) = (tile_key(&p.art), tile_key(&def.art));
-    have == wanted || same_tile_art(d, &have, &wanted) || same_wrapped_now(&have, &wanted, |a, b| same_tile_art(d, a, b))
+    same_art_exactly(&have, &wanted) || same_tile_art(d, &have, &wanted) || same_wrapped_now(&have, &wanted, |a, b| same_tile_art(d, a, b))
 }
 
 /// Library style `g` as a document style: its patterns brought along (`renamed`: library pattern
@@ -409,6 +436,9 @@ fn reusable_plain_style(d: &Document, lib: &StyleLibrary, brushes: &Brushes, sty
     d.graphic_style(&name).map(|_| name)
 }
 
+/// Does the document's style `have` look like library style `style`? `have` is compared as a library holds it
+/// ([`GraphicStyle::standalone_with_inks`]), so its links to swatches make no difference. Call it with the document's
+/// color settings active.
 fn matches_plain_style(d: &Document, lib: &StyleLibrary, brushes: &Brushes, have: &GraphicStyle, style: &GraphicStyle) -> bool {
     let mut candidate = style.clone();
     for (item, have_item) in candidate.appearance.items.iter_mut().zip(&have.appearance.items) {
@@ -420,7 +450,7 @@ fn matches_plain_style(d: &Document, lib: &StyleLibrary, brushes: &Brushes, have
         }
         pattern.clone_from(kept);
     }
-    brushes.match_names(&mut candidate, have) && have.same_look(&candidate)
+    brushes.match_names(&mut candidate, have) && have.standalone_with_inks(Some(d)).same_look(&candidate)
 }
 
 /// The styles `names` of `d` (empty: all of them) as a library named `name` with the brushes they use, made with the
@@ -596,7 +626,8 @@ mod tests {
     use std::sync::Arc;
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{
-        Appearance, AppearanceItem, CharStyle, Document, GraphicStyle, Node, NodeId, NodeKind, PatternDef, StrokeLayer, StyleLibrary, TextObject,
+        Appearance, AppearanceItem, CharStyle, Document, GraphicStyle, Node, NodeId, NodeKind, OpacityMask, PatternDef, StrokeLayer, StyleLibrary,
+        TextObject,
     };
     use vectorcraft_eps::STYLES_UNREAD;
 
@@ -722,6 +753,117 @@ mod tests {
         assert_eq!(matching_pattern(&d, &lib.patterns[0], &brushes).map(|p| p.name.as_str()), Some("Clipped"));
         d.patterns[0].art = vec![clip(0)];
         assert!(matching_pattern(&d, &lib.patterns[0], &brushes).is_none(), "the other square clips");
+    }
+
+    #[test]
+    fn library_pattern_matches_the_copied_fitted_path_with_duplicate_ids() {
+        use craft_geom::{Affine, shapes};
+        use vectorcraft_doc::fitted_text::FittedPath;
+        use vectorcraft_doc::{ClippingPathAt, TextKind};
+
+        let path_id = NodeId(1);
+        let square = |size| Node::path(path_id, shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art());
+        let mut clipping_path = square(80.0);
+        clipping_path.set_clipping_path(true);
+        let fitted = FittedPath { path: path_id, contour: 0, distance: 0.0, reversed: false };
+        let mut text = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+        text.kind = TextKind::OnPath { path: fitted.type_path(&clipping_path, Affine::IDENTITY).unwrap(), start: 0.25, end: None };
+        text.fitted = Some(Box::new(fitted));
+        let text = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
+        let mut clip = Node::group(NodeId(3), vec![Arc::new(clipping_path), Arc::new(square(40.0)), Arc::new(text)]);
+        clip.set_clips(true);
+        let lib = StyleLibrary { patterns: vec![PatternDef::new("Clipped type", vec![Arc::new(clip.clone())])], ..Default::default() };
+        let wanted = &lib.patterns[0];
+        let mut d = Document::new(100.0, 100.0);
+        let mut same = d.reid(&clip);
+        same.put_clipping_paths(ClippingPathAt::Top);
+        clip.put_clipping_paths(ClippingPathAt::Top);
+        let different = d.reid(&clip);
+        for (copy, matches) in [(different, false), (same, true)] {
+            d.patterns = vec![PatternDef { art: vec![Arc::new(copy)], ..wanted.clone() }];
+            let brushes = Brushes::new(&d, &lib);
+            assert_eq!(matching_pattern(&d, wanted, &brushes).is_some(), matches);
+            assert_eq!(super::same_tile(&d, &d.patterns[0], wanted, &brushes), matches);
+        }
+    }
+
+    /// Comparing a document's pattern with a library's holds the art of an opacity mask that the tile's
+    /// objects share once, and the mask inside it once, with brush names and the place of a clipping path
+    /// that differ. The patterns match whichever of them shares the masks, and not when a mask differs.
+    #[test]
+    fn comparing_patterns_copies_an_opacity_mask_that_objects_share_once() {
+        let square = |id| Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default_art());
+        let brushed = |id| {
+            let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+            stroke.brush = Some("Nib".into());
+            let mut n = square(id);
+            n.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() }.into();
+            n
+        };
+        // `apart`: each object has a copy of the mask.
+        let tile = |base: u64, clip_first: bool, apart: bool, opacity: f32| {
+            let mut inner = brushed(base + 1);
+            inner.opacity = opacity;
+            let inner = OpacityMask::new(inner, true);
+            let mut path = square(base + 2);
+            path.set_clipping_path(true);
+            let mut members = vec![Arc::new(path)];
+            for id in base + 3..base + 5 {
+                members.push(Arc::new(square(id).with_mask(Some(Box::new(inner.clone())))));
+            }
+            if !clip_first {
+                members.rotate_left(1);
+            }
+            let mut clip = Node::group(NodeId(base + 5), members);
+            clip.set_clips(true);
+            let mask = OpacityMask::new(clip, true);
+            let own = || if apart { OpacityMask::new(Node::clone(&mask.art), true) } else { mask.clone() };
+            let art = (base + 6..base + 9).map(|id| Arc::new(square(id).with_mask(Some(Box::new(own()))))).collect();
+            PatternDef::new("Marks", art)
+        };
+        let shared = tile(0, false, false, 1.0);
+        for clip_first in [false, true] {
+            let tile = tile(0, clip_first, false, 1.0);
+            assert_eq!(super::comparable_tile(&super::tile_key(&tile.art), None).tree_count(), 5, "three objects and two masks");
+        }
+
+        let mut d = Document::new(100.0, 100.0);
+        d.patterns.push(shared);
+        for (apart, opacity, same) in [(false, 1.0, true), (true, 1.0, true), (false, 0.5, false), (true, 0.5, false)] {
+            // The same ids, and other ids with the clipping path in another place.
+            for (base, clip_first) in [(0, false), (100, true)] {
+                let lib = StyleLibrary { patterns: vec![tile(base, clip_first, apart, opacity)], ..Default::default() };
+                let brushes = Brushes::new(&d, &lib);
+                let found = matching_pattern(&d, &lib.patterns[0], &brushes).is_some();
+                let kept = super::same_tile(&d, &d.patterns[0], &lib.patterns[0], &brushes);
+                assert_eq!((found, kept), (same, same), "apart: {apart}, opacity: {opacity}, base: {base}");
+            }
+        }
+    }
+
+    /// Tiles whose masks are nested, with two objects that share the mask at each level, match by all of their
+    /// masks, the innermost one too.
+    #[test]
+    fn tiles_with_nested_shared_opacity_masks_match_by_all_their_masks() {
+        const LEVELS: usize = 8;
+        let tile = |opacity: f32| {
+            let mut inner = Node::group(NodeId(1), vec![]);
+            inner.opacity = opacity;
+            let mut mask = OpacityMask::new(inner, true);
+            let masked = |id: u64, mask: &OpacityMask| Arc::new(Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone()))));
+            for _ in 1..LEVELS {
+                let members = vec![masked(2, &mask), masked(3, &mask)];
+                mask = OpacityMask::new(Node::group(NodeId(4), members), true);
+            }
+            PatternDef::new("Marks", vec![masked(5, &mask)])
+        };
+        let mut d = Document::new(100.0, 100.0);
+        d.patterns = vec![tile(1.0)];
+        let lib = StyleLibrary { patterns: vec![tile(1.0), tile(0.5)], ..Default::default() };
+        let brushes = Brushes::new(&d, &lib);
+        assert!(matching_pattern(&d, &lib.patterns[0], &brushes).is_some());
+        assert!(super::same_tile(&d, &d.patterns[0], &lib.patterns[0], &brushes));
+        assert!(!super::same_tile(&d, &d.patterns[0], &lib.patterns[1], &brushes));
     }
 
     #[test]

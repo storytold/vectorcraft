@@ -32,18 +32,74 @@ pub fn painted_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// than four times that, as the export's own limit allows, `n` is measured without them
 /// ([`Node::visual_bounds_with`]). Art whose effects make no copies has no limit here.
 pub fn bounds_within_limit(symbols: &SymbolBoxes, n: &Node, measure: impl FnOnce(&SymbolBoxes, &Node) -> Option<Rect>) -> Option<Rect> {
-    bounds_within(symbols, n, vectorcraft_doc::live::max_generated().saturating_mul(4), measure)
+    bounds_within(symbols, n, effect_copy_limit(), measure)
+}
+
+/// [`painted_bounds_with`] of `n` within the limit of [`bounds_within_limit`]. Past it, `n` is measured
+/// without its effects too, with room for the farthest that a brushed stroke in it can reach.
+pub fn painted_bounds_within_limit(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    painted_bounds_within(symbols, n, effect_copy_limit())
+}
+
+/// What `measure` gives of `n` within the limit of [`bounds_within_limit`], or what `past` gives when
+/// measuring takes more than that.
+pub(crate) fn bounds_within_limit_or(
+    symbols: &SymbolBoxes,
+    n: &Node,
+    measure: impl FnOnce(&SymbolBoxes, &Node) -> Option<Rect>,
+    past: impl FnOnce() -> Option<Rect>,
+) -> Option<Rect> {
+    measured_within(symbols, n, effect_copy_limit(), measure).unwrap_or_else(past)
+}
+
+/// What `measure` gives of `n` within the limit of [`bounds_within_limit`]. `None` when it takes more.
+pub fn measured_within_limit<T>(symbols: &SymbolBoxes, n: &Node, measure: impl FnOnce(&SymbolBoxes, &Node) -> T) -> Option<T> {
+    measured_within(symbols, n, effect_copy_limit(), measure)
+}
+
+/// Evaluate art for drawing within the copy limit of [`bounds_within_limit`].
+pub fn evaluated_within_limit<T>(n: &Node, evaluate: impl FnOnce() -> T) -> Option<T> {
+    if crate::effects::holds_copying_effects(n) { with_effect_copy_work(effect_copy_limit(), evaluate) } else { Some(evaluate()) }
+}
+
+/// How many objects and subpaths [`bounds_within_limit`] has room for.
+fn effect_copy_limit() -> usize {
+    vectorcraft_doc::live::max_generated().saturating_mul(4)
 }
 
 /// [`bounds_within_limit`] with room for `work` objects and subpaths.
-fn bounds_within(symbols: &SymbolBoxes, n: &Node, mut work: usize, measure: impl FnOnce(&SymbolBoxes, &Node) -> Option<Rect>) -> Option<Rect> {
+fn bounds_within(symbols: &SymbolBoxes, n: &Node, work: usize, measure: impl FnOnce(&SymbolBoxes, &Node) -> Option<Rect>) -> Option<Rect> {
+    measured_within(symbols, n, work, measure).unwrap_or_else(|| n.visual_bounds_with(symbols))
+}
+
+/// [`painted_bounds_within_limit`] with room for `work` objects and subpaths.
+fn painted_bounds_within(symbols: &SymbolBoxes, n: &Node, work: usize) -> Option<Rect> {
+    measured_within(symbols, n, work, painted_bounds_with).unwrap_or_else(|| {
+        let _brushes = BrushOwners::name();
+        let room = brush_room(symbols, n);
+        n.visual_bounds_with(symbols).map(|b| b.inflate(room, room))
+    })
+}
+
+/// The farthest that a brushed stroke of `n` or of an object in it can reach past its box
+/// ([`brush_fx::pad`]), without the members that a clipping path keeps inside it.
+fn brush_room(symbols: &SymbolBoxes, n: &Node) -> f64 {
+    let members = if n.clips() { n.clipping_path().map(std::slice::from_ref) } else { n.children().map(|c| &c[..]) };
+    members.unwrap_or_default().iter().map(|c| brush_room(symbols, c)).fold(brush_fx::pad(symbols, n), f64::max)
+}
+
+/// [`measured_within_limit`] with room for `work` objects and subpaths.
+fn measured_within<T>(symbols: &SymbolBoxes, n: &Node, work: usize, measure: impl FnOnce(&SymbolBoxes, &Node) -> T) -> Option<T> {
     if !crate::effects::holds_copying_effects(n) {
-        return measure(symbols, n);
+        return Some(measure(symbols, n));
     }
     // A measure that is cut short must not stay in `symbols`.
     let own = symbols.unmeasured();
-    let measured = vectorcraft_doc::live::with_inner_placement_work(&mut work, || (crate::effects::measuring_effects(|| measure(&own, n)), 0));
-    measured.map_or_else(|| n.visual_bounds_with(symbols), |(bounds, _)| bounds)
+    with_effect_copy_work(work, || crate::effects::measuring_effects(|| measure(&own, n)))
+}
+
+fn with_effect_copy_work<T>(mut work: usize, evaluate: impl FnOnce() -> T) -> Option<T> {
+    vectorcraft_doc::live::with_inner_placement_work(&mut work, || (evaluate(), 0)).map(|(art, _)| art)
 }
 
 /// The bounds an image or a picture of all that `n` paints is sized by: [`painted_bounds`], or for art
@@ -62,48 +118,79 @@ pub fn painted_extent_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     if !n.visible {
         shown.to_mut().visible = true;
     }
-    brush_fx::without_points(|| craft_geom::union_opt(effect_bounds(symbols, &shown), fx::brush_art_bounds(symbols, &shown)))
+    let n: &Node = &shown;
+    brush_fx::without_points(|| {
+        with_brush_art(symbols, || fx::made_live_brush_art(symbols, n), || fx::brush_art_bounds(symbols, n), |symbols| effect_bounds(symbols, n))
+    })
 }
 
-enum PathBrushBounds {
+/// The bounds of an object that `bounds` measures, grown to its brush art. `live` gives that art when it
+/// holds all the brush art of the live objects in the object ([`fx::made_live_brush_art`]); `bounds` then
+/// measures each brushed stroke by its width. Otherwise `bounds` leaves room for the brush art in live
+/// objects, and `brush_art` measures all of it.
+fn with_brush_art(
+    symbols: &SymbolBoxes,
+    live: impl FnOnce() -> Option<Option<Rect>>,
+    brush_art: impl FnOnce() -> Option<Rect>,
+    bounds: impl FnOnce(&SymbolBoxes) -> Option<Rect>,
+) -> Option<Rect> {
+    let Some(art) = fx::sharing_live_brushes(live) else { return craft_geom::union_opt(bounds(symbols), brush_art()) };
+    // `symbols` may have kept measures of symbol art with room for brush art.
+    let own = symbols.unmeasured();
+    craft_geom::union_opt(brush_fx::without_brush_art(|| bounds(&own)), art)
+}
+
+enum BrushHitBounds {
     Cull(Option<Rect>),
     Drawn(Option<Rect>),
+    Rows(Vec<Rect>),
 }
 
-/// Check whether the brush art of paths and type would meet an area if shown. The callback takes a node,
+/// Check whether an object's brush art would meet an area if shown. The callback takes a node,
 /// its clipping role, an area, and whether an exact result is required. For a clipping path, only
-/// its painted parts count. Each node and role shares its bounds across areas and passes.
+/// its painted parts count. The containers contribute only their own strokes, separately for each
+/// painted member. Each node and role shares its bounds across areas and passes.
 pub fn with_path_brush_hits<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node, bool, Rect, bool) -> bool) -> R) -> R {
     let _brush_owners = BrushOwners::name();
+    let _reads = symbols.document().use_prepared_placed_reads();
     let brushes = vectorcraft_brush::BrushLookup::default();
     let cache = RefCell::new(HashMap::new());
     f(&|n, as_clip, area, exact| {
-        let meets = |b: Rect| b.x0 <= area.x1 && area.x0 <= b.x1 && b.y0 <= area.y1 && area.y0 <= b.y1;
+        let meets = |b: Rect| b.overlaps(area);
         let mut kept = cache.borrow_mut();
-        let bounds = kept.entry((n.id, as_clip)).or_insert_with(|| {
-            // The frame or path of type can have a brush, as a clipping path and as ordinary art.
-            let drawn = matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
-            let pieces = as_clip && n.extras().clip_pieces;
-            if (drawn || pieces) && brush_fx::holds_brushed(symbols, n) {
-                PathBrushBounds::Cull(fx::object_brush_cull_bounds(symbols, &brushes, &shown_for_brush(n, as_clip), as_clip))
-            } else {
-                PathBrushBounds::Drawn(None)
-            }
-        });
+        let bounds = kept.entry((n.id, as_clip)).or_insert_with(|| brush_cull_boxes(symbols, &brushes, n, as_clip));
         match *bounds {
-            PathBrushBounds::Drawn(b) => return b.is_some_and(meets),
-            PathBrushBounds::Cull(Some(b)) => {
+            BrushHitBounds::Drawn(b) => return b.is_some_and(meets),
+            BrushHitBounds::Rows(ref boxes) => return boxes.iter().copied().any(meets),
+            BrushHitBounds::Cull(Some(b)) => {
                 let hit = meets(b);
                 if !hit || !exact {
                     return hit;
                 }
             }
-            PathBrushBounds::Cull(None) => {}
+            BrushHitBounds::Cull(None) => {}
         }
         let drawn = fx::object_brush_bounds(symbols, &brushes, &shown_for_brush(n, as_clip), as_clip);
-        *bounds = PathBrushBounds::Drawn(drawn);
+        *bounds = BrushHitBounds::Drawn(drawn);
         drawn.is_some_and(meets)
     })
+}
+
+fn brush_cull_boxes(symbols: &SymbolBoxes, brushes: &vectorcraft_brush::BrushLookup, n: &Node, as_clip: bool) -> BrushHitBounds {
+    let cull = || BrushHitBounds::Cull(fx::object_brush_cull_bounds(symbols, brushes, &shown_for_brush(n, as_clip), as_clip));
+    if as_clip {
+        return if brush_fx::holds_brushed(symbols, n) { cull() } else { BrushHitBounds::Drawn(None) };
+    }
+    match &n.kind {
+        NodeKind::Group { .. } | NodeKind::Layer { .. } if vectorcraft_brush::has_brush(n) => {
+            BrushHitBounds::Rows(fx::container_brush_boxes(symbols, brushes, &shown_for_brush(n, false)))
+        }
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } if brush_fx::holds_brushed(symbols, n) => cull(),
+        NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) if fx::can_hold_brush(symbols, n) => {
+            BrushHitBounds::Cull(None)
+        }
+        _ => BrushHitBounds::Drawn(None),
+    }
 }
 
 /// `n` as if it were shown. A clipping path made of pieces ([`vectorcraft_doc::NodeExtras::clip_pieces`])
@@ -116,6 +203,11 @@ fn shown_for_brush(n: &Node, as_clip: bool) -> Cow<'_, Node> {
     // The clip paint split itself checks visibility when extracting a text background.
     if !n.visible {
         shown.to_mut().visible = true;
+    }
+    if n.is_template()
+        && let NodeKind::Layer { template, .. } = &mut shown.to_mut().kind
+    {
+        *template = false;
     }
     shown
 }
@@ -143,9 +235,9 @@ fn shown_pieces(n: &Node) -> Cow<'_, Node> {
 /// still counts). A group or layer without effects of its own that does not clip is measured by
 /// its members, leaving out the transparent source art of a Shaper group as
 /// [`Node::visual_bounds_with`] does; one with a Pathfinder effect is measured by its members, and
-/// also by the effect's painted result pieces, which can draw past them. A clipping layer with a Pathfinder
-/// effect is measured by the region its clip shows and by the result's objects that paint past
-/// it. Symbol instances are measured by their art in `symbols`; branching external art uses
+/// also by the effect's painted result pieces, which can draw past them. A clipping layer whose
+/// Pathfinder effect replaces its members is measured by the region its clip shows and by the result's
+/// objects that paint past it. Symbol instances are measured by their art in `symbols`; branching external art uses
 /// conservative viewport bounds after the shared output placement limit.
 pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let _brushes = BrushOwners::name();
@@ -283,11 +375,7 @@ pub(crate) fn effect_bounds_with(
             // instance or placed document does not. Reuse viewport bounds only without those
             // dependencies, or for an object's own 3D art.
             (Some(r), Some(a))
-                if !brush_fx::holds_brushed(symbols, a)
-                    && ((!crate::node_checks::holds_pathfinder(n)
-                        && !crate::node_checks::holds_instance(n)
-                        && !crate::node_checks::holds_placed_document(n))
-                        || crate::node_checks::measures_three_d(n)) =>
+                if !brush_fx::holds_brushed(symbols, a) && (!crate::node_checks::holds_output_art(n) || crate::node_checks::measures_three_d(n)) =>
             {
                 r.bounds_of(symbols, a)
             }
@@ -517,9 +605,31 @@ pub fn rasterize_bounds(doc: &Document, n: &Node) -> Option<Rect> {
 /// [`rasterize_bounds`] with symbol instances and placed files measured as [`drawn_bounds_with`]
 /// measures them.
 pub fn rasterize_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    let items = crate::view_items::ViewItems::EXPORT;
-    let drawn = with_placed_resources(symbols, n, |symbols| fx::painted_reach_without(symbols, n, items));
-    craft_geom::union_opt(drawn, fx::brush_art_bounds_without(symbols, n, items))
+    bounds_without_items(symbols, n, crate::view_items::ViewItems::EXPORT)
+}
+
+/// [`rasterize_bounds_with`] that takes in the template layers in `n`: what `n` paints, without the paths
+/// made into guides in it. The effects of `n` are measured with those guides, as the canvas runs them.
+pub fn drawn_bounds_without_guides_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    bounds_without_items(symbols, n, crate::view_items::ViewItems { templates: false, guides: true })
+}
+
+/// The bounds of what `n`, without the view `items` in it, draws, its brush art included.
+fn bounds_without_items(symbols: &SymbolBoxes, n: &Node, items: crate::view_items::ViewItems) -> Option<Rect> {
+    with_brush_art(
+        symbols,
+        || fx::made_live_brush_art_without(symbols, n, items),
+        || fx::brush_art_bounds_without(symbols, n, items),
+        |symbols| with_placed_resources(symbols, n, |symbols| fx::painted_reach_without(symbols, n, items)),
+    )
+}
+
+/// The bounds of the brush art that `n` draws, including brush art in its members, symbol instances and
+/// placed documents and the raster effects on that art. For a clip group, only the clipping path counts.
+/// If `n` can draw a brush and has a 3D effect such as Revolve, all of the effect's art counts.
+/// `None` when there is no art to measure.
+pub fn brush_art_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    fx::brush_art_bounds_without(symbols, n, crate::view_items::ViewItems::EXPORT)
 }
 
 /// Does the brush art of `n` meet `meets_area`? The gaps between plain group members are empty.
@@ -567,7 +677,10 @@ pub fn drawn_bounds_with_brush_art(doc: &Document, n: &Node) -> Option<Rect> {
 /// Measure objects as [`drawn_bounds_with_brush_art`] does, using one brush measurement pass.
 /// The objects share the brush lookups, placement allowance and cached measurements.
 pub fn drawn_bounds_with_brush_art_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
-    fx::brush_art_bounds_each(symbols, |brush_art| f(&|n| craft_geom::union_opt(drawn_bounds_with(symbols, n), brush_art(n))))
+    fx::with_brush_art_bounds(symbols, |brush_art, _, work| {
+        let live = |n: &Node| fx::made_live_brush_art_within(symbols, n, work);
+        f(&|n| with_brush_art(symbols, || live(n), || brush_art(n), |symbols| drawn_bounds_with(symbols, n)))
+    })
 }
 
 /// For a path, compound path, type, image or symbol instance whose own Rasterize effect is followed by
@@ -634,5 +747,36 @@ mod tests {
         assert_eq!(bounds_within(&symbols, &group, 1000, drawn_bounds_with), Some(whole));
         assert_eq!(bounds_within(&symbols, &group, 5, drawn_bounds_with), Some(without));
         assert_eq!(bounds_within(&symbols, &plain, 0, drawn_bounds_with), drawn_bounds_with(&symbols, &plain), "no copies, no limit");
+    }
+
+    /// The same group with a wide brush on its own stroke: past the room for its copies, its painted
+    /// bounds leave them out and still hold the brush art of the square.
+    #[test]
+    fn painted_bounds_past_the_limit_leave_room_for_brush_art() {
+        let mut d = Document::new(200.0, 200.0);
+        let nib = vectorcraft_brush::Calligraphic { roundness: 100.0, size: 100.0, ..Default::default() };
+        vectorcraft_brush::store(
+            &mut d,
+            &[vectorcraft_brush::Brush { name: "Wide nib".into(), kind: vectorcraft_brush::BrushKind::Calligraphic(nib) }],
+        );
+        let square = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut group = Node::group(NodeId(2), vec![Arc::new(square)]);
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        stroke.brush = Some("Wide nib".into());
+        group.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+        group.appearance.effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 1000, "copies": 9}), visible: true }];
+        let symbols = d.symbol_boxes();
+        let whole = painted_bounds_within(&symbols, &group, 100_000).unwrap();
+        assert!(whole.x1 > 9050.0, "{whole:?}");
+        let past = painted_bounds_within(&symbols, &group, 5).unwrap();
+        assert!(past.x1 < 1000.0, "the copies are left out: {past:?}");
+        assert!(past.contains_rect(Rect::new(-50.0, -50.0, 60.0, 60.0)), "{past:?}");
+
+        // A clipping path keeps the brush art of the other members inside it.
+        let effects = std::mem::take(&mut group.appearance.effects);
+        let frame = Node::path(NodeId(3), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        let mut clipped = Node::new(NodeId(4), NodeKind::Group { children: vec![Arc::new(frame), Arc::new(group)], clip: true });
+        clipped.appearance.effects = effects;
+        assert_eq!(painted_bounds_within(&symbols, &clipped, 5), clipped.visual_bounds_with(&symbols));
     }
 }

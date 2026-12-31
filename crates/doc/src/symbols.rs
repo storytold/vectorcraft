@@ -117,6 +117,10 @@ type KeptByName = HashMap<(&'static str, String), Rc<dyn Any>>;
 /// Each symbol name of a document → the index of the first symbol of that name.
 pub(crate) type SymbolNames = HashMap<String, usize>;
 
+/// Where each symbol of a document is, by name ([`SymbolBoxes::index`]). It can be kept with the document.
+#[derive(Clone)]
+pub struct SymbolIndex(Arc<SymbolNames>);
+
 /// A symbol's art measured in symbol space.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ArtBox {
@@ -211,7 +215,9 @@ impl ArtBox {
 /// paint in it, where the paint of the containers that `n` is in reaches `outer`. `None` when `n`
 /// shows no type. The paint of a container goes along the type in its plain groups, so the widest of
 /// nested ones counts. It goes round the paint of a compound shape, a clip group or a live object, so
-/// their reach adds up, and it leaves out symbol instances ([`Node::visual_of_measured_members`]).
+/// their reach adds up, and it leaves out symbol instances ([`Node::visual_of_measured_members`]). Of
+/// a clip group, only a clipping path that paints counts, since the clip cuts off the paint of the
+/// other members ([`crate::live::painted_past_clip`]).
 fn reach_round_type(n: &Node, outer: f64, symbols: &SymbolBoxes) -> Option<f64> {
     let farthest = |members: &[Arc<Node>], outer: f64| members.iter().filter_map(|c| reach_round_type(c, outer, symbols)).reduce(f64::max);
     let inner = match &n.kind {
@@ -235,6 +241,7 @@ fn reach_round_type(n: &Node, outer: f64, symbols: &SymbolBoxes) -> Option<f64> 
             let paint = |n: &Arc<Node>| reach_round_type(n, 0.0, symbols).unwrap_or(0.0);
             reach.max(crate::blend::steps_outset(children, reach, &paint))
         }),
+        _ if crate::live::cuts_off_members(n) => farthest(crate::live::painted_past_clip(n), 0.0),
         _ => n.children().and_then(|children| farthest(children, 0.0)),
     };
     inner.map(|reach| outer + reach)
@@ -290,17 +297,18 @@ impl SlicedArt {
     }
 }
 
-/// A clipping path in symbol art that clips by the overlap of its members
-/// ([`Node::clips_by_overlap`]).
+/// A clipping path in symbol art that clips by the overlap of members, its own or those of a group in it
+/// ([`Node::holds_clip_overlap`]), or such a group in one.
 #[derive(Debug)]
 struct SlicedOverlap {
-    /// A clip group of the clipping path alone.
-    mask: Node,
+    /// The clipping path, or the group in it.
+    clip: Arc<Node>,
     /// The box that decides which cells it reaches ([`SymbolBoxes::slicing_box`]).
     slicing: Rect,
-    /// The quick box of `mask`.
-    drawn: Rect,
-    /// Its visible members.
+    /// The box of the region it clips to in the art. `None` when its members do not overlap there.
+    drawn: Option<Rect>,
+    /// What it clips to where all of these overlap: the visible members of a group that clips by
+    /// their overlap, or the one region of a clipping path.
     members: Vec<SlicedArt>,
 }
 
@@ -311,7 +319,7 @@ impl SlicedOverlap {
     /// when the boxes share nothing.
     fn estimate(&self, cells: &NineSliceMap, sides: &dyn Fn(Rect) -> Rect, piece: &dyn Fn(&SlicedPiece) -> Rect) -> Option<Rect> {
         if let [cell] = cells.cells_reached(self.slicing)[..] {
-            return Some(cell.transform_rect_bbox(self.drawn));
+            return self.drawn.map(|drawn| cell.transform_rect_bbox(drawn));
         }
         let mut boxes = self.members.iter().map(|m| m.placed(sides, piece, &|o| o.estimate(cells, sides, piece)));
         let first = boxes.next()??;
@@ -407,9 +415,14 @@ pub struct SymbolBoxes<'a> {
     reads_files: Cell<bool>,
     /// Set in boxes made by [`Self::with_darkened_files`], and in those of the files placed in them.
     darkens_files: bool,
+    /// Discard White Overprint of the document that the document is placed in, for the boxes
+    /// [`Self::in_file`] makes: it takes the place of the file's own.
+    host_discards_white: Option<bool>,
     /// Whether the document is a print plate that brushed strokes are blended with as they are drawn
     /// ([`Document::brush_plate`]), or a file placed in one.
     brush_plate: bool,
+    /// Set in boxes made by [`Self::with_darkened_characters`], and in those of the files placed in them.
+    darkens_characters: bool,
     /// Whether the art of each symbol checked so far draws a turned or stretched Repeat in an inline
     /// graphic, by how the art is shown and symbol name ([`Self::draws_inline_repeat`]).
     inline_repeats: RefCell<HashMap<InlineUse, HashMap<String, bool>>>,
@@ -470,6 +483,9 @@ pub struct SymbolBoxes<'a> {
     sliced_estimates: RefCell<HashMap<(Placing, SlicedPaints), Option<Rect>>>,
     /// Whether the tiles [`Self::tile_draws_symbols`] has searched draw symbol art, by pattern name.
     symbol_tiles: RefCell<HashMap<String, bool>>,
+    /// The object of each id that [`Self::draws_mapped`] checked last, and whether its 3D effects draw
+    /// symbol art.
+    mapped_objects: RefCell<HashMap<crate::NodeId, (Node, bool)>>,
     /// The boxes [`Self::place_shown`] has measured, by the placement and what the paint overrides
     /// of the instances change.
     shown_placements: RefCell<HashMap<(PlacementMeasure, crate::symbol_overrides::PaintKey), Rect>>,
@@ -848,6 +864,22 @@ impl KeptKey {
     }
 }
 
+/// Checks whether a result computed from symbol instances can be reused.
+/// It can report a change when an unrelated symbol changed.
+pub struct SymbolState(KeptKey);
+
+impl SymbolState {
+    /// The state of the symbols of `doc`, or `None` when no object in `nodes` holds a symbol instance.
+    pub fn of(doc: &Document, nodes: &[Arc<Node>]) -> Option<Self> {
+        nodes.iter().any(|n| crate::inline::holds_instances(n)).then(|| Self(KeptKey::of(doc, outside_inputs())))
+    }
+
+    /// Whether the document's symbols still match. Inputs outside the document are not compared.
+    pub fn is_of(&self, doc: &Document) -> bool {
+        self.0.is_of(doc, self.0.inputs)
+    }
+}
+
 /// Art boxes, nesting depths, outlined layers, the boxes of inline graphics, the name index and the
 /// boxes of Repeats measured apart ([`SymbolBoxes::repeat_measured_apart`]) by boxes made by
 /// [`Document::kept_symbol_boxes`], kept for the next ones made for the same symbols.
@@ -969,6 +1001,12 @@ impl Drop for KeptBoxes<'_> {
 }
 
 impl Document {
+    /// [`Self::symbol_boxes`] that find symbols by `index`, made from this document's symbols while they had
+    /// the names and order they have now.
+    pub fn symbol_boxes_by(&self, index: &SymbolIndex) -> SymbolBoxes<'_> {
+        self.symbol_boxes().with_names(&index.0)
+    }
+
     /// [`SymbolBoxes`] for this document's symbols, none measured yet.
     pub fn symbol_boxes(&self) -> SymbolBoxes<'_> {
         SymbolBoxes {
@@ -985,7 +1023,9 @@ impl Document {
             file_depth: 0,
             reads_files: Cell::new(false),
             darkens_files: false,
+            host_discards_white: None,
             brush_plate: self.brush_plate.as_ref().is_some_and(|plate| !plate.is_postscript()),
+            darkens_characters: false,
             inline_repeats: RefCell::default(),
             quick: Cell::new(false),
             exact_geometry: false,
@@ -1008,6 +1048,7 @@ impl Document {
             sliced_instances: RefCell::default(),
             sliced_estimates: RefCell::default(),
             symbol_tiles: RefCell::default(),
+            mapped_objects: RefCell::default(),
             shown_placements: RefCell::default(),
             repainted_placements: RefCell::default(),
             scaled_estimates: RefCell::default(),
@@ -1058,6 +1099,14 @@ impl Document {
     /// Measurements for the last [`KEPT_SETS`] sets of symbols are kept.
     pub(crate) fn kept_symbol_boxes(&self) -> KeptBoxes<'_> {
         self.kept_boxes(false)
+    }
+
+    /// Do this document and `other` measure the instances of a symbol by the same art? Compares what
+    /// the measurements of [`Self::kept_symbol_boxes`] depend on, the art by identity, and measures
+    /// nothing.
+    pub fn same_symbol_art(&self, other: &Self) -> bool {
+        let inputs = outside_inputs();
+        KeptKey::of(self, inputs).is_of(other, inputs)
     }
 
     /// The boxes to measure `art` by when it shows a symbol instance, its opacity masks left out, and
@@ -1226,6 +1275,11 @@ impl<'a> SymbolBoxes<'a> {
         let doc: &'a Document = self.doc;
         let names = self.names.get_or_init(|| Arc::new(doc.symbol_names()));
         SymbolBoxes { kept: Rc::clone(&self.kept), ..doc.symbol_boxes().with_names(names) }
+    }
+
+    /// The index that these boxes find symbols by, for [`Document::symbol_boxes_by`].
+    pub fn index(&self) -> SymbolIndex {
+        SymbolIndex(Arc::clone(self.names.get_or_init(|| Arc::new(self.doc.symbol_names()))))
     }
 
     /// [`Self::unmeasured`], without making the symbol index when these boxes have not made it.
@@ -3634,7 +3688,8 @@ impl<'a> SymbolBoxes<'a> {
             measured.filter(|_| !self.geometric_work_limit_hit() && !self.copy_limited.get()).unwrap_or_else(|| quick(piece))
         };
         let measured_overlap = |overlap: &SlicedOverlap| {
-            let measured = self.measure_in_cells(&overlap.mask, Nesting::default(), page, to_axes);
+            let mask = Node::new(crate::NodeId(0), NodeKind::Group { children: vec![Arc::clone(&overlap.clip)], clip: true });
+            let measured = self.measure_in_cells(&mask, Nesting::default(), page, to_axes);
             if self.geometric_work_limit_hit() || self.copy_limited.get() { quick_overlap(overlap) } else { measured }
         };
         let placed = parts.placed(&sides, &measured_piece, &measured_overlap).unwrap_or_else(|| sides(art));
@@ -3744,28 +3799,17 @@ impl<'a> SymbolBoxes<'a> {
     fn sort_sliced(&self, n: &Node, painted: bool, depth: u32, parts: &mut SlicedArt) {
         match &n.kind {
             NodeKind::Group { .. } | NodeKind::Layer { .. } if depth < MAX_SLICE_DEPTH && n.clips() => {
-                let Some(mut clip) = n.clipping_path() else { return };
-                while let Some(nested) = clip.clipping_path() {
-                    clip = nested;
-                }
-                let sort = |clip: &Arc<Node>, parts: &mut SlicedArt| {
-                    let sources = clip.clip_sources().unwrap_or_else(|| if clip.has_clip_shapes() { vec![clip] } else { vec![] });
-                    sources.into_iter().for_each(|c| self.sort_sliced_object(c, true, true, depth + 1, parts));
-                };
-                if !clip.clips_by_overlap() {
-                    return sort(clip, parts);
-                }
-                let members = clip.children().into_iter().flatten().filter(|c| c.visible).map(|c| {
-                    let mut member = SlicedArt::default();
-                    sort(c, &mut member);
-                    member
-                });
-                let members: Vec<SlicedArt> = members.collect();
-                if members.iter().all(|m| m.pieces.is_empty()) {
-                    parts.cut = craft_geom::union_opt(parts.cut, n.geometric(Some(self)));
-                } else if let (Some(slicing), Some(drawn), Some(mask)) = (self.slicing_box(n), n.geometric(Some(self)), n.clipping_path()) {
-                    let mask = Node::new(crate::NodeId(0), NodeKind::Group { children: vec![Arc::clone(mask)], clip: true });
-                    parts.overlaps.push(SlicedOverlap { mask, slicing, drawn, members });
+                let Some(clip) = n.clipping_path() else { return };
+                let mut region = SlicedArt::default();
+                self.sort_sliced_clip(clip, depth, &mut region);
+                if region.overlaps.is_empty() {
+                    parts.cut = craft_geom::union_opt(parts.cut, region.cut);
+                    parts.pieces.append(&mut region.pieces);
+                } else if let Some(slicing) = self.slicing_box(n) {
+                    // The guides place the whole region when it lies in one cell, and else the members of the
+                    // clipping path one by one.
+                    let drawn = n.geometric(Some(self));
+                    parts.overlaps.push(SlicedOverlap { clip: Arc::clone(clip), slicing, drawn, members: vec![region] });
                 }
             }
             NodeKind::Group { .. } | NodeKind::Layer { .. } if depth < MAX_SLICE_DEPTH => {
@@ -3778,6 +3822,36 @@ impl<'a> SymbolBoxes<'a> {
                 children.iter().for_each(|c| self.sort_sliced(c, painted, depth + 1, parts));
             }
             _ => self.sort_sliced_object(n, false, painted, depth, parts),
+        }
+    }
+
+    /// Add the objects that shape the region of `clip`, a clipping path or a member of one, at nesting
+    /// depth `depth`, to `parts` ([`Self::sort_sliced`]). A group that clips to where its members overlap
+    /// adds that overlap, also as a member of another group ([`Node::holds_clip_overlap`]).
+    fn sort_sliced_clip(&self, clip: &Arc<Node>, depth: u32, parts: &mut SlicedArt) {
+        let mut shape = clip;
+        while let Some(nested) = shape.clipping_path() {
+            shape = nested;
+        }
+        if depth >= MAX_SLICE_DEPTH || !shape.holds_clip_overlap() {
+            let sources = shape.clip_sources().unwrap_or_else(|| if shape.has_clip_shapes() { vec![shape] } else { vec![] });
+            return sources.into_iter().for_each(|c| self.sort_sliced_object(c, true, true, depth + 1, parts));
+        }
+        if !shape.clips_by_overlap() {
+            return shape.clip_members().for_each(|c| self.sort_sliced_clip(c, depth + 1, parts));
+        }
+        let members = shape.clip_members().map(|c| {
+            let mut member = SlicedArt::default();
+            self.sort_sliced_clip(c, depth + 1, &mut member);
+            member
+        });
+        let members: Vec<SlicedArt> = members.collect();
+        let drawn = clip.clip_box(Some(self));
+        if members.iter().all(|m| m.pieces.is_empty() && m.overlaps.is_empty()) {
+            parts.cut = craft_geom::union_opt(parts.cut, drawn);
+        } else if let Some(slicing) = self.slicing_box(clip) {
+            // Members that do not overlap in the art can do so once the guides place them apart.
+            parts.overlaps.push(SlicedOverlap { clip: Arc::clone(clip), slicing, drawn, members });
         }
     }
 
@@ -3817,7 +3891,27 @@ impl<'a> SymbolBoxes<'a> {
     /// the document whose tile, or a pattern in that tile, draws symbol art as the document is drawn
     /// ([`Document::with_open_fills_hidden`]).
     pub(crate) fn draws_symbol_art(&self, n: &Node) -> bool {
-        draws_symbol_art_with(n, |pattern| self.tile_draws_symbols(pattern), |n| draws_mapped_symbols(self.doc, n))
+        draws_symbol_art_with(n, |pattern| self.tile_draws_symbols(pattern), |n| self.draws_mapped(n))
+    }
+
+    /// Whether the 3D effects of `n` draw symbol art ([`draws_mapped_symbols`]). An object is
+    /// checked again only after another one with its id, and where a budget that has refused art can leave
+    /// the check incomplete.
+    fn draws_mapped(&self, n: &Node) -> bool {
+        let three_d = |a: &crate::Appearance| crate::node::three_d(&a.effects) || a.items.iter().any(|i| crate::node::three_d(i.effects()));
+        let on_path = || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(three_d));
+        if !three_d(&n.appearance) && !on_path() {
+            return false;
+        }
+        if crate::live::budget_refused() {
+            return draws_mapped_symbols(self.doc, n);
+        }
+        let known = self.mapped_objects.borrow().get(&n.id).filter(|(m, _)| m == n).map(|&(_, draws)| draws);
+        known.unwrap_or_else(|| {
+            let draws = draws_mapped_symbols(self.doc, n);
+            self.mapped_objects.borrow_mut().insert(n.id, (n.clone(), draws));
+            draws
+        })
     }
 
     /// Whether the tile of the document's pattern `name` draws symbol art. Each tile is searched once.
@@ -3837,7 +3931,7 @@ impl<'a> SymbolBoxes<'a> {
                         }
                         false
                     };
-                    draws_symbol_art_with(&self.doc.tile_with_open_fills_hidden(&tile, n), pattern, |n| draws_mapped_symbols(self.doc, n))
+                    draws_symbol_art_with(&self.doc.tile_with_open_fills_hidden(&tile, n), pattern, |n| self.draws_mapped(n))
                 })
             });
         }
@@ -5894,6 +5988,52 @@ mod tests {
             assert!((pad(turned) - 24.0 * 2f64.sqrt()).abs() < 1e-6, "{name}: {}", pad(turned));
             assert!(pad(squeezed) > 24.0 / (84f64).to_radians().cos(), "{name}, squeezed: {}", pad(squeezed));
         }
+    }
+
+    /// The art that a clip group cuts off takes no room past the group: neither the brushed art of an
+    /// instance in the steps of a blend, nor the character strokes of type in a symbol.
+    #[test]
+    fn clipped_brush_art_and_character_strokes_take_no_room() {
+        let mut d = Document::new(200.0, 200.0);
+        let mut angle = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0), 1.0);
+        angle.appearance.stroke_mut().unwrap().brush = Some("Bar".into());
+        symbol(&mut d, "Angle", vec![angle]);
+        let style = crate::CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 10.0, ..Default::default() };
+        let text = crate::TextObject::point(Point::ZERO, "Ab", style);
+        let nib = instance(&mut d, "Angle", Affine::IDENTITY);
+        let letters = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        let mask = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), 0.0));
+        let group = |art: Node, clip: bool| Arc::new(Node::new(NodeId(90), NodeKind::Group { children: vec![mask.clone(), Arc::new(art)], clip }));
+        let boxes = d.symbol_boxes().with_brush_art(least_brush_reach);
+        let steps = |clip: bool| crate::live::blend_step_room(&[group(nib.clone(), clip), group(nib.clone(), clip)], Some(&boxes));
+        let characters = |clip: bool| crate::live::max_char_reach(&group(letters.clone(), clip), &boxes);
+        let shown = (steps(false), characters(false));
+        assert!(shown.0 > 0.0 && (shown.1 - 5.0).abs() < 1e-9, "without a clip: {shown:?}");
+        assert_eq!((steps(true), characters(true)), (0.0, 0.0));
+    }
+
+    /// The paint of a group goes round the type in it. It takes no room past a clip that cuts that group
+    /// off, and it does round a clip group whose clipping path is type.
+    #[test]
+    fn the_paint_round_clipped_type_takes_no_room_and_that_round_clipping_type_does() {
+        let mut d = Document::new(200.0, 200.0);
+        let letters = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(crate::TextObject::point(Point::ZERO, "Ab", Default::default())))));
+        let square = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), 0.0));
+        let group = |children: Vec<Arc<Node>>, clip: bool, width: f64| {
+            let mut g = Node::new(NodeId(90), NodeKind::Group { children, clip });
+            let stroke = if width > 0.0 { Paint::solid(Color::BLACK) } else { Paint::None };
+            g.appearance = Appearance::basic(Paint::None, stroke, width).into();
+            Arc::new(g)
+        };
+        let boxes = d.symbol_boxes();
+        let framed = group(vec![letters.clone()], false, 20.0);
+        let reach = |n: &Node| reach_round_type(n, 0.0, &boxes);
+        let own = framed.appearance.outset();
+        assert!(own >= 10.0, "the group's stroke reaches {own}");
+        assert_eq!(reach(&group(vec![square.clone(), framed.clone()], false, 0.0)), Some(own), "without a clip");
+        assert_eq!(reach(&group(vec![square.clone(), framed], true, 0.0)), None, "under a clip");
+        let clipping = group(vec![letters, square], true, 0.0);
+        assert_eq!(reach(&group(vec![clipping], false, 20.0)), Some(own), "round clipping type");
     }
 
     #[test]
@@ -8925,14 +9065,18 @@ mod tests {
         let frame = hidden(wide.clone());
         let mut mask = Node::group(d.alloc_id(), vec![Arc::new(wide.clone()), Arc::new(patterned)]);
         mask.extras_mut().clip_intersect = true;
-        let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(wide)], clip: true });
-        symbol(&mut d, "Masked", vec![clipped, frame]);
-        d.set_symbol_nine_slice("Masked", Some(crate::SymbolNineSlice::default()));
-        // The wide path is cut from x 0 to 120, and the patterned one from 5 to 85, as a clipping path
-        // keeps its shape whatever its paint.
-        let n = instance(&mut d, "Masked", Affine::scale_non_uniform(3.0, 1.0));
-        for got in corner_boxes(&d, &n) {
-            assert!(near(got, Rect::new(5.0, 0.0, 85.0, 10.0)), "{got:?}");
+        // The same region comes from a group that holds the group of the two.
+        let holder = Node::group(d.alloc_id(), vec![Arc::new(mask.clone())]);
+        for (name, mask) in [("Masked", mask), ("Held", holder)] {
+            let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(wide.clone())], clip: true });
+            symbol(&mut d, name, vec![clipped, frame.clone()]);
+            d.set_symbol_nine_slice(name, Some(crate::SymbolNineSlice::default()));
+            // The wide path is cut from x 0 to 120, and the patterned one from 5 to 85, as a clipping path
+            // keeps its shape whatever its paint.
+            let n = instance(&mut d, name, Affine::scale_non_uniform(3.0, 1.0));
+            for got in corner_boxes(&d, &n) {
+                assert!(near(got, Rect::new(5.0, 0.0, 85.0, 10.0)), "{name}: {got:?}");
+            }
         }
     }
 

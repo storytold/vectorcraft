@@ -1,6 +1,7 @@
 use super::dispatch::{BRIEF, MAX_SIDE_WINDOW, MENU_FILTER, TRACE_VIEWS, VIEWPORT_WINDOW};
 use super::handlers::MAX_DIALOG_FIELDS;
 use super::{SAVE_FORMATS, Value, format, json, open_exts, written_formats};
+use vectorcraft_engine::cmd::fileio::MAX_ACKNOWLEDGED;
 
 // ---------- schemas ----------
 
@@ -18,7 +19,7 @@ fn string(desc: &str) -> Value {
 }
 
 /// The arguments `save_file` passes on to `document.save` beside `path`.
-pub(super) const SAVE_FILE_OPTIONS: [&str; 5] = ["compress", "version", "preview", "precision", "options"];
+pub(super) const SAVE_FILE_OPTIONS: [&str; 6] = ["compress", "version", "preview", "precision", "options", "acknowledgeLoss"];
 
 /// The arguments `doc_inspect` / `inspect_document` pass on to `document.inspect`.
 pub(super) const INSPECT_KEYS: [&str; 6] = ["depth", "childLimit", "ids", "kind", "limit", "offset"];
@@ -80,12 +81,25 @@ fn mods_schema() -> Value {
     })
 }
 
+/// [`mods_schema`] for a pointer event, which also takes `space`.
+fn pointer_mods_schema() -> Value {
+    let mut schema = mods_schema();
+    schema["properties"]["space"] = json!({"type": "boolean", "description": "The Space bar held during the gesture"});
+    schema
+}
+
 fn obj(props: Value, required: &[&str]) -> Value {
     let mut o = json!({"type": "object", "properties": props, "additionalProperties": false});
     if !required.is_empty() {
         o["required"] = json!(required);
     }
     o
+}
+
+/// The schema of a pointer event, requiring `x` and `y` of every kind but `leave`.
+fn placed_unless_leaving(mut event: Value) -> Value {
+    event["anyOf"] = json!([{"properties": {"kind": {"enum": ["leave"]}}}, {"required": ["x", "y"]}]);
+    event
 }
 
 /// The extension of each format Save writes, in [`SAVE_FORMATS`] order.
@@ -224,21 +238,21 @@ pub fn tool_definitions() -> Vec<Value> {
                     "events": {
                         "type": "array",
                         "minItems": 1,
-                        "items": obj(json!({
-                            "kind": {"type": "string", "enum": ["down", "drag", "up", "move", "doubleclick", "tripleclick"]},
-                            "x": num("Document x (pt)"),
-                            "y": num("Document y (pt)"),
-                            "mods": mods_schema(),
+                        "items": placed_unless_leaving(obj(json!({
+                            "kind": {"type": "string", "enum": ["down", "drag", "up", "move", "leave", "doubleclick", "tripleclick"], "description": "leave: the pointer leaves the canvas, which ends the hover a move began. While the button is held it does nothing"},
+                            "x": num("Document x (pt). Required, except for leave"),
+                            "y": num("Document y (pt). Required, except for leave"),
+                            "mods": pointer_mods_schema(),
                             "backquote": {"type": "boolean", "description": "Backquote held for this event: Selection and transform tool drags transform only pattern paint; Rectangle, Rounded Rectangle, Ellipse, Polygon, Star and Line Segment drags leave copies of the shape being drawn"},
                             "pressure": num("Pen pressure 0..1 (default 1): the Liquify tools' intensity with Use Pressure Pen on, and the pressure the Paintbrush records"),
                             "tiltX": num("Pen tilt in degrees −90..90, positive leaning right (document axes); with tiltY, the tilt the Paintbrush records for Tilt and Bearing brushes. One without the other is 0"),
                             "tiltY": num("Pen tilt in degrees −90..90, positive leaning down the page"),
                             "rotation": num("Pen barrel rotation in degrees clockwise: the rotation the Paintbrush records for Rotation brushes"),
                             "wheel": num("Airbrush pen finger wheel 0..1 (clamped): the wheel the Paintbrush records for Stylus Wheel brushes"),
-                            "holdMs": num("Milliseconds the pointer then holds still, button down (0..60000): Twirl, Pucker and Bloat keep applying"),
-                        }), &["kind", "x", "y"]),
+                            "holdMs": num("Milliseconds the pointer then holds still, button down (0..60000): Twirl, Pucker and Bloat keep applying. Ignored for leave."),
+                        }), &["kind"])),
                     },
-                    "mods": mods_schema(),
+                    "mods": pointer_mods_schema(),
                     "backquote": {"type": "boolean", "description": "Default backquote held state for events: Selection and transform tool drags transform only pattern paint; Rectangle, Rounded Rectangle, Ellipse, Polygon, Star and Line Segment drags leave copies of the shape being drawn"},
                 }),
                 &["events"],
@@ -398,17 +412,21 @@ pub fn tool_definitions() -> Vec<Value> {
             "save_file",
             "Save file",
             &format!(
-                "Save the active document with the engine's document.save: by default to its own file in its own format (native .vectorcraft unless it was opened from or saved as SVG, PDF or a restorable .ai), or, for a document library.editGraphic or library.editText opened, to its library while it has no file of its own, the library holds the item, and no path or option is given; the reply is then {{library, kind: \"graphic\" or \"text\", item, name, warnings}}. With `path`, the extension picks the format: .{}. Other formats are exports (see export). A native file is gzipped when `compress` is true (default: the useCompression preference, Preferences > File Handling > Use Compression); `version` writes it for an older VectorCraft, `preview` embeds a PNG of the first artboard, and `precision` rounds path anchors and handles to that many decimal places for that save only. `options` carries the format's save options (see run_command document.formats); giving `compress`, `version`, `preview` or `precision` both at the top level and in `options` with different values is an error. For a file, the reply's `format` says what was written and `warnings` what that format loses and each option given that the format doesn't read (such as `compress` for .svg). In the running app the call returns once the file is written, or with the error, even with Background Save on. When the save asks first (before replacing a file that opened with losses, or with a file dialog for an untitled document without `path`), the reply is `pending` or \"cancelled\" as before.",
+                "Save the active document with the engine's document.save: by default to its own file in its own format (native .vectorcraft unless it was opened from or saved as SVG, PDF or a restorable .ai), or, for a document library.editGraphic or library.editText opened, to its library while it has no file of its own, the library holds the item, and no path or option other than `acknowledgeLoss` is given; the reply is then {{library, kind: \"graphic\" or \"text\", item, name, warnings}}. With `path`, the extension picks the format: .{}. Other formats are exports (see export). A native file is gzipped when `compress` is true (default: the useCompression preference, Preferences > File Handling > Use Compression); `version` writes it for an older VectorCraft, `preview` embeds a PNG of the first artboard, and `precision` rounds path anchors and handles to that many decimal places for that save only. `options` carries the format's save options (see run_command document.formats); giving `compress`, `version`, `preview` or `precision` both at the top level and in `options` with different values is an error. For a file, the reply's `format` says what was written and `warnings` what that format loses and each option given that the format doesn't read (such as `compress` for .svg). In the running app the call returns once the file is written, or with the error, even with Background Save on. When the save asks first (before replacing a file that opened with losses without `acknowledgeLoss`, which a headless save refuses, or with a file dialog for an untitled document without `path`), the reply is `pending` or \"cancelled\" as before.",
                 save_extensions().join(", .")
             ),
             obj(
                 json!({
-                    "path": string("Destination; its extension picks the format (default: the document's own file, or its library when library.editGraphic or library.editText opened it, it has no file of its own, the library holds the item and no option is given)"),
+                    "path": string("Destination; its extension picks the format (default: the document's own file, or its library when library.editGraphic or library.editText opened it, it has no file of its own, the library holds the item and no option other than acknowledgeLoss is given)"),
                     "compress": {"type": "boolean", "description": "Native files: gzip the file (default: the useCompression preference)"},
                     "version": {"type": "integer", "minimum": 1, "maximum": vectorcraft_format::VERSION, "description": "Native files: the format version to write (default: in a save in the document's current format that gives no option the format reads, the version of the document's last save since it was opened or created, when its canvas still goes with it; otherwise 6 for a document on an infinite canvas and 5 for one on a standard canvas; 1 and 2 are never compressed)"},
                     "preview": {"type": "boolean", "description": "Native files: embed a PNG of the first artboard, at most 1024 px (default: as last saved, else true; false leaves it out)"},
                     "precision": {"type": "integer", "minimum": 0, "maximum": vectorcraft_format::MAX_PRECISION, "description": "Native files: round path anchors and handles to this many decimal places, a smaller file; colors, transforms and type stay exact (default: exact)"},
                     "options": {"type": "object", "description": "The format's save options, passed through (see run_command document.formats); default: as last saved"},
+                    "acknowledgeLoss": {
+                        "description": "true writes over a file the document was read from although reading it left things out, which are then lost for good; a list of real absolute paths accepts the loss of those files alone (default false: such a save is refused, or asked about in the app)",
+                        "anyOf": [{"type": "boolean"}, {"type": "array", "maxItems": MAX_ACKNOWLEDGED, "items": {"type": "string"}}]
+                    },
                 }),
                 &[],
             ),
@@ -428,6 +446,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "selection": {"type": "boolean", "description": "Export only the selection, cropped to it"},
                     "outlineText": {"type": "boolean", "description": "SVG/SVGZ: true writes text as outlines (viewable without the fonts). DXF and DWG take it too (type outlined anyway unless preserve: editability). PDF uses options.advanced.outlineText instead (default false: live text)"},
                     "options": {"type": "object", "description": "More format options, passed through (see run_command document.formats), e.g. {\"quality\": 80} for jpg or {\"advanced\": {\"outlineText\": true}} for PDF text as outlines (default false: live text)"},
+                    "acknowledgeLoss": {"type": "boolean", "description": "true writes over a file the document was read from although reading it left things out, which are then lost for good (default false: such an export is refused)"},
                 }),
                 &[],
             ),

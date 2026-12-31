@@ -12,7 +12,7 @@ use super::{Affine, CommandSpec, NodeId, Result, Session, bad, check_numbers, ch
 use crate::EngineError;
 use vectorcraft_addons::cutting::{bridges, contour};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, ObjectAttributes, Scaling, StrokeLayer};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, ObjectAttributes, Scaling, StrokeLayer, TransformedMasks};
 use vectorcraft_render::effects;
 use vectorcraft_tools::builder::is_live_paint;
 
@@ -362,23 +362,25 @@ impl<'a> CutOutput<'a> {
         }
     }
 
-    fn place(&self, doc: &mut Document, source: Arc<Node>, cells: &[Cell], place: impl Fn(&Cell) -> Affine, scaling: Scaling) -> Result<Vec<NodeId>> {
+    fn place(&self, doc: &mut Document, cuts: Vec<Node>, cells: &[Cell], place: impl Fn(&Cell) -> Affine, scaling: Scaling) -> Result<Vec<NodeId>> {
         // Resolve paint against the source bounds before repeating the cut.
         // Recolor each copy after its pixel alignment.
-        let stroke = self.stroke.as_ref().map(|paint| (paint, Self::stroke_to_recolor(doc, &source)));
-        let mut cuts = Vec::with_capacity(cells.len());
-        for (i, cell) in cells.iter().enumerate() {
-            let mut cut = if i == 0 { (*source).clone() } else { doc.reid(&source) };
-            let position = place(cell);
-            if position != Affine::IDENTITY {
-                cut.transform(position, scaling);
-                super::object::keep_pixel_aligned(&mut cut, scaling);
-            }
-            if let Some((stroke, row)) = stroke {
-                Self::apply_stroke(&mut cut, stroke, row);
-            }
-            cuts.push(Arc::new(cut));
-        }
+        let stroke = self.stroke.as_ref().map(|paint| (paint, cuts.first().and_then(|cut| Self::stroke_to_recolor(doc, cut))));
+        let cuts: Vec<_> = cuts
+            .into_iter()
+            .zip(cells)
+            .map(|(mut cut, cell)| {
+                let position = place(cell);
+                if position != Affine::IDENTITY {
+                    cut.transform(position, scaling);
+                    super::object::keep_pixel_aligned(&mut cut, scaling);
+                }
+                if let Some((stroke, row)) = stroke {
+                    Self::apply_stroke(&mut cut, stroke, row);
+                }
+                Arc::new(cut)
+            })
+            .collect();
         let ids = cuts.iter().map(|cut| cut.id).collect();
         let layer = self.layer.unwrap_or_else(|| doc.add_layer(Some(self.name)));
         let children = doc.children_mut(Some(layer))?;
@@ -658,11 +660,17 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
             super::intertwine::check_joining(d, &roots, CMD)?;
             roots = vec![group_nodes(d, &roots)?];
         }
-        // Every copy is made first, and all of them go in with one insertion.
+        // Collect the artwork copies for insertion beside their originals.
         let on_area_before = super::object::on_drawing_area(d, &roots);
-        let originals: Vec<(NodeId, Node)> = roots.iter().filter_map(|id| d.node(*id).map(|n| (*id, n.clone()))).collect();
         let placements = d.corner_placements(roots.iter().copied());
-        let mut lists: Vec<(NodeId, Vec<Node>)> = originals.iter().map(|(id, _)| (*id, Vec::with_capacity(cells.len()))).collect();
+        let mut originals: Vec<Arc<Node>> = roots.iter().filter_map(|id| d.node(*id).cloned().map(Arc::new)).collect();
+        let mut lists: Vec<(NodeId, Vec<Node>)> = originals.iter().map(|n| (n.id, Vec::with_capacity(cells.len()))).collect();
+        let mut cuts = Vec::new();
+        if let Some((_, node)) = &cut {
+            cuts.reserve_exact(cells.len());
+            cuts.push((**node).clone());
+            originals.push(Arc::clone(node));
+        }
         let mut copied: Vec<NodeId> = vec![];
         let mut copied_on_area: Vec<NodeId> = vec![];
         for c in &cells {
@@ -670,8 +678,12 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             let m = place(c);
-            for ((orig_id, original), (_, list)) in originals.iter().zip(lists.iter_mut()) {
-                let mut n = d.reid(original);
+            // The artwork and cut share one ID map even when they go on separate layers.
+            let mut parts = d.reid_connector_parts(&originals);
+            if cut.is_some() {
+                cuts.extend(parts.pop());
+            }
+            for (mut n, (orig_id, list)) in parts.into_iter().zip(&mut lists) {
                 if let Some(placement) = placements.get(orig_id) {
                     n.start_corner_axes(*placement, Some((m, sc.repeater_extent)));
                 }
@@ -694,17 +706,18 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
             super::object::ensure_stayed_on_drawing_area(d, &copied_on_area)?;
         }
         if first != Affine::IDENTITY {
+            let mut masks = TransformedMasks::default();
             for id in &roots {
                 if let Some(n) = d.node_mut(*id) {
-                    n.transform(first, sc);
-                    super::object::keep_pixel_aligned(n, sc);
+                    n.transform_with(first, sc, &mut masks);
+                    super::object::keep_pixel_aligned_with(n, sc, &mut masks);
                 }
             }
             super::object::ensure_stayed_on_drawing_area(d, &on_area_before)?;
         }
         let mut out: Vec<NodeId> = roots.clone();
         out.extend(copied);
-        let cut_ids = cut.map(|(output, node)| output.place(d, node, &cells, place, sc)).transpose()?;
+        let cut_ids = cut.map(|(output, _)| output.place(d, cuts, &cells, place, sc)).transpose()?;
         sel.set(out.iter().copied().chain(cut_ids.iter().flatten().copied()));
         if out.is_empty() {
             out.extend(cut_ids.iter().flatten().copied());

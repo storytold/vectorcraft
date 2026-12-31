@@ -44,6 +44,34 @@ fn a_colorized_grayscale_image_pattern_fill_is_expanded() {
     assert!(tile_images > 0);
 }
 
+/// Copies of a half transparent pattern fill, made by a Transform effect, expand one by one: where two of
+/// them overlap, the image in the tiles paints twice, as on the canvas.
+#[test]
+fn copies_of_a_colorized_image_pattern_fill_expand_one_by_one() {
+    let mut s = colorized_pattern_over_blue();
+    let square = pattern_square(&s);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let n = d.node_mut(square).unwrap();
+    for item in &mut n.appearance.items {
+        if let vectorcraft_doc::AppearanceItem::Fill(fill) = item {
+            fill.opacity = 0.5;
+        }
+    }
+    let params = json!({"moveH": 24, "copies": 1});
+    n.appearance.effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }];
+    // In the middle of two red squares of the pattern: under the first copy alone, and under both.
+    let colors = |d: &vectorcraft_doc::Document| [colour_at(d, 56.0, 56.0), colour_at(d, 88.0, 56.0)];
+    let before = colors(d);
+    assert!(before[1][0] > before[0][0] + 40, "the copies overlap: {before:?}");
+    let layer = d.layers[0].id;
+
+    assert_eq!(crate::cmd::expand::expand_transparent_image_patterns(d, layer, &Default::default(), &|_, _| true).unwrap(), 1);
+
+    let after = colors(d);
+    let off = before.as_flattened().iter().zip(after.as_flattened()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(off <= 4, "before {before:?}, after {after:?}");
+}
+
 /// #3666: expanding the transparent image patterns of a shape with two pattern fills expands only
 /// the fill that paints a transparent image; the opaque image pattern stays a pattern fill.
 #[test]
@@ -112,6 +140,62 @@ fn two_transparent_image_pattern_fills_expand_within_the_budget() {
         assert_eq!(n.appearance.items.len(), 1);
         let fill = n.appearance.items[0].clone();
         n.appearance.items.push(fill);
+        let keys = crate::cmd::flatten::see_through_images(d);
+        let layer = d.layers[0].id;
+        let before = d.layers[0].count_with_masks();
+        let n = crate::cmd::expand::expand_transparent_image_patterns_within(d, layer, &keys, &|_, _| true, budget).unwrap();
+        (n, images(d).0, d.layers[0].count_with_masks() + 1 - before)
+    };
+    let (n, tiles, made) = expand(usize::MAX);
+    assert_eq!((n, tiles), (1, 50));
+    assert_eq!(expand(made), (1, 50, made));
+    assert_eq!(expand(made - 1).1, 25);
+}
+
+fn with_refused_placed_pattern_fill(fills: usize, refused_at: usize) -> (Session, vectorcraft_color::Paint) {
+    use vectorcraft_color::Paint;
+    use vectorcraft_flatten::expand::{image_at, item_images};
+    use vectorcraft_render::effects::new_effect;
+
+    let mut s = pattern_over_blue(&checker([0, 200, 0, 255], [255, 255, 255, 0]), 1.0);
+    let square = pattern_square(&s);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let n = d.node_mut(square).unwrap();
+    assert_eq!(n.appearance.items.len(), 1);
+    let fill = n.appearance.items[0].clone();
+    n.appearance.items.resize(fills, fill);
+    let refused = &mut n.appearance.items[refused_at];
+    let Paint::Pattern { xf, .. } = refused.paint_mut() else { panic!("expected a pattern fill") };
+    *xf = craft_geom::Affine::scale(0.001);
+    refused.effects_mut().push(new_effect("rasterize", &json!({})).unwrap());
+    refused.effects_mut().push(new_effect("distort.transform", &json!({"moveH": 10})).unwrap());
+    let paint = refused.paint().clone();
+    assert!(image_at(&item_images(n, |i| i.is_fill()), refused_at).is_some());
+    (s, paint)
+}
+
+#[test]
+fn a_placed_pattern_fill_over_the_tile_limit_leaves_room_for_the_fill_above() {
+    use vectorcraft_color::Paint;
+
+    let (mut s, lower_paint) = with_refused_placed_pattern_fill(2, 0);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let keys = crate::cmd::flatten::see_through_images(d);
+    let layer = d.layers[0].id;
+    assert_eq!(crate::cmd::expand::expand_transparent_image_patterns_within(d, layer, &keys, &|_, _| true, 1000).unwrap(), 1);
+    assert!(images(d).0 > 0);
+    let mut fills = vec![];
+    d.walk(|n| {
+        fills.extend(n.appearance.items.iter().map(|i| i.paint()).filter(|paint| matches!(paint, Paint::Pattern { .. })).cloned());
+    });
+    assert_eq!(fills, vec![lower_paint]);
+}
+
+#[test]
+fn a_refused_placed_pattern_fill_between_two_expanded_fills_counts_toward_the_budget() {
+    let expand = |budget: usize| {
+        let (mut s, _) = with_refused_placed_pattern_fill(3, 1);
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let keys = crate::cmd::flatten::see_through_images(d);
         let layer = d.layers[0].id;
         let before = d.layers[0].count_with_masks();
@@ -1059,6 +1143,38 @@ fn flattening_skips_a_pattern_nested_in_hidden_tile_art() {
     std::sync::Arc::make_mut(&mut outer.art[0]).visible = false;
     let d = &s.doc().unwrap().doc;
     assert!(crate::cmd::flatten::flatten_document(d, &crate::cmd::FlattenOptions::default()).unwrap().is_none());
+}
+
+/// A flattening for a file without transparency expands a pattern with colorized tile images on a layer at 0%
+/// opacity only when Knockout Group is on for the page, where the tiles remove the art below them. Any other
+/// flattening leaves the pattern as it is.
+#[test]
+fn a_layer_at_no_opacity_expands_its_pattern_tile_images_only_on_a_knockout_page_without_transparency() {
+    let expanded = |knockout: bool, no_transparency: bool| {
+        let mut s = colorized_pattern_over_blue();
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        std::sync::Arc::make_mut(&mut d.layers[0]).opacity = 0.0;
+        d.page_knockout = knockout;
+        let options = crate::cmd::FlattenOptions { no_transparency: no_transparency.then(Default::default), ..Default::default() };
+        vectorcraft_flatten::expand_tiles_noting(d, &options).unwrap().map(|expanded| images(&expanded.doc).0)
+    };
+    assert_eq!([expanded(false, true), expanded(true, true)], [None, Some(25)], "without transparency");
+    assert_eq!([expanded(false, false), expanded(true, false)], [None, None], "with transparency");
+}
+
+/// An object at 0% opacity with colorized tile images in its pattern fill does not expand, so it uses none of
+/// the copies its layer can make. On a page with Knockout Group on, its tiles remove the art below them.
+#[test]
+fn an_object_at_no_opacity_expands_its_pattern_tile_images_only_on_a_knockout_page() {
+    let expanded = |knockout: bool| {
+        let mut s = colorized_pattern_over_blue();
+        let square = pattern_square(&s);
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.node_mut(square).unwrap().opacity = 0.0;
+        d.page_knockout = knockout;
+        vectorcraft_flatten::expand_tiles_noting(d, &Default::default()).unwrap().map(|expanded| images(&expanded.doc).0)
+    };
+    assert_eq!([expanded(false), expanded(true)], [None, Some(25)]);
 }
 
 #[test]

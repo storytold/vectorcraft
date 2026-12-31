@@ -7,7 +7,7 @@
 //! those links (and colours) wherever art and swatches hold them, copying only the nodes that
 //! change; [`Document::map_paints`] replaces whole paints of any kind in the same places.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -603,6 +603,91 @@ pub fn override_paints(n: &Node) -> impl Iterator<Item = &Paint> {
     n.extras().symbol_overrides.iter().flat_map(|o| [o.fill.as_ref(), o.stroke.as_ref()]).flatten()
 }
 
+/// Whether symbol instance `n` itself gives its symbol's art a pattern ([`override_paints`]).
+pub fn overrides_with_pattern(n: &Node) -> bool {
+    override_paints(n).any(|p| matches!(p, Paint::Pattern { .. }))
+}
+
+/// How an art traversal treats visibility and opacity.
+#[derive(Clone, Copy)]
+pub enum ShownArt {
+    /// Use the node's visibility and opacity.
+    Normally,
+    /// A symbol or brush draws its root even when it is hidden.
+    Root,
+    /// Blend steps can show hidden or transparent keys and group members.
+    BlendStep,
+}
+
+impl ShownArt {
+    /// Whether this node can draw in the current context.
+    pub fn includes(self, n: &Node) -> bool {
+        self.includes_definition(n) && (n.opacity > 0.0 || matches!(self, Self::BlendStep))
+    }
+
+    /// Whether a node can draw, ignoring opacity that an instance may override.
+    pub fn includes_definition(self, n: &Node) -> bool {
+        (n.visible || !matches!(self, Self::Normally)) && !n.is_template()
+    }
+
+    /// The visibility and opacity rules for the node's children.
+    pub fn members(self, n: &Node) -> Self {
+        if matches!(n.kind, NodeKind::Blend { .. }) || (matches!(self, Self::BlendStep) && matches!(n.kind, NodeKind::Group { .. })) {
+            Self::BlendStep
+        } else {
+            Self::Normally
+        }
+    }
+
+    /// Visit the source art that can draw, in paint order.
+    pub fn walk<'a>(self, n: &'a Node, visit: &mut impl FnMut(&'a Node)) {
+        self.walk_where(n, Self::includes, visit);
+    }
+
+    /// [`Self::walk`], with `includes` in place of [`Self::includes`].
+    pub fn walk_where<'a>(self, n: &'a Node, includes: impl Fn(Self, &Node) -> bool + Copy, visit: &mut impl FnMut(&'a Node)) {
+        if includes(self, n) {
+            visit(n);
+            let shown = self.members(n);
+            for c in shown_art_members(n) {
+                shown.walk_where(c, includes, visit);
+            }
+        }
+    }
+}
+
+/// The source children, excluding the Repeater boundary.
+pub fn shown_art_members(n: &Node) -> &[Arc<Node>] {
+    match &n.kind {
+        NodeKind::Repeat(r) => r.repeated(),
+        _ => n.children().map(Vec::as_slice).unwrap_or_default(),
+    }
+}
+
+/// The names of the `symbols`, each given with its art, whose art holds an instance that gives its symbol's
+/// art a pattern ([`overrides_with_pattern`]), at any depth and through the instances of other symbols too.
+pub fn symbols_repainted_with_patterns<'a>(symbols: impl IntoIterator<Item = (&'a str, &'a Node)>) -> BTreeSet<String> {
+    let mut placed_in = HashMap::<&str, Vec<&str>>::new();
+    let mut pending = vec![];
+    for (name, art) in symbols {
+        ShownArt::Root.walk_where(art, ShownArt::includes_definition, &mut |n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                placed_in.entry(symbol).or_default().push(name);
+                if overrides_with_pattern(n) {
+                    pending.push(name);
+                }
+            }
+        });
+    }
+    let mut found = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if found.insert(name.to_owned()) {
+            pending.extend(placed_in.get(name).into_iter().flatten());
+        }
+    }
+    found
+}
+
 /// The paints a graph keeps for its series, its labels and its lines ([`crate::graph::GraphSpec`]), which
 /// its marks, labels and lines take each time it is drawn again and which [`node_paints`] leaves out.
 pub fn graph_paints(n: &Node) -> impl Iterator<Item = &Paint> {
@@ -769,6 +854,20 @@ pub fn walk_with_masks<'a>(n: &'a Node, f: &mut dyn FnMut(&'a Node)) {
     }
 }
 
+/// [`walk_with_masks`], with the art of an opacity mask that objects share visited once. `seen` holds the masks
+/// visited, for one walk over trees that all stay in memory.
+pub fn walk_with_masks_once<'a>(n: &'a Node, seen: &mut HashSet<*const Node>, f: &mut dyn FnMut(&'a Node)) {
+    f(n);
+    if let Some(mask) = n.extras().mask.as_deref()
+        && seen.insert(Arc::as_ptr(&mask.art))
+    {
+        walk_with_masks_once(&mask.art, seen, f);
+    }
+    for c in n.children().into_iter().flatten() {
+        walk_with_masks_once(c, seen, f);
+    }
+}
+
 /// [`Document::map_solid_paints`] for art a document keeps outside its trees, such as the art of a
 /// brush: `f` applied to the linkable colors of `n` and its subtree (opacity masks included). Only
 /// the nodes holding a changed paint are copied. Returns the number of changed paints.
@@ -824,7 +923,44 @@ mod tests {
     use vectorcraft_color::SwatchGroup;
 
     use super::*;
-    use crate::Appearance;
+    use crate::{Appearance, OpacityMask};
+
+    /// The art of a mask that objects share is visited once, also when it is nested in another shared mask.
+    #[test]
+    fn a_shared_opacity_mask_is_visited_once() {
+        let masked = |id: u64, mask: &OpacityMask| Arc::new(Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone()))));
+        let inner = OpacityMask::new(Node::group(NodeId(1), vec![]), true);
+        let outer = OpacityMask::new(Node::group(NodeId(2), vec![masked(3, &inner), masked(4, &inner)]), true);
+        let (mut seen, mut visited) = (HashSet::new(), vec![]);
+        let roots = [masked(5, &outer), masked(6, &outer)];
+        for root in &roots {
+            walk_with_masks_once(root, &mut seen, &mut |n| visited.push(n.id.0));
+        }
+        assert_eq!(visited, [5, 2, 3, 1, 4, 6]);
+    }
+
+    #[test]
+    fn pattern_overrides_count_only_in_art_that_can_draw() {
+        let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: craft_geom::Affine::IDENTITY });
+        let other_instance = Arc::new(instance.clone());
+        let fill = Some(crate::pattern::pattern_paint("Tile"));
+        instance.extras_mut().symbol_overrides.push(crate::SymbolOverride { fill, ..Default::default() });
+        let mut hidden = Node::group(NodeId(2), vec![Arc::new(instance)]);
+        hidden.visible = false;
+        let nested_hidden = Node::group(NodeId(3), vec![Arc::new(hidden.clone())]);
+        let clear_root = Node { opacity: 0.0, ..hidden.clone() };
+        let nan_group = Node::group(NodeId(4), vec![Arc::new(Node { visible: true, opacity: f32::NAN, ..hidden.clone() })]);
+        let mut clear_key = clear_root.clone();
+        Arc::make_mut(&mut clear_key.children_mut().unwrap()[0]).visible = false;
+        let other_key = Node::group(NodeId(5), vec![other_instance]);
+        let blend = Node::new(NodeId(6), NodeKind::Blend { children: vec![Arc::new(clear_key), Arc::new(other_key)], spec: Box::default() });
+        let symbols =
+            [("Nested hidden", &nested_hidden), ("Hidden root", &hidden), ("Clear root", &clear_root), ("NaN group", &nan_group), ("Blend", &blend)];
+        assert_eq!(
+            symbols_repainted_with_patterns(symbols),
+            BTreeSet::from(["Blend".into(), "Clear root".into(), "Hidden root".into(), "NaN group".into()])
+        );
+    }
 
     fn linked(color: Color, name: &str) -> Paint {
         linked_at(color, name, 1.0)

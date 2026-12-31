@@ -564,9 +564,11 @@ pub enum ParamSpec {
 
 /// A color parameter's value: a color object, or a hex string (display sRGB, converted into the
 /// active working RGB space as the color picker's choices are), its components clamped into range.
+/// The alpha part of a hex string is left out.
 pub fn color_value(v: &Value) -> Option<vectorcraft_color::Color> {
     use vectorcraft_color::{Color, cms};
     let c = match v {
+        // test-lint: allow hex-alpha installed manifests, stored effects and recorded steps can hold one
         Value::String(s) => match Color::from_hex(s)? {
             Color::Rgb { r, g, b } => {
                 let [r, g, b] = cms::active().srgb_to_rgb([r, g, b]);

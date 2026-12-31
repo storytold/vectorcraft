@@ -64,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Shape Builder",
             [],
             None,
-            "{ids?|id?: [id…] (default: selection; a path of a compound path stands for the compound path, and is left out if any of its paths is hidden, locked, or on a locked artboard), points: [[x,y]…] (drag path; one point = click; may be left out with rect), rect?: [x, y, width, height] (Shift-drag marquee from where the drag started, x and y, to x+width and y+height; width and height may be negative: touches every region whose outline crosses the rectangle or has an anchor inside it and the region holding the whole rectangle, the region under x, y comes first and the one under the opposite corner comes next; with points, it also touches the regions along them; for pickColorFrom, x, y is the drag's first point and the opposite corner is its last), erase?: bool (erase mode, Alt: deletes the regions touched, and the pieces of open paths that cut regions and the edges (outline pieces between the points where paths meet; see shapeBuilder.regions) within tolerance, except that a point in a region no more than twice the tolerance across there touches the region; a deleted edge opens its path there, and edges bounding a deleted region go with it; the edges of a clip group taken as one object cannot be erased on their own; what is left of each path keeps its look, with gradients fitted to its bounds kept where they were on it, its name, opacity mask and attributes, and its fill rule unless merged regions shaped it), splitStroke?: false (In Merge Mode, Clicking Stroke Splits the Path; not with erase or rect: when the one point of a click is within tolerance of a stroke, the path that stroke is on splits in two instead of a merge: the path keeps the rest of it, and a copy of the path holding the run of it from the anchor or crossing point before the click to the one after it, in the path's direction, goes directly above it (a key of a blend stays one object: a path of both, or a group of them when the run takes paint of its own); both keep the path's gradients where they were on it; the other objects stay as they are; with pickColorFrom \"swatches\" or fill, the run's stroke takes that paint; a path in a Live Paint group or a Shaper Group does not split, and nor does a path the run is all of, such as a lone line, or all but 0.05 pt or less of (a ten-thousandth of the larger side of a path over 500 pt)), tolerance?: pt 0..1000 (2, erase or splitStroke), gap?: pt (0–72; 0: Gap Detection off; when the gap search passes its work limit, the command is an error and changes nothing), openFilledAsClosed?: true (Consider Open Filled Paths as Closed: a filled open path bounds a region as if an invisible edge closed it, where filled means any fill row is shown, painted and above 0% opacity, whichever row is on top; false: it cuts the regions it crosses like an unfilled one, and so does one whose fill Don't Fill Open Paths hides, either way), pickColorFrom?: \"artwork\" (default: the merged shape takes the look of the front-most object under the first point, else under the last point, else of the front-most object) | \"swatches\" (the current fill, with the rest of the look of the front-most object over the first region the drag touches that an object covers, else of the front-most object), fill?: \"#rrggbb\" | {color|swatch|gradient|pattern|none} (overrides pickColorFrom)} replaces the paths it uses where they are; the merged shape goes in place of its style source unless a surrounding mask would hide part of it, in which case it uses the front-most contributor whose masks show it all, and keeps the opacity and blending mode that the groups around the style source gave it, with its own opacity at most 100%: in a group of a lower opacity than that it shows at the group's. If no place shows the whole merge, the command returns an error and changes nothing. Other selected objects (type, hidden or locked objects, clipping paths) stay, and a group goes only when it is left empty. A clip group with filled art, an image or type in it is one object with the outline of its clipping path. Its remainder is the group with a smaller clipping path. A merge inside it that takes its paint copies the group with the merged shape as its clipping path. With fill or pickColorFrom \"swatches\", it makes a path with that paint. A merge that goes past it makes a path with the look of its front-most filled path there (a clip group with a locked object in it stays as it is; the paths of any other clip group or clipped layer are cut to what its clipping path shows) → {ids (selected after: each selected object still there, or what took its place), merged, regions, lines, edges (counts deleted, merged or split), split?: id (the run split off, after a split), warning?: text (when what is left of a path that overlaps itself more than 256 times lost lines inside it)}; after a split, ids are the roots, with the rest and the run in place of the path when it was one",
+            "{ids?|id?: [id…] (default: selection; a path of a compound path stands for the compound path, and is left out if any of its paths is hidden, locked, or on a locked artboard), points: [[x,y]…] (drag path; one point = click; may be left out with rect), rect?: [x, y, width, height] (Shift-drag marquee from where the drag started, x and y, to x+width and y+height; width and height may be negative: touches every region whose outline crosses the rectangle or has an anchor inside it and the region holding the whole rectangle, the region under x, y comes first and the one under the opposite corner comes next; with points, it also touches the regions along them; for pickColorFrom, x, y is the drag's first point and the opposite corner is its last), erase?: bool (erase mode, Alt: deletes the regions touched, and the pieces of open paths that cut regions and the edges (outline pieces between the points where paths meet; see shapeBuilder.regions) within tolerance, except that a point in a region no more than twice the tolerance across there touches the region; a deleted edge opens its path there, and edges bounding a deleted region go with it; the edges of a clip group taken as one object cannot be erased on their own; what is left of each path keeps its look, with gradients fitted to its bounds kept where they were on it, its name, opacity mask and attributes, and its fill rule unless merged regions shaped it), splitStroke?: false (In Merge Mode, Clicking Stroke Splits the Path; not with erase or rect: when the one point of a click is within tolerance of a stroke, the path that stroke is on splits in two instead of a merge: the path keeps the rest of it, and a copy of the path holding the run of it from the anchor or crossing point before the click to the one after it, in the path's direction, goes directly above it (a key of a blend stays one object: a path of both, or a group of them when the run takes paint of its own); both keep the path's gradients where they were on it; the other objects stay as they are; with pickColorFrom \"swatches\" or fill, the run's stroke takes that paint; a path in a Live Paint group or a Shaper Group does not split, and nor does a path the run is all of, such as a lone line, or all but 0.05 pt or less of (a ten-thousandth of the larger side of a path over 500 pt)), tolerance?: pt 0..1000 (2, erase or splitStroke), gap?: pt (0–72; 0: Gap Detection off; when the gap search passes its work limit, the command is an error and changes nothing), openFilledAsClosed?: true (Consider Open Filled Paths as Closed: an open subpath is closed by an invisible straight edge if that subpath by itself encloses a measurable area, any fill row is shown, painted and above 0% opacity, and Don't Fill Open Paths does not hide the fill. The area check ignores the object's fill rule. A tiny area for the subpath's size, or a subpath too complex to measure, does not count. If the option is off or any condition fails, the subpath stays open and cuts the regions it crosses), pickColorFrom?: \"artwork\" (default: the merged shape takes the look of the front-most object under the first point, else under the last point, else of the front-most object) | \"swatches\" (the current fill, with the rest of the look of the front-most object over the first region the drag touches that an object covers, else of the front-most object), fill?: \"#rrggbb\" | {color|swatch|gradient|pattern|none} (overrides pickColorFrom)} replaces the paths it uses where they are; the merged shape goes in place of its style source unless a surrounding mask would hide part of it, in which case it uses the front-most contributor whose masks show it all, and keeps the opacity and blending mode that the groups around the style source gave it, with its own opacity at most 100%: in a group of a lower opacity than that it shows at the group's. If no place shows the whole merge, the command returns an error and changes nothing. Other selected objects (type, hidden or locked objects, clipping paths) stay, and a group goes only when it is left empty. A clip group with filled art, an image or type in it is one object with the outline of its clipping path. Its remainder is the group with a smaller clipping path. A merge inside it that takes its paint copies the group with the merged shape as its clipping path. With fill or pickColorFrom \"swatches\", it makes a path with that paint. A merge that goes past it makes a path with the look of its front-most filled path there (a clip group with a locked object in it stays as it is; the paths of any other clip group or clipped layer are cut to what its clipping path shows) → {ids (selected after: each selected object still there, or what took its place), merged, regions, lines, edges (counts deleted, merged or split), split?: id (the run split off, after a split), warning?: text (when what is left of a path that overlaps itself more than 256 times lost lines inside it, or lost text wrap options because wrapping text around it would take too much work), warningDetails?: with lost options, the same warnings as separate strings}; after a split, ids are the roots, with the rest and the run in place of the path when it was one",
             has_selection_or_ids,
             sb_merge
         ),
@@ -73,7 +73,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Shape Builder Regions",
             [],
             None,
-            "{ids?|id? (as shapeBuilder.merge, including which named paths of a compound path are left out), gap?: pt (0–72; 0: Gap Detection off; a positive value uses the bridge rule in livePaint.gapOptions and can keep pockets between touching contours separately selectable after a merge; when the gap search passes its work limit, the query is an error), openFilledAsClosed?: true (as shapeBuilder.merge)} → {regions: [{bounds: [x0,y0,x1,y1], area, sources: [id…]}], lines: [{bounds, source: id}], edges: [{bounds, source: id}]} faces of the planar arrangement (unfilled open paths cut them, and filled ones too with openFilledAsClosed false or while Don't Fill Open Paths hides their fills; sources is empty for an area only they enclose; a path that crosses itself is cut along its own outline, up to 65,536 segments in all; clipped art counts as in shapeBuilder.merge), the pieces of those open paths and the edges (the other paths' outlines cut where paths meet, excluding clip group inputs; source: the front-most path along it), which erasing deletes",
+            "{ids?|id? (as shapeBuilder.merge, including which named paths of a compound path are left out), gap?: pt (0–72; 0: Gap Detection off; a positive value uses the bridge rule in livePaint.gapOptions and can keep pockets between touching contours separately selectable after a merge; when the gap search passes its work limit, the query is an error), openFilledAsClosed?: true (as shapeBuilder.merge)} → {regions: [{bounds: [x0,y0,x1,y1], area: pt² or null when it cannot be measured, sources: [id…]}], lines: [{bounds, source: id}], edges: [{bounds, source: id}]} faces of the planar arrangement (unfilled open paths cut them, and filled ones too with openFilledAsClosed false or while Don't Fill Open Paths hides their fills; sources is empty for an area only they enclose; a path that crosses itself is cut along its own outline, up to 65,536 segments in all; clipped art counts as in shapeBuilder.merge), the pieces of those open paths and the edges (the other paths' outlines cut where paths meet, excluding clip group inputs; source: the front-most path along it), which erasing deletes",
             has_selection_or_ids,
             sb_regions
         ),
@@ -91,7 +91,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make",
             ["Object", "Live Paint"],
             Some("Cmd+Alt+X"),
-            "{ids?|id?} build a Live Paint group from the selected paths (paths, compound paths and groups of them; type, images and other objects are refused, and so is an object in `ids` that is hidden, locked or on a locked artboard, nothing changes); a path in a clip group counts where the clipping path shows it, and an edge made by the clipping path takes the stroke of the front-most source behind it whose own outline shows there and has a stroke that draws, if any; each covered face starts with the fill rows that draw (shown, with paint and an opacity above 0) of its front-most covering source that has one and an opacity above 0, and each edge with the stroke rows that draw (also a weight above 0) of its source, in order with their settings and with that source's opacity and blending mode (on a path cut into several edges, dashes go on along the path with the lengths set, without the fit of dashes aligned to corners and path ends, arrowheads stay at its own ends, and a width profile or brush stays only on an edge that runs the whole path); a face or edge given no such row has one unpainted row; with a Live Paint group among them, add the others to it as livePaint.merge does; a Live Paint group alone has nothing to add, so it is selected and nothing changes (no undo step). The command stops with an error and leaves the art unchanged when the paths are too many or too complex to map. This happens when the paths have more than 131,072 pieces once cut where they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds. → {id, faces, edges}",
+            "{ids?|id?} build a Live Paint group from the selected paths (paths, compound paths and groups of them; type, images and other objects are refused, and so is an object in `ids` that is hidden, locked or on a locked artboard, nothing changes); a path in a clip group counts where the clipping path shows it, and an edge made by the clipping path takes the stroke of the front-most source behind it whose own outline shows there and has a stroke that draws, if any; each covered face starts with the fill rows that draw (shown, with paint and an opacity above 0) of its front-most covering source that has one and an opacity above 0, and each edge with the stroke rows that draw (also a weight above 0) of its source, in order with their settings and with that source's opacity and blending mode (on a path cut into several edges, dashes go on along the path with the lengths set, without the fit of dashes aligned to corners and path ends, arrowheads stay at its own ends, and a width profile or brush stays only on an edge that runs the whole path); a face or edge given no such row has one unpainted row; with a Live Paint group among them, add the others to it as livePaint.merge does; a Live Paint group alone has nothing to add, so it is selected and nothing changes (no undo step). The command stops with an error and leaves the art unchanged when the paths are too many or too complex to map. This happens when the paths have more than 131,072 pieces once cut where they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds. → {id, faces, edges, warning? (objects lost text wrap options because wrapping text around them would take too much work)}",
             has_selection_or_ids,
             lp_make
         ),
@@ -100,7 +100,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Merge",
             ["Object", "Live Paint"],
             None,
-            "{ids?|id?} add the other selected paths (compound paths, groups of paths and Live Paint groups too; type, images and other objects are refused, and so is an object in `ids` that is hidden, locked or on a locked artboard, nothing changes) to the bottom-most Live Paint group, keeping its id, its paint and its own properties (name, transparency, appearance, opacity mask, graphic style link); a Live Paint group alone has nothing to add, so it is selected and nothing changes (no undo step). The command stops with an error and leaves the art unchanged when the paths are too many or too complex to map. This happens when the paths have more than 131,072 pieces once cut where they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds. → {id, faces, edges}",
+            "{ids?|id?} add the other selected paths (compound paths, groups of paths and Live Paint groups too; type, images and other objects are refused, and so is an object in `ids` that is hidden, locked or on a locked artboard, nothing changes) to the bottom-most Live Paint group, keeping its id, its paint and its own properties (name, transparency, appearance, opacity mask, graphic style link); a Live Paint group alone has nothing to add, so it is selected and nothing changes (no undo step). The command stops with an error and leaves the art unchanged when the paths are too many or too complex to map. This happens when the paths have more than 131,072 pieces once cut where they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds. → {id, faces, edges, warning? (objects lost text wrap options because wrapping text around them would take too much work)}",
             has_multi_or_ids,
             lp_merge
         ),
@@ -109,7 +109,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Live Paint"],
             None,
-            "{id?, ids?: [id…] (instead of id; a group that is hidden, locked or on a locked artboard is refused)} replace Live Paint groups with their original paths → {ids}",
+            "{id?, ids?: [id…] (instead of id; a group that is hidden, locked or on a locked artboard is refused)} replace Live Paint groups with their original paths → {ids, warning? (objects lost text wrap options because wrapping text around them would take too much work)}",
             has_selection_or_ids,
             lp_release
         ),
@@ -127,7 +127,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Gap Options",
             [],
             None,
-            "{id?, ids?: [id…] (instead of id; default: the selected Live Paint groups; a group that is hidden, locked or on a locked artboard is refused), detect?: bool (Gap Detection: paint stops at gaps up to size wide), size?: \"small\" (3 pt) | \"medium\" (6 pt) | \"large\" (12 pt) | pt (custom, over 0 up to 72) (Paint Stops At), color?: #rrggbb or a layer color's name such as \"Red\" (Gap Preview Color; a hex color with an alpha part, #rrggbbaa or #rgba, is an error), closeGaps?: bool (add an unpainted path across each gap up to size wide to the group's paths)} set the Gap Options of Live Paint groups (what is not given stays as it was; a group starts with detect false, small and Red) and make their faces again, keeping their paint; when every group already has the options and closeGaps finds no gap, nothing changes (no undo step). The command stops with an error and leaves the art unchanged when a group's paths are too many or too complex to map. This happens when the paths have more than 131,072 pieces once cut where they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds. The paths include lines across the gaps when detect is on. When the gap search passes its work limit, closeGaps, and building the faces with detect on, stop the command with an error, and it changes nothing; closeGaps then adds no path. Other changes, such as detect: false or a new color, still apply, and gapsLimited is true. A gap that a path added by closeGaps already crosses is not found again. → {ids, faces, gaps: [[x0,y0,x1,y1]…] (the gaps up to size wide that no path closes, from a loose end of a path to where it closes to, or across a narrow approach between two closed paths. If those paths touch elsewhere, a bridge requires the channel to widen beyond the gap size in both directions before it reaches a contour contact or a short connection along an open path between the channel sides. Gap Detection closes the returned gaps for paint; with gapsLimited, as livePaint.info lists them), gapsLimited (the gap search passed its work limit, so gaps may be missing), closed (paths added)}",
+            "{id?, ids?: [id…] (instead of id; default: the selected Live Paint groups; a group that is hidden, locked or on a locked artboard is refused), detect?: bool (Gap Detection: paint stops at gaps up to size wide), size?: \"small\" (3 pt) | \"medium\" (6 pt) | \"large\" (12 pt) | pt (custom, over 0 up to 72) (Paint Stops At), color?: #rrggbb or a layer color's name such as \"Red\" (Gap Preview Color; a hex color with an alpha part, #rrggbbaa or #rgba, is an error), closeGaps?: bool (add an unpainted path across each gap up to size wide to the group's paths)} set the Gap Options of Live Paint groups (what is not given stays as it was; a group starts with detect false, small and Red) and make their faces again, keeping their paint; when every group already has the options and closeGaps finds no gap, nothing changes (no undo step). The command stops with an error and leaves the art unchanged when a group's paths are too many or too complex to map. This happens when the paths have more than 131,072 pieces once cut where they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds. The paths include lines across the gaps when detect is on. When the gap search passes its work limit, closeGaps, and building the faces with detect on, stop the command with an error, and it changes nothing; closeGaps then adds no path. Other changes, such as detect: false or a new color, still apply, and gapsLimited is true. A gap that a path added by closeGaps already crosses is not found again. → {ids, faces, gaps: [[x0,y0,x1,y1]…] (the gaps up to size wide that no path closes, from a loose end of a path to where it closes to, or across a narrow approach between two closed paths. If those paths touch elsewhere, a bridge requires the channel to widen beyond the gap size in both directions before it reaches a contour contact or a short connection along an open path between the channel sides. Gap Detection closes the returned gaps for paint; with gapsLimited, as livePaint.info lists them), gapsLimited (the gap search passed its work limit, so gaps may be missing), closed (paths added), warning? (objects lost text wrap options because wrapping text around them would take too much work)}",
             has_selection_or_ids,
             lp_gap_options
         ),
@@ -136,7 +136,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Live Paint Bucket",
             [],
             None,
-            "{group?: id | ids?|id?: [id…] (paths to make live first, as livePaint.make does; a group or path that is hidden, locked or on a locked artboard is refused), point: [x,y], points?: [[x,y]…] (a drag polyline starting at point; 1 to 4096 finite canvas points; fills every crossed face of the same group), continuation?: [[[x,y]…]…] (further path chunks of 1 to 4096 finite canvas points each; each starts at the preceding chunk's last point; requires points), scope?: \"one\" (default: the face alone) | \"connected\" (a double-click: also each face reached across edges that are hidden or draw no stroke, as a flood from the face; a stroked edge, a hidden face or a Gap Detection gap stops it) | \"samePaint\" (a triple-click: also every face of the group whose fill is match; \"connected\" and \"samePaint\" are refused with points), match?: paint (as the document stores it, the `fill` of a face's appearance; where a gradient or pattern lies is not compared; scope samePaint only; default: the face's fill), color?|swatch?|pattern?|gradient?|none? (as paint.setFill, each face placing a gradient on its own bounds; default: current fill; a color in #rrggbbaa or #rgba is refused), patternMatrix?: [a,b,c,d,e,f], tint?: 0..100, keepModel?: bool (all three as paint.setFill), outline?: bool (false; true: the view is in outline, where clipping masks hide nothing except on template layers, which the view still draws with their masks)} fill the face containing point, skipping hidden faces and what the clipping masks around the group hide at point and along the drag:each face reached has its fills replaced by one fill with the paint, shown, fully opaque and blending normally, in the place of its topmost fill (none leaves one fill of none, or no fill where the face had none), and its strokes and its own opacity stay as they are; when every face it reaches already has only that one fill, nothing changes (no undo step, and the recent colors stay as they are), unless the call makes the group first → {group, face, count (faces reached)}",
+            "{group?: id | ids?|id?: [id…] (paths to make live first, as livePaint.make does; a group or path that is hidden, locked or on a locked artboard is refused), point: [x,y], points?: [[x,y]…] (a drag polyline starting at point; 1 to 4096 finite canvas points; fills every crossed face of the same group), continuation?: [[[x,y]…]…] (further path chunks of 1 to 4096 finite canvas points each; each starts at the preceding chunk's last point; requires points), scope?: \"one\" (default: the face alone) | \"connected\" (a double-click: also each face reached across edges that are hidden or draw no stroke, as a flood from the face; a stroked edge, a hidden face or a Gap Detection gap stops it) | \"samePaint\" (a triple-click: also every face of the group whose fill is match; \"connected\" and \"samePaint\" are refused with points), match?: paint (as the document stores it, the `fill` of a face's appearance; where a gradient or pattern lies is not compared; scope samePaint only; default: the face's fill), color?|swatch?|pattern?|gradient?|none? (as paint.setFill, each face placing a gradient on its own bounds; default: current fill; a color in #rrggbbaa or #rgba is refused), patternMatrix?: [a,b,c,d,e,f], tint?: 0..100, keepModel?: bool (all three as paint.setFill), outline?: bool (false; true: the view is in outline, where clipping masks hide nothing except on template layers, which the view still draws with their masks)} fill the face containing point, skipping hidden faces and what the clipping masks around the group hide at point and along the drag: each face reached has its fills replaced by one fill with the paint, shown, fully opaque and blending normally, in the place of its topmost fill (none leaves one fill of none, or no fill where the face had none), and its strokes and its own opacity stay as they are; when every face it reaches already has only that one fill, nothing changes (no undo step, and the recent colors stay as they are), unless the call makes the group first → {group, face, count (faces reached), warning? (the new group lost text wrap options because wrapping text around it would take too much work)}",
             has_doc,
             lp_fill
         ),
@@ -145,7 +145,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Live Paint Bucket (Stroke)",
             [],
             None,
-            "{group: id (one that is hidden, locked or on a locked artboard is refused), point: [x,y], color?|swatch?|pattern?|gradient?|none? (as paint.setStroke, each edge placing a gradient on its own bounds, grown by half the width; `gradient` with `dither` is refused and dithered gradient swatches are accepted; default: current stroke), width?: pt (0 to 1000; default: current weight), tolerance?: pt 0..1000 (4), points?: [[x,y]…] (a drag polyline starting at point; 1 to 4096 finite canvas points; also paints every edge of the group, hidden edges skipped, that the polyline crosses or comes within 0.0001 pt of), continuation?: [[[x,y]…]…] (further path chunks of 1 to 4096 finite canvas points each; each starts at the preceding chunk's last point; requires points), scope?: \"one\" (default: the edge alone) | \"connected\" (a double-click: also each edge joined to it, end to end, through edges that draw with stroke paint match) | \"samePaint\" (a triple-click: also every edge of the group that draws with stroke paint match; \"connected\" and \"samePaint\" are refused with points), match?: paint (as the document stores it; where a gradient or pattern lies is not compared; scope connected or samePaint only; default: the stroke paint the edge draws with; an edge draws with the paint of its topmost stroke that is shown, with paint, above 0 pt and not fully transparent, and with none when the edge is fully transparent or has no such stroke), through?: [id…] (scope connected only; at most 4096 of the group's edges, each given once, counted as drawing with stroke paint match whatever they draw with, such as another edge a double-click's clicks painted; a hidden edge among them is skipped, and any other id is an error), patternMatrix?: [a,b,c,d,e,f], tint?: 0..100, keepModel?: bool (all three as paint.setFill), outline?: bool (false; true: the view is in outline, where clipping masks hide nothing except on template layers, which the view still draws with their masks)} paint the edge nearest point, skipping hidden edges, the parts of edges that the clipping masks around the group hide, and the drag where they hide it:each edge reached has its strokes replaced by one stroke with the paint and width, shown, fully opaque and blending normally, in the place of its topmost stroke and with the dashes, caps and arrowheads of its topmost shown stroke, or of its topmost stroke when all are hidden (a new stroke above the fills when it has none; none leaves one stroke of none, or no stroke where the edge had none), and its fills stay as they are; when every edge it reaches already has only that one stroke (at any width for none), nothing changes (no undo step, and the recent colors stay as they are) → {group, edge, count (edges reached)}",
+            "{group: id (one that is hidden, locked or on a locked artboard is refused), point: [x,y], color?|swatch?|pattern?|gradient?|none? (as paint.setStroke, each edge placing a gradient on its own bounds, grown by half the width; `gradient` with `dither` is refused and dithered gradient swatches are accepted; default: current stroke), width?: pt (0 to 1000; default: current weight), tolerance?: pt 0..1000 (4), points?: [[x,y]…] (a drag polyline starting at point; 1 to 4096 finite canvas points; also paints every edge of the group, hidden edges skipped, that the polyline crosses or comes within 0.0001 pt of), continuation?: [[[x,y]…]…] (further path chunks of 1 to 4096 finite canvas points each; each starts at the preceding chunk's last point; requires points), scope?: \"one\" (default: the edge alone) | \"connected\" (a double-click: also each edge joined to it, end to end, through edges that draw with stroke paint match) | \"samePaint\" (a triple-click: also every edge of the group that draws with stroke paint match; \"connected\" and \"samePaint\" are refused with points), match?: paint (as the document stores it; where a gradient or pattern lies is not compared; scope connected or samePaint only; default: the stroke paint the edge draws with; an edge draws with the paint of its topmost stroke that is shown, with paint, above 0 pt and not fully transparent, and with none when the edge is fully transparent or has no such stroke), through?: [id…] (scope connected only; at most 4096 of the group's edges, each given once, counted as drawing with stroke paint match whatever they draw with, such as another edge a double-click's clicks painted; a hidden edge among them is skipped, and any other id is an error), patternMatrix?: [a,b,c,d,e,f], tint?: 0..100, keepModel?: bool (all three as paint.setFill), outline?: bool (false; true: the view is in outline, where clipping masks hide nothing except on template layers, which the view still draws with their masks)} paint the edge nearest point, skipping hidden edges, the parts of edges that the clipping masks around the group hide, and the drag where they hide it: each edge reached has its strokes replaced by one stroke with the paint and width, shown, fully opaque and blending normally, in the place of its topmost stroke and with the dashes, caps and arrowheads of its topmost shown stroke, or of its topmost stroke when all are hidden (a new stroke above the fills when it has none; none leaves one stroke of none, or no stroke where the edge had none), and its fills stay as they are; when every edge it reaches already has only that one stroke (at any width for none), nothing changes (no undo step, and the recent colors stay as they are) → {group, edge, count (edges reached)}",
             has_doc,
             lp_stroke_edge
         ),
@@ -479,32 +479,59 @@ enum UnitPart {
 /// Clipping path `mask`, showing its fills (`shown.0`) and its strokes (`shown.1`) or not, that clips to the
 /// same region. In a group of the pieces that a clipping path paints ([`vectorcraft_doc::NodeExtras::clip_pieces`])
 /// each piece shows them or not. Art that paints nothing as a clipping path, such as any other group, stays
-/// as it is.
-fn mask_showing(mask: &Node, shown: (bool, bool)) -> Node {
+/// as it is. `around`: the effects on the clip group and on what it is in.
+fn mask_showing(mask: &Node, shown: (bool, bool), around: Around) -> Node {
     match &mask.kind {
-        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => piece_showing(mask, shown, Around::default()),
-        NodeKind::Group { clip: false, .. } if mask.extras().clip_pieces => piece_showing(mask, shown, Around::default()),
+        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => piece_showing(mask, shown, around),
+        NodeKind::Group { clip: false, .. } if mask.extras().clip_pieces => piece_showing(mask, shown, around),
         _ => mask.clone(),
     }
 }
 
-/// The effects on the groups around a piece of a clipping path.
+/// The effects on the groups around a clipping path or a piece of one.
 #[derive(Clone, Copy, Default)]
 struct Around {
     /// A geometry effect, which can take the widths of the strokes.
     reshaped: bool,
     /// A Pathfinder effect, which can leave out what has no fill.
     cut: bool,
+    /// A plug-in effect, which is given the paint of the fills and strokes and the widths of the strokes.
+    plugin: bool,
+    /// A Warp or Twist effect that measures the strokes that show ([`measures_strokes`]).
+    measured: bool,
+}
+
+impl Around {
+    /// These and the geometry effects on `n`, a group or layer around the clipping path or a piece of it.
+    fn and_on(self, n: &Node) -> Self {
+        use vectorcraft_render::effects::{has_geometry, has_plugin_effect};
+
+        let effects = &n.appearance.effects;
+        Self {
+            reshaped: self.reshaped || has_geometry(effects),
+            cut: self.cut,
+            plugin: self.plugin || has_plugin_effect(n),
+            measured: self.measured || measures_strokes(effects),
+        }
+    }
+}
+
+/// Is there a visible Warp or Twist among `effects` that measures a path with its strokes?
+fn measures_strokes(effects: &[vectorcraft_doc::Effect]) -> bool {
+    use vectorcraft_render::effects::{STROKE_BOUNDS, takes_stroke_bounds};
+
+    effects.iter().any(|e| e.visible && takes_stroke_bounds(&e.id) && vectorcraft_doc::random_transform::flag(&e.params, STROKE_BOUNDS, false))
 }
 
 /// [`mask_showing`] for `piece`, a clipping path that paints or a piece of one. When an effect of a fill or
-/// stroke or of a group around a path takes part in the region, the path's fills and strokes not shown stay
-/// in it without painting. The type path of type goes with the fills, as both paint behind the clipped art.
+/// stroke or of a group around a path, or a plug-in effect of the path, takes part in the region, the path's
+/// fills and strokes not shown stay in it without painting. The type path of type goes with the fills, as both
+/// paint behind the clipped art.
 fn piece_showing(piece: &Node, shown: (bool, bool), around: Around) -> Node {
-    use vectorcraft_render::effects::{has_geometry, has_pathfinder};
+    use vectorcraft_render::effects::{has_geometry, has_pathfinder, has_plugin_effect};
 
     if matches!(piece.kind, NodeKind::Group { clip: false, .. }) {
-        let around = Around { reshaped: around.reshaped || has_geometry(&piece.appearance.effects), cut: around.cut || has_pathfinder(piece) };
+        let around = Around { cut: around.cut || has_pathfinder(piece), ..around.and_on(piece) };
         let mut n = piece.clone();
         for child in n.children_mut().into_iter().flatten() {
             *child = Arc::new(piece_showing(child, shown, around));
@@ -512,10 +539,12 @@ fn piece_showing(piece: &Node, shown: (bool, bool), around: Around) -> Node {
         return n;
     }
     let is_path = matches!(piece.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-    if is_path && (around.reshaped || around.cut || piece.appearance.items.iter().any(|i| has_geometry(i.effects()))) {
+    let measured = around.measured || measures_strokes(&piece.appearance.effects);
+    let around = Around { measured, plugin: around.plugin || has_plugin_effect(piece), ..around };
+    if is_path && (around.reshaped || around.cut || around.plugin || piece.appearance.items.iter().any(|i| has_geometry(i.effects()))) {
         let mut n = piece.clone();
         for item in n.appearance.items.iter_mut().filter(|i| !if i.is_fill() { shown.0 } else { shown.1 }) {
-            stop_painting(item, around.cut);
+            stop_painting(item, around);
         }
         return n;
     }
@@ -534,23 +563,29 @@ fn piece_showing(piece: &Node, shown: (bool, bool), around: Around) -> Node {
 }
 
 /// Make `item` of a clipping path paint nothing and keep its part in the region. A stroke is hidden with
-/// its paint and width, which an Outline Stroke, Warp or Twist effect takes. With `cut`, a fill keeps its
-/// paint at 0% opacity, as Pathfinder's Remove Unpainted Artwork leaves out what has no visible fill.
-fn stop_painting(item: &mut AppearanceItem, cut: bool) {
+/// its paint and width, which an Outline Stroke effect takes, and marked for a Warp or Twist that measures
+/// the strokes that show. Without such an effect it has no mark, which would keep it in what the fills paint
+/// ([`Node::only_fills`]) and give it to a plug-in effect there. With `around.cut`, a fill keeps its paint at
+/// 0% opacity, as Pathfinder's Remove Unpainted Artwork leaves out what has no visible fill. With
+/// `around.plugin`, a fill is hidden with its paint, which a plug-in effect is given.
+fn stop_painting(item: &mut AppearanceItem, around: Around) {
+    let measured = around.measured || measures_strokes(item.effects());
     *item.overprint_mut() = false;
     item.effects_mut().retain(|e| vectorcraft_render::effects::is_geometry(&e.id));
     match item {
         AppearanceItem::Fill(f) => {
             f.plate_source = None;
-            if cut {
+            if around.cut {
                 f.opacity = 0.0;
+            } else if around.plugin {
+                f.visible = false;
             } else {
                 f.paint = Paint::None;
             }
         }
         AppearanceItem::Stroke(s) => {
             s.plate_source = None;
-            s.measure_in_clip_fill |= s.visible;
+            s.measure_in_clip_fill |= measured && s.visible && s.opacity > 0.0 && s.width > 0.0 && !s.paint.is_none();
             s.visible = false;
         }
     }
@@ -559,8 +594,9 @@ fn stop_painting(item: &mut AppearanceItem, cut: bool) {
 /// Copies of the members `kept`, next to each other in paint order, that show as they do now: those of
 /// one clip group are together in one copy of it, with its clipping path but without the other members.
 /// Only the groups in their lines from `depth` on count. `paints`: whether the copy of a clip group shows
-/// its clipping path's fills, and its strokes. The copies have the ids of the originals.
-fn clipped_copies(d: &Document, kept: &[Kept], depth: usize, paints: &dyn Fn(NodeId) -> (bool, bool)) -> Vec<Node> {
+/// its clipping path's fills, and its strokes. `around`: the effects on what the copies go into. The copies
+/// have the ids of the originals.
+fn clipped_copies(d: &Document, kept: &[Kept], depth: usize, paints: &dyn Fn(NodeId) -> (bool, bool), around: Around) -> Vec<Node> {
     let mut out = vec![];
     let mut left = kept;
     while let Some(first) = left.first() {
@@ -576,13 +612,14 @@ fn clipped_copies(d: &Document, kept: &[Kept], depth: usize, paints: &dyn Fn(Nod
         // The clipping path stays among the members where it is.
         let mask_at = group.clipping_path_index().unwrap_or(0);
         let shown = paints(group.id);
+        let inside = around.and_on(&group);
         if let Some(children) = group.children_mut() {
             let below: HashSet<NodeId> = children.iter().take(mask_at).map(|c| c.id).collect();
             let (before, after) = own.split_at(own.iter().take_while(|m| below.contains(m.line.get(at + 1).unwrap_or(&m.node.id))).count());
-            let mask = children.get(mask_at).map(|mask| mask_showing(mask, shown));
-            let mut copies = clipped_copies(d, before, at + 1, paints);
+            let mask = children.get(mask_at).map(|mask| mask_showing(mask, shown, inside));
+            let mut copies = clipped_copies(d, before, at + 1, paints, inside);
             copies.extend(mask);
-            copies.extend(clipped_copies(d, after, at + 1, paints));
+            copies.extend(clipped_copies(d, after, at + 1, paints, inside));
             *children = copies.into_iter().map(Arc::new).collect();
         }
         out.push(group);
@@ -627,16 +664,29 @@ fn unit_contents(d: &mut Document, unit: NodeId, lists: Vec<(NodeId, Option<Vec<
             runs.entry(*g).or_insert((k, k)).1 = k;
         }
     }
-    let mut out = vec![];
+    // The unit's own effects go with it, and those of what it is in stay around the copies.
+    let above = d.ancestry(unit).unwrap_or_default();
+    let around = above.iter().filter(|a| **a != unit).filter_map(|a| d.node(*a)).fold(Around::default(), Around::and_on);
+    // The members that stay are copied together, so a connector stays attached to one in another part.
+    // `order`: what each part made, and how many of the copies are its.
+    let mut stay: Vec<Arc<Node>> = vec![];
+    let mut order = vec![];
     for (k, part) in parts.into_iter().enumerate() {
         match part {
-            UnitPart::Made(list) => out.extend(list),
+            UnitPart::Made(list) => order.push((list, 0)),
             UnitPart::Kept(kept) => {
                 let paints = |g: NodeId| runs.get(&g).map_or((true, true), |(first, last)| (*first == k, *last == k));
-                let copies = clipped_copies(d, &kept, 0, &paints);
-                out.extend(copies.iter().map(|n| d.reid(n)));
+                let copies = clipped_copies(d, &kept, 0, &paints, around);
+                order.push((vec![], copies.len()));
+                stay.extend(copies.into_iter().map(Arc::new));
             }
         }
+    }
+    let mut copies = d.reid_connector_parts(&stay).into_iter();
+    let mut out = vec![];
+    for (made, count) in order {
+        out.extend(made);
+        out.extend(copies.by_ref().take(count));
     }
     out
 }
@@ -1211,7 +1261,7 @@ mod tests {
             let region = |n: &Node| vectorcraft_render::effects::clip_outline(n).unwrap().0.bounding_box();
             assert!((region(&mask).x0 - 30.0).abs() < 1e-6, "the effect grows the region: {:?}", region(&mask));
             for shown in [(true, true), (true, false), (false, true), (false, false)] {
-                let copy = mask_showing(&mask, shown);
+                let copy = mask_showing(&mask, shown, Around::default());
                 assert_eq!((copy.appearance.has_drawn_fill(), copy.appearance.has_drawn_stroke()), shown, "effect on {effect_on}");
                 assert!((region(&copy).x0 - 30.0).abs() < 1e-6, "effect on {effect_on}, {shown:?}: {:?}", region(&copy));
             }
@@ -1263,7 +1313,7 @@ mod tests {
         ];
         for (what, mask, left, right) in masks {
             for shown in SHOWN {
-                let copy = mask_showing(mask, shown);
+                let copy = mask_showing(mask, shown, Around::default());
                 let paint = copy.clip_paint();
                 let paints = (drawn(paint.fill, Appearance::has_drawn_fill), drawn(paint.stroke, Appearance::has_drawn_stroke));
                 assert_eq!(paints, shown, "{what}");
@@ -1271,7 +1321,205 @@ mod tests {
                 assert!((b.x0 - left).abs() < 0.05 && (b.x1 - right).abs() < 0.05, "{what}, {shown:?}: {b:?}");
             }
         }
-        assert_eq!(mask_showing(&plain, (false, true)), plain);
+        assert_eq!(mask_showing(&plain, (false, true), Around::default()), plain);
+    }
+
+    /// A clipping path that a plug-in effect reshapes by its fills and strokes, with the effect on the path or
+    /// on the group of its pieces, clips to the same region whichever of them its copy shows. What the copy
+    /// paints has the shape that it has in the clipping path. A plug-in on the path is given the hidden rows
+    /// too, so it draws the shape of the region. One on the group is given the fills without the strokes and the
+    /// strokes without the fills. The plug-in draws `large` when it is given what it looks for, a fill with a
+    /// paint or a stroke, and `small` when not.
+    #[test]
+    fn a_plug_in_effect_of_a_clipping_path_is_given_the_fills_and_strokes_that_its_copy_hides() {
+        use kurbo::Shape as _;
+        use vectorcraft_plugins::{registry, wat as tpl};
+
+        let square = |side: f64| craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side));
+        let output = |side: f64| json!({"objects": [{"path": square(side)}]}).to_string();
+        let (large, small) = (output(80.0), output(20.0));
+        let region = |n: &Node| vectorcraft_render::effects::clip_outline(n).unwrap().0.bounding_box().width();
+        // The plug-ins, and how wide what the fills and what the strokes of the pieces paint is.
+        let cases = [("test.engine.clipcopyfills", r#""fills":[{"#, [80.0, 20.0]), ("test.engine.clipcopystrokes", r#""strokes":[{"#, [20.0, 80.0])];
+        for (id, needle, [fills, strokes]) in cases {
+            let module = tpl::when_given_else(&tpl::manifest(id, "effect", "{}"), tpl::Given::Input, needle, &large, &small);
+            registry::install_bytes(&wat::parse_str(module).unwrap()).unwrap();
+            let effect = vectorcraft_doc::Effect { id: format!("plugin.{id}"), params: json!({}), visible: true };
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 6.0);
+            let plain = Node::path(NodeId(1), square(50.0), look);
+            let mut path = plain.clone();
+            path.appearance.effects.push(effect.clone());
+            path.set_clipping_path(true);
+            let mut pieces = Node::group(NodeId(2), vec![Arc::new(plain)]);
+            pieces.extras_mut().clip_pieces = true;
+            pieces.appearance.effects.push(effect);
+            for (what, mask, [fills, strokes]) in [("path", &path, [80.0, 80.0]), ("pieces", &pieces, [fills, strokes])] {
+                assert!((region(mask) - 80.0).abs() < 1e-6, "{id}, {what}: the plug-in is given the paint: {}", region(mask));
+                for shown in SHOWN {
+                    let copy = mask_showing(mask, shown, Around::default());
+                    assert!((region(&copy) - 80.0).abs() < 1e-6, "{id}, {what}, {shown:?}: {}", region(&copy));
+                    let paint = copy.clip_paint();
+                    let painted = [paint.fill, paint.stroke].map(|part| part.map(|n| region(&n).round()));
+                    assert_eq!(painted, [shown.0.then_some(fills), shown.1.then_some(strokes)], "{id}, {what}, {shown:?}");
+                }
+            }
+            registry::remove(id);
+        }
+    }
+
+    /// The copies of a clip group that go on both sides of a new shape clip to the same region when a plug-in
+    /// effect of the clip group, or of a group around the Shaper group, takes the clipping path's stroke. Only
+    /// the upper copy shows that stroke.
+    #[test]
+    fn a_plug_in_effect_around_a_clipping_path_is_given_the_stroke_that_its_copy_hides() {
+        use kurbo::Shape as _;
+        use vectorcraft_plugins::{registry, wat as tpl};
+
+        let square = |side: f64| craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side));
+        let output = |side: f64| json!({"objects": [{"path": square(side)}]}).to_string();
+        let id = "test.engine.clipcopyaround";
+        let module = tpl::when_given_else(&tpl::manifest(id, "effect", "{}"), tpl::Given::Input, r#""strokes":[{"#, &output(80.0), &output(20.0));
+        registry::install_bytes(&wat::parse_str(module).unwrap()).unwrap();
+        let effect = vectorcraft_doc::Effect { id: format!("plugin.{id}"), params: json!({}), visible: true };
+        for on_clip_group in [true, false] {
+            let mut d = Document::new(400.0, 400.0);
+            let mut path = |fill: Paint| Node::path(d.alloc_id(), square(50.0), Appearance::basic(fill, Paint::solid(Color::BLACK), 6.0));
+            let [source, low, mid, high, made] = std::array::from_fn(|_| path(Paint::None));
+            let mut mask = path(Paint::solid(Color::BLACK));
+            mask.set_clipping_path(true);
+            let (low_id, mid_id, high_id) = (low.id, mid.id, high.id);
+            let children = [mask, low, mid, high].map(Arc::new).to_vec();
+            let mut clip = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+            if on_clip_group {
+                clip.appearance.effects.push(effect.clone());
+            }
+            let mut shaper = Node::group(d.alloc_id(), vec![Arc::new(source), Arc::new(clip)]);
+            shaper.extras_mut().shaper = Some(Box::default());
+            let unit = shaper.id;
+            let mut outer = Node::group(d.alloc_id(), vec![Arc::new(shaper)]);
+            if !on_clip_group {
+                outer.appearance.effects.push(effect.clone());
+            }
+            let mut around = outer.clone();
+            let layer = d.default_layer();
+            d.insert(layer, usize::MAX, outer).unwrap();
+            let parted = unit_contents(&mut d, unit, vec![(low_id, None), (mid_id, Some(vec![made])), (high_id, None)]);
+            let mut found = vec![];
+            for copy in parted.into_iter().filter(Node::clips) {
+                let look = &copy.clipping_path().unwrap().appearance;
+                let shown = (look.has_drawn_fill(), look.has_drawn_stroke());
+                // The art of the copy with the effect around it.
+                let art = if on_clip_group {
+                    vectorcraft_render::effects::evaluate_container(None, &copy)
+                } else {
+                    *around.children_mut().unwrap() = vec![Arc::new(copy)];
+                    vectorcraft_render::effects::evaluate_container(None, &around)
+                };
+                let mut region = None;
+                art.unwrap().walk(&mut |n| {
+                    if let Some(mask) = n.clipping_path() {
+                        region = vectorcraft_render::effects::clip_outline(mask).map(|r| r.0.bounding_box().width().round());
+                    }
+                });
+                found.push((shown, region));
+            }
+            assert_eq!(found, [((true, false), Some(80.0)), ((false, true), Some(80.0))], "on the clip group: {on_clip_group}");
+        }
+        registry::remove(id);
+    }
+
+    /// The hidden stroke of a clipping path with a plug-in effect still counts for its Warp that measures the
+    /// strokes. A plug-in that is not installed leaves the path as it is.
+    #[test]
+    fn a_warp_beside_a_plug_in_effect_measures_the_stroke_that_a_copy_hides() {
+        use kurbo::Shape as _;
+
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 30.0);
+        let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let [measured, plain] = [true, false].map(|strokes| {
+            let mut mask = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(50.0, 50.0, 150.0, 150.0)), look.clone());
+            mask.appearance.effects.push(effect("plugin.test.engine.notinstalled", json!({})));
+            mask.appearance.effects.push(effect("warp.arc", json!({"bend": 50, "version": 1, "strokeBounds": strokes})));
+            mask.set_clipping_path(true);
+            mask
+        });
+        // How far the edges of the region are from those that the measured Warp gives the clipping path.
+        let region = |n: &Node| vectorcraft_render::effects::clip_outline(n).unwrap().0.bounding_box();
+        let want = region(&measured);
+        let apart = |n: &Node| {
+            let b = region(n);
+            (b.x0 - want.x0).abs() + (b.y0 - want.y0).abs() + (b.x1 - want.x1).abs() + (b.y1 - want.y1).abs()
+        };
+        assert!(apart(&plain) > 0.1, "the stroke counts: {}", apart(&plain));
+        for shown in SHOWN {
+            let copy = mask_showing(&measured, shown, Around::default());
+            assert!(apart(&copy) < 1e-6, "{shown:?}: {}", apart(&copy));
+        }
+        // The Warp does not measure a stroke without a paint. The plug-in is given it all the same, hidden.
+        let mut unpainted = measured.clone();
+        unpainted.appearance.stroke_mut().unwrap().paint = Paint::None;
+        let strokes = [&measured, &unpainted].map(|mask| {
+            let fill = mask_showing(mask, (true, false), Around::default()).clip_paint().fill.unwrap();
+            fill.appearance.stroke().map(|s| (s.visible, s.measure_in_clip_fill))
+        });
+        assert_eq!(strokes, [Some((false, true)), Some((false, false))], "the stroke stays with the fill, measured when it paints");
+    }
+
+    /// The hidden stroke that a copy keeps for a Warp of the stroke, or of a group of clipping pieces, counts
+    /// for the region only. For the fills, a plug-in effect of the path is given the stroke hidden and not
+    /// measured, and one of the group is given no stroke, as in the clipping path.
+    #[test]
+    fn a_stroke_measured_for_the_region_stays_out_of_the_fills_under_a_plug_in_effect() {
+        let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let plugin = || effect("plugin.test.engine.notinstalled", json!({}));
+        let warp = || effect("warp.arc", json!({"bend": 50, "version": 1, "strokeBounds": true}));
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 6.0);
+        let plain = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(50.0, 50.0, 150.0, 150.0)), look);
+        let mut path = plain.clone();
+        path.appearance.effects.push(plugin());
+        path.appearance.items.iter_mut().find(|i| !i.is_fill()).unwrap().effects_mut().push(warp());
+        path.set_clipping_path(true);
+        let mut pieces = Node::group(NodeId(2), vec![Arc::new(plain)]);
+        pieces.extras_mut().clip_pieces = true;
+        pieces.appearance.effects.extend([plugin(), warp()]);
+        // How many fills, strokes and strokes measured while hidden the paths in `n` have.
+        let rows = |n: &Node| {
+            let mut found = [0; 3];
+            n.walk(&mut |n| {
+                for item in &n.appearance.items {
+                    match item {
+                        AppearanceItem::Fill(_) => found[0] += 1,
+                        AppearanceItem::Stroke(s) => {
+                            found[1] += 1;
+                            found[2] += usize::from(!s.visible && s.measure_in_clip_fill);
+                        }
+                    }
+                }
+            });
+            found
+        };
+        for (what, mask, fills) in [("path", &path, [1, 1, 0]), ("pieces", &pieces, [1, 0, 0])] {
+            assert_eq!(rows(&mask.clip_paint().fill.unwrap()), fills, "{what}: the clipping path");
+            let copy = mask_showing(mask, (true, false), Around::default());
+            assert_eq!(rows(&copy), [1, 1, 1], "{what}: the region measures the hidden stroke");
+            assert_eq!(rows(&copy.clip_paint().fill.unwrap()), fills, "{what}: the copy");
+        }
+    }
+
+    /// A geometry effect of the clip group, such as Outline Stroke, keeps the stroke that the lower copy hides.
+    #[test]
+    fn a_geometry_effect_of_a_clip_group_keeps_the_stroke_that_a_copy_hides() {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 6.0);
+        let mut mask = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), look);
+        mask.set_clipping_path(true);
+        let plain = Node::new(NodeId(2), NodeKind::Group { children: vec![Arc::new(mask.clone())], clip: true });
+        let mut outlined = plain.clone();
+        outlined.appearance.effects.push(vectorcraft_doc::Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true });
+        let strokes = [&plain, &outlined].map(|group| {
+            let copy = mask_showing(&mask, (true, false), Around::default().and_on(group));
+            copy.appearance.stroke().map(|s| (s.visible, s.width))
+        });
+        assert_eq!(strokes, [None, Some((false, 6.0))]);
     }
 
     /// The type path of clipping type, on its own or as a piece, paints with the fills and not again with
@@ -1290,7 +1538,7 @@ mod tests {
         pieces.extras_mut().clip_pieces = true;
         for mask in [&text, &pieces] {
             for shown in SHOWN {
-                let paint = mask_showing(mask, shown).clip_paint();
+                let paint = mask_showing(mask, shown, Around::default()).clip_paint();
                 let paints = (paint.background.is_some(), paint.fill.is_some(), paint.stroke.is_some());
                 assert_eq!(paints, (shown.0, shown.0, shown.1), "{:?}", mask.id);
             }
@@ -1344,5 +1592,37 @@ mod tests {
         assert_eq!(drawn(&beside[0]), (outlines(&[&low, &mask, &mid]), Some(1), true, false));
         assert_eq!(beside[1], made);
         assert_eq!(drawn(&beside[2]), (outlines(&[&mask, &high]), Some(0), false, true));
+    }
+
+    /// The members of a Shaper group that stay on both sides of something made are copied together: a
+    /// connector above it is attached to the copy of the member below it.
+    #[test]
+    fn a_connector_that_stays_is_attached_to_the_members_that_stay() {
+        use vectorcraft_doc::connector::{Binding, Connector, Port, Route};
+
+        let mut d = Document::new(400.0, 400.0);
+        let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let mut square = |x: f64| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), look.clone());
+        let [source, low, mid, high, made] = [0.0, 20.0, 40.0, 60.0, 80.0].map(&mut square);
+        let across = craft_geom::Vec2::new(1.0, 0.0);
+        let line = Route::Straight.path(Point::new(30.0, 5.0), Point::new(60.0, 5.0), across, -across);
+        let mut wire = Node::path(d.alloc_id(), line, look);
+        let end = |object: NodeId, port: Port| Some(Binding { object, port });
+        wire.extras_mut().connector =
+            Some(Connector { route: Route::Straight, start: end(low.id, Port::Right), end: end(high.id, Port::Left), keep_copied_route: false });
+        let mid_id = mid.id;
+        let originals = [low.id, high.id];
+        let mut shaper = Node::group(d.alloc_id(), [source, low, mid, wire, high].map(Arc::new).to_vec());
+        shaper.extras_mut().shaper = Some(Box::default());
+        let unit = shaper.id;
+        let layer = d.default_layer();
+        d.insert(layer, usize::MAX, shaper).unwrap();
+
+        let contents = unit_contents(&mut d, unit, vec![(mid_id, Some(vec![made.clone()]))]);
+        let [low, between, wire, high] = contents.as_slice() else { panic!("three members and what was made: {contents:?}") };
+        assert_eq!(*between, made);
+        assert!(!originals.contains(&low.id) && !originals.contains(&high.id), "{:?} and {:?} are copies", low.id, high.id);
+        let connector = wire.extras().connector.expect("a connector");
+        assert_eq!([connector.start, connector.end], [end(low.id, Port::Right), end(high.id, Port::Left)]);
     }
 }

@@ -4,7 +4,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use craft::behavior::Mixed;
 use craft::keymap::CommandRef;
+use craft::ui::contract::Role;
 use craft::ui::dialog::StackDialog;
 use craft::ui::menu::PanelRow;
 use craft::ui::runtime::commands::CommandStates;
@@ -19,6 +21,7 @@ use vectorcraft_ui_dialogs::panels::asset_export::testing::thumb_image;
 
 include!("../tests/support/panels/tests_asset_export.rs");
 
+const ARTBOARD_SIZE: &str = "Use Artboard Size";
 const SUBFOLDERS: &str = "ui.assetExport.subfolders";
 const OPEN_LOCATION: &str = "ui.assetExport.openLocation";
 
@@ -166,6 +169,7 @@ fn the_preset_menu_applies_saves_and_lists_presets() {
     save_preset_as(&mut p, "Mine");
     let mine = saved_preset(&p, "Mine");
     assert_eq!(mine["formats"], applied["formats"]);
+    assert_eq!(mine.get("artboardSize"), Some(&json!(false)), "the checkbox as the panel shows it");
     // Create Sub-folders, off after a preset that sorts by format, is saved with it.
     assert_eq!((mine.get("folders"), mine.get("subfolders")), (Some(&json!("format")), Some(&json!(false))), "{mine:?}");
     assert!(preset_checked(&p, "Mine"), "the menu checks the saved preset");
@@ -190,7 +194,6 @@ fn the_preset_menu_applies_saves_and_lists_presets() {
 #[test]
 fn save_as_preset_stays_in_the_panel_with_the_comfortable_gaps() {
     use crate::tests::panel_harness::ROOM;
-    use craft::ui::contract::Role;
     crate::theme::with_comfortable_gaps(|| {
         let (mut app, _, [a, _]) = app(true);
         app.run("assets.add", json!({"ids": [a]})).unwrap();
@@ -550,6 +553,69 @@ fn row_edits_keep_create_subfolders_on_and_a_preset_can_turn_it_off() {
     assert_eq!(check(&p, SUBFOLDERS, json!({})), Some(true));
     // The web downloads the files: the menu has no Open Location after Export.
     assert!(!has_row(&p, OPEN_LOCATION, json!({})));
+}
+
+/// Use Artboard Size is a checkbox in the panel's Export Settings, off at first and reached with the keyboard. With it
+/// on, Export writes the asset at the size of its artboard.
+#[test]
+fn the_panels_use_artboard_size_exports_at_the_artboards_size() {
+    let (mut app, log, [a, _]) = app(true);
+    app.run("assets.add", json!({"ids": [a], "name": "Badge"})).unwrap();
+    app.run("assets.settings.set", json!({"subfolders": false})).unwrap();
+    let mut p = panel(app);
+    let exported = |p: &mut Panel| {
+        p.click("Export");
+        let (name, png) = log.borrow_mut().pop().expect("a download");
+        assert_eq!(name, "Badge.png");
+        let picture = decoded(craft_image_codecs::Format::Png, &png);
+        (picture.width(), picture.height())
+    };
+    assert_eq!(p.toggled_role(ARTBOARD_SIZE, Role::CHECK_BOX), Some(Mixed::Same(false)), "off by default");
+    assert_eq!(exported(&mut p), (30, 20), "the size of the art");
+    p.click_role(ARTBOARD_SIZE, Role::CHECK_BOX);
+    p.frame();
+    assert_eq!(p.toggled_role(ARTBOARD_SIZE, Role::CHECK_BOX), Some(Mixed::Same(true)));
+    assert_eq!(settings(&p)["artboardSize"], true);
+    assert_eq!(crate::control::inspect(&p.app(), &crate::testing::ui_context())["assetExport"]["artboardSize"], true);
+    assert_eq!(exported(&mut p), (200, 100), "the size of the artboard");
+    p.focus_role(ARTBOARD_SIZE, Role::CHECK_BOX);
+    p.key(egui::Key::Space, egui::Modifiers::NONE);
+    p.frame();
+    assert_eq!(settings(&p)["artboardSize"], false, "Space turns it off again");
+}
+
+/// The panel, its menu and Export for Screens show one saved value of Use Artboard Size.
+#[test]
+fn the_panel_its_menu_and_the_dialog_share_use_artboard_size() {
+    const ROW: &str = "ui.assetExport.artboardSize";
+    let (mut app, _, [a, _]) = app(true);
+    app.run("assets.add", json!({"ids": [a]})).unwrap();
+    let mut p = panel(app);
+    assert!(has_row(&p, ROW, Value::Null), "the panel menu lists it");
+    assert_eq!(check(&p, ROW, json!({})), Some(false));
+    run(&p, ROW, json!({}));
+    p.frame();
+    assert_eq!(check(&p, ROW, json!({})), Some(true));
+    assert_eq!(p.toggled_role(ARTBOARD_SIZE, Role::CHECK_BOX), Some(Mixed::Same(true)));
+    // Set without other settings, it leaves Create Sub-folders on.
+    assert_eq!(check(&p, SUBFOLDERS, json!({})), Some(true));
+    run(&p, "file.exportForScreens", json!({}));
+    assert_eq!(screens(&p.app()).unwrap()["artboardSize"], true);
+    assert!(close_screens(&p, false));
+}
+
+/// Use Artboard Size is a setting of pictures: with 3D assets alone it is off, in the panel and in its menu.
+#[test]
+fn use_artboard_size_is_off_with_3d_assets_alone() {
+    let (mut app, _, [a, _]) = app(true);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+    app.run("assets.add3D", json!({"ids": [a]})).unwrap();
+    let p = panel(app);
+    assert!(!p.enabled_role(ARTBOARD_SIZE, Role::CHECK_BOX));
+    let refused = p.app().run("ui.assetExport.artboardSize", json!({})).unwrap_err();
+    assert_eq!(refused, crate::panels::asset_export::only_3d_reason());
+    assert!(settings(&p).get("artboardSize").is_none());
 }
 
 /// Format Settings… in the panel menu opens Export for Screens on its Assets tab, showing the
@@ -967,6 +1033,36 @@ fn a_cmyk_assets_tile_shows_translucent_art_as_the_page_does() {
     let off = (0..4).map(|i| got[i].abs_diff(page[i])).max();
     assert!(off <= Some(1), "{got:?} vs the page's {page:?}");
     assert_eq!(image.pixels[0], egui::Color32::WHITE, "the paper around the art");
+}
+
+/// A layer's picture leaves out its template sublayers, as the layer's files do, and is fitted to the rest.
+#[test]
+fn a_layers_picture_leaves_out_its_template_sublayers() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeKind};
+    let mut doc = Document::new(100.0, 100.0);
+    let square = |doc: &mut Document, r| {
+        Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(r), Appearance::basic(Paint::solid(Color::gray(1.0)), Paint::None, 0.0))
+    };
+    let layer = doc.layers[0].id;
+    let art = square(&mut doc, craft_geom::Rect::new(10.0, 10.0, 20.0, 20.0));
+    doc.insert(Some(layer), 0, art).unwrap();
+    let picture = |doc: &Document| {
+        let mut r = vectorcraft_render::Renderer::new();
+        thumb_image(&mut r, doc, &[doc.node(layer).unwrap()], 40).expect("the square draws").pixels
+    };
+    let alone = picture(&doc);
+    for template in [false, true] {
+        let mut sublayer = Node::layer(doc.alloc_id(), "Guide art", LayerColor::Preset(0));
+        if let NodeKind::Layer { template: is_template, .. } = &mut sublayer.kind {
+            *is_template = template;
+        }
+        let (id, wide) = (sublayer.id, square(&mut doc, craft_geom::Rect::new(0.0, 0.0, 100.0, 5.0)));
+        let mut with = doc.clone();
+        with.insert(Some(layer), 0, sublayer).unwrap();
+        with.insert(Some(id), 0, wide).unwrap();
+        assert_eq!(picture(&with) == alone, template, "template {template}");
+    }
 }
 
 /// Mixed exports defer picture encoding as well as writes, and cancellation can stop the batch.

@@ -9,11 +9,13 @@
 pub mod appearance;
 pub mod arrow;
 mod art_bounds;
+mod art_trees;
 pub mod stroke_geometry;
 pub use art_bounds::KeptArtBounds;
 #[cfg(any(test, feature = "visual-box-count"))]
 #[doc(hidden)]
 pub use art_bounds::visual_boxes_measured;
+pub use art_trees::{ArtTrees, same_art_exactly};
 pub mod assets;
 pub mod blend;
 pub mod brush_room;
@@ -52,23 +54,24 @@ pub mod symbol_overrides;
 mod symbol_pixel_aligned;
 mod symbol_registration;
 mod symbol_variants;
-pub use inline::{InlineBounds, InlineMeasured, InlinePass, InlinePlacement, MAX_INLINE_DEPTH, SYMBOL_HALF, SYMBOL_SIZES};
+pub use inline::{InlineBounds, InlineMeasured, InlinePass, InlinePlacement, MAX_INLINE_DEPTH, SYMBOL_HALF, SYMBOL_SIZES, name_symbol_copy};
 pub use shared::Shared;
 pub use symbol_export_type::{SYMBOL_EXPORT_TYPE, SymbolExportType};
 pub use symbol_nine_slice::{
-    DrawsMappedSymbols, EditedNineSlice, InstancePieces, MAX_GUIDE_FRACTION, MAX_SLICE_GROWTH, MIN_CENTER_BAND, NineSliceGuide, NineSliceMap,
-    PAINTED_EFFECTS, SYMBOL_NINE_SLICE, SymbolNineSlice, charge_symbol_art, keeps_slices, set_draws_mapped_symbols,
+    CornerPieces, DrawsMappedSymbols, EditedNineSlice, InstancePieces, MAX_GUIDE_FRACTION, MAX_SLICE_GROWTH, MIN_CENTER_BAND, NineSliceGuide,
+    NineSliceMap, PAINTED_EFFECTS, SYMBOL_NINE_SLICE, SliceCell, SymbolNineSlice, charge_symbol_art, keeps_slices, set_draws_mapped_symbols,
 };
 pub use symbol_overrides::SymbolOverride;
 pub use symbol_pixel_aligned::SYMBOL_PIXEL_ALIGNED;
 pub use symbol_registration::{SYMBOL_REGISTRATION, SymbolRegistration};
 pub use symbol_variants::{
-    SYMBOL_VARIANTS, SymbolSwap, SymbolVariant, VariantBases, VariantLookup, art_symbol_references, name_template_sources, name_template_sources_in,
+    SYMBOL_VARIANTS, SymbolSwap, SymbolVariant, VariantBases, VariantLookup, art_symbol_references, name_template_sources_in,
+    name_template_sources_in_with, name_template_sources_with,
 };
 pub mod action_studio;
 pub mod links;
 pub mod live;
-pub use action_studio::{ActionStudio, LiveEntry, LiveGroup, LiveNode, Lock, RecordedEntry};
+pub use action_studio::{ActionStudio, LiveEntry, LiveGroup, LiveNode, Lock, MadeArt, RecordedEntry};
 pub mod live_paint;
 pub mod lost;
 pub mod marks;
@@ -83,6 +86,7 @@ pub mod objects_on_path;
 pub mod open_fills;
 pub mod orient;
 pub mod overprint;
+pub mod path_outline;
 pub mod pattern;
 pub mod perspective;
 mod pixels;
@@ -135,20 +139,21 @@ pub use stored_brush::find_stored_brush;
 pub mod style_libs;
 pub mod swatches;
 mod symbols;
-pub use symbols::{ArtChange, BrushReach, EmptyInstances, SymbolBoxes, without_hidden_members};
+pub use symbols::{ArtChange, BrushReach, EmptyInstances, SymbolBoxes, SymbolIndex, SymbolState, without_hidden_members};
 #[cfg(any(test, feature = "symbol-read-count"))]
 #[doc(hidden)]
 pub use symbols::{art_boxes_measured, symbols_read};
 pub mod text;
 mod tiff_page;
 pub mod tiff_parts;
+pub mod tile_overprint;
 pub mod trace;
 pub mod twist;
 pub mod variables;
 pub mod xml_id;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// `skip_serializing_if` predicates: fields equal to their serde default are not written.
 pub(crate) mod skip;
@@ -183,8 +188,9 @@ pub use node::Knockout;
 pub use node::changed_nodes;
 pub use node::ellipse_arc_with_anchors;
 pub use node::{
-    BentType, ClipPaintBounds, Clipped, Extras, ExtrasMut, ImageMarks, ImageObject, LAYER_COLORS, LayerColor, LiveShape, MaskId, Node, NodeExtras,
-    NodeId, NodeKind, OpacityMask, ShapeSource, WovenPart, clipping_path_in, split_clipping_path,
+    BentType, ChangedMasks, ClipPaintBounds, Clipped, Extras, ExtrasMut, HiddenTextPaint, ImageMarks, ImageObject, LAYER_COLORS, LayerColor,
+    LiveShape, MaskId, Node, NodeExtras, NodeId, NodeKind, OpacityMask, ShapeSource, SnappedArt, TransformedMasks, WovenPart, clipping_path_in,
+    split_clipping_path,
 };
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use node::{RepeaterExtent, Scaling};
@@ -253,7 +259,7 @@ pub use guides::{GridPrefs, Guide, RulerMode};
 use limits::MAX_NEXT_ID;
 pub use limits::{DRAWING_AREA_HALF, DRAWING_AREA_SIDE, DocError, FORMAT_VERSION, LARGE_CANVAS_HALF, LARGE_CANVAS_SIDE, MAX_COORD};
 pub use records::{ImageBlob, MaskEdit, NewArtIds, SavedSelection, SavedView, SvgFilter, Symbol, SymbolEdit, TypeMeasured};
-pub use stored_art::{CopiedArtIds, StoredPlace, StoredRoot, comparable_art};
+pub use stored_art::{CopiedArtIds, StoredPlace, StoredRoot, comparable_art, numbered_by_place};
 pub use units::{ColorMode, Unit, arithmetic_signs, ascii_digits, ascii_digits_one_number, decimal_point, finite_in_every_unit, parse_number};
 
 /// The emitted identifier for a native object after an SVG Source ID edit.
@@ -273,12 +279,17 @@ pub struct BrushPlate {
     postscript: bool,
     /// Made by [`Self::drawn`].
     drawn: bool,
+    /// The keys of the copies of placed files whose art overprints, by those of the files
+    /// ([`Self::with_overprinting_files`]).
+    overprinting_files: Arc<BTreeMap<String, String>>,
 }
 
 struct BrushPlateData {
     convert: Box<dyn Fn(&mut Node) + Send + Sync>,
     discard_white: Option<overprint::DiscardWhite>,
     symbols: BTreeMap<String, Arc<Node>>,
+    /// The names of the symbols that [`BrushPlate::repaints_with_pattern`] looks for.
+    pattern_repaints: OnceLock<BTreeSet<String>>,
 }
 
 impl BrushPlate {
@@ -293,8 +304,22 @@ impl BrushPlate {
         discard_white: Option<overprint::DiscardWhite>,
         symbols: BTreeMap<String, Arc<Node>>,
     ) -> Self {
-        let data = BrushPlateData { convert: Box::new(convert), discard_white, symbols };
-        Self { data: Arc::new(data), spot_ink: false, postscript: false, drawn: false }
+        let data = BrushPlateData { convert: Box::new(convert), discard_white, symbols, pattern_repaints: OnceLock::new() };
+        Self { data: Arc::new(data), spot_ink: false, postscript: false, drawn: false, overprinting_files: Arc::default() }
+    }
+
+    /// The same with `files`, the keys of copies of placed files whose fills, strokes and type are set to
+    /// overprint, by those of the files. An overprinting brush stamps the copies
+    /// ([`Self::overprinting_file`]).
+    #[must_use]
+    pub fn with_overprinting_files(self, files: BTreeMap<String, String>) -> Self {
+        Self { overprinting_files: Arc::new(files), ..self }
+    }
+
+    /// The key of the copy of the placed file under `key` whose art overprints
+    /// ([`Self::with_overprinting_files`]).
+    pub fn overprinting_file(&self, key: &str) -> Option<&str> {
+        self.overprinting_files.get(key).map(String::as_str)
     }
 
     /// The same for a spot ink's plate when `spot_ink`: brush art blends on it with the modes the
@@ -317,14 +342,23 @@ impl BrushPlate {
         !self.data.symbols.is_empty()
     }
 
+    /// Whether symbol instance `n`, or an instance at any depth in the art of its symbol, gives its
+    /// symbol's art a pattern. The pattern overprints where the paint it replaces does.
+    pub fn repaints_with_pattern(&self, n: &Node) -> bool {
+        let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return false };
+        let symbols = || self.data.symbols.iter().map(|(name, art)| (name.as_str(), art.as_ref()));
+        swatches::overrides_with_pattern(n)
+            || self.data.pattern_repaints.get_or_init(|| swatches::symbols_repainted_with_patterns(symbols())).contains(symbol)
+    }
+
     /// Keep a converter for brush artwork drawn on PostScript plates.
     pub fn postscript(
         convert: impl Fn(&mut Node) + Send + Sync + 'static,
         discard_white: overprint::DiscardWhite,
         symbols: BTreeMap<String, Arc<Node>>,
     ) -> Self {
-        let data = BrushPlateData { convert: Box::new(convert), discard_white: Some(discard_white), symbols };
-        Self { data: Arc::new(data), spot_ink: false, postscript: true, drawn: false }
+        let data = BrushPlateData { convert: Box::new(convert), discard_white: Some(discard_white), symbols, pattern_repaints: OnceLock::new() };
+        Self { data: Arc::new(data), spot_ink: false, postscript: true, drawn: false, overprinting_files: Arc::default() }
     }
 
     /// Whether the plate goes to a PostScript writer, which marks overprinting art itself.
@@ -367,7 +401,9 @@ impl std::fmt::Debug for BrushPlate {
 
 impl PartialEq for BrushPlate {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.data, &other.data) && (self.spot_ink, self.postscript, self.drawn) == (other.spot_ink, other.postscript, other.drawn)
+        Arc::ptr_eq(&self.data, &other.data)
+            && (self.spot_ink, self.postscript, self.drawn) == (other.spot_ink, other.postscript, other.drawn)
+            && self.overprinting_files == other.overprinting_files
     }
 }
 

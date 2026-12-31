@@ -50,9 +50,8 @@ use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::{Document, NodeId, NodeKind, Selection};
 use vectorcraft_tools::{PaintDefaults, Tool};
 
-pub use cmd::FONT_REFLOW_SELECTION_WARNING;
 pub use cmd::clipboard::{Clipboard, SourceLayer};
-pub use cmd::create::{constrain_click, ease_arc_ends};
+pub use cmd::create::{DRAW_INSIDE_NEEDS_TARGET, constrain_click, draw_inside_target, ease_arc_ends};
 pub use cmd::distortcmds::{perspective_click, width_point_pair};
 pub use cmd::flare::flare_settings;
 pub use cmd::gradient::{GradientEditPaints, GradientSelections, StopOwner};
@@ -68,6 +67,7 @@ pub use cmd::textwrap::TEXT_WRAP_OFFSET_RANGE;
 pub use cmd::typecmd::can_create_outlines;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use cmd::{EyedropperOptions, PathfinderOptions};
+pub use cmd::{FONT_REFLOW_SELECTION_WARNING, KEPT_SHAPES, NOT_WRAPPED_AGAIN};
 pub use craft_pathops::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, simplify_level_tolerance};
 pub use interaction::{ARTBOARD_OFF_DRAWING_AREA_ERR, OFF_DRAWING_AREA_ERR};
 pub use journal::Journal;
@@ -152,6 +152,8 @@ pub struct Session {
     /// EMF of the copied objects and, for simple paths, the Windows legacy vector format.
     /// Off by default.
     pub clipboard_metafile: bool,
+    /// The paper a first print starts on when none was kept ([`Session::use_print_region`]); not saved.
+    pub(crate) region_paper: vectorcraft_pdf::Media,
     /// Executed commands (for actions and debugging), the most recent ones kept ([`Journal`]).
     pub journal: Journal,
     /// About the most memory the undo steps of all the open documents may keep together
@@ -182,6 +184,8 @@ pub struct Session {
     /// Pointer and key input that came while the tool computed an edit on another thread, each with
     /// its number and view, made in order once the edit is applied.
     held_input: std::collections::VecDeque<(u64, tooling::HeldInput, ViewInfo)>,
+    /// Where the pointer went with the button up after the held input, whose replay moves the hover.
+    held_hover: Option<tooling::HeldHover>,
     /// The number the next pointer or key event handed to the session gets.
     input_count: u64,
     /// The number of the event whose handling started the edit the tool is computing.
@@ -296,7 +300,7 @@ pub struct Session {
     pub(crate) appearance_item_writes: u64,
     /// What the Eyedropper picked up last (`appearance.copyFrom`): an Alt-click with nothing
     /// selected puts it on the object clicked (#4382). Not saved.
-    pub(crate) eyedropper_sample: Option<Arc<vectorcraft_doc::Node>>,
+    pub(crate) eyedropper_sample: Option<cmd::appearance::Sample>,
     /// The last solid colour applied (the toolbar's Color button; `,` applies it again).
     pub last_solid: Color,
     /// The last gradient applied (the toolbar's Gradient button; `.` applies it again).
@@ -729,6 +733,9 @@ pub struct Session {
     pub(crate) font_search: Option<cmd::fontfiles::FontSearch>,
     /// Open documents whose Type selection ended during font reflow before a caller could report it.
     font_reflow_selection_lost: std::collections::HashSet<u64>,
+    /// Open documents whose area type kept the wrap shapes it had when their type was last measured, each
+    /// with its warning ([`Session::take_type_wrap_warning`]).
+    type_wrap_warnings: std::collections::HashMap<u64, &'static str>,
     /// The last search for the files of linked images and placed documents (`links.findFiles`),
     /// until another starts; dropping it stops it.
     pub(crate) link_search: Option<cmd::linkfiles::LinkSearch>,
@@ -748,8 +755,14 @@ pub struct Session {
     /// Each open document's linked files' size and modification time when last seen (linked
     /// files changing while the document is open, [`link_watch`]).
     pub link_stamps: std::collections::HashMap<(u64, cmd::links::WatchedPlace), link_watch::Seen>,
+    /// For each document whose changed linked files were given out to be read ([`Session::read_changed_links`]),
+    /// the objects that a command updated or relinked since.
+    pub(crate) newer_link_updates: std::collections::HashMap<u64, std::collections::BTreeSet<u64>>,
     /// The stamps being taken on a worker thread ([`Session::start_link_scan`]).
     pub link_scan: Option<link_watch::LinkScan>,
+    /// The documents whose changed linked files the next look reads again whatever Update Links says
+    /// ([`Session::ask_link_update`]).
+    pub(crate) link_update_asked: std::collections::BTreeSet<u64>,
     /// Result of the last desktop DCS plate content check.
     pub(crate) plate_scan: Option<link_watch::PlateScan>,
     /// The Links panel asks for plate content checks while it is being shown.

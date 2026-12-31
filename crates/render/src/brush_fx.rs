@@ -389,6 +389,12 @@ pub(crate) fn without_points<T>(measure: impl FnOnce() -> T) -> T {
     leaving_out(&POINTS_LEFT_OUT, true, measure)
 }
 
+/// What `measure` returns with the room for points in [`pad`], also when [`without_points`] measures: for
+/// the box that drawing culls by.
+pub(crate) fn with_points<T>(measure: impl FnOnce() -> T) -> T {
+    leaving_out(&POINTS_LEFT_OUT, false, measure)
+}
+
 /// Is [`without_points`] measuring?
 pub(crate) fn leaves_points_out() -> bool {
     POINTS_LEFT_OUT.get()

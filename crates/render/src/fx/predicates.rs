@@ -187,7 +187,7 @@ pub(crate) fn has_object_fx(n: &Node) -> bool {
 /// Pathfinder, Crop Marks or 3D effect, or with a visible effect on one of its own visible fills or
 /// strokes, other than the one by which Document Setup › Don't Fill Open Paths leaves open subpaths
 /// out of a fill ([`vectorcraft_doc::open_fills::CLOSED_PARTS`]).
-pub(crate) fn keeps_undrawn(n: &Node) -> bool {
+pub fn keeps_undrawn(n: &Node) -> bool {
     use vectorcraft_doc::open_fills::is_part_effect;
     n.extras().shaper.is_some()
         || effects::has_geometry(&n.appearance.effects)
@@ -299,10 +299,11 @@ pub(super) fn reads_outside(n: &Node) -> bool {
 /// [`drawn_bounds`] and the brush art of the objects in it. The image is as large as this box, so
 /// symbol instances are measured as they place their art ([`SymbolBoxes::unmeasured`]). The boxes a
 /// frame culls with ([`SymbolBoxes::quick`]) only estimate a scaled or turned instance, with room for
-/// the miter limit around the strokes in its art. The image has room for the letters it draws on whole
-/// pixels ([`effects::with_letters_room`]).
+/// the miter limit around the strokes in its art. Brush art is measured as it is made, without the room
+/// that culling leaves for that of an instance, and that of an object at 0% opacity adds nothing. The
+/// image has room for the letters it draws on whole pixels ([`effects::with_letters_room`]).
 pub(super) fn rasterize_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    let drawn = drawn_bounds(&symbols.unmeasured(), n);
+    let drawn = crate::brush_fx::without_brush_art(|| drawn_bounds(&symbols.unmeasured(), n));
     let b = craft_geom::union_opt(drawn, brush_art_bounds_before_raster(symbols, n))?;
     Some(effects::with_letters_room(symbols, n, b, &ViewItems::leave_out))
 }

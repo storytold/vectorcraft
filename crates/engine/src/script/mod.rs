@@ -46,7 +46,8 @@
 //! (VectorCraft's own limits). A script without the line, or with `main`, gets a new realm for each
 //! run. An engine keeps no document and no run: its host functions reach the run through a link
 //! that holds the run's host only while the run goes on. An error, a limit or a stop puts the
-//! documents back and keeps the engine's globals; an internal error drops the engine.
+//! documents back and keeps the engine's globals; an internal error drops the engine. `export` and
+//! `import` give a script the values and functions of another engine ([`calls`]).
 //!
 //! A run in a named engine can show ScriptUI palettes ([`palettes`]), which stay open after it and
 //! whose events run as runs of their own in that engine, one at a time once no run is going. A run
@@ -65,12 +66,15 @@
 //! ([`local_time`]).
 
 pub mod actions;
+mod calls;
 pub mod dialogs;
 pub mod dom;
 pub mod palettes;
 pub mod scriptui;
 pub(crate) mod user_text;
 
+#[cfg(test)]
+pub(crate) use calls::Step as CallStep;
 pub use vectorcraft_script::{
     API_FEATURES, API_VERSION, DEFAULT_FUEL, DialogAnswer, DialogKind, GROWTH_BYTES, GROWTH_OBJECTS, HEAP_BYTES, KEPT_MAP_BYTES, MAX_ARGS_BYTES,
     MAX_CONTINUES, MAX_ENGINE_CODE, MAX_FUEL, MAX_HOST_CALLS, MAX_LOG_BYTES, MAX_LOG_LINES, MAX_SOURCE_BYTES, MAX_WRITTEN, SLICE_FUEL,
@@ -79,8 +83,8 @@ pub use vectorcraft_script::{
 };
 use vectorcraft_script::{
     Counts, KeptMaps, NO_RUN, Written, bump, clock, data_size, dollar_object, each_line, end_flush_error, ending, error_text, failure_frame,
-    failure_report, failure_text, function, growth_bytes, growth_objects, load_module, located, millis, preprocessor_error, rejections_report,
-    result_limits, to_json, vc_log,
+    failure_report, failure_text, function, growth_bytes, growth_objects, load_module, located, millis, preprocessor_error, result_limits, to_json,
+    vc_log,
 };
 pub(crate) use vectorcraft_script::{Request, error_lines, refused_text, slowest, to_data, too_deep};
 #[cfg(test)]
@@ -338,7 +342,7 @@ struct Choices {
     caps_lock: bool,
     caps_lock_set: bool,
     overprint_after_run: bool,
-    eyedropper_sample: Option<Arc<vectorcraft_doc::Node>>,
+    eyedropper_sample: Option<cmd::appearance::Sample>,
     global_edit_options: cmd::globaledit::Options,
     select_similar: &'static str,
     recent_urls: Vec<String>,
@@ -691,6 +695,8 @@ struct Host {
     /// The files the documents open when the run began link to as the person left them
     /// ([`crate::file_access::ScriptGate::linked`]).
     linked: std::cell::OnceCell<crate::file_access::LinkedFiles>,
+    /// The calls to functions of other named engines.
+    engine_calls: calls::State,
 }
 
 /// A document open when a run began, with its own file and the file it was read from.
@@ -749,11 +755,14 @@ impl Host {
 
 /// A run in progress.
 struct Job {
+    /// The realm whose code runs: the run's own, or the one a call to another engine runs in while
+    /// `callers` hold the ones that wait for it, the run's own first.
     realm: Realm,
+    callers: Vec<calls::Caller>,
     host: Rc<Host>,
-    /// The link the realm's host functions find `host` through.
+    /// The link the host functions of the run's own realm find `host` through.
     link: Link,
-    /// The named engine the realm belongs to, which gets it back when the run ends.
+    /// The named engine of the run's own realm, which gets it back when the run ends.
     engine: Option<String>,
     /// Between slices the working copy; during the last slice's commit the state before the run.
     world: World,
@@ -1271,9 +1280,9 @@ impl Session {
         self.script_runs
     }
 
-    /// The named engine of the running script.
-    fn running_engine(&self) -> Option<String> {
-        self.script_key.as_ref().and_then(|k| with_job(k, |j| j.engine.clone())).flatten()
+    /// Whether the running script runs in the named engine `name` or called one of its functions.
+    fn run_uses_engine(&self, name: &str) -> bool {
+        self.script_key.as_ref().and_then(|k| with_job(k, |j| j.engine.as_deref() == Some(name) || j.host.engine_calls.called(name))) == Some(true)
     }
 
     /// The named engines (`#targetengine`) this session keeps, in the order they were made: each
@@ -1288,7 +1297,7 @@ impl Session {
         if name == MAIN_ENGINE {
             return Err(EngineError::Other(DROP_MAIN.to_string()));
         }
-        if self.running_engine().as_deref() == Some(name) {
+        if self.run_uses_engine(name) {
             return Err(EngineError::Busy);
         }
         let gone = with_engines(&self.script_engines, |engines| {
@@ -1359,7 +1368,11 @@ impl Session {
 
     /// The end of `job`: its engine gets its realm back, with a run that was stopped where it was
     /// ended, unless the run ended with an internal error, which drops the engine.
-    fn end_job(&self, job: Job, internal: bool) {
+    fn end_job(&self, mut job: Job, internal: bool) {
+        // The error is that of the realm that ran, so the realms that waited for it are kept.
+        let internal = internal && !calls::end_call(self, &mut job, false);
+        while calls::end_call(self, &mut job, true) {}
+        calls::end_calls(self, &job.host);
         let Job { mut realm, link, engine, host, .. } = job;
         drop(host);
         realm.end();
@@ -1612,12 +1625,14 @@ impl Session {
         self.script_console.push(line, false);
         drop(key);
         // The realm of the job's named engine went with the job, so the engine is dropped.
-        let lost: Vec<Engine> = with_engines(&self.script_engines, |engines| {
-            let (lost, kept) = std::mem::take(engines).into_iter().partition(|e| e.realm.is_none());
+        // The engines it called no longer act for it.
+        let (lost, hosts) = with_engines(&self.script_engines, |engines| {
+            let (lost, kept): (Vec<Engine>, Vec<Engine>) = std::mem::take(engines).into_iter().partition(|e| e.realm.is_none());
             *engines = kept;
-            lost
+            let hosts: Vec<_> = engines.iter().filter_map(|e| e.link.replace(None)).collect();
+            (lost, hosts)
         });
-        drop(lost);
+        drop((lost, hosts));
         self.keep_engines_palettes();
         // The job's working copy went with it, with the documents the run opened.
         self.plugin_events_script_ended(false);
@@ -1741,9 +1756,10 @@ impl Session {
                 let l = link.clone();
                 realm.observe_code(move |units| {
                     if let Ok(h) = current(&l) {
-                        h.disk.borrow_mut().saw_code(units);
+                        calls::saw_code(&h, units);
                     }
                 });
+                realm.set_engine_links(calls::links(&link));
                 realm
             }
         };
@@ -1807,7 +1823,7 @@ impl Session {
             eval_failures: RefCell::default(),
             script_tag: Cell::new(vectorcraft_js::UNKNOWN_SOURCE),
             report_name: Arc::from(name.as_str()),
-            kept_maps,
+            kept_maps: RefCell::new(kept_maps),
             started: clock(),
             wake_at: Cell::new(None),
             drawn_at: Cell::new(None),
@@ -1815,7 +1831,7 @@ impl Session {
             eval_strict: Cell::new(None),
             dollar: dollar::RunState::new(&request.locale),
             args: RefCell::new((Data::Undefined, 0)),
-            engine: engine.clone(),
+            engine: RefCell::new(engine.clone()),
             file: request.file.clone(),
             palette_event: RefCell::new(palette_event),
             actions: request.actions,
@@ -1836,6 +1852,7 @@ impl Session {
                     .collect(),
             ),
             linked: std::cell::OnceCell::new(),
+            engine_calls: calls::State::new(request.fuel),
         });
         // The printers the frontend listed are this run's alone, and a run may not print while
         // jobs an earlier run prepared still wait for the person.
@@ -1919,6 +1936,7 @@ impl Session {
         let (run, line_name) = (host.run, host.name.clone());
         let job = Job {
             realm,
+            callers: Vec::new(),
             host,
             link,
             engine,
@@ -2096,24 +2114,36 @@ impl Session {
     }
 
     /// Shows the palettes of the engine of a run that ended with an error of `kind` outside a slice,
-    /// or was stopped, as the script left them. The script's getters that this reads may take
+    /// or was stopped, as the script left them, and those of the engines it called that had not
+    /// returned, whose calls end here. The script's getters that this reads may take
     /// [`ENDED_REFRESH_FUEL`]; past it, or when one throws, the palettes not read yet stay as they
     /// were. The caller has ended the run's file writes ([`Host::end_files`]). → false when
     /// the refresh panicked.
     fn show_palettes_left(&mut self, job: &mut Job, kind: &RunErrorKind) -> bool {
-        if job.engine.is_none() || job.palettes_shown || *kind == RunErrorKind::Internal {
+        if *kind == RunErrorKind::Internal {
             return true;
         }
-        // The run ends where it waits, and the stop that ended it does not end the refresh.
-        job.realm.end();
-        self.script_stop.clear();
-        lend(self, job, |realm, host| {
-            *host.palette_actions.borrow_mut() = None;
-            realm.set_unbroken_fuel(ENDED_REFRESH_FUEL);
-            realm.refresh_script_ui_after_error();
-            realm.set_unbroken_fuel(vectorcraft_js::MAX_UNBROKEN_FUEL);
-        })
-        .is_ok()
+        loop {
+            let named = job.host.engine.borrow().is_some();
+            if named && !job.palettes_shown {
+                // The run ends where it waits, and the stop that ended it does not end the refresh.
+                job.realm.end();
+                self.script_stop.clear();
+                let shown = lend(self, job, |realm, host| {
+                    *host.palette_actions.borrow_mut() = None;
+                    realm.set_unbroken_fuel(ENDED_REFRESH_FUEL);
+                    realm.refresh_script_ui_after_error();
+                    realm.set_unbroken_fuel(vectorcraft_js::MAX_UNBROKEN_FUEL);
+                });
+                if shown.is_err() {
+                    return false;
+                }
+            }
+            if !calls::end_call(self, job, true) {
+                return true;
+            }
+            job.palettes_shown = false;
+        }
     }
 
     /// Makes the working copy the session's state: one undo step for each document whose art
@@ -2263,10 +2293,10 @@ impl Session {
             self.script_prints = prints;
         }
         self.script_workspace_changes.extend(host.dom.workspaces.take_changes());
-        let rejections = rejections_report(host, &job.realm);
+        let (rejections, count) = calls::all_rejections(&self.script_engines, host, &job.realm);
         if let (false, Some(o)) = (rejections.is_empty(), report.as_object_mut()) {
             o.insert("unhandledRejections".into(), Value::Array(rejections));
-            o.insert("unhandledRejectionCount".into(), json!(job.realm.unhandled_rejection_count()));
+            o.insert("unhandledRejectionCount".into(), json!(count));
         }
         close_run(self, host, &mut report, console::Ending::Finished);
         let mut tool = host.dom.chosen_tool();
@@ -2415,7 +2445,7 @@ fn close_run(s: &mut Session, host: &Host, report: &mut Value, ending: console::
 /// `f` with the run's realm: the working copy in, the real session lent to the host functions, `f`
 /// measured and run in the file-access scope the run began in, and everything back. A panic in the
 /// interpreter is the `Err`.
-fn lend<R>(s: &mut Session, job: &mut Job, f: impl FnOnce(&mut Realm, &Host) -> R) -> std::result::Result<R, String> {
+fn lend<R>(s: &mut Session, job: &mut Job, f: impl FnOnce(&mut Realm, &Rc<Host>) -> R) -> std::result::Result<R, String> {
     let depth = std::mem::replace(&mut s.depth, 0);
     // The run's commands start as top-level ones, which drop what an enclosing batch keeps.
     let batch = (s.batch_stash.take(), s.batch_input_notes.take());
@@ -2450,7 +2480,7 @@ fn lend<R>(s: &mut Session, job: &mut Job, f: impl FnOnce(&mut Realm, &Host) -> 
 
 /// One slice of a run ([`lend`]).
 fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result::Result<Progress, RunError>, String> {
-    let named = job.engine.is_some();
+    let mut callers = std::mem::take(&mut job.callers);
     let r = lend(s, job, |realm, host| {
         #[cfg(test)]
         if PANIC_IN_SLICE.with(Cell::get) {
@@ -2459,12 +2489,14 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
         // Point changes that still wait in the object model are written when the script ends. Between
         // slices the run's documents are put aside, so they can wait across slices.
         let selected = dom::start_text_selection(host).map_err(end_flush_error);
-        let progress = selected.and_then(|()| realm.advance(SLICE_FUEL)).and_then(|progress| {
+        let progress = selected.and_then(|()| calls::advance(host, realm, &mut callers, SLICE_FUEL)).and_then(|progress| {
             if matches!(progress, Progress::Done(_)) {
                 dom::flush(host).map_err(end_flush_error)?;
             }
             Ok(progress)
         });
+        // The engine whose code ended, which can be one the run called.
+        let named = host.engine.borrow().is_some();
         // A limit that ends a palette's handler which `update()` took leaves the handler's
         // actions in place of the run's: once the run ends, the refresh's getters play the
         // run's own.
@@ -2494,6 +2526,7 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
         }
         progress
     });
+    job.callers = callers;
     job.palettes_shown = match &r {
         Ok(Ok(Progress::Paused)) => false,
         Ok(Err(e)) => e.kind != RunErrorKind::Limit(LimitKind::Interrupted),
@@ -2513,6 +2546,9 @@ pub(crate) fn forget_job(s: &Session) -> bool {
 thread_local! {
     /// Tests: makes the next slice panic.
     pub(crate) static PANIC_IN_SLICE: Cell<bool> = const { Cell::new(false) };
+    /// Tests: makes the next call to another engine panic there, as its realm is readied or as the
+    /// call ends.
+    pub(crate) static PANIC_IN_CALL: Cell<Option<calls::Step>> = const { Cell::new(None) };
     /// Tests: makes settling the open edits before a run fail.
     pub(crate) static SETTLE_FAILS: Cell<bool> = const { Cell::new(false) };
     /// Tests: makes the next command a member runs past the script fence panic before it runs.

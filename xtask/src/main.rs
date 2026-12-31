@@ -32,6 +32,7 @@ mod time_limit;
 mod ui_commands;
 mod version;
 mod web_fonts;
+mod whats_new;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -60,8 +61,8 @@ commands:
   catalog-rows    check the language catalogs for the rows that tests need: fail on a string in a list such as
                   UI_STRINGS that a catalog has no row for (xtask/src/test_lint/catalog_rows.rs)
   icons           check the icons of the command buttons a toolbar can hold, the panels, the effects and the option
-                  buttons: fail on a button without one, and on an icon that is missing, unused or shared
-                  (xtask/src/test_lint/icons.rs)
+                  buttons: fail on a button without one, on an icon that is missing, unused or shared, and on a
+                  drawing in assets/icons that is too small or larger than its box (xtask/src/test_lint/icons.rs)
   i18n-report     list the strings each language's catalog lacks, shown in English (fails only on a
                   broken scan; ci runs it too)
   ui-commands     regenerate crates/mcp/src/ui_catalog.rs from desktop UI_COMMANDS; --check fails on drift
@@ -137,6 +138,12 @@ commands:
   web-fonts       copy the craft-fonts faces in crates/text/web-fonts.txt into the web site, the
                   interface's startup and demand faces also under fonts/ui/ (the Trunk post_build
                   hook; a no-op without CRAFT_FONTS_DIR)
+  whats-new [--version X.Y.Z[-pre]]
+                  fail when the entries of What's New are not for the release of the workspace
+                  version, or of --version, when there are none, or when one has no picture
+  whats-new uncovered <file>
+                  list the pull requests in <file>, one [number, \"title\"] a line, that no entry
+                  covers, as Markdown
 ";
 
 fn main() -> ExitCode {
@@ -175,6 +182,7 @@ fn main() -> ExitCode {
         Some("font-folder") => font_folder::run(&root(), &rest),
         Some("ico") => ico::run(&rest),
         Some("version") => version::run(&root(), &rest),
+        Some("whats-new") => whats_new::run(&root(), &rest),
         Some("stats") => stats::run(&root(), rest.contains(&"--exact")),
         Some("test262") => test262::run_suite(),
         Some("web-fonts") => web_fonts::run(&root()),

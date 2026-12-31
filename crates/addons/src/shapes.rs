@@ -6,7 +6,7 @@ use craft_geom::shapes;
 use serde_json::Value;
 use vectorcraft_engine_base::Result;
 use vectorcraft_engine_base::params::{bad, number_or, str_param};
-use vectorcraft_tools::addons::box3d::CustomShape;
+use vectorcraft_tools::addons::box3d::{CustomShape, DEFAULT_CUT, spans_full_turn};
 
 /// The sides of a polygon and the points of a star: whole numbers in this range.
 const COUNTS: RangeInclusive<u32> = 3..=1000;
@@ -147,24 +147,24 @@ fn apply_arc_params(p: &Value, pie: &mut (f64, f64), arc_mode: &mut shapes::Elli
     let end = num_param(p, "endAngle").map(|angle| angle.rem_euclid(360.0));
     let angles = (start.unwrap_or(pie.0), end.unwrap_or(pie.1));
     if p["cutWhole"].as_bool() == Some(true) && *arc_mode == shapes::EllipseMode::Whole {
-        let span = (angles.1.rem_euclid(360.0) - angles.0.rem_euclid(360.0)).abs();
-        if span.min(360.0 - span) < 1e-9 {
+        if spans_full_turn(angles) {
             return false;
         }
         *arc_mode = shapes::EllipseMode::Slice;
     }
-    let mut changed = start.is_some() || end.is_some();
+    let has_angle = start.is_some() || end.is_some();
     *pie = angles;
-    if let Some(m) = str_param(p, "arcMode").and_then(parse_mode) {
+    if let Some(m) = str_param(p, "arcMode").and_then(parse_mode)
+        && (m != *arc_mode || has_angle)
+    {
         *arc_mode = m;
-        if *arc_mode == shapes::EllipseMode::Whole {
-            *pie = (0.0, 360.0);
-        } else if (pie.1 - pie.0).abs() < 1e-6 || ((pie.1 - pie.0).abs() - 360.0).abs() < 1e-6 {
-            *pie = (0.0, 270.0);
+        // A whole shape keeps the angles of its last cut for the next one.
+        if spans_full_turn(*pie) {
+            *pie = if m == shapes::EllipseMode::Whole { (0.0, 360.0) } else { DEFAULT_CUT };
         }
-        changed = true;
+        return true;
     }
-    changed
+    has_angle
 }
 
 /// The corner radii `p` gives for a rectangle, as document lengths: `radii`, or `radius` for all

@@ -73,7 +73,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Color Theme Picker",
             [],
             None,
-            "{picks: [{at: [x, y]} (a click: the object a Selection tool click there takes, with everything inside it) | {rect: [x0, y0, x1, y1]} (a marquee: every painted object it touches, and the part of each image inside it)] (1 to 256, in document points), colors?: 5 (1 to 64), hideTemplates?: false (true: template layers are left out, those in pattern tiles, symbols and mask art too, as View > Hide Template hides them; past 4,000,000 objects made to measure blends, envelopes and repeats without them, such an object is measured with them)} → {colors: [colour keys, the most used first], objects: the number of objects read, clipWorkLimited: true when the clipping visibility work limit leaves artwork out} the colour palette of the art picked, for Recolor Artwork's Color Theme Picker: visible fills and strokes, gradient stops, text, mesh points, pattern tiles (with the patterns they use), the art of symbol instances (placed through their 9-slice guides), the colorize colour of an image it applies to and other images' pixels (at most 65,536 pixels of each pick of an image, spread evenly, and 1,048,576 pixels of at most 64 images in all; pixels less than half opaque and images that can't be decoded are left out). In a clip group, or under an opacity mask that clips, only what shows inside the clipping path or the mask art is read; a blend, envelope or repeat a marquee touches is read whole. The symbol instances read place at most 16,000,000 objects in all (an instance whose art would pass that is left out), clipping visibility checks share a limit of 4,000,000 path elements (unchecked artwork is left out and clipWorkLimited is true), and the pixels read inside clip groups are tested against at most 4,000,000 clipping-path elements in all (the picks of an image inside clip groups that would pass that are left out). Hidden or fully transparent objects and fill or stroke items are left out; locked objects are read. Each object read weighs the same, shared among its colours (an image's among its pixels; the vector art a symbol instance places counts as one object, each image it places on its own); similar colours merge (k-means in Lab) into at most `colors`, each shown by its most used colour in its own model. Picks that touch no art give no colours. Changes nothing",
+            "{picks: [{at: [x, y]} (a click: the object a Selection tool click there takes, with everything inside it) | {rect: [x0, y0, x1, y1]} (a marquee: every painted object it touches, and the part of each image inside it)] (1 to 256, in document points), colors?: 5 (1 to 64), hideTemplates?: false (true: template layers are left out, those in pattern tiles, symbols and mask art too, as View > Hide Template hides them; past 4,000,000 objects made to measure blends, envelopes and repeats without them, such an object is measured with them)} → {colors: [colour keys, the most used first], objects: the number of objects read, clipWorkLimited: true when artwork is left out because of the clipping visibility work limit or because clipping paths cross too often to combine} the colour palette of the art picked, for Recolor Artwork's Color Theme Picker: visible fills and strokes, gradient stops, text, mesh points, pattern tiles (with the patterns they use), the art of symbol instances (placed through their 9-slice guides), the colorize colour of an image it applies to and other images' pixels (at most 65,536 pixels of each pick of an image, spread evenly, and 1,048,576 pixels of at most 64 images in all; pixels less than half opaque and images that can't be decoded are left out). In a clip group, or under an opacity mask that clips, only what shows inside the clipping path or the mask art is read; a blend, envelope or repeat a marquee touches is read whole. The symbol instances read place at most 16,000,000 objects in all (an instance whose art would pass that is left out), clipping visibility checks share a limit of 4,000,000 path elements (artwork past that limit, or inside nested clipping paths that cross too often to combine, is left out and clipWorkLimited is true), and the pixels read inside clip groups are tested against at most 4,000,000 clipping-path elements in all (the picks of an image inside clip groups that would pass that are left out). Hidden or fully transparent objects and fill or stroke items are left out; locked objects are read. Each object read weighs the same, shared among its colours (an image's among its pixels; the vector art a symbol instance places counts as one object, each image it places on its own); similar colours merge (k-means in Lab) into at most `colors`, each shown by its most used colour in its own model. Picks that touch no art give no colours. Changes nothing",
             has_doc,
             pick_theme
         ),
@@ -174,7 +174,8 @@ struct Theme<'a> {
     cut: bool,
     /// The clipping-path elements charged by [`Self::shows`].
     work: std::cell::Cell<usize>,
-    /// Whether clipping visibility checks left artwork out for lack of work budget.
+    /// Whether artwork was left out because its clipping visibility took more work than the budget has, or
+    /// because its clipping regions cannot be combined.
     clip_work_limited: std::cell::Cell<bool>,
     /// The objects the symbol instances read have placed, of [`vectorcraft_doc::MAX_SYMBOL_NODES`]
     /// ([`vectorcraft_doc::charge_symbol_art`]).
@@ -202,13 +203,17 @@ fn closed_regions(mut regions: Vec<Region>) -> Vec<Region> {
     regions
 }
 
-/// The region both `a` and `b` (each a union of regions) cover, filled non-zero.
-fn intersect_regions(a: &[Region], b: &[Region]) -> Vec<Region> {
+/// The region both `a` and `b` (each a union of regions) cover, filled non-zero. `None` when their
+/// outlines cross too often to combine.
+fn intersect_regions(a: &[Region], b: &[Region]) -> Option<Vec<Region>> {
+    if a.is_empty() || b.is_empty() {
+        return Some(vec![]);
+    }
     let paths: Vec<craft_geom::PathData> = a.iter().chain(b).map(|(bp, _)| craft_geom::PathData::from_bezpath(bp)).collect();
     let inputs: Vec<(&craft_geom::PathData, craft_geom::FillRule)> = paths.iter().zip(a.iter().chain(b)).map(|(p, (_, rule))| (p, *rule)).collect();
     let split = a.len();
-    let both = craft_pathops::boolean_n(&inputs, |inside| inside.iter().any(|i| *i < split) && inside.iter().any(|i| *i >= split));
-    if both.subpaths.is_empty() { vec![] } else { vec![(both.to_bezpath(), craft_geom::FillRule::NonZero)] }
+    let both = craft_pathops::try_boolean_n(&inputs, |inside| inside.iter().any(|i| *i < split) && inside.iter().any(|i| *i >= split)).ok()?;
+    Some(if both.subpaths.is_empty() { vec![] } else { vec![(both.to_bezpath(), craft_geom::FillRule::NonZero)] })
 }
 
 impl<'a> Theme<'a> {
@@ -403,10 +408,7 @@ impl<'a> Theme<'a> {
         let art = self.without_templates(&mask.art);
         let regions = closed_regions(mask_regions(&art, &mut self.mask_budget));
         let outer = self.clip.clone();
-        self.clip = Some(match &outer {
-            None => regions,
-            Some(o) => intersect_regions(o, &regions),
-        });
+        self.clip = Some(self.clip_within(regions));
         self.read_unmasked(n, area, depth);
         self.clip = outer;
     }
@@ -557,10 +559,7 @@ impl<'a> Theme<'a> {
         let outer = self.clip.clone();
         if let Some(first) = clip_child {
             let regions = closed_regions(vectorcraft_render::effects::clip_outline(first).into_iter().collect());
-            self.clip = Some(match &outer {
-                Some(o) => intersect_regions(o, &regions),
-                None => regions,
-            });
+            self.clip = Some(self.clip_within(regions));
         }
         // A Shaper Group's original shapes, which the group keeps but does not show, are left out.
         for (i, c) in n.children().into_iter().flatten().enumerate().filter(|&(i, _)| clip_at != Some(i)) {
@@ -569,6 +568,16 @@ impl<'a> Theme<'a> {
             }
         }
         self.clip = outer;
+    }
+
+    /// `regions` within the clipping region around them. Regions that cannot be combined clip everything
+    /// away, and the reply says that art was left out.
+    fn clip_within(&self, regions: Vec<Region>) -> Vec<Region> {
+        let Some(outer) = &self.clip else { return regions };
+        intersect_regions(outer, &regions).unwrap_or_else(|| {
+            self.clip_work_limited.set(true);
+            vec![]
+        })
     }
 
     /// Reserve clipping work before scanning geometry. Unchecked artwork contributes no colors.
@@ -900,6 +909,7 @@ fn measuring_without_template_layers(d: &Document, left: &mut usize) -> Option<D
         return None;
     }
     let mut measured = d.clone();
+    measured.keep_inline_sizes_of(d);
     for (symbol, art) in measured.symbols.iter_mut().zip(arts) {
         if let Some(art) = art {
             symbol.art = std::sync::Arc::new(art);
@@ -2318,6 +2328,32 @@ mod tests {
                 assert_eq!(pixel(MAX_SEPARATED + 1, hexes), table, "{hexes} hexes, past the limit");
             }
         });
+    }
+
+    /// Clipping regions too complex to combine leave their art out and are reported, unlike regions that lie
+    /// apart.
+    #[test]
+    fn clipping_regions_that_cannot_be_combined_are_reported() {
+        // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+        let bars = (0..1100)
+            .map(|i| f64::from(i) * 0.5)
+            .flat_map(|at| [Rect::new(0.0, at, 550.0, at + 0.25), Rect::new(at, 0.0, at + 0.25, 550.0)])
+            .flat_map(|r| shapes::rectangle(r).subpaths)
+            .collect();
+        let d = Document::new(600.0, 600.0);
+        let square = |x: f64| (Rect::new(x, 0.0, x + 100.0, 100.0).to_path(0.1), FillRule::NonZero);
+        let bars = (craft_geom::PathData::new(bars).to_bezpath(), FillRule::NonZero);
+        for (outer, inner, limited) in [
+            (vec![square(200.0)], square(0.0), false),
+            (vec![], bars.clone(), false),
+            (vec![square(0.0)], bars.clone(), true),
+            (vec![bars], square(0.0), true),
+        ] {
+            let mut t = Theme::new(&d);
+            t.clip = Some(outer);
+            assert!(t.clip_within(vec![inner]).is_empty(), "limited: {limited}");
+            assert_eq!(t.clip_work_limited.get(), limited);
+        }
     }
 
     /// Exhausted clipping work excludes unchecked art, empty masks and counters.

@@ -14,7 +14,7 @@ use vectorcraft_doc::symbol_overrides::instance_art;
 use super::nodes::{Snapping, raster_ppi_bits, resolved_art};
 use super::{Affine, AntiAlias, Arc, BezPath, FillRule, Frame, Node, NodeKind, RenderOptions, Renderer, SymbolBoxes, effects, fx, lru};
 use crate::frame::{ArtInTypeGrid, FoundGrids, InlineSizes, MemberGrids, SnappedClipEntry, art_in_type_grid, art_in_view, text_snap};
-use crate::node_checks::{holds_painted_parts, holds_white_image, paints_past_clip, place, rasterizes_on_white, shows_type};
+use crate::node_checks::{holds_painted_parts, holds_white_image, paints_past_clip, place, rasterizes_on_white, rasterizes_row_on_white, shows_type};
 use crate::view_items::ViewItems;
 
 /// The symbols whose art is being outlined, and what the region has taken for symbol art.
@@ -90,6 +90,16 @@ fn frame_on<'a>(f: &Frame<'a>, opts: &'a RenderOptions, view: Affine) -> Frame<'
     Frame { opts, view, ..f.placed_by(to_view) }
 }
 
+/// Whether `snap` counts images on white that `art` has of its own fills and strokes.
+fn counts_row_images(snap: &Snapping, art: &Node) -> bool {
+    snap.rows.images && !snap.cut && rasterizes_row_on_white(art)
+}
+
+/// [`fx::path_outline_with_images`] of `art` as `snap` counts its fills and strokes.
+fn outline_with_images(snap: &Snapping, art: &Node) -> Option<(BezPath, FillRule)> {
+    fx::path_outline_with_images(snap.symbols, art, snap.rows)
+}
+
 /// `outline` as a path that stands for `art` in a region.
 pub(super) fn outline_node(art: &Node, (outline, rule): (BezPath, FillRule)) -> Node {
     let mut path = Node::path(art.id, PathData::from_bezpath(&outline), Appearance::default());
@@ -121,9 +131,8 @@ impl Renderer {
         }
         // Without type on whole pixels, the region is the same in every view.
         let grid = grid.unwrap_or((Affine::IDENTITY, AntiAlias::None));
-        // The boxes of images on white in the region follow the document's resolution and the guides and
-        // template layers shown.
-        let key = (art_in_view(a, grid.0), raster_ppi_bits(&symbols), ViewItems::left_out(f.opts));
+        // White image boxes depend on the raster resolution, visible guides and templates, and dash setting.
+        let key = (art_in_view(a, grid.0), raster_ppi_bits(&symbols), ViewItems::left_out(f.opts), f.opts.solid_dashes);
         if let Some((node, region, fallback, inlines, anti_alias, drawn)) = self.painted_clips.get(&key, self.stamp)
             && std::ptr::eq(node.as_ptr(), Arc::as_ptr(a))
             && inlines.hold_in(doc)
@@ -143,7 +152,8 @@ impl Renderer {
             let grids = Snapping::new(&symbols, Some(&found.grids));
             let boxes = doc.symbol_boxes().quick();
             let placed = Some(&found.placed);
-            let mut snap = Snapping { frame: Some(f), placed, slice_boxes: Some(&boxes), painted: true, ..grids };
+            let rows = fx::Rows::drawn(f.opts.solid_dashes);
+            let mut snap = Snapping { frame: Some(f), placed, slice_boxes: Some(&boxes), painted: true, rows, ..grids };
             match self.snapped_type(&mut snap, (art, a), grid).filter(|_| snap.left.is_some()) {
                 Some(shape) => effects::clip_outline_for_output(&effects::without_carried_marks(&shape)).map(Arc::new),
                 None => self.clip_of(doc, a),
@@ -161,24 +171,34 @@ impl Renderer {
     }
 
     /// `art` as the shapes of all that it paints, with its type where an image with the view and edge
-    /// smoothing `grid` draws it when that is given. `None` when that changes nothing.
-    pub(crate) fn painted_shape(&mut self, symbols: &SymbolBoxes, art: &Arc<Node>, grid: Option<(Affine, AntiAlias)>) -> Option<Node> {
+    /// smoothing `grid` draws it when that is given. `rows` says what counts of its fills and strokes.
+    /// `None` when that changes nothing.
+    pub(crate) fn painted_shape(
+        &mut self,
+        symbols: &SymbolBoxes,
+        art: &Arc<Node>,
+        grid: Option<(Affine, AntiAlias)>,
+        rows: fx::Rows,
+    ) -> Option<Node> {
         let _region = InRegion::enter();
         let resolved = symbols.document().inline_resolved_art(art);
         // Without grids for its members, an image uses the grid of each Rasterize image in it.
         let still = MemberGrids::default();
         let boxes = symbols.document().symbol_boxes().quick();
-        let mut snap = Snapping { slice_boxes: Some(&boxes), painted: true, ..Snapping::new(symbols, grid.is_none().then_some(&still)) };
+        let mut snap = Snapping { slice_boxes: Some(&boxes), painted: true, rows, ..Snapping::new(symbols, grid.is_none().then_some(&still)) };
         let grid = grid.unwrap_or((Affine::IDENTITY, AntiAlias::None));
         self.snapped_type(&mut snap, (resolved.as_ref().unwrap_or(art), art), grid).filter(|_| snap.left.is_some())
     }
 
     /// The shapes of `art` when it paints more than its glyphs and paths: type with its bars, frame and
-    /// inline graphics, a symbol instance as its symbol's art, and an envelope of such objects as the art
-    /// it draws. `None` for any other object.
+    /// inline graphics, a symbol instance as its symbol's art, an envelope of such objects as the art
+    /// it draws, and a path or type with the images on white of its fills and strokes. `None` for any other
+    /// object.
     pub(super) fn painted_object(&mut self, snap: &mut Snapping, (art, source): (&Node, &Arc<Node>), grid: (Affine, AntiAlias)) -> Option<Node> {
+        let images = counts_row_images(snap, art);
         match &art.kind {
-            NodeKind::Text(t) if effects::paints_beside_letters(art) => {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } if images => Some(outline_node(art, outline_with_images(snap, art)?)),
+            NodeKind::Text(t) if images || effects::paints_beside_letters(art) => {
                 // Type that is drawn as outlines stays off the whole pixels.
                 let snap_to = text_snap(grid, t).filter(|_| !effects::outlines_type(art)).map(|_| grid.0);
                 let rows = effects::TypeRowLayout { ink_links: false, snap: snap_to };
@@ -244,6 +264,7 @@ impl Renderer {
             slice_boxes: snap.slice_boxes,
             slice_cells: Some(&cells),
             painted: snap.painted,
+            rows: snap.rows,
             cut: snap.cut,
             left: snap.left,
         };
@@ -267,23 +288,33 @@ impl Renderer {
         let outline = effects::clip_outline_for_output(&effects::without_carried_marks(&group));
         let region = match (outline, effects::clip_outline(cell)) {
             (Some(outline), Some(cell)) => effects::intersect_regions(&[outline, cell]),
-            _ => BezPath::new(),
+            _ => (BezPath::new(), FillRule::NonZero),
         };
-        Some(outline_node(art, (region, FillRule::NonZero)))
+        Some(outline_node(art, region))
     }
 
     /// The outline of member `art` as one path, when effects draw it as art of its own and it holds what
     /// [`Self::painted_object`] adds: an object whose geometry its effects change, and a symbol instance
     /// or live object with any visible effect. Also that of an object that holds images on white, when its
-    /// effects change its geometry and no Pathfinder operation takes it as shapes ([`Snapping::cut`]).
+    /// effects change its geometry, and of one other than type whose own fills and strokes are such images
+    /// ([`rasterizes_row_on_white`]), when no Pathfinder operation takes it as shapes ([`Snapping::cut`]).
     /// `None` for any other member.
     pub(super) fn reshaped_member(&self, snap: &Snapping, art: &Node) -> Option<Node> {
         if !snap.painted {
             return None;
         }
         let reshaped = effects::outlines_type(art);
+        let own_path = matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !fx::has_object_fx(art);
+        if own_path && counts_row_images(snap, art) {
+            return Some(outline_node(art, outline_with_images(snap, art)?));
+        }
+        // Type that is not outlined keeps its letters on whole pixels ([`Self::painted_object`]).
+        let images_in_art = || {
+            let rows = !matches!(art.kind, NodeKind::Text(_)) && counts_row_images(snap, art) && fx::has_object_fx(art);
+            rows || (reshaped && holds_white_image(art))
+        };
         let drawn_as_art = match &art.kind {
-            _ if reshaped && !snap.cut && holds_white_image(art) => true,
+            _ if !snap.cut && images_in_art() => true,
             _ if !holds_painted_parts(art) => false,
             NodeKind::SymbolInstance { .. }
             | NodeKind::Blend { .. }
@@ -296,17 +327,18 @@ impl Renderer {
             return None;
         }
         self.shown_outline(snap, art, |symbols, art| match snap.frame {
-            Some(f) => fx::drawn_outline_in(symbols, art, ViewItems::left_out(f.opts)),
-            None => fx::drawn_outline(symbols, art),
+            Some(f) => fx::drawn_outline_in(symbols, art, ViewItems::left_out(f.opts), snap.rows),
+            None => fx::drawn_outline_with(symbols, art, snap.rows),
         })
     }
 
     /// The box of the image on white that the effects of member `art` draw it as in the frame of `snap`, or
     /// without one in the measurement on this thread or in output ([`fx::white_box_without`]), as one path.
-    /// `None` for any other member, for a clipping path, and for a member that a Pathfinder operation takes as shapes ([`Snapping::cut`]).
+    /// `None` for any other member, for a clipping path, for a member that a Pathfinder operation takes as
+    /// shapes ([`Snapping::cut`]), and in an outline of the shapes alone ([`fx::Rows::SHAPE`]).
     pub(super) fn white_image(&self, snap: &Snapping, art: &Node) -> Option<Node> {
         let outlined = || matches!(art.kind, NodeKind::Text(_)) && effects::outlines_type(art);
-        if !snap.painted || snap.cut || !(rasterizes_on_white(art) || outlined()) {
+        if !snap.painted || snap.cut || !snap.rows.images || !(rasterizes_on_white(art) || outlined()) {
             return None;
         }
         let undrawn = snap.frame.map_or_else(|| ViewItems::now().unwrap_or(ViewItems::EXPORT), |f| ViewItems::left_out(f.opts));
@@ -334,15 +366,20 @@ impl Renderer {
     /// ([`FoundGrids::placed`]). A clipping path (`clip`) uses its glyphs alone. `None` for any other
     /// member.
     pub(super) fn placed_letters(&mut self, snap: &mut Snapping, (art, source): (&Node, &Arc<Node>), clip: bool) -> Option<Node> {
-        let (_, stage, maps, grid) = snap.placed?.get(&(Arc::as_ptr(source) as usize))?;
+        let (_, stage, placed) = snap.placed?.get(&(Arc::as_ptr(source) as usize))?;
         let resolved = snap.symbols.document().inline_resolved_art(stage);
         let stage = resolved.as_ref().unwrap_or(stage);
         let painted = snap.painted;
-        snap.painted = painted && !clip;
-        let shape = self.snapped_type(snap, (stage, stage), *grid);
-        snap.painted = painted;
-        let outline = effects::clip_outline(shape.as_ref().unwrap_or(stage))?;
-        Some(outline_node(art, effects::placed_outline(&outline, maps)))
+        let mut placements = effects::OutlinePlacements::default();
+        let mut outlines = Vec::with_capacity(placed.len());
+        for (grid, maps) in placed {
+            snap.painted = painted && !clip;
+            let shape = self.snapped_type(snap, (stage, stage), *grid);
+            snap.painted = painted;
+            let outline = effects::clip_outline(shape.as_ref().unwrap_or(stage))?;
+            outlines.push(placements.place(&outline, maps));
+        }
+        Some(outline_node(art, fx::united(art, &outlines)?))
     }
 
     /// The view and edge smoothing of the image of `n`'s Rasterize effect in frame `f`, where the raster
@@ -373,19 +410,21 @@ impl Renderer {
     }
 
     /// Adds to `found` the Rasterize image of type `c`, a member of art drawn through `view`, when
-    /// Transform effects place that image and it puts the letters on whole pixels. White image boxes
-    /// are measured separately by [`Self::white_image`]. A clipping path
-    /// (`clip`) draws its letters with its fills, or with its strokes when it has no fill. `false` when it
-    /// adds nothing.
+    /// Transform effects place that image and it puts the letters on whole pixels in one of the places.
+    /// White image boxes are measured separately by [`Self::white_image`]. A clipping path (`clip`) draws
+    /// its letters with its fills, or with its strokes when it has no fill. `false` when it adds nothing.
     pub(super) fn find_placed_type(&mut self, c: &Arc<Node>, view: Affine, found: &mut FoundGrids, clip: bool) -> bool {
         let Some(f) = found.frame.filter(|_| matches!(c.kind, NodeKind::Text(_)) && effects::outlines_type(c)) else { return false };
         let paint = if clip { self.clip_letters_paint(f, c) } else { Some(c.clone()) };
         let Some((stage, maps)) = paint.and_then(|paint| self.placed_type(f, &paint)) else { return false };
         // An image over the limits is drawn on the pixels of the raster around it.
         let opts = RenderOptions { anti_alias: found.anti_alias.unwrap_or(f.opts.anti_alias), ..f.opts.clone() };
-        let Some(grid) = self.placed_type_grid(&frame_on(f, &opts, view), &stage, &maps).filter(snaps) else { return false };
-        found.grids.insert(art_in_type_grid(&stage, view), grid);
-        found.placed.insert(Arc::as_ptr(c) as usize, (c.clone(), stage, maps, grid));
+        let Some(placed) = self.placed_type_grids(&frame_on(f, &opts, view), &stage, &maps) else { return false };
+        if !placed.iter().any(|(grid, _)| snaps(grid)) {
+            return false;
+        }
+        found.grids.extend(placed.iter().map(|(grid, _)| (art_in_type_grid(&stage, grid.0), *grid)));
+        found.placed.insert(Arc::as_ptr(c) as usize, (c.clone(), stage, placed));
         true
     }
 }

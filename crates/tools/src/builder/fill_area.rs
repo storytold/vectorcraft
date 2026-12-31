@@ -332,11 +332,19 @@ pub(super) fn shows_through(mask: &Area, p: Point, dir: craft_geom::Vec2) -> boo
 /// on its edge ([`shows_through`]), so a hidden part of an outline does not close an area. A
 /// subpath with more segments or crossings than [`po::addons::pathtools::crossings_on`] takes is
 /// left out of the shape and goes whole to `unresolved`, since the part of it that shows is not
-/// known. None when nothing of the rest is inside.
+/// known. So do the closed subpaths when they cross the mask too often to be cut. None when nothing of
+/// the rest is inside.
 pub(super) fn clip_to(shape: po::Shape, filled: bool, mask: &Area, unresolved: &mut Vec<PathData>) -> Option<po::Shape> {
-    clip_to_with(shape, filled, mask, unresolved, |path, own, around| Ok(po::boolean(path, own, around, mask.rule, po::BoolOp::Intersect)))
-        .ok()
-        .flatten()
+    let mut refused = None;
+    let cut = clip_to_with(shape, filled, mask, unresolved, |path, own, around| {
+        let shown = po::try_boolean(path, own, around, mask.rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION);
+        Ok(shown.unwrap_or_else(|_| {
+            refused = Some(path.clone());
+            PathData::default()
+        }))
+    });
+    unresolved.extend(refused);
+    cut.ok().flatten()
 }
 
 /// Cut to the mask using the caller's closed-contour intersection of a path, filled with its rule,
@@ -895,8 +903,9 @@ pub struct FillAreaTool {
 }
 
 /// The document revision, gap, open-filled rule, isolated object and stroke trimming key an
-/// [`AreaFinder`] was made with.
-type FinderKey = ((u64, u64), f64, bool, Option<NodeId>, u64);
+/// [`AreaFinder`] uses. It also tracks fonts and plug-ins for clipping path outlines, and placed
+/// files for artboard membership while any artboard is locked.
+type FinderKey = ((u64, u64), f64, bool, Option<NodeId>, u64, (u64, u64));
 
 /// A search for the area under `p` on another thread, which hands back the finder it took.
 struct HoverJob {
@@ -1001,7 +1010,10 @@ impl FillAreaTool {
     }
 
     fn finder_key(&self, cx: &ToolContext) -> FinderKey {
-        (cx.revision, self.gap(), self.open_filled_as_closed(), cx.isolation, vectorcraft_effects::stroke::trim_key())
+        let trim = vectorcraft_effects::stroke::trim_key();
+        let (outlines, placed) = crate::select::hover_inputs();
+        let placed = if cx.doc.artboards.iter().any(|artboard| artboard.locked) { placed } else { 0 };
+        (cx.revision, self.gap(), self.open_filled_as_closed(), cx.isolation, trim, (outlines, placed))
     }
 
     /// The finder for the document as `cx` has it, made again when the key changed. In isolation
@@ -1303,7 +1315,7 @@ impl Tool for FillAreaTool {
 #[cfg(test)]
 mod mask_boundary_tests {
     use super::*;
-    use crate::testutil::{cx, doc_with_stroke_lobe_clip, paint};
+    use crate::testutil::{HELD_OUTSIDE_INPUTS, cx, doc_with_rect, doc_with_stroke_lobe_clip, hold_outside_inputs, paint};
     use craft_geom::shapes;
 
     fn shows_through(mask: &PathData, rule: FillRule, p: Point, dir: craft_geom::Vec2) -> bool {
@@ -1375,6 +1387,24 @@ mod mask_boundary_tests {
             tool.settle(&cx, false, false);
             assert!(tool.finder.is_none(), "the completed search used the old mask");
         });
+    }
+
+    /// Searches reuse paths across placed file changes when every artboard is unlocked, and read
+    /// them again when fonts or plug-ins change.
+    #[test]
+    fn fill_area_reads_the_paths_again_after_a_change_outside_the_document() {
+        let _held = hold_outside_inputs();
+        let (doc, _) = doc_with_rect();
+        let (selection, paint) = (Default::default(), paint());
+        let cx = cx(&doc, &selection, &paint);
+        let mut tool = FillAreaTool::new();
+        let before = source::READS.with(std::cell::Cell::get);
+        let mut reads_after = |inputs: (u64, u64)| {
+            HELD_OUTSIDE_INPUTS.set(Some(inputs));
+            assert!(tool.area_at(&cx, Point::new(150.0, 150.0)).0.is_some());
+            source::READS.with(std::cell::Cell::get) - before
+        };
+        assert_eq!([reads_after((1, 0)), reads_after((1, 0)), reads_after((1, 1)), reads_after((2, 1))], [1, 1, 1, 2]);
     }
 
     /// A search that widens over several windows leaves a finder for one search with the last

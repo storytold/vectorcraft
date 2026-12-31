@@ -995,6 +995,10 @@ impl Tool for GradientTool {
         self.free_click.is_some() && self.free.is_none() && self.gesture.is_none()
     }
 
+    fn wants_ticks_without_press(&self) -> bool {
+        self.wants_ticks()
+    }
+
     /// A dropped drag is canceled as by Escape. A dropped click does nothing, and the line Lines
     /// mode is drawing stays open.
     fn drop_press(&mut self, cx: &ToolContext) -> Vec<Action> {
@@ -1046,6 +1050,9 @@ impl Tool for GradientTool {
                 self.free = None;
             }
             self.lines.sync(owner, &a.freeform.lines);
+            // A command can select a point that is not on the active line: the next addition then
+            // continues the selected point's own line, as after a drag release.
+            self.lines.keep_selected(cx.freeform_point_on(a.id, a.item, stroke));
         } else if self.free.is_some() {
             self.free = None;
         }

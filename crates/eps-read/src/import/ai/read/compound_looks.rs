@@ -10,26 +10,31 @@
 
 use vectorcraft_doc::StrokeAlign;
 
+use super::containers::{NO_TRANSPARENCY, look_of, take_transparency};
 use super::ops::{holds_row_copies, look_alike, path_rule, take_checks, varied_stroke};
-use super::{Appearance, AppearanceItem, Arc, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, StrokeLayer};
+use super::types::{GState, PartState};
+use super::{Appearance, AppearanceItem, Arc, BlendMode, HashSet, Knockout, Node, NodeId, NodeKind, Paint, Reader, Rect, StrokeLayer};
 use crate::import::ai::envelope::{Shared, Spent, aligns_dashes, copies_rows, take_place};
 use crate::import::ai::transform_copies;
+
+/// The most paths in the drawn look of one part that are compared in pairs ([`paths_by_paint`]).
+const MAX_PATHS_COMPARED: usize = 256;
 
 /// The drawn look of a part of a compound path on the layers, kept until that compound path ends.
 #[derive(Debug)]
 pub(super) struct PartLook {
     /// The look, as it can take the part's place.
     pub(super) look: Node,
-    /// Its boxes in [`Reader::restyled`].
-    pub(super) boxes: Vec<Rect>,
+    /// Its entries in [`Reader::restyled`], and those of the parts whose looks it holds.
+    pub(super) boxes: Vec<(NodeId, Rect)>,
 }
 
 /// The drawn look of a compound path: those of all its parts.
 #[derive(Debug)]
 pub(super) struct WholeLook {
     looks: Vec<Arc<Node>>,
-    /// The parts' boxes in [`Reader::restyled`].
-    boxes: Vec<Rect>,
+    /// The parts' entries in [`Reader::restyled`].
+    boxes: Vec<(NodeId, Rect)>,
     /// Do no two of the looks reach into each other's box?
     apart: bool,
 }
@@ -41,9 +46,178 @@ pub(super) struct Replaced {
     group: NodeId,
     kind: NodeKind,
     appearance: vectorcraft_doc::Shared<Appearance>,
+    transparency: PartState,
+    visible: bool,
+    locked: bool,
+    knockout: Knockout,
+    /// How many of [`Reader::drawn_looks`] go when the compound path is back.
+    counted: usize,
+}
+
+impl Replaced {
+    fn new(group: NodeId, n: Node, counted: usize) -> Self {
+        let transparency = look_of(&n);
+        Self { group, kind: n.kind, appearance: n.appearance, transparency, visible: n.visible, locked: n.locked, knockout: n.knockout, counted }
+    }
+}
+
+/// What a compound path with the drawn look of a part in that part's place comes in as.
+#[derive(Debug)]
+pub(super) struct DrawnParts {
+    /// The compound path or group in the original compound path's place.
+    pub(super) node: Node,
+    /// How many live parts are their drawn looks in it.
+    looks: usize,
 }
 
 impl Reader<'_> {
+    /// `kids`, the members of a compound path that ends, as they are drawn, or `None` when none of them is a
+    /// drawn look in the place of a part ([`Reader::drawn_parts`]), itself or in plain groups. The compound path's
+    /// one appearance is that of a live part, whose effects would reshape the drawn parts again, so each live part
+    /// with a look kept is that look here. Paths that paint alike are one compound path, and where each part has the
+    /// same paints in turn there is one for each paint ([`paths_by_paint`]). Other parts stay apart, in a group.
+    /// `hidden`: the compound path is on `%_` lines, as in an opacity mask.
+    pub(super) fn parts_beside_drawn(&mut self, kids: &[Node], gs: &GState, hidden: bool) -> Option<DrawnParts> {
+        if !kids.iter().any(|k| self.holds_drawn_part(k)) {
+            return None;
+        }
+        let mut count = 0;
+        let looks: Vec<Node> = kids.iter().map(|k| self.with_kept_looks(k.clone(), &mut count)).collect();
+        self.drawn_looks += count;
+        let mut made = match paths_by_paint(&self.parts_in(&looks), &self.drawn_parts, !gs.hidden) {
+            Some(paints) => self.merge_painted_parts(&looks, paints, gs, hidden),
+            None => self.grouped_parts(looks, gs, hidden),
+        };
+        let one = if made.len() == 1 { made.pop() } else { None };
+        let node = if let Some(mut one) = one {
+            one.visible &= !gs.hidden;
+            one.locked |= gs.locked;
+            one
+        } else {
+            let children = made.into_iter().map(Arc::new).collect();
+            self.new_node(NodeKind::Group { children, clip: false }, gs)
+        };
+        self.keep_part_states(&node);
+        if self.in_compound() {
+            self.drawn_parts.insert(node.id);
+        }
+        Some(DrawnParts { node, looks: count })
+    }
+
+    /// Keep the drawn looks and the plain groups that hold them. At each level, the other members that can be one
+    /// compound path for each paint go in the place of the last such member.
+    fn grouped_parts(&mut self, mut looks: Vec<Node>, gs: &GState, hidden: bool) -> Vec<Node> {
+        for look in &mut looks {
+            if !self.drawn_parts.contains(&look.id)
+                && let NodeKind::Group { children, clip: false } = &mut look.kind
+                && children.iter().any(|c| self.holds_drawn_part(c))
+            {
+                let members = std::mem::take(children).into_iter().map(Arc::unwrap_or_clone).collect();
+                *children = self.grouped_parts(members, gs, hidden).into_iter().map(Arc::new).collect();
+            }
+        }
+        let (positions, parts): (Vec<_>, Vec<_>) =
+            looks.iter().enumerate().filter(|(_, n)| !self.holds_drawn_part(n)).map(|(i, n)| (i, n.clone())).unzip();
+        if parts.len() < 2 {
+            return looks;
+        }
+        let Some(paints) = paths_by_paint(&parts, &self.drawn_parts, !gs.hidden) else { return looks };
+        let mut compounds = self.merge_painted_parts(&parts, paints, gs, hidden);
+        let mut positions = positions.into_iter().peekable();
+        let mut members = Vec::new();
+        for (i, look) in looks.into_iter().enumerate() {
+            if positions.next_if_eq(&i).is_none() {
+                members.push(look);
+            } else if positions.peek().is_none() {
+                members.append(&mut compounds);
+            }
+        }
+        members
+    }
+
+    /// The compound paths of the parts, one for each paint. A path taken out of a nested compound path keeps the
+    /// source of the paint it gets from that compound path.
+    fn merge_painted_parts(&mut self, parts: &[Node], paints: Vec<Vec<Node>>, gs: &GState, hidden: bool) -> Vec<Node> {
+        fn note_nested(reader: &mut Reader<'_>, n: &Node) {
+            match &n.kind {
+                NodeKind::Group { children, clip: false } => children.iter().for_each(|c| note_nested(reader, c)),
+                NodeKind::Compound { children, .. } => children.iter().for_each(|c| reader.note_nested_paint(n, c)),
+                _ => {}
+            }
+        }
+        self.note_ungrouped(parts);
+        for part in parts {
+            note_nested(self, part);
+        }
+        paints.into_iter().filter_map(|paths| self.compound(paths, gs, hidden)).collect()
+    }
+
+    /// `looks`, or the members of the one plain group of paths that holds them all, with that group's transparency and
+    /// state. A drawn look in the place of one part stays as it is.
+    fn parts_in(&self, looks: &[Node]) -> Vec<Node> {
+        let mut parts = looks.to_vec();
+        while let [only] = parts.as_slice()
+            && !self.drawn_parts.contains(&only.id)
+            && let NodeKind::Group { children, clip: false } = &only.kind
+            && plain_paths(only, &self.drawn_parts).is_some()
+        {
+            let member = |c: &Arc<Node>| {
+                let mut c = (**c).clone();
+                take_transparency(&mut c, look_of(only));
+                c.visible &= only.visible;
+                c
+            };
+            parts = children.iter().map(member).collect();
+        }
+        parts
+    }
+
+    /// Is `n` a drawn look in the place of a part of a compound path, or does it hold one in plain groups?
+    fn holds_drawn_part(&self, n: &Node) -> bool {
+        let held = || match &n.kind {
+            NodeKind::Group { children, clip: false } => children.iter().any(|c| self.holds_drawn_part(c)),
+            _ => false,
+        };
+        self.drawn_parts.contains(&n.id) || held()
+    }
+
+    /// `n` with the drawn looks kept for it, or for the objects in it where it is a plain group, in their places. Adds
+    /// each look to the count in `taken` and drops the replaced part from the page comparison.
+    fn with_kept_looks(&mut self, mut n: Node, taken: &mut usize) -> Node {
+        let masked = self.masked_looks.remove(&n.id).map(|look| PartLook { look, boxes: vec![] });
+        if let Some(PartLook { mut look, boxes }) = masked.or_else(|| self.part_looks.remove(&n.id)) {
+            take_place(&mut look, &n, &self.alpha_masked);
+            self.drawn_parts.insert(look.id);
+            self.forget_restyled(&boxes);
+            self.restyled.retain(|(id, _)| *id != n.id);
+            *taken += 1;
+            return look;
+        }
+        if let NodeKind::Group { children, clip: false } = &mut n.kind {
+            let held = std::mem::take(children);
+            *children = held.into_iter().map(|c| Arc::new(self.with_kept_looks(Arc::unwrap_or_clone(c), taken))).collect();
+        }
+        n
+    }
+
+    /// `drawn` in the place of compound path `n` in an opacity mask, until a marker says that the compound path has a
+    /// drawn look of its own ([`Self::put_compound_back`]).
+    pub(super) fn drawn_for_now(&mut self, drawn: DrawnParts, n: Node) -> Node {
+        let DrawnParts { node, looks } = drawn;
+        self.replaced_compound = Some(Replaced::new(node.id, n, looks));
+        node
+    }
+
+    /// The page draws the looks with these entries, `boxes`, so its comparison counts what is there. Other objects can have
+    /// the same boxes.
+    fn forget_restyled(&mut self, boxes: &[(NodeId, Rect)]) {
+        for entry in boxes {
+            if let Some(at) = self.restyled.iter().rposition(|e| e == entry) {
+                self.restyled.remove(at);
+            }
+        }
+    }
+
     /// Take the drawn looks kept for `parts`, the parts of a compound path that ends, in opacity masks
     /// ([`Reader::masked_looks`]) or on the layers ([`Reader::part_looks`]): the compound path paints them,
     /// so none has a look of its own any more. Returns the compound path's look, or `None` when a part has
@@ -68,7 +242,7 @@ impl Reader<'_> {
         }
         for (look, part) in looks.iter_mut().zip(parts) {
             // It is the part's object, with the part's name and attributes.
-            take_place(look, part);
+            take_place(look, part, &self.alpha_masked);
             (look.visible, look.locked, look.opacity, look.blend, look.knockout_shape) = (true, false, 1.0, BlendMode::Normal, false);
         }
         Some(WholeLook { looks: looks.into_iter().map(Arc::new).collect(), boxes, apart })
@@ -91,15 +265,10 @@ impl Reader<'_> {
             }
             return n;
         }
-        take_place(&mut look, &n);
-        // The page draws this look, so its comparison counts what is there. The boxes were added last.
-        for b in boxes {
-            if let Some(at) = self.restyled.iter().rposition(|(_, r)| *r == b) {
-                self.restyled.remove(at);
-            }
-        }
+        take_place(&mut look, &n, &self.alpha_masked);
+        self.forget_restyled(&boxes);
         self.drawn_looks += 1;
-        self.replaced_compound = self.in_mask().then_some(Replaced { group: look.id, kind: n.kind, appearance: n.appearance });
+        self.replaced_compound = self.in_mask().then(|| Replaced::new(look.id, n, 1));
         look
     }
 
@@ -121,7 +290,11 @@ impl Reader<'_> {
             && let Some(replaced) = self.replaced_compound.take()
         {
             (paths.kind, paths.appearance) = (replaced.kind, replaced.appearance);
-            self.drawn_looks = self.drawn_looks.saturating_sub(1);
+            (paths.opacity, paths.blend, paths.isolate, paths.knockout_shape) = replaced.transparency;
+            (paths.visible, paths.locked, paths.knockout) = (replaced.visible, replaced.locked, replaced.knockout);
+            // It is no drawn look for a compound path around it.
+            self.drawn_parts.remove(&group);
+            self.drawn_looks = self.drawn_looks.saturating_sub(replaced.counted);
         }
     }
 
@@ -169,6 +342,97 @@ impl Reader<'_> {
         self.envelope_spent.work = spent.work;
         alike
     }
+}
+
+/// The paths that `parts`, the members of a compound path, draw, by the compound path that paints them: one for all where
+/// those that paint do it alike, with one fill rule. Where several parts each have the same
+/// paints in turn, such as a fill and a stroke, there is one for each paint. `None` when the paints differ in another way,
+/// or when one compound path can't take the place of all the paths: not all are as `visible` as it, or something else is
+/// among them ([`plain_paths`]). `drawn`: the parts that are drawn looks ([`Reader::drawn_parts`]).
+fn paths_by_paint(parts: &[Node], drawn: &HashSet<NodeId>, visible: bool) -> Option<Vec<Vec<Node>>> {
+    let parts: Vec<Vec<Node>> = parts.iter().map(|p| plain_paths(p, drawn)).collect::<Option<_>>()?;
+    // One compound path has one fill rule too.
+    let alike = |a: &Node, b: &Node| a.appearance == b.appearance && look_of(a) == look_of(b) && path_rule(a) == path_rule(b);
+    let paints = |p: &&Node| !p.appearance.items.is_empty();
+    if parts.iter().flatten().any(|p| p.visible != visible) {
+        return None;
+    }
+    let first = parts.iter().flatten().find(paints)?;
+    if parts.iter().flatten().filter(paints).all(|p| alike(p, first)) {
+        // Paths that one part draws over each other, such as copies, can cut holes in each other as one path.
+        let apart = |part: &Vec<Node>| part.len() < 2 || (part.len() <= MAX_PATHS_COMPARED && boxes_apart(part));
+        return parts.iter().all(apart).then(|| vec![parts.into_iter().flatten().flat_map(subpaths).collect()]);
+    }
+    let [in_turn, others @ ..] = parts.as_slice() else { return None };
+    let same = |part: &Vec<Node>| part.len() == in_turn.len() && part.iter().zip(in_turn).all(|(a, b)| alike(a, b));
+    // A transparency over a fill and a stroke together isn't that of each.
+    if others.is_empty() || !others.iter().all(same) || in_turn.iter().any(|p| look_of(p) != NO_TRANSPARENCY) {
+        return None;
+    }
+    let mut paints = vec![vec![]; in_turn.len()];
+    for part in parts {
+        paints.iter_mut().zip(part).for_each(|(paths, p)| paths.extend(subpaths(p)));
+    }
+    Some(paints)
+}
+
+/// The paths and compound paths in `n`, one of these or a plain group of them at any depth, with the transparency and
+/// state of the groups. A drawn look among `drawn` paints nothing with a path without paint, so it has none here. `None`
+/// when `n` holds anything else, or has effects, an opacity mask, a perspective plane or a knockout setting, which one
+/// compound path of several members doesn't keep apart. An isolated group whose paths blend holds that too: outside it
+/// they would blend with what is under the group.
+fn plain_paths(n: &Node, drawn: &HashSet<NodeId>) -> Option<Vec<Node>> {
+    let plain = |n: &Node| {
+        n.appearance.effects.is_empty()
+            && n.appearance.items.iter().all(|i| i.effects().is_empty())
+            && n.extras().mask.is_none()
+            && n.extras().perspective.is_none()
+    };
+    if !plain(n) {
+        return None;
+    }
+    let mut paths = match &n.kind {
+        NodeKind::Path { .. } => vec![n.clone()],
+        NodeKind::Compound { children, .. } if children.iter().all(|c| matches!(c.kind, NodeKind::Path { .. }) && plain(c)) => {
+            vec![n.clone()]
+        }
+        NodeKind::Group { children, clip: false } if n.appearance.items.is_empty() && n.knockout == Knockout::Neutral => {
+            let held: Vec<Vec<Node>> = children.iter().map(|c| plain_paths(c, drawn)).collect::<Option<_>>()?;
+            let mut paths: Vec<Node> = held.into_iter().flatten().collect();
+            if n.isolate && paths.iter().any(blends) {
+                return None;
+            }
+            for p in &mut paths {
+                take_transparency(p, look_of(n));
+                p.visible &= n.visible;
+            }
+            paths
+        }
+        _ => return None,
+    };
+    if drawn.contains(&n.id) {
+        paths.retain(|p| !p.appearance.items.is_empty());
+    }
+    Some(paths)
+}
+
+/// Does `n`, or a fill or stroke of it, blend with what is under it?
+fn blends(n: &Node) -> bool {
+    n.blend != BlendMode::Normal || n.appearance.items.iter().any(|i| i.blend() != BlendMode::Normal)
+}
+
+/// Path `n`, or the paths of compound path `n`, each painted as that paints them all.
+fn subpaths(mut n: Node) -> Vec<Node> {
+    let children = match &mut n.kind {
+        NodeKind::Compound { children, .. } => std::mem::take(children),
+        _ => return vec![n],
+    };
+    let mut paths: Vec<Node> = children.iter().map(|c| painted_by(c, &n)).collect();
+    for p in &mut paths {
+        (p.opacity, p.blend, p.isolate, p.knockout_shape) = look_of(&n);
+        p.visible = n.visible;
+    }
+    paths
 }
 
 /// `part` with the appearance and fill rule of compound path `n`, which it is in.
@@ -227,6 +491,7 @@ fn by_part(appearance: &Appearance, apart: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::profile::Foreign;
     use super::super::types::Kind;
     use super::super::{FillRule, PathData};
     use super::*;
@@ -276,7 +541,7 @@ mod tests {
             for ((part, y), width) in parts.iter().zip([20.0, 70.0]).zip(widths) {
                 let (area, look) = drawn_line(&mut reader, y, width);
                 reader.restyled.push((part.id, area));
-                reader.part_looks.insert(part.id, PartLook { look, boxes: vec![area] });
+                reader.part_looks.insert(part.id, PartLook { look, boxes: vec![(part.id, area)] });
             }
             let (id, checks) = (whole.id, reader.dash_checks);
             let looks = reader.take_parts_look(&parts.iter().collect::<Vec<_>>()).expect("a look for each part");
@@ -344,6 +609,303 @@ mod tests {
             assert_eq!(kept, if in_mask { vec![(id, Some(2))] } else { vec![] });
             assert!(reader.part_looks.is_empty());
         }
+    }
+
+    /// A group of one square for each of `paints`, all with the corners (`from`, `from`) and (`to`, `to`).
+    fn drawn_part(reader: &mut Reader, [from, to]: [f64; 2], paints: &[&AppearanceItem]) -> Node {
+        let path = |id, item: &AppearanceItem| {
+            let look = Appearance { items: vec![item.clone()], ..Appearance::default() };
+            Arc::new(Node::path(id, craft_geom::shapes::rectangle(Rect::new(from, from, to, to)), look))
+        };
+        let paths = paints.iter().map(|item| path(reader.doc.alloc_id(), item)).collect();
+        Node::group(reader.doc.alloc_id(), paths)
+    }
+
+    /// Beside a part that is its drawn look, the parts that paint alike are one compound path, so that a square in
+    /// another stays a hole, with one compound path for the fills and one for the strokes where each part has both.
+    /// Parts that paint in other ways, and copies in one part that would cut holes in each other, stay in a group.
+    #[test]
+    fn drawn_parts_are_one_compound_path_for_each_paint() {
+        let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+        let red = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+        let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 2.0));
+        type Paints<'a> = &'a [&'a AppearanceItem];
+        let cases: [(&str, [Paints<'_>; 2], &[usize]); _] = [
+            ("one paint", [&[&fill], &[&fill]], &[2]),
+            ("a fill and a stroke", [&[&fill, &stroke], &[&fill, &stroke]], &[2, 2]),
+            ("two colors", [&[&fill], &[&red]], &[]),
+            ("a stroke on one part", [&[&fill, &stroke], &[&fill]], &[]),
+            ("copies over each other", [&[&fill, &fill], &[&fill]], &[]),
+        ];
+        for (what, [outer, inner], paths) in cases {
+            for wrapped in [false, true] {
+                let mut reader = Reader::new(&[]);
+                let mut kids = vec![drawn_part(&mut reader, [0.0, 60.0], outer), drawn_part(&mut reader, [20.0, 40.0], inner)];
+                reader.drawn_parts.insert(kids[0].id);
+                if wrapped {
+                    kids = vec![Node::group(reader.doc.alloc_id(), kids.into_iter().map(Arc::new).collect())];
+                }
+                let made = reader.parts_beside_drawn(&kids, &GState::default(), false).expect("a part is its drawn look").node;
+                let compounds: Vec<&Node> = match &made.kind {
+                    NodeKind::Compound { .. } => vec![&made],
+                    _ => made.children().unwrap().iter().map(|c| &**c).filter(|c| matches!(c.kind, NodeKind::Compound { .. })).collect(),
+                };
+                let held: Vec<_> = compounds.iter().map(|c| c.children().map_or(0, Vec::len)).collect();
+                assert_eq!(held, paths, "{what}, wrapped {wrapped}: {made:#?}");
+            }
+        }
+        let mut reader = Reader::new(&[]);
+        let parts = [drawn_part(&mut reader, [0.0, 60.0], &[&fill])];
+        assert!(reader.parts_beside_drawn(&parts, &GState::default(), false).is_none(), "no part is its drawn look");
+    }
+
+    /// A clipping group that is a drawn look stays beside one compound path of the other members. That path goes
+    /// where the last of its members was, also inside a plain group.
+    #[test]
+    fn paths_stay_compound_beside_a_drawn_clipping_group() {
+        for wrapped in [false, true] {
+            let mut reader = Reader::new(&[]);
+            let [mut unpainted, clipped, painted] = [20.0, 40.0, 60.0].map(|y| drawn_line(&mut reader, y, 8.0).1);
+            unpainted.appearance = Appearance::default().into();
+            let drawn = Node::new(reader.doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clipped)], clip: true });
+            let drawn_id = drawn.id;
+            reader.drawn_parts.insert(drawn_id);
+            let paths = [unpainted.id, painted.id];
+            let mut kids = vec![unpainted, drawn, painted];
+            let wrapper_id = if wrapped {
+                let wrapper = Node::group(reader.doc.alloc_id(), kids.into_iter().map(Arc::new).collect());
+                let id = wrapper.id;
+                kids = vec![wrapper];
+                Some(id)
+            } else {
+                None
+            };
+            let made = reader.parts_beside_drawn(&kids, &GState::default(), false).expect("a part is its drawn look").node;
+            if let Some(id) = wrapper_id {
+                assert_eq!(made.id, id);
+            }
+            let NodeKind::Group { children, clip: false } = &made.kind else { panic!("{made:#?}") };
+            let [drawn, compound] = children.as_slice() else { panic!("{made:#?}") };
+            assert_eq!(drawn.id, drawn_id);
+            assert!(matches!(drawn.kind, NodeKind::Group { clip: true, .. }));
+            let NodeKind::Compound { children, .. } = &compound.kind else { panic!("{compound:#?}") };
+            assert_eq!(children.iter().map(|c| c.id).collect::<Vec<_>>(), paths);
+        }
+    }
+
+    /// A compound path inside plain groups gives its paint to the paths taken out of it, also when the drawn
+    /// look stays beside their new compound path.
+    #[test]
+    fn a_nested_compound_path_gives_its_paint_to_the_merged_path() {
+        for foreign in [Foreign::Whole(None), Foreign::Paint(None)] {
+            for clipped in [false, true] {
+                let mut reader = Reader::new(&[]);
+                let (_, nested) = two_lines(&mut reader, [8.0, 8.0]);
+                reader.foreign_groups.insert(nested.id, foreign.clone());
+                let inner = Node::group(reader.doc.alloc_id(), vec![Arc::new(nested)]);
+                let outer = Node::group(reader.doc.alloc_id(), vec![Arc::new(inner)]);
+                let drawn = line(&mut reader, 40.0, 8.0);
+                let drawn =
+                    if clipped { Node::new(reader.doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(drawn)], clip: true }) } else { drawn };
+                reader.drawn_parts.insert(drawn.id);
+                let other = line(&mut reader, 90.0, 8.0);
+                let made = reader.parts_beside_drawn(&[drawn, other, outer], &GState::default(), false).expect("a part is its drawn look").node;
+                let compound = if clipped { &**made.children().unwrap().last().unwrap() } else { &made };
+                assert!(matches!(compound.kind, NodeKind::Compound { .. }), "{made:#?}");
+                assert!(matches!(reader.foreign_groups.get(&compound.id), Some(Foreign::Paint(None))), "{made:#?}");
+            }
+        }
+    }
+
+    /// A drawn look that is the only member takes the visibility and lock of the compound path.
+    #[test]
+    fn a_single_drawn_look_takes_the_compound_paths_state() {
+        let mut reader = Reader::new(&[]);
+        let clipped = line(&mut reader, 40.0, 8.0);
+        let drawn = Node::new(reader.doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clipped)], clip: true });
+        let id = drawn.id;
+        reader.drawn_parts.insert(id);
+        let gs = GState { hidden: true, locked: true, ..GState::default() };
+        let made = reader.parts_beside_drawn(&[drawn], &gs, false).expect("a part is its drawn look").node;
+        assert_eq!(made.id, id);
+        assert!(!made.visible);
+        assert!(made.locked);
+    }
+
+    /// A path without paint goes with the others only where those paint alike, and paths with two fill rules, or some of
+    /// them hidden, stay apart.
+    #[test]
+    fn drawn_paths_with_other_rules_or_states_are_not_one_compound_path() {
+        let mut reader = Reader::new(&[]);
+        let [black, other] = [20.0, 70.0].map(|y| drawn_line(&mut reader, y, 8.0).1);
+        let unpainted = Node { appearance: Appearance::default().into(), ..other.clone() };
+        let mut red = other.clone();
+        red.appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        let mut even_odd = other.clone();
+        if let NodeKind::Path { rule, .. } = &mut even_odd.kind {
+            *rule = if *rule == FillRule::EvenOdd { FillRule::NonZero } else { FillRule::EvenOdd };
+        }
+        let hidden = Node { visible: false, ..other.clone() };
+        let group = |id, held: &[&Node]| Node::group(NodeId(id), held.iter().map(|n| Arc::new((*n).clone())).collect());
+        let mut knockout = group(900, &[&other]);
+        knockout.knockout = Knockout::On;
+        let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 50}), visible: true };
+        let [fill_effect, other_fill_effect] = [70.0, 90.0].map(|y| {
+            let mut n = drawn_line(&mut reader, y, 8.0).1;
+            n.appearance.items[0].effects_mut().push(effect.clone());
+            n
+        });
+        let [stroke_effect, other_stroke_effect] = [70.0, 90.0].map(|y| {
+            let mut n = line(&mut reader, y, 8.0);
+            n.appearance.items[0].effects_mut().push(effect.clone());
+            n
+        });
+        // One of two paths, whose own paint doesn't count.
+        let mut nested = Node::new(
+            NodeId(901),
+            NodeKind::Compound { children: vec![Arc::new(red.clone()), Arc::new(unpainted.clone())], rule: path_rule(&other) },
+        );
+        nested.appearance = other.appearance.clone();
+        // Isolated groups, in which paths blend or not.
+        let isolated = |id, held: &Node| Node { isolate: true, ..group(id, &[held]) };
+        let multiplied = Node { blend: BlendMode::Multiply, ..other.clone() };
+        let mut multiplied_fill = other.clone();
+        multiplied_fill.appearance.items =
+            vec![AppearanceItem::Fill(FillLayer { blend: BlendMode::Multiply, ..FillLayer::new(Paint::solid(Color::BLACK)) })];
+        let (isolated_plain, isolated_blend) = (isolated(903, &other), isolated(904, &multiplied));
+        let (isolated_fill, isolated_nested) = (isolated(905, &multiplied_fill), isolated(906, &group(907, &[&multiplied])));
+        // The drawn look of a part, with a path that it doesn't paint.
+        let look = group(902, &[&other, &unpainted]);
+        let drawn = HashSet::from([look.id]);
+        for (what, parts, paths) in [
+            ("alike", vec![&black, &other], Some(2)),
+            ("a compound path painted alike", vec![&black, &nested], Some(3)),
+            ("a drawn look with a path that it does not paint", vec![&black, &look], Some(2)),
+            ("a knockout group", vec![&black, &knockout], None),
+            ("an isolated group", vec![&isolated_plain, &isolated_plain], Some(2)),
+            ("a path that blends in an isolated group", vec![&isolated_blend, &isolated_blend], None),
+            ("a fill that blends in an isolated group", vec![&isolated_fill, &isolated_fill], None),
+            ("a path that blends in a group in an isolated group", vec![&isolated_nested, &isolated_nested], None),
+            ("paths that blend alike", vec![&multiplied, &multiplied], Some(2)),
+            ("fills with the same effect", vec![&fill_effect, &other_fill_effect], None),
+            ("strokes with the same effect", vec![&stroke_effect, &other_stroke_effect], None),
+            ("one without paint", vec![&black, &other, &unpainted], Some(3)),
+            ("two colors and one without paint", vec![&black, &red, &unpainted], None),
+            ("two fill rules", vec![&black, &even_odd], None),
+            ("one hidden", vec![&black, &hidden], None),
+        ] {
+            let parts: Vec<Node> = parts.into_iter().cloned().collect();
+            let made = paths_by_paint(&parts, &drawn, true).map(|paints| paints.iter().map(Vec::len).sum::<usize>());
+            assert_eq!(made, paths, "{what}");
+        }
+    }
+
+    /// A drawn part can join another part only if there are few enough paths to check for overlap in its look.
+    #[test]
+    fn a_drawn_part_past_the_pair_comparison_limit_stays_apart() {
+        let mut reader = Reader::new(&[]);
+        let black = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+        let appearance = Appearance { items: vec![black], ..Appearance::default() };
+        let square = |reader: &mut Reader, x: f64| {
+            Node::path(reader.doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 1.0, 1.0)), appearance.clone())
+        };
+        for count in [MAX_PATHS_COMPARED, MAX_PATHS_COMPARED + 1] {
+            let copies = (0..count).map(|i| Arc::new(square(&mut reader, 2.0 * i as f64))).collect();
+            let look = Node::group(reader.doc.alloc_id(), copies);
+            let drawn = HashSet::from([look.id]);
+            let other = square(&mut reader, -2.0);
+            let merged = paths_by_paint(&[look, other], &drawn, true);
+            if count == MAX_PATHS_COMPARED {
+                let paints = merged.expect("the paths can be compared");
+                let [paths] = paints.as_slice() else { panic!("a compound path for the one paint") };
+                assert_eq!(paths.len(), count + 1);
+            } else {
+                assert!(merged.is_none(), "the drawn part stays apart");
+            }
+        }
+    }
+
+    /// In an opacity mask, a marker for the compound path's own look brings back the path and its state.
+    /// The note no longer counts the live part whose look was taken.
+    #[test]
+    fn a_compound_path_with_a_look_of_its_own_comes_back_for_its_drawn_parts() {
+        let mut reader = Reader::new(&[]);
+        reader.open(Kind::Mask, true).unwrap();
+        let ([drawn, live], mut whole) = two_lines(&mut reader, [2.0, 8.0]);
+        whole.opacity = 0.5;
+        (whole.visible, whole.locked, whole.knockout) = (false, true, Knockout::On);
+        reader.drawn_parts.insert(drawn.id);
+        let look = drawn_line(&mut reader, 70.0, 8.0).1;
+        let look_id = look.id;
+        reader.masked_looks.insert(live.id, look);
+        let parts = reader.parts_beside_drawn(&[drawn.clone(), live], &GState::default(), true).expect("a part is its drawn look");
+        let ids: Vec<_> = parts.node.children().unwrap().iter().map(|c| c.id).collect();
+        assert_eq!((ids, reader.drawn_looks), (vec![drawn.id, look_id], 1));
+        let node = reader.drawn_for_now(parts, whole);
+        let own_look = line(&mut reader, 40.0, 2.0);
+        reader.frames.last_mut().unwrap().children.extend([own_look, node]);
+        reader.put_compound_back(true);
+        let object = reader.frames.last().unwrap().children.last().unwrap();
+        assert!(matches!(object.kind, NodeKind::Compound { .. }), "{object:#?}");
+        assert_eq!(object.opacity, 0.5);
+        assert_eq!((object.visible, object.locked, object.knockout), (false, true, Knockout::On));
+        assert_eq!(reader.drawn_looks, 0);
+    }
+
+    /// Taking a part's look drops the boxes of that part even when an object read later has the same box.
+    #[test]
+    fn only_the_part_whose_look_is_taken_leaves_the_page_comparison() {
+        let mut reader = Reader::new(&[]);
+        let live = line(&mut reader, 20.0, 8.0);
+        let (area, look) = drawn_line(&mut reader, 20.0, 8.0);
+        let drawn = drawn_line(&mut reader, 70.0, 8.0).1;
+        let later = reader.doc.alloc_id();
+        let live_id = live.id;
+        reader.drawn_parts.insert(drawn.id);
+        // As a compound path in this one, whose own look is that of one of its paths.
+        let path = reader.doc.alloc_id();
+        reader.part_looks.insert(live_id, PartLook { look, boxes: vec![(path, area)] });
+        reader.restyled.extend([(path, area), (live_id, area), (later, area)]);
+
+        let parts = reader.parts_beside_drawn(&[live, drawn], &GState::default(), false).expect("a part is its drawn look");
+        assert_eq!(parts.looks, 1);
+        assert_eq!(reader.restyled, [(later, area)]);
+    }
+
+    /// The transparency written after a compound path whose parts stay apart beside a drawn look takes the place of that of
+    /// the parts, also in a plain group and in a compound path in it. What is in a drawn look keeps its own.
+    #[test]
+    fn transparency_after_parts_beside_a_drawn_look_replaces_theirs() {
+        let mut reader = Reader::new(&[]);
+        reader.open(Kind::Group, false).expect("open");
+        let mut faint = |y, color| {
+            let mut n = drawn_line(&mut reader, y, 8.0).1;
+            n.appearance.set_fill(Paint::solid(color));
+            n.opacity = 0.5;
+            n
+        };
+        let red = Color::rgb(1.0, 0.0, 0.0);
+        let [inner, black, colored, nested_black, nested_red] =
+            [(10.0, Color::BLACK), (30.0, Color::BLACK), (50.0, red), (70.0, Color::BLACK), (90.0, red)].map(|(y, color)| faint(y, color));
+        let ids = [&inner, &black, &colored, &nested_black, &nested_red].map(|n| n.id);
+        let mut look = Node::new(reader.doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(inner)], clip: true });
+        look.opacity = 0.5;
+        let look_id = look.id;
+        reader.drawn_parts.extend([look.id, nested_black.id]);
+        reader.open(Kind::Compound, false).expect("open");
+        let nested = reader.parts_beside_drawn(&[nested_black, nested_red], &GState::default(), false).expect("a part is its drawn look").node;
+        reader.frames.pop();
+        let grouped = Node::group(reader.doc.alloc_id(), vec![Arc::new(colored)]);
+        let made = reader.parts_beside_drawn(&[look, black, grouped, nested], &GState::default(), false).expect("a part is its drawn look").node;
+        let id = made.id;
+        reader.frames[0].children.push(made);
+        reader.replace_paths_transparency(id);
+        let mut opacities = std::collections::BTreeMap::new();
+        reader.frames[0].children[0].walk(&mut |n| {
+            opacities.insert(n.id, n.opacity);
+        });
+        assert_eq!(ids.map(|id| opacities.get(&id).copied()), [Some(0.5), Some(1.0), Some(1.0), Some(1.0), Some(1.0)]);
+        assert_eq!(opacities.get(&look_id), Some(&1.0));
     }
 
     /// The parts' looks are the compound path's only where one path draws them all: fills that overlap would

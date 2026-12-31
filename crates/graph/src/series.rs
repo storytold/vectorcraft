@@ -4,13 +4,12 @@ use std::collections::HashSet;
 
 use craft_geom::Shape;
 use vectorcraft_color::{BlendMode, GradientGeom, GradientKind};
-use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{SERIES_GRAYS, SeriesStrokeStyle};
+use vectorcraft_doc::{SERIES_GRAYS, SeriesStrokeStyle, TextObject};
 pub(super) use vectorcraft_doc::{default_gray, default_series_color};
 
 use super::axis::radar_axis;
 use super::generate::is_dark;
-use super::labels::{Line, Role, filled_lines_on, kept_line_angle, kept_line_rows, label_para, label_size, label_style, line_slot, type_stretch};
+use super::labels::{Line, Role, kept_line_angle, kept_line_rows, label_para, label_size, label_style, line_slot, type_stretch};
 use super::{
     Affine, Arc, CharStyle, Color, ColorMode, Document, GraphKind, GraphSpec, HashMap, Node, NodeId, NodeKind, Paint, Rect, Result, default_black,
     default_white, refresh_bounds,
@@ -507,8 +506,7 @@ fn may_be_band(n: &Node, width: f64) -> bool {
 /// between blank cells, and it is a band when two neighboring points of it are in different places. A radar series draws
 /// one line around two or more categories, a band when a value is plotted away from the center.
 fn lines_filled(g: &GraphSpec, i: usize) -> Vec<bool> {
-    let series = g.rows.iter().map(Vec::len).max().unwrap_or(0).clamp(1, vectorcraft_doc::MAX_GRAPH_SERIES);
-    if !g.connect_points || !filled_lines_on(g, series) {
+    if !g.connect_points || !g.draws_filled_lines() {
         return Vec::new();
     }
     let cells = g.cells();
@@ -1248,7 +1246,7 @@ fn own_labels(n: &Node, g: &GraphSpec) -> Vec<(NodeId, Role)> {
 /// paragraph formats the graph keeps for them are dropped, with the mark that its legend labels' fill is their own, and
 /// each label takes its kind's default character style, unscaled (keeping its rotation and the graph's slant), and default
 /// paragraph attributes, keeping its alignment and where it starts. A pie's legend label on a dark wedge is white, as a redraw
-/// sets it. The labels are RGB black and white until [`plain_label_colors`] gives them those of the document they go
+/// sets it. The labels are RGB black and white until [`plain_type_colors`] gives them those of the document they go
 /// into. Every other object in the graph goes to `other`. The rest of the graph's art, and what its labels say, stay
 /// as they are.
 pub fn plain_labels(n: &mut Node, other: &dyn Fn(&mut Node)) {
@@ -1311,13 +1309,16 @@ pub fn plain_labels(n: &mut Node, other: &dyn Fn(&mut Node)) {
     set_legend_fills(n, &on_dark, ColorMode::Rgb, |_, _| true);
 }
 
-/// Give the labels of each graph in `n` that [`plain_labels`] set the black and white of color mode `mode`, once a paste
-/// has converted the colors of `n`: a label that is still dark takes the black and a light one the white.
-pub fn plain_label_colors(n: &mut Node, mode: ColorMode) {
-    fn visit(n: &mut Node, labels: &HashSet<NodeId>, mode: ColorMode) {
-        if let NodeKind::Text(t) = &mut n.kind
-            && labels.contains(&n.id)
-        {
+/// Give the type in `n` that a paste reset its colors, once the paste has converted the colors of `n`. The labels of each
+/// graph that [`plain_labels`] set take the black and white of color mode `mode`: a label that is still dark takes the
+/// black and a light one the white. All other type goes to `paint`.
+pub fn plain_type_colors(n: &mut Node, mode: ColorMode, paint: &dyn Fn(&mut TextObject)) {
+    fn visit(n: &mut Node, labels: &HashSet<NodeId>, mode: ColorMode, paint: &dyn Fn(&mut TextObject)) {
+        if let NodeKind::Text(t) = &mut n.kind {
+            if !labels.contains(&n.id) {
+                paint(t);
+                return;
+            }
             for r in &mut t.runs {
                 r.style.fill = Paint::solid(if is_dark(&r.style.fill) { default_black(mode) } else { default_white(mode) });
             }
@@ -1325,14 +1326,10 @@ pub fn plain_label_colors(n: &mut Node, mode: ColorMode) {
         }
         let own: Option<HashSet<NodeId>> = n.extras().graph.as_deref().map(|g| own_labels(n, g).into_iter().map(|(id, _)| id).collect());
         for c in n.children_mut().into_iter().flatten() {
-            visit(Arc::make_mut(c), own.as_ref().unwrap_or(labels), mode);
+            visit(Arc::make_mut(c), own.as_ref().unwrap_or(labels), mode, paint);
         }
     }
-    let mut graphs = false;
-    n.walk(&mut |m| graphs |= m.extras().graph.is_some());
-    if graphs {
-        visit(n, &HashSet::new(), mode);
-    }
+    visit(n, &HashSet::new(), mode, paint);
 }
 
 /// Give each legend label of graph `n` in `on_dark` characters in color mode `mode`'s white (`true`) or black. White ones
@@ -1364,31 +1361,104 @@ fn set_legend_fills(n: &mut Node, on_dark: &HashMap<NodeId, bool>, mode: ColorMo
     }
 }
 
-/// Whether each wedge shows a dark fill, for each pie in `n` (`n` itself or one inside it, opacity-mask art included)
-/// with Legends in Wedges whose legend labels' fill is not their own, so a redraw sets it by its wedge. Read before the
-/// colors linked to a swatch change (a paste, a swatch edit), for [`follow_wedge_shades`].
-pub fn wedge_shades(n: &Node) -> HashMap<NodeId, Vec<bool>> {
-    let mut out = HashMap::new();
-    walk_with_masks(n, &mut |m| {
-        if let Some(g) = m.extras().graph.as_deref()
+/// Whether each wedge of the pies in a tree shows a dark fill ([`wedge_shades`]). The tree is number 0, and the art of
+/// each opacity mask in it has a number of its own, one for all the objects that share it.
+#[derive(Default)]
+pub struct WedgeShades {
+    /// The number of the mask art of each masked object, by the number of the art the object is in and its id.
+    masks: HashMap<(usize, NodeId), usize>,
+    /// The wedges of each pie, by the number of the art it is in and its id.
+    pies: HashMap<(usize, NodeId), Vec<bool>>,
+}
+
+impl WedgeShades {
+    /// Read `n`, an object of the art with the number `within`, and the objects in it. `numbers` has the mask art read.
+    fn read(&mut self, n: &Node, within: usize, numbers: &mut HashMap<*const Node, usize>) {
+        if let Some(g) = n.extras().graph.as_deref()
             && g.kind == GraphKind::Pie
             && g.legend
             && g.pie_legend_in_wedges
             && !g.label_styles.legend_fill_is_own()
         {
-            out.insert(m.id, pie_wedges(m).iter().map(|w| w.dark).collect());
+            self.pies.insert((within, n.id), pie_wedges(n).iter().map(|w| w.dark).collect());
         }
-    });
+        if let Some(mask) = n.extras().mask.as_deref() {
+            let next = numbers.len() + 1;
+            let number = *numbers.entry(Arc::as_ptr(&mask.art)).or_insert(next);
+            self.masks.insert((within, n.id), number);
+            if number == next {
+                self.read(&mask.art, number, numbers);
+            }
+        }
+        for c in n.children().into_iter().flatten() {
+            self.read(c, within, numbers);
+        }
+    }
+
+    /// Add to `changed` the pies of `n`, an object of `art` with the number `within`, that show another darkness than
+    /// was read. `seen` has the mask art visited: objects that shared a mask can each have their own copy of it now.
+    fn note_changed(&self, n: &Node, (art, within): (PieArt, usize), seen: &mut HashSet<*const Node>, changed: &mut ReshadedPies) {
+        if n.extras().graph.is_some()
+            && let Some(before) = self.pies.get(&(within, n.id))
+            && pie_wedges(n).iter().map(|w| w.dark).ne(before.iter().copied())
+        {
+            changed.insert((art, n.id));
+        }
+        if let Some(mask) = n.extras().mask.as_deref()
+            && let Some(number) = self.masks.get(&(within, n.id))
+        {
+            let art = Arc::as_ptr(&mask.art);
+            if seen.insert(art) {
+                self.note_changed(&mask.art, (Some(art), *number), seen, changed);
+            }
+        }
+        for c in n.children().into_iter().flatten() {
+            self.note_changed(c, (art, within), seen, changed);
+        }
+    }
+}
+
+/// The art a pie is in: that of an opacity mask by its address, or `None` for the tree itself.
+type PieArt = Option<*const Node>;
+
+/// A pie by the art it is in and its id.
+type Pie = (PieArt, NodeId);
+
+/// The pies of a tree whose wedges changed their darkness.
+type ReshadedPies = HashSet<Pie>;
+
+/// Call `f` with the art and the id of each object of `n`, which is in `art`, opacity masks included. Art that objects
+/// share as a mask is visited once, `seen` holding it.
+fn walk_with_art(n: &Node, art: PieArt, seen: &mut HashSet<*const Node>, f: &mut impl FnMut(Pie)) {
+    f((art, n.id));
+    if let Some(mask) = n.extras().mask.as_deref() {
+        let within = Arc::as_ptr(&mask.art);
+        if seen.insert(within) {
+            walk_with_art(&mask.art, Some(within), seen, f);
+        }
+    }
+    for c in n.children().into_iter().flatten() {
+        walk_with_art(c, art, seen, f);
+    }
+}
+
+/// Whether each wedge shows a dark fill, for each pie in `n` (`n` itself or one inside it, opacity-mask art included)
+/// with Legends in Wedges whose legend labels' fill is not their own, so a redraw sets it by its wedge. Read before the
+/// colors linked to a swatch change (a paste, a swatch edit), for [`follow_wedge_shades`].
+pub fn wedge_shades(n: &Node) -> WedgeShades {
+    let mut out = WedgeShades::default();
+    out.read(n, 0, &mut HashMap::new());
     out
 }
 
 /// Give the legend labels of each pie in `n` that [`wedge_shades`] read as `was` the contrast a redraw sets, where a
 /// wedge now shows a fill of the other darkness: white on a dark wedge, black on a light one, in color mode `mode`. Pies
-/// whose wedges all kept their darkness keep their labels as they are.
-pub fn follow_wedge_shades(n: &mut Node, was: &HashMap<NodeId, Vec<bool>>, mode: ColorMode) {
+/// whose wedges all kept their darkness keep their labels as they are. `masks` is for all the trees of one pass, whose
+/// objects go on sharing their opacity masks.
+pub fn follow_wedge_shades(n: &mut Node, was: &WedgeShades, mode: ColorMode, masks: &mut RestoredMasks) {
     let changed = reshaded_pies(n, was);
     if !changed.is_empty() {
-        restore_contrast(n, &changed, mode);
+        restore_contrast(n, None, &changed, mode, masks);
     }
 }
 
@@ -1454,19 +1524,50 @@ pub fn set_wedge_contrast(doc: &mut Document, graphs: &[NodeId]) {
     }
 }
 
-/// The pies in `n` that [`wedge_shades`] read as `was` with a wedge that now shows a fill of the other darkness.
-fn reshaded_pies(n: &Node, was: &HashMap<NodeId, Vec<bool>>) -> Vec<NodeId> {
-    let mut changed = vec![];
-    if was.is_empty() {
-        return changed;
-    }
-    walk_with_masks(n, &mut |m| {
-        if let Some(before) = was.get(&m.id)
-            && pie_wedges(m).iter().map(|w| w.dark).ne(before.iter().copied())
-        {
-            changed.push(m.id);
+/// The art of the opacity masks whose legend labels one pass over some trees has set, in one color mode
+/// ([`follow_wedge_shades`]). By the art before and the pies in it that were set: trees can have a mask in common and
+/// differ in the pies that changed.
+#[derive(Default)]
+pub struct RestoredMasks(HashMap<(*const Node, Vec<Pie>), RestoredMask>);
+
+struct RestoredMask {
+    /// The art before, kept so that no other art gets its address.
+    _was: Arc<Node>,
+    art: Arc<Node>,
+}
+
+impl RestoredMasks {
+    /// `art`, the art of an opacity mask, with the labels of `pies` set ([`restore_contrast`]). `None` when it holds none
+    /// of them.
+    fn restored(&mut self, art: &Arc<Node>, pies: &ReshadedPies, mode: ColorMode) -> Option<Arc<Node>> {
+        let within = Arc::as_ptr(art);
+        let (mut held, mut found) = (vec![], HashSet::new());
+        walk_with_art(art, Some(within), &mut HashSet::new(), &mut |pie| {
+            if pies.contains(&pie) && found.insert(pie) {
+                held.push(pie);
+            }
+        });
+        if held.is_empty() {
+            return None;
         }
-    });
+        let key = (within, held);
+        if let Some(known) = self.0.get(&key) {
+            return Some(Arc::clone(&known.art));
+        }
+        let mut restored = (**art).clone();
+        restore_contrast(&mut restored, Some(within), pies, mode, self);
+        let restored = Arc::new(restored);
+        self.0.insert(key, RestoredMask { _was: Arc::clone(art), art: Arc::clone(&restored) });
+        Some(restored)
+    }
+}
+
+/// The pies in `n` that [`wedge_shades`] read as `was` with a wedge that now shows a fill of the other darkness.
+fn reshaded_pies(n: &Node, was: &WedgeShades) -> ReshadedPies {
+    let mut changed = HashSet::new();
+    if !was.pies.is_empty() {
+        was.note_changed(n, (None, 0), &mut HashSet::new(), &mut changed);
+    }
     changed
 }
 
@@ -1474,14 +1575,15 @@ fn reshaded_pies(n: &Node, was: &HashMap<NodeId, Vec<bool>>) -> Vec<NodeId> {
 /// labels of each pie in that art ([`Document::art_roots`]) the contrast of its wedges ([`follow_wedge_shades`]). Only
 /// trees holding a pie whose labels change are copied. Returns what `recolor` does, the number of paints it changed.
 pub fn recolor_with_wedge_labels(d: &mut Document, recolor: impl FnOnce(&mut Document) -> usize) -> usize {
-    let was: Vec<HashMap<NodeId, Vec<bool>>> = d.art_roots().map(|n| wedge_shades(n)).collect();
+    let was: Vec<WedgeShades> = d.art_roots().map(|n| wedge_shades(n)).collect();
     let recolored = recolor(d);
-    if recolored > 0 && was.iter().any(|w| !w.is_empty()) {
+    if recolored > 0 && was.iter().any(|w| !w.pies.is_empty()) {
         let mode = d.color_mode;
+        let mut masks = RestoredMasks::default();
         for (n, was) in d.art_roots_mut().zip(&was) {
             let changed = reshaded_pies(n, was);
             if !changed.is_empty() {
-                restore_contrast(Arc::make_mut(n), &changed, mode);
+                restore_contrast(Arc::make_mut(n), None, &changed, mode, &mut masks);
             }
         }
     }
@@ -1500,25 +1602,26 @@ fn restore_own_contrast(n: &mut Node, mode: ColorMode) {
     set_legend_fills(n, &on_dark, mode, |fill, dark| is_dark(fill) == dark && black_or_white(fill, &converted));
 }
 
-/// Set the legend labels of the pies `ids` in `n` (`n` itself or ones inside it, opacity-mask art included) as a redraw
-/// in a document of color mode `mode` sets them on their wedges ([`restore_own_contrast`]).
-fn restore_contrast(n: &mut Node, ids: &[NodeId], mode: ColorMode) {
-    if ids.contains(&n.id) {
+/// Set the legend labels of `pies` in `n`, which is in `art` (`n` itself or ones inside it, opacity-mask art included),
+/// as a redraw in a document of color mode `mode` sets them on their wedges ([`restore_own_contrast`]). The labels in an
+/// opacity mask that objects share are set once.
+fn restore_contrast(n: &mut Node, art: PieArt, pies: &ReshadedPies, mode: ColorMode, masks: &mut RestoredMasks) {
+    if pies.contains(&(art, n.id)) {
         restore_own_contrast(n, mode);
     }
     let holds = |c: &Node| {
         let mut found = false;
-        walk_with_masks(c, &mut |m| found |= ids.contains(&m.id));
+        walk_with_art(c, art, &mut HashSet::new(), &mut |pie| found |= pies.contains(&pie));
         found
     };
-    if n.extras().mask.as_ref().is_some_and(|m| holds(&m.art))
+    if let Some(restored) = n.extras().mask.as_ref().and_then(|m| masks.restored(&m.art, pies, mode))
         && let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
     {
-        restore_contrast(Arc::make_mut(&mut m.art), ids, mode);
+        m.art = restored;
     }
     for c in n.children_mut().into_iter().flatten() {
         if holds(c) {
-            restore_contrast(Arc::make_mut(c), ids, mode);
+            restore_contrast(Arc::make_mut(c), art, pies, mode, masks);
         }
     }
 }
@@ -1555,8 +1658,15 @@ fn converted_black_and_white() -> Vec<[f32; 3]> {
 }
 
 /// The legend labels of graph `n`: the type in its Legend group, as [`own_labels`] finds them.
-fn legend_labels(n: &Node) -> Vec<&Node> {
+pub(super) fn legend_labels(n: &Node) -> Vec<&Node> {
     legend_in(n.children().map_or(&[], |c| c.as_slice()))
+}
+
+/// The value and category labels of graph `n`: the type in its Axes group, as [`own_labels`] finds them.
+pub(super) fn axis_labels(n: &Node) -> Vec<&Node> {
+    let axes = n.children().into_iter().flatten().filter(|c| is_axes_group(c));
+    let labels = axes.flat_map(|c| c.children().into_iter().flatten()).map(|t| t.as_ref());
+    labels.filter(|t| matches!(t.kind, NodeKind::Text(_))).collect()
 }
 
 /// The type in the Legend group among a graph's `children`.
@@ -1935,21 +2045,34 @@ pub fn capture_label_anti_alias(doc: &mut Document, ids: &[NodeId], method: vect
 /// `change` sets the legend fill. `change` sets sizes as the labels show them ([`change_shown_sizes`]). Returns whether a
 /// kept style changed.
 pub fn capture_label_styles(doc: &mut Document, ids: &[NodeId], change: &dyn Fn(&mut CharStyle)) -> bool {
-    let mut changed = false;
-    for (graph, role) in label_kinds(doc, ids) {
-        let change = change_shown_sizes(label_stretch(doc, graph), change);
-        changed |= store_label_style(doc, graph, role, &change, true);
-    }
-    changed
+    capture_label_styles_by(doc, &[((), ids)], true, &|_, st| change(st))
 }
 
 /// [`capture_label_styles`], except that a kind that keeps no style keeps the default style when `change` leaves it
 /// unchanged, for a command that gives character attributes (a size equal to the labels' own, for example).
 pub fn capture_label_styles_given(doc: &mut Document, ids: &[NodeId], change: &dyn Fn(&mut CharStyle)) -> bool {
+    capture_label_styles_by(doc, &[((), ids)], false, &|_, st| change(st))
+}
+
+/// [`capture_label_styles`], or [`capture_label_styles_given`] without `unless_default`, for labels in `groups` that
+/// `change` styles by the value of their group. The groups are taken in order, and the document's labels are read once.
+pub fn capture_label_styles_by<T, I: AsRef<[NodeId]>>(
+    doc: &mut Document,
+    groups: &[(T, I)],
+    unless_default: bool,
+    change: &dyn Fn(&T, &mut CharStyle),
+) -> bool {
+    if groups.iter().all(|(_, ids)| ids.as_ref().is_empty()) {
+        return false;
+    }
+    let labels = graph_labels(doc);
     let mut changed = false;
-    for (graph, role) in label_kinds(doc, ids) {
-        let change = change_shown_sizes(label_stretch(doc, graph), change);
-        changed |= store_label_style(doc, graph, role, &change, false);
+    for (value, ids) in groups {
+        let change = |st: &mut CharStyle| change(value, st);
+        for (graph, role) in kinds_among(&labels, ids.as_ref()) {
+            let change = change_shown_sizes(label_stretch(doc, graph), &change);
+            changed |= store_label_style(doc, graph, role, &change, unless_default);
+        }
     }
     changed
 }
@@ -2090,15 +2213,15 @@ pub fn update_kept_labels(g: &mut GraphSpec, mode: ColorMode, given: Option<&Pai
 
 /// The object rows graph label `n` shows ([`vectorcraft_doc::LabelRows`]): the paint, weight, opacity, blend mode and
 /// overprint of its topmost visible fill and stroke row, its object opacity and blend mode, and where those rows paint. A
-/// placed gradient is kept without its placement, so it fits each label it lands on. `None`: no visible row, opaque and
-/// Normal.
+/// placed gradient is kept without its placement, so it fits each label it lands on, with its aspect ratio and focal
+/// point. `None`: no visible row, opaque and Normal.
 pub fn label_rows(n: &Node) -> Option<vectorcraft_doc::LabelRows> {
     use vectorcraft_doc::AppearanceItem;
     let items = &n.appearance.items;
     let top = |fill: bool| items.iter().rposition(|it| it.is_fill() == fill && it.visible());
     let opacity = |o: f32| (o != 1.0).then_some(o);
     let blend = |b: BlendMode| (b != BlendMode::Normal).then_some(b);
-    let unplaced = super::unplaced;
+    let unplaced = super::unplaced_in_shape;
     let mut rows = vectorcraft_doc::SeriesPaint { opacity: opacity(n.opacity), blend: blend(n.blend), ..Default::default() };
     let (fill, stroke) = (top(true), top(false));
     if let Some(f) = fill.and_then(|i| items.get(i)) {
@@ -2578,11 +2701,13 @@ pub fn capture_label_overprint(doc: &mut Document, edited: &[(NodeId, bool)]) ->
 }
 
 /// Whether `shown`, a paint on graph art, is the paint `kept` that its graph keeps for it, gradients without their
-/// placement, which follows the art's box. Document Color Mode and Convert to Grayscale convert the default black and grays
-/// that the art shows like any color, and those a graph keeps in black ink not at all or to the other color mode's: the
-/// RGB default converted ([`is_converted`]) counts as the same paint as the default in either mode ([`rgb_default`]), and
-/// so does the gray that Convert to Grayscale makes of the kept ink itself. Beside a kept solid black ink, another black
-/// counts only when it is what the color settings of `doc` make of RGB black.
+/// placement, aspect ratio and focal point, which the overprint does not depend on.
+///
+/// Document Color Mode and Convert to Grayscale convert the default black and grays that the art shows like any color,
+/// and those a graph keeps in black ink not at all or to the other color mode's: the RGB default converted
+/// ([`is_converted`]) counts as the same paint as the default in either mode ([`rgb_default`]), and so does the gray that
+/// Convert to Grayscale makes of the kept ink itself. Beside a kept solid black ink, another black counts only when it is
+/// what the color settings of `doc` make of RGB black.
 fn is_kept_paint(doc: &Document, kept: &Paint, shown: &Paint) -> bool {
     if super::unplaced(kept) == super::unplaced(shown) {
         return true;
@@ -2965,7 +3090,7 @@ fn run_paint_change(was: &Node, now: &Node, fill: bool) -> Option<(CharStyle, Ve
     if changed.is_empty() {
         return None;
     }
-    let unplaced = super::unplaced;
+    let unplaced = super::unplaced_in_shape;
     let mut style = first_now.clone();
     (style.fill, style.stroke) = (unplaced(&style.fill), unplaced(&style.stroke));
     // Character strokes are drawn in text space, scaled by the type's transform.
@@ -3084,11 +3209,26 @@ fn label_kinds(doc: &Document, ids: &[NodeId]) -> Vec<(NodeId, Role)> {
     if ids.is_empty() {
         return vec![];
     }
-    let labels = graph_labels(doc);
+    kinds_among(&graph_labels(doc), ids)
+}
+
+/// [`label_kinds`] from the document's `labels` ([`graph_labels`]).
+fn kinds_among(labels: &HashMap<NodeId, (NodeId, Role)>, ids: &[NodeId]) -> Vec<(NodeId, Role)> {
     let mut kinds: Vec<(NodeId, Role)> = ids.iter().filter_map(|id| labels.get(id).copied()).collect();
     kinds.sort_by_key(|(g, r)| (g.0, *r as u8));
     kinds.dedup();
     kinds
+}
+
+/// The generated labels among `ids` that are of the same graph and kind as one of `others`: a style kept for that kind
+/// ([`capture_label_styles`]) goes to those of `others` too.
+pub fn labels_of_the_kinds_of(doc: &Document, ids: &[NodeId], others: &HashSet<NodeId>) -> HashSet<NodeId> {
+    if others.is_empty() {
+        return HashSet::new();
+    }
+    let labels = graph_labels(doc);
+    let kinds = kinds_among(&labels, &others.iter().copied().collect::<Vec<_>>());
+    ids.iter().copied().filter(|id| labels.get(id).is_some_and(|kind| kinds.contains(kind))).collect()
 }
 
 /// Each of `ids` with both kinds of row (fill, then stroke), for [`capture_series_opacity`] after an

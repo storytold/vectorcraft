@@ -295,12 +295,13 @@
 //! pattern fills in another pattern's tile, in large-canvas symbols or of a period of more than
 //! 20,000 objects as their tiles cut to the shape, clipping groups and clipping layers whose clipping object isn't a path,
 //! and the clipping groups inside them, as their art cut to that object (its fill cut too, its
-//! stroke not; an image or a gradient mesh in a clipping group of the region it is cut to), images that can't be
+//! stroke not; an image or a gradient mesh in a clipping group of the region it is cut to), art that cannot
+//! be cut to a clipping object left out, images that can't be
 //! decoded or have more than 33,554,432 pixels as their outlines filled mid gray, images of 16 bits
 //! a channel at 8 bits, copies of images past 512 MB of image data in all left out, linked images in opacity masks, pattern tiles and symbols as embedded images,
 //! symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their
-//! own, instances of symbols with pattern paint, instances in pattern tiles or in art cut to a
-//! clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols whose
+//! own, instances of symbols with pattern paint, instances in pattern tiles, in the brush art of
+//! overprinting strokes or in art cut to a clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols whose
 //! 9-slice guides are left out, that have such guides and freeform gradients, or that hold type, live objects, effects that change their shape,
 //! instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art,
 //! instances that scale their symbol or the part between its 9-slice guides more than 100 times,
@@ -530,29 +531,43 @@ struct Written {
 /// again with that type as its outlines. When a graph's designs are defined and art is left out, it is
 /// written again with the graphs drawn with designs as their art, so that the definitions take no room
 /// from the art. The data holds one brush library, which the brushes of placed files join
-/// ([`vectorcraft_brush::carry_placed_brushes`]).
+/// ([`vectorcraft_brush::carry_placed_brushes`]). When the copies that all the clipping paths make do not
+/// fit in the limit on generated objects, the clipping paths are written without them. A stroke that
+/// the characters of type have inside or outside their outlines is written as the type object's own where
+/// an art style holds it ([`writer::with_own_strokes`]).
 fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep_wraps: bool, eps_page: Option<Rect>) -> Result<Written, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let live = (keep_wraps, true, writer::ImageEffects::All, writer::ImagesCrowded::default());
     let source = vectorcraft_brush::carry_placed_brushes(source, false);
-    let (out, fallback) = with_lobe_fallback(|| export_held_inner(&source, o, max_objects, live, eps_page, &Refused::default()));
+    // The writer holds the region of each clip group.
+    let fits = vectorcraft_effects::measured_without_clip_copies(&source);
+    let source = fits.as_ref().unwrap_or(&source);
+    let own_strokes = writer::with_own_strokes(source);
+    let (source, own_strokes) = own_strokes.as_ref().map_or((source, None), |(doc, ids)| (doc, Some(ids)));
+    let refused = Refused { own_strokes: own_strokes.cloned().unwrap_or_default(), ..Refused::default() };
+    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, live, eps_page, &refused));
     let (mut out, _) = out?;
     if fallback {
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    if fits.is_some() && !out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT) {
+        out.warnings.push(writer::OBJECT_LIMIT.into());
     }
     Ok(out)
 }
 
 /// The graphic styles the data is written again without ([`export_held_inner`]): the names whose
 /// styles with pattern fills are left out, the names of the styles past those the list holds, which
-/// objects are written without, and how many times names were added.
+/// objects are written without, and how many times names were added. `own_strokes` is the same each
+/// time: the type whose characters' stroke is the object's own ([`writer::with_own_strokes`]).
 #[derive(Default)]
 struct Refused {
     names: HashSet<String>,
     past: HashSet<String>,
     times: usize,
     pattern_links: Option<PatternLinkPlan>,
+    own_strokes: HashSet<NodeId>,
 }
 
 #[derive(Clone)]
@@ -567,7 +582,13 @@ impl Refused {
     /// ([`writer::Writer::patterned_panel_styles`]). Names already here change nothing, and the
     /// objects linked to the styles of those in [`Self::past`] stay without their links.
     fn again(&self, whole: bool, late: HashSet<String>, past: HashSet<String>) -> Option<Self> {
-        let mut again = Self { names: self.names.clone(), past: self.past.clone(), times: self.times + 1, pattern_links: self.pattern_links.clone() };
+        let mut again = Self {
+            names: self.names.clone(),
+            past: self.past.clone(),
+            times: self.times + 1,
+            pattern_links: self.pattern_links.clone(),
+            own_strokes: self.own_strokes.clone(),
+        };
         let (names, mut added) = if whole { (&mut again.names, late) } else { (&mut again.past, past) };
         added.retain(|name| !names.contains(name) && !self.past.contains(name));
         let any = !added.is_empty();
@@ -592,6 +613,7 @@ fn weigh_warps(w: &mut Writer, unstyled_warps: bool) {
     } else if unstyled_warps {
         w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
     }
+    w.weigh_masked();
 }
 
 /// Bake and write the editing data, retrying with the graphs that use designs as their art, or with
@@ -623,7 +645,9 @@ fn export_held_inner(
     // A symbol whose art only some of its instances' appearances read has a copy for those, as on the
     // pages, until the document is baked.
     let apart = drawn.read_symbols_apart();
-    let doc = apart.as_ref().map_or(&*drawn, |(apart, _)| apart);
+    // Baking copies the names of the objects it copies, so short ones stand for the long ones.
+    let (named, stand_ins) = writer::without_long_names(apart.as_ref().map_or(&*drawn, |(apart, _)| apart));
+    let doc = &*named;
     let board = doc.artboards.first().ok_or("the document has no artboard")?.rect;
     if !(board.is_finite() && board.width() > 0.0 && board.height() > 0.0) {
         return Err("the document has no artboard".into());
@@ -638,12 +662,12 @@ fn export_held_inner(
     if scale == 1.0 {
         applied_groups.extend(std::mem::take(&mut defined_groups));
     }
-    let mut styled = writer::styled_objects(doc);
-    let (mut symbol_styled, mut pattern_styled) = writer::styled_definitions(doc);
+    let styled = writer::styled_objects(doc);
+    let (symbol_styled, pattern_styled) = writer::styled_definitions(doc);
     let mut unstyled_warps = writer::unstyled_warps(doc, &styled, &symbol_styled);
     let mut warped_patterns = writer::warped_patterns(doc, &pattern_styled);
     // The instances on the layers of a large canvas are written as their symbols' art as baking left it.
-    let mut unbaked_type = if scale == 1.0 { writer::unbaked_type(doc) } else { BTreeMap::new() };
+    let unbaked_type = if scale == 1.0 { writer::unbaked_type(doc) } else { BTreeMap::new() };
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
     // The blends baking leaves as they are, which may be written live.
     let unbaked_blends = writer::unbaked_blends(doc);
@@ -652,20 +676,28 @@ fn export_held_inner(
     let hidden_moved = moved_from_hidden(doc);
     // The symbol instances, before baking makes art of those with live effects.
     let instances = writer::instance_ids(doc);
+    let before_bake = (styled, symbol_styled, pattern_styled, unbaked_type);
     // Live geometry effects as their result, as the PDF part draws them, in the masks of the objects
     // with art styles too. The copies they make have the room that the writer has for copies.
-    let ((mask_images, mut baked), copies) = vectorcraft_effects::with_copied_anchor_limit(writer::copied_anchor_limit(), || {
-        let in_symbols = symbol_styled.values_mut().flat_map(HashMap::values_mut);
-        let in_symbols = in_symbols.chain(unbaked_type.values_mut().flat_map(writer::UnbakedType::values_mut));
-        let in_patterns = pattern_styled.values_mut().flat_map(HashMap::values_mut);
-        (bake_styled_masks(doc, styled.values_mut().chain(in_symbols).chain(in_patterns)), baked(doc))
+    let ((art, objects), incomplete) = vectorcraft_effects::noting_incomplete_effects_as_drawn(move || {
+        // Each bake starts with fresh copies of the maps.
+        let (mut styled, mut symbol_styled, mut pattern_styled, mut unbaked_type) = before_bake.clone();
+        let art = vectorcraft_effects::with_copied_anchor_limit(writer::copied_anchor_limit(), || {
+            let in_symbols = symbol_styled.values_mut().flat_map(HashMap::values_mut);
+            let in_symbols = in_symbols.chain(unbaked_type.values_mut().flat_map(writer::UnbakedType::values_mut));
+            let in_patterns = pattern_styled.values_mut().flat_map(HashMap::values_mut);
+            (bake_styled_masks(doc, styled.values_mut().chain(in_symbols).chain(in_patterns)), baked(doc))
+        });
+        (art, (styled, symbol_styled, pattern_styled, unbaked_type))
     });
+    let ((mask_images, mut baked), copies) = art;
+    let (mut styled, mut symbol_styled, mut pattern_styled, mut unbaked_type) = objects;
     let expanded = baked.as_ref().map(|baked| ExpandedLive::of(doc, baked)).unwrap_or_default();
     // The type in the art baking made of the instances on the layers. A large canvas has them as their
     // outlines.
-    let mut expanded_type = match &mut baked {
+    let (mut expanded_type, incomplete_type) = match &mut baked {
         Some(baked) if scale == 1.0 => writer::type_back(doc, baked, copies),
-        _ => writer::ExpandedType::new(),
+        _ => (writer::ExpandedType::new(), false),
     };
     let type_outlined = baked.as_ref().is_some_and(|baked| writer::outlines_instance_type(doc, baked, &expanded_type));
     if let Some(b) = &baked {
@@ -704,7 +736,7 @@ fn export_held_inner(
     let live = doc;
     // The names of its objects, before baking copies them too.
     let brushes = vectorcraft_brush::library(&unbaked);
-    let own_names = writer::own_names(&unbaked, &brushes);
+    let own_names = writer::own_names(&unbaked, &brushes, &stand_ins);
     let doc = baked.as_ref().unwrap_or(doc);
     let reduced = (scale != 1.0).then(|| {
         let mut d = doc.clone();
@@ -719,10 +751,7 @@ fn export_held_inner(
         crate::import::scale_document(&mut d, 1.0 / scale, true, true);
         // The objects as they are before baking, by the same scale as on the layers. Those in an
         // unlinked mask's art too: the writer brings that art to this scale as it writes it.
-        for n in styled.values_mut() {
-            unmark_design_copies(n);
-            crate::import::scale_art(Arc::make_mut(n), 1.0 / scale, true);
-        }
+        scale_styled(&mut styled, 1.0 / scale);
         // Symbol and pattern art is placed without scaling its strokes, effects and pattern tiles, so
         // they are scaled here. Pattern art written in the pattern's space (a definition, or tiles) is
         // taken from the document at its own size ([`Writer::symbol_doc`]).
@@ -774,6 +803,7 @@ fn export_held_inner(
     w.marked = writer::marked_objects(source, doc);
     w.own_meshes = own_meshes;
     w.own_names = own_names;
+    w.stand_ins = stand_ins.clone();
     w.instances = instances;
     w.take_baked_copies(copies);
     w.symbol_doc = symbol_doc;
@@ -788,6 +818,7 @@ fn export_held_inner(
     w.warped_patterns = warped_patterns;
     w.image_effects = image_effects;
     w.images_crowded = crowded;
+    w.warnings.extend((incomplete || incomplete_type).then(|| writer::INCOMPLETE_EFFECTS.to_string()));
     expanded.kinds.iter().for_each(|kind| w.warn(kind));
     if type_outlined {
         w.warn(writer::TYPE);
@@ -796,6 +827,7 @@ fn export_held_inner(
     w.reserve_swatch_gradients();
     (w.applied_groups, w.defined_groups) = (applied_groups, defined_groups);
     w.styled = styled.clone();
+    w.own_strokes = refused.own_strokes.clone();
     if scale == 1.0 {
         w.warped_art = writer::WarpedArt::of(doc, &symbol_styled, &pattern_styled, &w.warped_patterns);
     }
@@ -883,6 +915,7 @@ fn export_held_inner(
             past: refused.past.clone(),
             times: refused.times + 1,
             pattern_links: Some(PatternLinkPlan { ids, listed }),
+            own_strokes: refused.own_strokes.clone(),
         })
     });
     if let Some(refused) = again {
@@ -1919,6 +1952,51 @@ fn unmark_design_copies(n: &mut Arc<Node>) {
     }
     for c in n.children_mut().into_iter().flatten() {
         unmark_design_copies(c);
+    }
+}
+
+/// The objects `styled`, `k` times as large ([`crate::import::scale_art`]) and without the marks of
+/// graph designs' copies ([`unmark_design_copies`]). One that is in another of them, in its groups and
+/// layers, is scaled with that one, and both share it.
+fn scale_styled(styled: &mut writer::StyledMap, k: f64) {
+    /// The objects that a transform of `n` transforms as it would each alone. Those of a graph aren't.
+    fn members(n: &Node) -> &[Arc<Node>] {
+        match &n.kind {
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } if n.extras().graph.is_none() => children,
+            _ => &[],
+        }
+    }
+    fn note_members(n: &Node, inside: &mut HashSet<*const Node>) {
+        for c in members(n) {
+            if inside.insert(Arc::as_ptr(c)) {
+                note_members(c, inside);
+            }
+        }
+    }
+    /// Each object of `n` in `wanted`, by its address, as it is in `new`, which is `n` scaled.
+    fn pair(n: &Arc<Node>, new: &Arc<Node>, wanted: &HashSet<*const Node>, scaled: &mut HashMap<*const Node, Arc<Node>>) {
+        if wanted.contains(&Arc::as_ptr(n)) {
+            scaled.insert(Arc::as_ptr(n), new.clone());
+        }
+        for (c, new) in members(n).iter().zip(members(new)) {
+            pair(c, new, wanted, scaled);
+        }
+    }
+    let (mut wanted, mut inside, mut scaled) = (HashSet::new(), HashSet::new(), HashMap::new());
+    for n in styled.values() {
+        wanted.insert(Arc::as_ptr(n));
+        note_members(n, &mut inside);
+    }
+    for n in styled.values().filter(|n| !inside.contains(&Arc::as_ptr(n))) {
+        let mut new = n.clone();
+        unmark_design_copies(&mut new);
+        crate::import::scale_art(Arc::make_mut(&mut new), k, true);
+        pair(n, &new, &wanted, &mut scaled);
+    }
+    for n in styled.values_mut() {
+        if let Some(new) = scaled.get(&Arc::as_ptr(n)) {
+            *n = new.clone();
+        }
     }
 }
 

@@ -44,7 +44,11 @@ pub(crate) mod effectcmd;
 #[doc(hidden)]
 pub use effectcmd::EFFECT_INCOMPLETE as APPEARANCE_INCOMPLETE;
 pub use effectcmd::read_texture_image;
+/// The warning for bounds measured with clipping paths open, for integration tests.
+#[doc(hidden)]
+pub use rasterfx::OPENED_CLIP_FIT;
 pub mod expand;
+mod faces;
 pub(crate) mod fileinfo;
 pub mod fileio;
 pub mod findfiles;
@@ -152,9 +156,11 @@ mod retype;
 mod stepandrepeat;
 pub mod textstyles;
 pub(crate) mod textwrap;
+pub use textwrap::{KEPT_SHAPES, NOT_WRAPPED_AGAIN};
 mod textwrap_results;
 pub(crate) mod threads;
 pub mod toast;
+pub mod type_selection;
 pub(crate) mod typecmd;
 pub(crate) mod typemenu;
 pub(crate) mod typepath;
@@ -1006,11 +1012,13 @@ pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, o
 /// The Layers panel refuses the drops `layer.move` refuses, into a locked layer or group, and turns
 /// its menus' entries off where the command would refuse.
 pub use layer::{can_collect_in_new, can_collect_selection, can_toggle_layer_clip, locked_within};
-pub use layerpanel::{RowsTaken, can_release_to_layers, rows_taken};
+pub use layerpanel::{RowsTaken, can_build_layers, can_release_to_layers, rows_taken};
 /// How far `object.nudge` moves with its params.
 pub use object::nudge_distance;
 pub(crate) use object::{add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
-pub(crate) use object::{aligned_symbols, keep_aligned_in, refresh_clips, refresh_pixel_aligned, snaps_after_edit};
+pub(crate) use object::{
+    aligned_symbols, fit_released_clips, keep_aligned_in, refresh_clips, refresh_pixel_aligned, released_clips, snaps_after_edit,
+};
 #[cfg(test)]
 pub(crate) use object::{lengths_measured, transform_character_tiles};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
@@ -1132,12 +1140,15 @@ pub(crate) use buildcmds::TracePresetChanges;
 /// one.
 pub(crate) use buildcmds::{TRACE_NAME, is_seam_fills, is_trace_group, is_trace_source};
 
-/// The shapes a group selected alone gives the Pathfinder panel.
-pub use pathops::shape_count;
+/// How many shapes the selected objects give the Pathfinder panel.
+pub use pathops::{OperandTaker, operand_count};
 
 /// The tile counts Create Object Mosaic would use (the dialog's Use Ratio button sets them).
 pub use menucmds::mosaic_counts;
 pub use menucmds::transform_each_move_limit;
+/// The Pathfinder and Expand Compound Shape warning for an incomplete geometry effect, for integration tests.
+#[doc(hidden)]
+pub use pathops::INCOMPLETE_EFFECT_WARNING;
 /// The Shape Mode commands' warning when a selected open path encloses no area.
 pub use pathops::SHAPE_MODE_OPEN_PATH_NO_AREA;
 

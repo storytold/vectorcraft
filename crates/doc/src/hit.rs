@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -13,6 +14,7 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, PathSeg, Point, Rect};
 use vectorcraft_color::BlendMode;
 
 use crate::coverage::{mesh_shows_below, paint_shows_below};
+use crate::node::ClipArea;
 use crate::{
     Appearance, AppearanceItem, Document, FillLayer, ImageBlob, ImageObject, InlinePlacement, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer,
     SymbolBoxes,
@@ -792,6 +794,7 @@ fn outline_live_document(doc: &Document, source: &Node) -> Option<Document> {
     let mut copy = doc.clone();
     for s in &mut copy.symbols {
         if let Some(art) = marked.remove(s.name.as_str()) {
+            // test-lint: allow lost-symbol-size the marks on the art do not change its box
             s.art = art;
         }
     }
@@ -920,15 +923,87 @@ const DRAWN_KEPT: usize = 4096;
 /// with the document until either changes.
 const DRAWN_SOURCES_KEPT: usize = 8 * LIVE_KEPT_SIZE;
 
+/// An object whose drawn art is kept ([`drawn_key`]): the placement it is tested in ([`Placement`]) and its
+/// id. The art of a symbol has the same ids in every instance.
+type DrawnKey = (u64, NodeId);
+
+thread_local! {
+    /// The placement of the art being tested: 0 in the document itself ([`Placement`]).
+    static PLACEMENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The objects without an id of their own in the copy being tested ([`Placement::copy`]), by their
+    /// address, with their position in it.
+    static COPY_PARTS: RefCell<HashMap<*const Node, usize>> = RefCell::default();
+}
+
+/// The key that the drawn art of `n` is kept under. The objects that a live object draws all have the id 0,
+/// so in a copy the key also holds the position of the object in it.
+fn drawn_key(n: &Node) -> DrawnKey {
+    let part = if n.id == NodeId(0) { COPY_PARTS.with_borrow(|parts| parts.get(&std::ptr::from_ref(n)).copied()) } else { None };
+    (part.map_or_else(|| PLACEMENT.get(), Placement::key), n.id)
+}
+
+/// While a guard lives, the art tested is that of one instance of a symbol or one copy of a live object,
+/// inside the placement around it, and the drawn art of its objects is kept apart from that of the same
+/// objects placed elsewhere ([`DrawnKey`]). The key comes from the ids and the positions of what places the
+/// art, so an instance keeps it while it moves.
+struct Placement {
+    was: u64,
+    parts: HashMap<*const Node, usize>,
+}
+
+impl Placement {
+    /// The key of the placement that `part` makes inside the one being tested.
+    fn key(part: impl Hash) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        (PLACEMENT.get(), part).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn enter(key: u64) -> Self {
+        Self::enter_copy(key, HashMap::new())
+    }
+
+    fn enter_copy(key: u64, parts: HashMap<*const Node, usize>) -> Self {
+        Self { was: PLACEMENT.replace(key), parts: COPY_PARTS.replace(parts) }
+    }
+
+    /// The guard for `copy`, the one at `index` of the copies that live object `source` draws.
+    fn copy(source: &Node, index: usize, copy: &Node) -> Self {
+        let mut parts = HashMap::new();
+        if holds_keyed(copy) {
+            copy.walk(&mut |c| {
+                if c.id == NodeId(0) {
+                    let position = parts.len();
+                    parts.insert(std::ptr::from_ref(c), position);
+                }
+            });
+        }
+        Self::enter_copy(Self::key((drawn_key(source), index)), parts)
+    }
+
+    /// The guard for the painted path of type `n` ([`Node::type_path_shape`]), which has the id of `n`,
+    /// when that does not tell it from the paths of other type.
+    fn type_path(n: &Node) -> Option<Self> {
+        (n.id == NodeId(0)).then(|| Self::enter(Self::key(drawn_key(n))))
+    }
+}
+
+impl Drop for Placement {
+    fn drop(&mut self) {
+        PLACEMENT.set(self.was);
+        COPY_PARTS.set(std::mem::take(&mut self.parts));
+    }
+}
+
 /// The boxes of the drawn art of the objects measured on a thread, and the latest of that art. Art is
 /// let go before its box is: an object away from the pointer needs only the box.
 #[derive(Default)]
 struct DrawnStore {
-    boxes: HashMap<NodeId, KeptBox>,
+    boxes: HashMap<DrawnKey, KeptBox>,
     /// The sum of the sizes of the objects in `boxes`.
     sources: usize,
     /// The art of objects in `boxes` (none, or one object each) and its size ([`art_size`]).
-    art: HashMap<NodeId, (Rc<Vec<Node>>, usize)>,
+    art: HashMap<DrawnKey, (Rc<Vec<Node>>, usize)>,
     /// The sum of the sizes in `art`. Without the last art kept, it is [`LIVE_KEPT_SIZE`] at most.
     size: usize,
 }
@@ -936,15 +1011,16 @@ struct DrawnStore {
 impl DrawnStore {
     /// Keep `kept` as the box of object `id`, and `art` as its art. Other boxes and other art make
     /// room for them first. The art of an object that alone is larger than [`LIVE_KEPT_SIZE`] stays
-    /// until the next art is kept.
-    fn keep(&mut self, id: NodeId, kept: KeptBox, art: Rc<Vec<Node>>) {
+    /// until the next art is kept. The art of instances and copies ([`Placement`]) goes before that of the
+    /// document's own objects, which a repeat with many copies would push out otherwise.
+    fn keep(&mut self, id: DrawnKey, kept: KeptBox, art: Rc<Vec<Node>>) {
         self.remove(id);
         while self.boxes.len() >= DRAWN_KEPT || self.sources > DRAWN_SOURCES_KEPT {
-            let Some(other) = self.boxes.keys().next().copied() else { break };
+            let Some(other) = Self::to_drop(&self.boxes) else { break };
             self.remove(other);
         }
         while self.size > LIVE_KEPT_SIZE {
-            let Some(other) = self.art.keys().next().copied() else { break };
+            let Some(other) = Self::to_drop(&self.art) else { break };
             self.let_art_go(other);
         }
         let size = art_size(&art);
@@ -954,8 +1030,13 @@ impl DrawnStore {
         self.boxes.insert(id, kept);
     }
 
+    /// The entry of `kept` that makes room for another one: one of an instance or a copy if there is one.
+    fn to_drop<T>(kept: &HashMap<DrawnKey, T>) -> Option<DrawnKey> {
+        kept.keys().find(|(placement, _)| *placement != 0).or_else(|| kept.keys().next()).copied()
+    }
+
     /// Let the box and the art of object `id` go.
-    fn remove(&mut self, id: NodeId) {
+    fn remove(&mut self, id: DrawnKey) {
         self.let_art_go(id);
         if let Some(old) = self.boxes.remove(&id) {
             self.sources = self.sources.saturating_sub(old.of.size);
@@ -963,7 +1044,7 @@ impl DrawnStore {
     }
 
     /// Let the art of object `id` go. Its box stays.
-    fn let_art_go(&mut self, id: NodeId) {
+    fn let_art_go(&mut self, id: DrawnKey) {
         if let Some((_, size)) = self.art.remove(&id) {
             self.size = self.size.saturating_sub(size);
         }
@@ -1103,6 +1184,20 @@ fn may_be_reshaped(symbols: &SymbolBoxes, n: &Node) -> bool {
     DRAWN_ART.get().is_some() && !DRAWN_OFF.get() && evaluates(n) && draws_effects(symbols, n)
 }
 
+/// Can `n` be or hold an object whose drawn art is kept under a key ([`drawn_key`]), or whose key those of
+/// other objects are made from: one with a visible effect, a compound shape, a symbol instance, or type with
+/// a painted path?
+fn holds_keyed(n: &Node) -> bool {
+    let keyed = |c: &Node| match &c.kind {
+        NodeKind::SymbolInstance { .. } => true,
+        NodeKind::Text(t) if t.type_path_paint.is_some() => true,
+        _ => c.is_compound_shape() || has_own_effects(c),
+    };
+    DRAWN_ART.get().is_some()
+        && !DRAWN_OFF.get()
+        && n.try_walk(&mut |c| if keyed(c) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
+}
+
 /// The box of the art object `n` draws with the geometry effects in it applied ([`set_drawn_art`]),
 /// `None` when they can't change what it draws ([`may_be_reshaped`]). The box is kept, also once the
 /// art is let go ([`DrawnStore`]). The art is evaluated again when `n`, a symbol of the document or its
@@ -1137,13 +1232,13 @@ fn compound_area(symbols: &SymbolBoxes, n: &Node, opt: HitOptions) -> Option<Rc<
 /// What is kept of the art `n` draws, while it is as it was: its box, and the art itself unless it was
 /// let go.
 fn kept_drawn(symbols: &SymbolBoxes, n: &Node) -> Option<(Option<Rc<Vec<Node>>>, DrawnBox)> {
-    let doc = symbols.document();
+    let (doc, key) = (symbols.document(), drawn_key(n));
     DRAWN.with_borrow(|store| {
-        let kept = store.boxes.get(&n.id)?;
+        let kept = store.boxes.get(&key)?;
         let same_caller = || kept.scope.as_ref().is_none_or(|scope| scope.same_here());
         let same_files = kept.placed.is_none() || (kept.placed == crate::placed_document::art_state(doc) && same_caller());
         let current = same_files && kept.of.is_of(doc, n, live_inputs());
-        current.then(|| (store.art.get(&n.id).map(|(art, _)| art.clone()), *kept.of.art))
+        current.then(|| (store.art.get(&key).map(|(art, _)| art.clone()), *kept.of.art))
     })
 }
 
@@ -1168,7 +1263,7 @@ fn evaluate_drawn(symbols: &SymbolBoxes, n: &Node) -> Option<(Rc<Vec<Node>>, Dra
         let placed = state.filter(|_| holds_placed);
         let scope = placed.and_then(|_| crate::placed_document::caller_scope());
         let of = Evaluated::new(doc, n, inputs, &Rc::new(found), art_size(std::slice::from_ref(n)));
-        DRAWN.with_borrow_mut(|store| store.keep(n.id, KeptBox { of, placed, scope }, art.clone()));
+        DRAWN.with_borrow_mut(|store| store.keep(drawn_key(n), KeptBox { of, placed, scope }, art.clone()));
     }
     Some((art, found))
 }
@@ -1396,11 +1491,7 @@ fn moved_keys(symbols: &SymbolBoxes, n: &Node, opt: HitOptions) -> Option<Rc<Nod
 /// off? The box round the art `n` then draws takes in the empty space between the copies, so clicks and
 /// marquees test the art itself.
 fn draws_copies(n: &Node) -> bool {
-    let copies = |e: &crate::Effect| {
-        crate::random_transform::flag(&e.params, "objects", true)
-            && e.params.get("copies").and_then(serde_json::Value::as_f64).is_some_and(|count| count >= 1.0)
-    };
-    n.appearance.effects.iter().any(|e| e.visible && e.id == "distort.transform" && copies(e))
+    n.appearance.effects.iter().any(|e| e.visible && e.id == "distort.transform" && crate::random_transform::copies(&e.params) > 0)
 }
 
 /// Does `art`, the drawn art of clip group or layer `n`, hold any of the objects `n` clips (its
@@ -1452,6 +1543,7 @@ fn effects_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         }
     }
     if let Some(shape) = n.type_path_shape() {
+        let _placed = Placement::type_path(n);
         return effects_reach(symbols, &shape);
     }
     match &n.kind {
@@ -1574,8 +1666,9 @@ impl SourceAnchor<'_, '_> {
         }
         let prepared = self.clips.entry((Arc::as_ptr(mask), outline)).or_insert_with(|| {
             let clip = PreparedClip::in_document(self.symbols.document(), mask, outline);
-            let elements = clip.parts.iter().flat_map(|part| &part.regions).map(|(path, _)| path.elements().len()).sum::<usize>().max(1);
-            PreparedAnchorClip { _mask: Arc::clone(mask), clip, elements }
+            let mut elements = 0;
+            clip.area.each_shapes(&mut |part| elements += part.regions.iter().map(|(path, _)| path.elements().len()).sum::<usize>());
+            PreparedAnchorClip { _mask: Arc::clone(mask), clip, elements: elements.max(1) }
         });
         // Finish the current check even if this complex mask uses the remaining budget.
         *self.budget = self.budget.saturating_sub(prepared.elements);
@@ -1798,12 +1891,16 @@ impl AroundHidden {
         };
         let nodes = lineage(doc, hidden).unwrap_or_default();
         let holders = nodes.split_last().map_or(&[][..], |(_, holders)| holders);
-        // A pattern being edited is drawn without the page, and the art of an opacity mask being
-        // edited apart from it.
-        let in_mask = doc.mask_edit.is_some_and(|m| holders.first().is_some_and(|n| n.id == m.layer));
-        let mut knockout = doc.page_knockout && doc.pattern_edit.is_none() && !in_mask;
+        let mut knockout = doc.in_knockout_page(hidden);
+        // Art that is edited apart from the page erases nothing on it.
         if knockout {
-            knock_out(&doc.layers, 0);
+            let edited = doc.layers_edited_apart();
+            let apart = |l: &Node| edited.contains(&Some(l.id));
+            match only {
+                Some(chain) if !chain.first().is_some_and(|l| apart(l)) => knock_out(&[], 0),
+                Some(_) => {}
+                None => doc.layers.split(|l| apart(l)).for_each(|layers| knock_out(layers, 0)),
+            }
         }
         for (i, n) in holders.iter().enumerate() {
             if only.is_some_and(|chain| chain.get(i).is_none_or(|c| c.id != n.id)) {
@@ -2900,22 +2997,22 @@ fn mask_outline(outline: bool) -> bool {
     outline && !TEMPLATE_MASKS.get()
 }
 
-/// Is `p` inside the computed clipping region ([`shown_region`]), or one shape of every plain part?
-/// Outline mode ignores live effects and uses the plain parts ([`clip_plain_parts`]).
+/// Is `p` inside the computed clipping region ([`shown_region`]), or the area of the plain shapes?
+/// Outline mode ignores live effects and uses the plain shapes ([`clip_plain_area`]).
 fn clip_contains(doc: &Document, clip: &Node, p: Point, outline: bool) -> bool {
     PreparedClip::in_document(doc, clip, outline).contains(p)
 }
 
-/// A clipping region prepared once for several candidate points: a computed region as one
-/// part, or plain parts whose filled areas must all contain the point.
+/// A clipping region prepared once for several candidate points: a computed region, or the
+/// area of the plain shapes.
 pub(crate) struct PreparedClip {
-    parts: Vec<PreparedClipPart>,
+    area: ClipArea<PreparedClipPart>,
 }
 
-/// Alternative filled areas within one required part of a clipping region.
+/// Filled shapes of a clipping region, which count together: a place in any of them is inside.
 struct PreparedClipPart {
     regions: Vec<(BezPath, FillRule)>,
-    boundaries: std::cell::OnceCell<Vec<ClipBoundary>>,
+    boundaries: std::sync::OnceLock<Vec<ClipBoundary>>,
 }
 
 /// One filled area of a clipping region by its boundary.
@@ -3039,24 +3136,24 @@ impl PreparedClip {
         }
     }
 
-    /// The computed `region` of `clip` as one part, or without one its plain parts.
+    /// The computed `region` of `clip`, or without one the area of its plain shapes.
     fn of_region(clip: &Node, region: Option<Rc<Option<(BezPath, FillRule)>>>) -> Self {
         #[cfg(test)]
         CLIP_WORK.with(|c| {
             let (prepared, tested) = c.get();
             c.set((prepared + 1, tested));
         });
-        let parts = match region {
-            Some(region) => vec![region.as_ref().as_slice().to_vec()],
-            None => clip_plain_parts(clip),
+        let area = match region {
+            Some(region) => ClipArea::Shapes(region.as_ref().as_slice().to_vec()),
+            None => clip_plain_area(clip),
         };
-        Self { parts: parts.into_iter().map(|regions| PreparedClipPart { regions, boundaries: Default::default() }).collect() }
+        Self { area: area.map(&mut |regions| PreparedClipPart { regions, boundaries: Default::default() }) }
     }
 
     pub(crate) fn contains(&self, p: Point) -> bool {
         #[cfg(test)]
         Self::count_tested();
-        !self.parts.is_empty() && self.parts.iter().all(|part| part.contains(p))
+        self.area.holds(&|part| part.contains(p))
     }
 
     #[cfg(test)]
@@ -3070,12 +3167,54 @@ impl PreparedClip {
     /// Include effective fill boundaries for anchor visibility, without the picking tolerance.
     /// Canceled contours and degenerate paths expose no anchors. Close open subpaths just as
     /// fill containment does, and prepare the boundary geometry once for all candidates. Every
-    /// plain part must contain the point inclusively; an empty clip contains nothing.
+    /// member of an overlap must contain the point inclusively; an empty clip contains nothing.
     pub(crate) fn contains_inclusive(&self, p: Point) -> bool {
         #[cfg(test)]
         Self::count_tested();
-        !self.parts.is_empty() && self.parts.iter().all(|part| part.contains_inclusive(p))
+        self.area.holds(&|part| part.contains_inclusive(p))
     }
+
+    /// Does the box round what this shows meet `r`?
+    fn may_show(&self, r: Rect) -> bool {
+        self.area.holds(&|part| part.may_show(r))
+    }
+
+    /// The stretches of `seg` that lie in this clipping region, as [`PreparedClipPart::visible_ranges`]
+    /// gives them.
+    fn visible_ranges(&self, seg: &PathSeg, include_boundary: bool) -> Vec<(f64, f64)> {
+        fn of(area: &ClipArea<PreparedClipPart>, seg: &PathSeg, include_boundary: bool) -> Vec<(f64, f64)> {
+            match area {
+                ClipArea::Shapes(part) => part.visible_ranges(seg, include_boundary),
+                ClipArea::Union(areas) => joined_ranges(areas.iter().flat_map(|area| of(area, seg, include_boundary)).collect(), PARAM_TIE),
+                ClipArea::Overlap(areas) => {
+                    let Some((first, others)) = areas.split_first() else { return vec![] };
+                    let mut shown = of(first, seg, include_boundary);
+                    for area in others {
+                        if shown.is_empty() {
+                            break;
+                        }
+                        shown = overlaps(&shown, &of(area, seg, include_boundary));
+                    }
+                    shown
+                }
+            }
+        }
+        of(&self.area, seg, include_boundary)
+    }
+}
+
+/// The union of `ranges`, ascending and apart from each other. Ranges no further apart than `gap` are
+/// one.
+fn joined_ranges(mut ranges: Vec<(f64, f64)>, gap: f64) -> Vec<(f64, f64)> {
+    ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut joined: Vec<(f64, f64)> = vec![];
+    for (a, b) in ranges {
+        match joined.last_mut().filter(|last| a <= last.1 + gap) {
+            Some(last) => last.1 = last.1.max(b),
+            None => joined.push((a, b)),
+        }
+    }
+    joined
 }
 
 impl PreparedClipPart {
@@ -3123,15 +3262,7 @@ impl PreparedClipPart {
                 if include_boundary { boundary.shows(p) } else { boundary.fills(p) }
             }));
         }
-        shown.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut joined: Vec<(f64, f64)> = vec![];
-        for (a, b) in shown {
-            match joined.last_mut().filter(|last| a <= last.1 + PARAM_TIE) {
-                Some(last) => last.1 = last.1.max(b),
-                None => joined.push((a, b)),
-            }
-        }
-        joined
+        joined_ranges(shown, PARAM_TIE)
     }
 }
 
@@ -3241,8 +3372,26 @@ fn lie_apart(a: &CubicBez, b: &CubicBez) -> bool {
 
 /// Where the ranges `a` and `b`, each ascending and apart from each other, overlap by more than a point.
 fn overlaps(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
-    let pairs = a.iter().flat_map(|x| b.iter().map(move |y| (x.0.max(y.0), x.1.min(y.1))));
-    pairs.filter(|(from, to)| to - from > PARAM_TIE).collect()
+    ranges_in_both(a, b, PARAM_TIE)
+}
+
+/// Where the ranges `a` and `b`, each ascending and apart from each other, share a stretch longer than
+/// `least`. Below zero, `least` also takes two that end that close to each other, as the point there.
+fn ranges_in_both(a: &[(f64, f64)], b: &[(f64, f64)], least: f64) -> Vec<(f64, f64)> {
+    let (mut i, mut j) = (0, 0);
+    let mut both = vec![];
+    while let (Some(x), Some(y)) = (a.get(i), b.get(j)) {
+        let (from, to) = (x.0.max(y.0), x.1.min(y.1));
+        if to - from > least {
+            both.push((from.min(to), to));
+        }
+        if x.1 < y.1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    both
 }
 
 #[cfg(test)]
@@ -3349,7 +3498,7 @@ impl AncestorClips {
 
     /// Whether anything in `r` may show: false when the box round some mask does not reach it.
     pub fn may_show(&self, r: Rect) -> bool {
-        self.0.iter().all(|clip| !clip.parts.is_empty() && clip.parts.iter().all(|part| part.may_show(r)))
+        self.0.iter().all(|clip| clip.may_show(r))
     }
 
     /// The visible pieces of the document-space path segment `seg` inside every ancestor mask, in order
@@ -3381,12 +3530,12 @@ impl AncestorClips {
         if self.0.is_empty() {
             return vec![WHOLE_SEGMENT];
         }
-        if !seg.is_finite() || self.0.iter().any(|clip| clip.parts.is_empty()) {
+        if !seg.is_finite() {
             return vec![];
         }
         let mut shown = vec![WHOLE_SEGMENT];
-        for part in self.0.iter().flat_map(|clip| &clip.parts) {
-            shown = overlaps(&shown, &part.visible_ranges(seg, include_boundary));
+        for clip in &self.0 {
+            shown = overlaps(&shown, &clip.visible_ranges(seg, include_boundary));
             if shown.is_empty() {
                 break;
             }
@@ -3415,7 +3564,7 @@ pub fn ancestor_clips_show_anchor(doc: &Document, id: NodeId, p: Point, opt: Hit
 /// and Pathfinder effects and the compound shapes of the clipping path and of what it clips by
 /// applied, as one path and fill rule (`Some(None)` when nothing is left to clip by). `None` when
 /// nothing in the clipping path has a live geometry effect, a Pathfinder operation or member overlap
-/// to evaluate: its plain parts ([`clip_plain_parts`]) must all contain the point then. Geometry is
+/// to evaluate: the area of its plain shapes ([`clip_plain_area`]) is the region then. Geometry is
 /// evaluated above this crate, so the engine registers it with [`set_clip_region`].
 pub type ClipRegion = fn(&Node) -> Option<Option<(BezPath, FillRule)>>;
 
@@ -3472,9 +3621,9 @@ fn any_clipping(clip: &Node, test: impl Fn(&Node) -> bool) -> bool {
 
 /// Does the region `clip` clips to need the registered [`ClipRegion`]: a live effect in it
 /// ([`has_effects`]), a compound shape, or members whose overlap it clips to
-/// ([`Node::clips_by_overlap`]), which take booleans to measure?
+/// ([`Node::holds_clip_overlap`]), which take booleans to measure?
 fn needs_region(clip: &Node) -> bool {
-    clip.clips_by_overlap() || any_clipping(clip, |n| n.is_compound_shape() || has_own_effects(n))
+    clip.holds_clip_overlap() || any_clipping(clip, |n| n.is_compound_shape() || has_own_effects(n))
 }
 
 /// Does `n`, anything it holds, or the art of a symbol an instance in it shows have a visible
@@ -3544,7 +3693,7 @@ thread_local! {
 
 /// The region clipping path `clip` clips to with its live geometry effects applied, or with its
 /// members' overlap measured ([`Node::clips_by_overlap`]) ([`set_clip_region`]), or `None` when it
-/// has neither or nothing is registered; its plain parts ([`clip_plain_parts`]) are the region
+/// has neither or nothing is registered; the area of its plain shapes ([`clip_plain_area`]) is the region
 /// then. The region is evaluated again when `clip` or the [`LiveInputs`] have changed since. One kept
 /// from an evaluation that was refused some art counts as a refusal each time it is given. One refused
 /// inside another evaluation is given again only there, as the art may fit once that evaluation ends.
@@ -3577,7 +3726,7 @@ fn type_region(clip: &Node, outlines: TypeRegion) -> Option<Rc<Option<(BezPath, 
     }
     kept_region(clip, Some(outlines), |clip| {
         let clips_by_type = std::cell::Cell::new(false);
-        clip.clip_parts(Some(&|_| {
+        clip.clip_area(Some(&|_| {
             clips_by_type.set(true);
             None
         }));
@@ -3588,8 +3737,8 @@ fn type_region(clip: &Node, outlines: TypeRegion) -> Option<Rc<Option<(BezPath, 
 /// The region clipping path `clip`, drawn in `doc`, clips to in Preview, with the inline graphics in its
 /// type measured from the symbols of `doc`: the one its live effects or its members' overlap give it
 /// ([`clip_region`]), else for a clipping path that holds type the one the registered [`TypeRegion`]
-/// gives ([`set_type_region`]). `None` when it has neither: its plain parts ([`clip_plain_parts`]) are
-/// the region then.
+/// gives ([`set_type_region`]). `None` when it has neither: the area of its plain shapes
+/// ([`clip_plain_area`]) is the region then.
 fn shown_region(doc: &Document, clip: &Node) -> Option<Rc<Option<(BezPath, FillRule)>>> {
     let holds_inline = clip.try_walk(&mut |n| match &n.kind {
         NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => ControlFlow::Break(()),
@@ -3717,31 +3866,32 @@ pub(crate) fn reshaped_clip_box(clip: &Node) -> Option<Rect> {
     rect
 }
 
-/// The box of the overlap of the visible members of `clip`, a group that clips by that overlap
-/// ([`Node::clips_by_overlap`]), measured with the registered [`ClipRegion`]: `Some(None)` when the
-/// members do not overlap. `None` when no region is registered or `clip` has a live effect, whose
-/// region is not its plain geometry.
+/// The box of the overlap of the visible members of `clip`, a group that clips by that overlap or
+/// holds one that does ([`Node::holds_clip_overlap`]), measured with the registered [`ClipRegion`]:
+/// `Some(None)` when the members do not overlap. `None` when no region is registered or `clip` has a
+/// live effect, whose region is not its plain geometry.
 pub(crate) fn overlap_clip_box(clip: &Node) -> Option<Option<Rect>> {
-    CLIP_REGION.get()?;
-    if !clip.clips_by_overlap() || has_effects(clip) {
-        return None;
-    }
-    Some(reshaped_clip_box(clip))
+    measures_clip_overlap(clip).then(|| reshaped_clip_box(clip))
+}
+
+/// Is the box of the region of `clip` ([`Node::clip_box`]) that of the overlaps in it
+/// ([`Node::holds_clip_overlap`])? Not when no [`ClipRegion`] is registered or `clip` has a live effect.
+pub fn measures_clip_overlap(clip: &Node) -> bool {
+    CLIP_REGION.get().is_some() && clip.holds_clip_overlap() && !has_effects(clip)
 }
 
 /// The regions `clip` clips to by its plain shapes ([`Node::clip_shapes`]), without its live
 /// effects. Text counts by its frame: glyph outlines need the font engine, above this crate. A
 /// group that clips by its members' overlap ([`Node::clips_by_overlap`]) clips to only the part of
-/// these that [`clip_plain_parts`] all cover.
+/// these that [`clip_plain_area`] gives.
 pub fn clip_regions(clip: &Node) -> Vec<(craft_geom::BezPath, craft_geom::FillRule)> {
     clip.clip_shapes(Some(&text_frame))
 }
 
-/// The parts of the region `clip` clips to by its plain shapes ([`Node::clip_parts`]), without its
-/// live effects: a point is inside the region when it is inside one shape of every part. Text
-/// counts by its frame, as in [`clip_regions`]. Empty when `clip` clips to nothing.
-pub fn clip_plain_parts(clip: &Node) -> Vec<Vec<(craft_geom::BezPath, craft_geom::FillRule)>> {
-    clip.clip_parts(Some(&text_frame))
+/// The area `clip` clips to by its plain shapes ([`Node::clip_area`]), without its live effects. Text
+/// counts by its frame, as in [`clip_regions`].
+pub fn clip_plain_area(clip: &Node) -> ClipArea {
+    clip.clip_area(Some(&text_frame))
 }
 
 /// Text as a path of its frame, for the plain shapes of a clipping path.
@@ -3915,6 +4065,7 @@ fn click_reach(c: &Node, symbols: &SymbolBoxes, opt: HitOptions) -> Option<Rect>
                         return None;
                     }
                     let art = InstanceArt::of(symbols.document(), c)?;
+                    let _placed = Placement::enter(art.placement);
                     let reach = click_reach(&art.place(&art.art, None)?, symbols, opt);
                     (!ArtWalk::used_up()).then_some(reach)
                 })
@@ -4664,8 +4815,18 @@ fn locked_member(parent: &Node, id: NodeId, opt: HitOptions) -> Option<NodeId> {
 /// Does a click at `p` hit an object of `art` (the art [`drawn_art`] gives) that `accept` takes? The
 /// objects are tried front first, the members of an Intertwine group in the order they are drawn at
 /// `p` ([`hit_order`]), and `accept` is given the id and the hit kind of each object hit until it
-/// takes one.
+/// takes one. The art of a symbol instance ([`crate::NodeExtras::drawn_instance`]) is one object with
+/// the instance's id.
 fn art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, accept: &mut dyn FnMut(NodeId, HitKind) -> bool) -> bool {
+    if n.extras().drawn_instance {
+        let opt = HitOptions { clip_outlines: false, ..opt };
+        return pieces_hit(n, p, opt, symbols, &mut |_, kind| accept(n.id, kind));
+    }
+    pieces_hit(n, p, opt, symbols, accept)
+}
+
+/// [`art_hit`] with `accept` given the ids that the objects in `n` have, also in the art of an instance.
+fn pieces_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, accept: &mut dyn FnMut(NodeId, HitKind) -> bool) -> bool {
     if !opt.reaches_visible(n, false) {
         return false;
     }
@@ -5254,6 +5415,7 @@ fn hit_type_or_placed_document(n: &Node, p: Point, opt: HitOptions, symbols: &Sy
         && (shape.appearance.has_visible_fill() || shape.appearance.painted_strokes().next().is_some())
     {
         // The type path uses the same effect-aware tests as other painted paths.
+        let _placed = Placement::type_path(n);
         if let Some(hit) = hit_leaf(&shape, p, HitOptions { unfilled_interiors: false, ..opt }, symbols) {
             return Some(hit);
         }
@@ -5741,7 +5903,10 @@ fn hit_any(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option
 /// ids tell which glyph outlines keep their clip boxes.
 fn hit_live_art(source: &Node, art: &[Node], p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
     let _type_ids = opt.outline.then(|| OutlineTypeIds::enter(source, symbols));
-    art.iter().find_map(|g| hit_any(g, p, opt, symbols))
+    art.iter().enumerate().find_map(|(i, g)| {
+        let _placed = Placement::copy(source, i, g);
+        hit_any(g, p, opt, symbols)
+    })
 }
 
 /// The art of a symbol instance with its own appearance changes, in the symbol's coordinates, and
@@ -5753,6 +5918,8 @@ struct InstanceArt<'a> {
     xf: craft_geom::Affine,
     /// Quick boxes, which measure the instances in the art as it is placed through the guides.
     boxes: SymbolBoxes<'a>,
+    /// The key its objects are tested under ([`Placement`]).
+    placement: u64,
 }
 
 impl<'a> InstanceArt<'a> {
@@ -5767,7 +5934,7 @@ impl<'a> InstanceArt<'a> {
         if map.as_ref().is_some_and(|m| m.most_placed_with(&art, &boxes) > crate::MAX_SYMBOL_NODES) {
             return None;
         }
-        Some(Self { art, map, xf: *xf, boxes })
+        Some(Self { art, map, xf: *xf, boxes, placement: Placement::key(drawn_key(inst)) })
     }
 
     /// [`Self::of`] with the effects of the instance's active fill and stroke added to the fills and
@@ -5967,6 +6134,7 @@ impl FindPart<'_> {
         if !self.opt.reaches_visible(n, !self.whole_instance) || self.skips_guide(n) || ArtWalk::used_up() {
             return None;
         }
+        let _placed = Placement::enter(self.art.placement);
         let opt = HitOptions { outline, ..self.opt }.inside(n);
         let outline = opt.outline;
         let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &n.kind else { return self.hit(n, whole, opt, clips) };
@@ -6373,6 +6541,7 @@ pub fn symbol_part_outline_in_view(doc: &Document, inst: &Node, path: &[u32], op
     }
     // A clipping path is picked by its own geometry ([`FindPart::find`]), and outlined so.
     let placed = art.place_part(part, whole, clips)?;
+    let _placed = Placement::enter(art.placement);
     plain(mask, || outline_within(&placed, &symbols, limit, outline, &mut out));
     Some(out)
 }
@@ -6428,6 +6597,7 @@ fn outline_within(n: &Node, symbols: &SymbolBoxes, limit: Option<Rect>, outline:
             && let Some(art) = InstanceArt::nested(symbols.document(), n)
             && let Some(placed) = art.place(&art.art, None)
         {
+            let _placed = Placement::enter(art.placement);
             outline_within(&placed, symbols, limit, outline, out);
         }
         return;
@@ -6665,7 +6835,8 @@ pub fn touched_by_loop(doc: &Document, points: &[Point], opt: PathTouchOptions) 
     )
 }
 
-type ProbeRegions = Rc<Vec<ProbeRegion>>;
+/// The area of a clipping path, prepared for the marquees that meet it.
+type ProbeArea = ClipArea<Vec<ProbeRegion>>;
 
 /// A box tree that prunes distant segments and contours.
 struct ProbeIndex<T> {
@@ -6873,10 +7044,10 @@ fn prepare_probe_contour(
 #[derive(Clone)]
 enum Probe {
     Rect(Rect),
-    /// A rectangular area retaining every clipping constraint, each a union of filled shapes.
+    /// A rectangular area retaining every clipping constraint, each the area of one clipping path.
     ClippedRect {
         rect: Rect,
-        parts: Rc<Vec<ProbeRegions>>,
+        parts: Rc<Vec<Rc<ProbeArea>>>,
         /// Query boundary clipped once, shared across objects and clones of this probe.
         boundary: Rc<OnceCell<Option<Probe>>>,
     },
@@ -6931,9 +7102,8 @@ impl Probe {
                 tests::MARQUEE_BOUNDARY_BUILDS.set(tests::MARQUEE_BOUNDARY_BUILDS.get() + 1);
                 let mut cut = BezPath::new();
                 push_cut(&mut cut, &rect.to_path(0.1), *rect);
-                for region in parts.iter().flat_map(|part| part.iter()) {
-                    region.push_edges(&mut cut, *rect);
-                }
+                let mut add = |regions: &Vec<ProbeRegion>| regions.iter().for_each(|region| region.push_edges(&mut cut, *rect));
+                parts.iter().for_each(|area| area.each_shapes(&mut add));
                 constrain_cut(&cut, *rect, parts)
             })
             .as_ref()
@@ -7098,6 +7268,7 @@ fn path_touches_bezpath(bp: &BezPath, fill: Option<FillRule>, stroke: StrokeTest
 /// Does a marquee touch the visible fill or stroke of a type path, using the path paint tests?
 fn type_path_touches(n: &Node, symbols: &SymbolBoxes, probe: &Probe, ignore_fills: bool) -> bool {
     let Some(shape) = n.type_path_shape() else { return false };
+    let _placed = Placement::type_path(n);
     painted_path_touches(&shape, symbols, probe, ignore_fills)
 }
 
@@ -7147,7 +7318,7 @@ fn probe_touches_type_path(n: &Node, t: &crate::TextObject, probe: &Probe) -> bo
     let project = |q: Point| h.as_ref().and_then(|h| h.apply(q)).unwrap_or(q);
     let touches_point = |q: Point| match probe {
         Probe::Rect(r) => r.contains(q),
-        Probe::ClippedRect { rect, parts, .. } => rect.contains(q) && parts.iter().all(|part| part.iter().any(|region| region.contains(q))),
+        Probe::ClippedRect { rect, parts, .. } => rect.contains(q) && areas_contain(parts, q),
         Probe::Path { segs, bounds } => {
             segs_meet_box(segs, *bounds, Rect::from_points(q, q))
                 && segs.iter().any(|&(sa, sb)| seg_touches_line(PathSeg::Line(Line::new(q, q)), sa, sb))
@@ -7228,46 +7399,62 @@ fn path_touches_text(n: &Node, t: &crate::TextObject, s: &SymbolBoxes, probe: &P
     true
 }
 
-/// Clips `probe_segs` to the union of `regions` (each closed as `fill_contains` fills it),
-/// returning `None` when no segment meets any region.
-fn clip_probe_to_regions(probe_segs: &[(Point, Point)], probe_bounds: Rect, regions: &[ProbeRegion]) -> Option<Probe> {
-    let prepared: Vec<_> =
-        regions.iter().filter(|region| region.has_segments && boxes_meet(region.bounds.inflate(1e-6, 1e-6), probe_bounds)).collect();
-    if prepared.is_empty() {
+/// Where along `line` the regions of `area` cover it, as ranges of its parameter, ascending and apart
+/// from each other. A place where the line only touches the area is a range without a length.
+fn probed_ranges(area: &ClipArea<Vec<&ProbeRegion>>, line: Line) -> Vec<(f64, f64)> {
+    match area {
+        ClipArea::Shapes(regions) => {
+            let mut ranges = vec![];
+            for region in regions {
+                if cut_segment(line.p0, line.p1, region.bounds.inflate(1e-6, 1e-6)).is_some() {
+                    region.clip_line(line, &mut ranges);
+                }
+            }
+            joined_ranges(ranges, 0.0)
+        }
+        ClipArea::Union(areas) => joined_ranges(areas.iter().flat_map(|area| probed_ranges(area, line)).collect(), 0.0),
+        ClipArea::Overlap(areas) => {
+            let Some((first, others)) = areas.split_first() else { return vec![] };
+            let mut shown = probed_ranges(first, line);
+            for area in others {
+                if shown.is_empty() {
+                    break;
+                }
+                shown = common_ranges(&shown, &probed_ranges(area, line), line);
+            }
+            shown
+        }
+    }
+}
+
+/// Where the ranges `a` and `b` of the parameter of `line`, each ascending and apart from each other,
+/// share a stretch or a point. Gaps smaller than the crossing tolerance count as point contacts.
+/// The tolerance scales with the line's endpoint coordinates, is capped at 1e-6 document units,
+/// and is divided by the line length and limited to `PARAM_TIE` in parameter space.
+fn common_ranges(a: &[(f64, f64)], b: &[(f64, f64)], line: Line) -> Vec<(f64, f64)> {
+    let size = [line.p0.x, line.p0.y, line.p1.x, line.p1.y].into_iter().fold(1.0, |size: f64, v| size.max(v.abs()));
+    let tie = PARAM_TIE.min((1e-12 * size).min(1e-6) / line.p0.distance(line.p1));
+    joined_ranges(ranges_in_both(a, b, -tie), 0.0)
+}
+
+/// Clips `probe_segs` to `area` (each region closed as `fill_contains` fills it), returning `None` when
+/// no segment meets it.
+fn clip_probe_to_area(probe_segs: &[(Point, Point)], probe_bounds: Rect, area: &ProbeArea) -> Option<Probe> {
+    let near = |region: &&ProbeRegion| region.has_segments && boxes_meet(region.bounds.inflate(1e-6, 1e-6), probe_bounds);
+    let probed = area.borrowed().map(&mut |regions| regions.iter().filter(near).collect::<Vec<_>>());
+    if !probed.holds(&|regions| !regions.is_empty()) {
         return None;
     }
     let mut clipped: Vec<(Point, Point)> = Vec::new();
     for &(sa, sb) in probe_segs {
         if sa == sb {
-            if prepared.iter().any(|r| r.contains(sa)) {
+            if probed.holds(&|regions| regions.iter().any(|region| region.contains(sa))) {
                 clipped.push((sa, sa));
             }
             continue;
         }
         let line = Line::new(sa, sb);
-        let mut intervals = Vec::new();
-        for region in &prepared {
-            if cut_segment(sa, sb, region.bounds.inflate(1e-6, 1e-6)).is_some() {
-                region.clip_line(line, &mut intervals);
-            }
-        }
-        if intervals.is_empty() {
-            continue;
-        }
-        intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-        let mut merged: Vec<(f64, f64)> = Vec::new();
-        for (t0, t1) in intervals {
-            if let Some(last) = merged.last_mut()
-                && t0 <= last.1
-            {
-                last.1 = last.1.max(t1);
-            } else {
-                merged.push((t0, t1));
-            }
-        }
-        for (t0, t1) in merged {
-            clipped.push((line.eval(t0), line.eval(t1)));
-        }
+        clipped.extend(probed_ranges(&probed, line).into_iter().map(|(t0, t1)| (line.eval(t0), line.eval(t1))));
     }
     let &(first_a, first_b) = clipped.first()?;
     let bounds = clipped.iter().skip(1).fold(Rect::from_points(first_a, first_b), |r, &(a, b)| r.union_pt(a).union_pt(b));
@@ -7824,9 +8011,7 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
             }
             // Rectangular probes select path contours, including isolated anchors, under every mask.
             // Other objects keep their frame, painted-item and instance-art selection rules.
-            let anchor_touches = |path: &PathData| {
-                path.anchors().any(|(_, _, a)| rect.contains(a.p) && parts.iter().all(|part| part.iter().any(|region| region.contains(a.p))))
-            };
+            let anchor_touches = |path: &PathData| path.anchors().any(|(_, _, a)| rect.contains(a.p) && areas_contain(parts, a.p));
             let anchors_touch = match &n.kind {
                 NodeKind::Path { path, .. } => anchor_touches(path),
                 NodeKind::Compound { children, .. } => children
@@ -7907,7 +8092,10 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
                     let _ids = OutlineTypeIds::enter(n, s);
                     art.iter().any(|copy| touches(copy, s, probe, scope, rules, true))
                 } else {
-                    spec.expand(Some(s.document())).iter().any(|copy| touches(copy, s, probe, scope, rules, false))
+                    spec.expand(Some(s.document())).iter().enumerate().any(|(i, copy)| {
+                        let _placed = Placement::copy(n, i, copy);
+                        touches(copy, s, probe, scope, rules, false)
+                    })
                 }
             }
             // A symbol instance is touched by its box, and outside it where the live geometry
@@ -7998,7 +8186,10 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
                         && {
                             let art = live_art(s.document(), n, outline);
                             let _ids = outline.then(|| OutlineTypeIds::enter(n, s));
-                            art.iter().any(|a| a.visible && touches(a, s, probe, None, rules, outline))
+                            art.iter().enumerate().filter(|(_, a)| a.visible).any(|(i, a)| {
+                                let _placed = Placement::copy(n, i, a);
+                                touches(a, s, probe, None, rules, outline)
+                            })
                         }
                     || !mask_outline(outline) && outlined_touches(n, s, probe, rules)
                     || mask_outline(outline) && holds_mask(n, s) && {
@@ -8070,6 +8261,7 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
         #[cfg(test)]
         ARTS_WALKED.with(|c| c.set(c.get() + 1));
         let Some(placed) = art.place(&art.art, None).filter(|placed| placed.visible) else { return false };
+        let _placed = Placement::enter(art.placement);
         if !whole {
             return outlined_touches(&placed, s, probe, rules);
         }
@@ -8105,6 +8297,12 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
     fn collect_leaves(n: &Node, s: &SymbolBoxes, probe: &Probe, scope: Option<NodeId>, rules: Rules, outline: bool, out: &mut Vec<NodeId>) {
         let _kept = MasksKept::enter(n, false);
         match &n.kind {
+            // The art of a symbol instance is one object with the instance's id, as [`art_hit`] takes it.
+            NodeKind::Group { .. } if n.extras().drawn_instance => {
+                if touches(n, s, probe, scope, rules, outline) {
+                    out.push(n.id);
+                }
+            }
             NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Intertwine { children } => {
                 let outline = outline || previews_off(n);
                 // The members that the art its own geometry effects draw touches, and a group whose
@@ -8252,63 +8450,77 @@ fn clip_reach_covers_letters(clip: &Node) -> bool {
     })
 }
 
-/// The part of `probe` inside each of the plain parts of `clip` ([`clip_plain_parts`]) in turn.
+/// The part of `probe` inside the area of the plain shapes of `clip` ([`clip_plain_area`]).
 fn probe_in_plain_clip(clip: &Node, probe: &Probe) -> Option<Probe> {
-    let parts = clip_plain_parts(clip);
-    if parts.is_empty() {
-        return None;
-    }
-    parts.iter().try_fold(probe.clone(), |probe, regions| probe_in_regions(regions, &probe))
+    let area = clip_plain_area(clip);
+    probe_in_area(area.borrowed().map(&mut |shapes| shapes.as_slice()), probe)
 }
 
 /// The flattened edges of `bp` inside the rectangle and every clipping constraint.
-fn constrained_segments(bp: &BezPath, rect: Rect, parts: &[ProbeRegions]) -> Option<Probe> {
+fn constrained_segments(bp: &BezPath, rect: Rect, parts: &[Rc<ProbeArea>]) -> Option<Probe> {
     let mut cut = BezPath::new();
     push_cut(&mut cut, bp, rect);
     constrain_cut(&cut, rect, parts)
 }
 
-fn constrain_cut(cut: &BezPath, rect: Rect, parts: &[ProbeRegions]) -> Option<Probe> {
+fn constrain_cut(cut: &BezPath, rect: Rect, parts: &[Rc<ProbeArea>]) -> Option<Probe> {
     let segs: Vec<_> = cut.segments().map(|s| (s.start(), s.end())).collect();
     if segs.is_empty() {
         return None;
     }
-    parts.iter().try_fold(Probe::Path { segs: Rc::from(segs), bounds: rect }, |p, part| {
+    parts.iter().try_fold(Probe::Path { segs: Rc::from(segs), bounds: rect }, |p, area| {
         let Probe::Path { segs, bounds } = p else { return None };
-        clip_probe_to_regions(&segs, bounds, part)
+        clip_probe_to_area(&segs, bounds, area)
     })
+}
+
+/// Is `p` in every one of `areas`, or on an effective fill boundary of their regions?
+fn areas_contain(areas: &[Rc<ProbeArea>], p: Point) -> bool {
+    areas.iter().all(|area| area.holds(&|regions| regions.iter().any(|region| region.contains(p))))
 }
 
 /// The part of `probe` inside `regions`, or `None` when it meets none of them.
 fn probe_in_regions(regions: &[(BezPath, FillRule)], probe: &Probe) -> Option<Probe> {
+    probe_in_area(ClipArea::Shapes(regions), probe)
+}
+
+/// The part of `probe` inside `area`, or `None` when it does not meet it.
+fn probe_in_area(area: ClipArea<&[(BezPath, FillRule)]>, probe: &Probe) -> Option<Probe> {
     match probe {
         Probe::Rect(r) | Probe::ClippedRect { rect: r, .. } => {
-            // The edge of a region is its outline with each open subpath closed, as `fill_contains` fills it.
-            let meets = |(bp, rule): &(craft_geom::BezPath, craft_geom::FillRule)| {
-                let mut edge = craft_geom::PathData::from_bezpath(bp);
-                edge.subpaths.iter_mut().for_each(|sp| sp.closed = true);
-                fill_contains(bp, *rule, r.center()) || craft_geom::hit::intersects_rect(&edge, *r)
-            };
-            if !regions.iter().any(meets) {
-                return None;
-            }
-            let bounds = regions.iter().map(|(bp, _)| bp.bounding_box()).reduce(|a, b| a.union(b))?;
+            let rect = rect_in_area(&area, *r)?;
             let mut parts = match probe {
                 Probe::ClippedRect { parts, .. } => parts.clone(),
                 _ => Rc::new(vec![]),
             };
-            Rc::make_mut(&mut parts).push(Rc::new(regions.iter().map(|(bp, rule)| ProbeRegion::new(bp, *rule, *r)).collect()));
-            Some(Probe::ClippedRect { rect: r.intersect(bounds), parts, boundary: Rc::new(OnceCell::new()) })
+            let regions = area.map(&mut |shapes| shapes.iter().map(|(bp, rule)| ProbeRegion::new(bp, *rule, *r)).collect());
+            Rc::make_mut(&mut parts).push(Rc::new(regions));
+            Some(Probe::ClippedRect { rect, parts, boundary: Rc::new(OnceCell::new()) })
         }
         Probe::Path { segs, bounds } => {
             let reach = bounds.inflate(1e-6, 1e-6);
-            let prepared: Vec<_> = regions
-                .iter()
-                .filter(|(bp, _)| boxes_meet(bp.bounding_box(), reach))
-                .map(|(bp, rule)| ProbeRegion::new(bp, *rule, *bounds))
-                .collect();
-            clip_probe_to_regions(segs, *bounds, &prepared)
+            let near = |(bp, _): &&(BezPath, FillRule)| boxes_meet(bp.bounding_box(), reach);
+            let prepared = area.map(&mut |shapes| shapes.iter().filter(near).map(|(bp, rule)| ProbeRegion::new(bp, *rule, *bounds)).collect());
+            clip_probe_to_area(segs, *bounds, &prepared)
         }
+    }
+}
+
+/// The part of `r` in the box round `area`, or `None` when `r` does not meet the area. The members of an
+/// overlap are tested one after the other, so `r` can meet all of them where they do not overlap.
+fn rect_in_area(area: &ClipArea<&[(BezPath, FillRule)]>, r: Rect) -> Option<Rect> {
+    // The edge of a region is its outline with each open subpath closed, as `fill_contains` fills it.
+    let meets = |(bp, rule): &(BezPath, FillRule)| {
+        let mut edge = PathData::from_bezpath(bp);
+        edge.subpaths.iter_mut().for_each(|sp| sp.closed = true);
+        fill_contains(bp, *rule, r.center()) || craft_geom::hit::intersects_rect(&edge, r)
+    };
+    match area {
+        ClipArea::Shapes(shapes) if !shapes.iter().any(meets) => None,
+        ClipArea::Shapes(shapes) => shapes.iter().map(|(bp, _)| bp.bounding_box()).reduce(|a, b| a.union(b)).map(|b| r.intersect(b)),
+        ClipArea::Union(areas) => areas.iter().filter_map(|area| rect_in_area(area, r)).reduce(|a, b| a.union(b)),
+        ClipArea::Overlap(areas) if areas.is_empty() => None,
+        ClipArea::Overlap(areas) => areas.iter().try_fold(r, |r, area| rect_in_area(area, r)),
     }
 }
 

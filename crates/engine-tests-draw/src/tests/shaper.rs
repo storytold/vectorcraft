@@ -121,6 +121,38 @@ fn a_shaper_groups_sources_group_stays_in_the_group() {
     assert_eq!(s.doc().unwrap().doc.parent_of(held.id), Some(g));
 }
 
+/// The row that holds a Shaper Group's original shapes stays below the group's other rows: Reverse Order leaves it
+/// out, a row put below it goes just above it, and `node.move` does not move it. The group keeps its drawn parts.
+#[test]
+fn a_shaper_groups_sources_group_stays_at_the_bottom_of_the_group() {
+    let mut s = session();
+    for x in [0.0, 50.0] {
+        rectangle(&mut s, x, "#ff0000");
+    }
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let g = scribble(&mut s, &[[25.0, 20.0], [75.0, 20.0]]);
+    let rows = |s: &Session| node(s, g).children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>();
+    let before = rows(&s);
+    let &[held, first, ..] = before.as_slice() else { panic!("the sources group and drawn parts, not {before:?}") };
+    assert_eq!(node(&s, held).name.as_deref(), Some(SOURCES));
+
+    let doc = s.doc().unwrap().doc.clone();
+    assert!(!crate::cmd::rows_taken(&doc, &[held, first]).reverse);
+    assert!(s.execute("layer.reverse", &json!({"ids": [held.0, first.0]})).is_err());
+    for (parent, index) in [(layer, 0), (g, 1)] {
+        assert!(s.execute("node.move", &json!({"id": held.0, "parent": parent.0, "index": index})).is_err());
+    }
+    assert_eq!(s.doc().unwrap().doc, doc);
+
+    for (command, params) in [
+        ("layer.move", json!({"ids": [first.0], "target": held.0, "place": "below"})),
+        ("node.move", json!({"id": first.0, "parent": g.0, "index": 0})),
+    ] {
+        s.execute(command, &params).unwrap();
+        assert_eq!(rows(&s), before, "{command}");
+    }
+}
+
 /// Collect in New Layer refuses a Shaper Group's last visible original shape while a hidden one stays, as the group
 /// can't be drawn from hidden shapes. The Layers panel does not offer it there, and does for the hidden shape.
 #[test]
@@ -1278,6 +1310,32 @@ fn shaper_strokes_only_the_drawn_outline_of_a_filled_open_path() {
     move_source(&mut s, triangle, 10.0);
     let points = outline(&s);
     assert!(drawn(10.0, &points), "{points:?}");
+}
+
+#[test]
+fn shaper_face_uses_the_chord_despite_handles_past_the_ends() {
+    let mut s = session();
+    let triangle = open_path(&mut s, &[(0.0, 0.0), (200.0, 50.0), (0.0, 100.0)], Paint::solid(Color::BLACK));
+    s.edit("Set end handles", |d, _| {
+        let path = d.node_mut(triangle).unwrap().path_data_mut().unwrap();
+        path.subpaths[0].anchors[0].h_in = Point::new(-100.0, 0.0);
+        path.subpaths[0].anchors[2].h_out = Point::new(-100.0, 100.0);
+        Ok(())
+    })
+    .unwrap();
+    // The rectangle covers the tip of the triangle, so the group takes both. The scribble is on the rectangle alone.
+    let other = rectangle(&mut s, 150.0, "#ff0000");
+    let g = scribble(&mut s, &[[225.0, 40.0], [225.0, 60.0]]);
+    assert_eq!(source_ids(&s, g), [triangle, other]);
+    let check = |s: &Session, dx: f64| {
+        assert_eq!(fill(s, g, dx + 2.0, 50.0).as_deref(), Some("#000000"));
+        assert_eq!(fill(s, g, dx - 2.0, 50.0), None);
+        assert!(!stroke(s, g, dx, 50.0));
+        assert!(stroke(s, g, dx + 100.0, 25.0));
+    };
+    check(&s, 0.0);
+    move_source(&mut s, triangle, 10.0);
+    check(&s, 10.0);
 }
 
 /// Another shape divides the closing line of an open path. None of its pieces is stroked, and the

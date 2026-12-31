@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use vectorcraft_color::{Color, Paint};
 pub use vectorcraft_doc::text::{NORMAL_CHAR, NORMAL_PARA};
 use vectorcraft_doc::text::{TypeChanges, TypeStyles, UNSTYLED, font_change, keep_file_font, same_attr, same_attrs};
 use vectorcraft_doc::{CharStyle, Document, LabelStyles, Node, NodeId, NodeKind, ParaStyle, TabStop, TextObject, TextStyleDef};
@@ -162,7 +163,7 @@ macro_rules! style_cmds {
                 concat!($p, ".new"),
                 concat!("New ", $what, " Style"),
                 &["Window", "Type", $menu],
-                concat!("{name? (trimmed, as rename trims `to`), attrs?: {…} (default: selected text), id?, start?: byte, end?: byte", $new, "} → {name}; a nonempty character range samples its first selected character; start alone keeps insertion affinity; paragraph styles sample start", $bounds),
+                concat!("{name? (trimmed, as rename trims `to`), attrs?: {…} (default: selected text), id?, start?: byte, end?: byte, typeSelection?: bool = false (as text.setFormat)", $new, "} → {name}; a nonempty character range samples its first selected character; start alone keeps insertion affinity; paragraph styles sample start", $bounds),
                 |s, p| new(s, p, $kind),
                 true,
             ),
@@ -170,7 +171,7 @@ macro_rules! style_cmds {
                 concat!($p, ".apply"),
                 concat!("Apply ", $what, " Style"),
                 &[],
-                concat!("{name, clearOverrides?, ids?|id?, start?, end? (id with start and end: a Type tool range; character styles style it, paragraph styles apply to the paragraphs it touches)} → {count}", $apply),
+                concat!("{name, clearOverrides?, ids?|id?, start?, end? (id with start and end: a Type tool range; character styles style it, paragraph styles apply to the paragraphs it touches), typeSelection?: bool = false (as text.setFormat)} → {count}", $apply),
                 |s, p| apply(s, p, $kind),
                 true,
             ),
@@ -178,7 +179,7 @@ macro_rules! style_cmds {
                 concat!($p, ".redefine"),
                 concat!("Redefine ", $what, " Style"),
                 &["Window", "Type", $menu],
-                concat!("{name, id?, start?: byte, end?: byte", $redefine, "} from selected text; nonempty character ranges sample their first selected character, start alone keeps insertion affinity, paragraph styles sample start, with the character attributes of the text there ([Normal Paragraph Style] takes only those that differ from what [Normal Character Style] gives new type; charAlign, for a paragraph style, as text.create takes it: the alignment new type has where no style sets one, default the interface's); users keep their overrides", $fonts),
+                concat!("{name, id?, start?: byte, end?: byte, typeSelection?: bool = false (as text.setFormat)", $redefine, "} from selected text; nonempty character ranges sample their first selected character, start alone keeps insertion affinity, paragraph styles sample start, with the character attributes of the text there ([Normal Paragraph Style] takes only those that differ from what [Normal Character Style] gives new type; charAlign, for a paragraph style, as text.create takes it: the alignment new type has where no style sets one, default the interface's); users keep their overrides", $fonts),
                 |s, p| redefine(s, p, $kind),
                 true,
             ),
@@ -605,14 +606,26 @@ fn follow_unstyled(next: &mut CharStyle, cur: &CharStyle, para: Option<&str>, [w
 
 /// Give `st`, which applying a character style made of `cur`, the language and Character Alignment
 /// `cur` was made with, or the document's language ([`TypeStyles::unstyled`]), where that changed the
-/// attribute (`replaced`) and no style sets it.
+/// attribute (`replaced`) and no style sets it. Text in the default language that no style of `cur`
+/// gave it stays in it: it follows its styles as text in the document's language does.
 fn restore_unstyled(st: &mut CharStyle, cur: &CharStyle, styles: &TypeStyles, para: Option<&str>, replaced: impl Fn(&str) -> bool) {
     st.new_type = cur.new_type;
     for key in UNSTYLED.into_iter().filter(|k| replaced(k)) {
         if let Some(v) = styles.unstyled(para, st.style_name.as_deref(), key, &cur.new_type) {
             st.set_unstyled_attr(key, &v);
+            if key == UNSTYLED[0] && in_unstyled_default_language(cur, styles, para) {
+                st.language = None;
+            }
         }
     }
+}
+
+/// Is `cur`, in a paragraph in style `para`, in the default language with no style that gives a
+/// language, though it was not made with another one?
+fn in_unstyled_default_language(cur: &CharStyle, styles: &TypeStyles, para: Option<&str>) -> bool {
+    cur.language.is_none()
+        && cur.new_type.language.is_none()
+        && styles.unstyled(para, cur.style_name.as_deref(), UNSTYLED[0], &cur.new_type).is_some()
 }
 
 /// A paragraph's old style and its new one (`None`: `[Normal Paragraph Style]`).
@@ -1079,10 +1092,7 @@ fn selection_attrs_as(
     let cmd = kind.cmd(verb);
     let at = recorded_index(p, "start", &cmd)?.unwrap_or(0);
     let end = recorded_index(p, "end", &cmd)?;
-    let id = match object_param(p, "id", &cmd)? {
-        Some(id) => Some(id),
-        None => text_targets(s, &json!({}), "").ok().and_then(|v| v.first().copied()),
-    };
+    let id = object_param(p, "id", &cmd)?.or_else(|| selected_sample(s));
     let Some(NodeKind::Text(t)) = id.and_then(|i| d.node(i)).map(|n| &n.kind) else { return Ok(None) };
     Ok(Some(match kind {
         Kind::Char => {
@@ -1114,6 +1124,11 @@ fn selection_attrs_as(
             StyleAttrs { attrs: para_attrs(&para), chars }
         }
     }))
+}
+
+/// The first selected text object that style capture samples when no `id` is given.
+pub(super) fn selected_sample(s: &Session) -> Option<NodeId> {
+    text_targets(s, &json!({}), "").ok().and_then(|ids| ids.first().copied())
 }
 
 /// The character attributes that a paragraph style made from the text of `t` at `at` gives its
@@ -1203,6 +1218,42 @@ pub(crate) fn normal_char_style(d: &Document) -> CharStyle {
         return base;
     }
     with_attrs(&base, &normal, "text.create").unwrap_or(base)
+}
+
+/// The attributes that type put into a document without its formatting has: those of the document's
+/// `[Normal Character Style]` and `[Normal Paragraph Style]`, in the document's language.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PlainType {
+    style: CharStyle,
+    pub(crate) para: ParaStyle,
+}
+
+impl PlainType {
+    /// The plain type of `d`. Attributes of `[Normal Paragraph Style]` that do not read leave the
+    /// defaults.
+    pub(crate) fn of(d: &Document) -> Self {
+        let para = style_attrs(d, true, NORMAL_PARA).and_then(|attrs| with_attrs(&ParaStyle::default(), &attrs, "edit.paste").ok());
+        Self { style: TypeStyles::of(d).new_type_in(None), para: para.unwrap_or_default() }
+    }
+
+    pub(crate) fn font_family(&self) -> &str {
+        &self.style.font_family
+    }
+
+    /// The character attributes with black for the paints, which are colors of the document. A paste
+    /// converts and relinks the colors of what it adds, so [`Self::paint`] sets them afterward.
+    pub(crate) fn unpainted(&self) -> CharStyle {
+        let black = |p: &Paint| if p.is_none() { Paint::None } else { Paint::solid(Color::BLACK) };
+        CharStyle { fill: black(&self.style.fill), stroke: black(&self.style.stroke), ..self.style.clone() }
+    }
+
+    /// Give the characters of `t`, which are in [`Self::unpainted`], the document's paints.
+    pub(crate) fn paint(&self, t: &mut TextObject) {
+        for r in &mut t.runs {
+            r.style.fill.clone_from(&self.style.fill);
+            r.style.stroke.clone_from(&self.style.stroke);
+        }
+    }
 }
 
 /// Does `[Normal Character Style]`, or a character attribute of `[Normal Paragraph Style]`, give new
@@ -1831,7 +1882,7 @@ impl LegendFill {
     /// `name`, as a graph keeps it.
     fn given(styles: &TypeStyles, para: Option<&str>, name: Option<&str>) -> Option<vectorcraft_color::Paint> {
         let sets = styles.attrs_over_normal(para, name).contains_key("fill");
-        sets.then(|| super::gradient::unplaced(&styles.layered(para, name).fill))
+        sets.then(|| super::gradient::unplaced_in_shape(&styles.layered(para, name).fill))
     }
 
     /// After an edit of the styles of legend labels that kept `self` and now keep `l`, from the styles `was` to `now`,
@@ -1932,7 +1983,8 @@ pub(crate) fn with_style_placement(styles: &TypeStyles, para: Option<&str>, kept
     if [&st.fill, &st.stroke].into_iter().any(|paint| matches!(paint, vectorcraft_color::Paint::Gradient(_))) {
         let look = styles.layered(para, st.style_name.as_deref());
         for (own, given) in [(&mut st.fill, &look.fill), (&mut st.stroke, &look.stroke)] {
-            if super::gradient::unplaced(given) == *own {
+            // A graph of an older file kept the gradient without its aspect ratio and focal point.
+            if super::gradient::unplaced_in_shape(given) == *own || super::gradient::unplaced(given) == *own {
                 own.clone_from(given);
             }
         }
@@ -1970,11 +2022,11 @@ fn fit_new_gradients(t: &mut TextObject, before: &[vectorcraft_doc::TextRun]) {
 }
 
 /// Take the placement off the gradients of `st` that differ from those of `kept`, the style a graph keeps for its
-/// labels, so that they fit each label.
+/// labels, so that they fit each label with the aspect ratio and focal point they have.
 pub(crate) fn without_new_placement(st: &mut CharStyle, kept: &CharStyle) {
     for (own, was) in [(&mut st.fill, &kept.fill), (&mut st.stroke, &kept.stroke)] {
         if own != was {
-            *own = super::gradient::unplaced(own);
+            *own = super::gradient::unplaced_in_shape(own);
         }
     }
 }

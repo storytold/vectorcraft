@@ -28,6 +28,19 @@ fn a_sheared_graph_outside_the_layers_keeps_its_shear_when_drawn_again() {
     }
 }
 
+/// Laying out the type of a document again, as bringing it to the front does, fits the marks of its graphs to their design.
+#[test]
+fn marks_fit_a_design_whose_type_is_laid_out_again() {
+    let (mut s, id) = graph_of_narrow_tags("column");
+    let copies = |s: &Session| design_copies(s.doc().unwrap().doc.node(id).unwrap());
+    let width = |s: &Session| s.doc().unwrap().doc.graph_designs[0].art.geometric_bounds().unwrap().width();
+    let (was, narrow) = (copies(&s), width(&s));
+    let index = s.active_index().unwrap();
+    s.refresh_document_text_bounds(index, |_| true);
+    assert!((width(&s) - 2.0 * narrow).abs() < 1e-6, "CONTROL: the design is twice as wide");
+    assert_same_copies(&was, &copies(&s), "laid out again");
+}
+
 #[test]
 fn tick_values_end_on_the_maximum_and_never_run_away() {
     // Counted, not accumulated: an offset range keeps its last tick.

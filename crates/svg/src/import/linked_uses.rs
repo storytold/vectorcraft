@@ -289,6 +289,8 @@ fn may_link_out(svg: &str) -> bool {
                 let Some(value) = rest.strip_prefix('=').map(str::trim_start) else { return false };
                 let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) else { return true };
                 let value = value.get(1..).unwrap_or_default().trim_start();
+                // A line break in this text is a space in the link, so other spellings may be a file's name.
+                // test-lint: allow data-link a data URL written another way only takes the longer look
                 !(value.starts_with(['#', quote]) || value.starts_with("data:"))
             })
     })

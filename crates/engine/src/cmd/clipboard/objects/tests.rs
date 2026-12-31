@@ -1006,8 +1006,8 @@ fn mixed_gradient_stops_are_in_the_space_the_objects_were_copied_in() {
     }
 }
 
-/// An RGB stop after a CMYK one is written in the inks of the CMYK profile the objects were copied
-/// with, and a gray one as black ink alone.
+/// An RGB stop after a CMYK one in a CMYK document is written in the inks of the CMYK profile the
+/// objects were copied with, and a gray one as black ink alone.
 #[test]
 fn mixed_gradient_stops_take_the_inks_of_the_copied_profile() {
     use vectorcraft_color::cms::{self, Intent};
@@ -1016,7 +1016,8 @@ fn mixed_gradient_stops_take_the_inks_of_the_copied_profile() {
     let stops = [Color::cmyk(1.0, 0.0, 0.0, 0.0), blue, Color::gray(0.4)];
     let stops = stops.iter().zip([0.0, 0.5, 1.0]).map(|(c, at)| GradientStop::new(at, *c)).collect();
     let n = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(gradient(GradientKind::Linear, geom, stops))]);
-    let clip = Clipboard { nodes: vec![n], source_profiles: Some([cms::SRGB.into(), cms::FOGRA51_CMYK.into()]), ..Clipboard::default() };
+    let mut clip = Clipboard { nodes: vec![n], source_profiles: Some([cms::SRGB.into(), cms::FOGRA51_CMYK.into()]), ..Clipboard::default() };
+    clip.source_settings.color_mode = vectorcraft_doc::ColorMode::Cmyk;
     let out = to_objects(&clip);
     let CoKind::Path(p) = &out.nodes[0].kind else { panic!("{:?}", out.nodes[0].kind) };
     let [CoPaint::Gradient(g)] = p.fills.as_slice() else { panic!("{:?}", p.fills) };
@@ -1028,6 +1029,344 @@ fn mixed_gradient_stops_take_the_inks_of_the_copied_profile() {
         for (got, want) in stop.colour.components.iter().zip(want) {
             assert!((got - f64::from(want)).abs() < 1e-3, "{:?}, not {want}", stop.colour.components);
         }
+    }
+}
+
+/// Stops of different models are written in the space the canvas mixes them in, whichever comes first:
+/// a gray first stop takes no color from the others.
+#[test]
+fn stops_of_different_models_are_in_the_space_of_the_document() {
+    use vectorcraft_doc::ColorMode;
+
+    let red = Color::rgb(0.9, 0.2, 0.1);
+    let geom = GradientGeom { start: Point::ZERO, end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+    for first in [Color::gray(0.0), Color::cmyk(0.0, 0.0, 0.0, 0.0)] {
+        let blend = gradient(GradientKind::Linear, geom, vec![GradientStop::new(0.0, first), GradientStop::new(1.0, red)]);
+        let n = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(blend)]);
+        for (mode, space, want) in
+            [(ColorMode::Rgb, ColourSpace::Rgb, vec![0.9, 0.2, 0.1]), (ColorMode::Cmyk, ColourSpace::Cmyk, red.inks().to_vec())]
+        {
+            let mut clip = Clipboard { nodes: vec![n.clone()], ..Clipboard::default() };
+            clip.source_settings.color_mode = mode;
+            let out = to_objects(&clip);
+            let CoKind::Path(p) = &out.nodes[0].kind else { panic!("{:?}", out.nodes[0].kind) };
+            let [CoPaint::Gradient(g)] = p.fills.as_slice() else { panic!("{:?}", p.fills) };
+            let [start, end] = g.stops.as_slice() else { panic!("{:?}", g.stops) };
+            assert_eq!((start.colour.space, end.colour.space), (space, space), "{first:?} in {mode:?}");
+            assert_eq!(end.colour.components.len(), want.len());
+            for (got, want) in end.colour.components.iter().zip(&want) {
+                assert!((got - f64::from(*want)).abs() < 1e-3, "{first:?} in {mode:?}: {:?}, not {want}", end.colour.components);
+            }
+        }
+    }
+}
+
+/// The moved midpoint between stops of different models is copied in a CMYK document with the inks of
+/// the display color the canvas has there, not with half the inks of each stop.
+#[test]
+fn a_moved_midpoint_between_different_models_keeps_its_color_in_a_cmyk_document() {
+    let (cyan, red) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::rgb(0.9, 0.2, 0.1));
+    let geom = GradientGeom { start: Point::ZERO, end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+    let start = GradientStop { midpoint: 0.25, ..GradientStop::new(0.0, cyan) };
+    let blend = gradient(GradientKind::Linear, geom, vec![start, GradientStop::new(1.0, red)]);
+    let n = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(blend)]);
+    let mut clip = Clipboard { nodes: vec![n], ..Clipboard::default() };
+    clip.source_settings.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let out = to_objects(&clip);
+    let CoKind::Path(p) = &out.nodes[0].kind else { panic!("{:?}", out.nodes[0].kind) };
+    let [CoPaint::Gradient(g)] = p.fills.as_slice() else { panic!("{:?}", p.fills) };
+    let middle = g.stops.iter().find(|s| (s.offset - 0.25).abs() < 1e-6).expect("a stop at the midpoint");
+    let want = cyan.lerp(&red, 0.5).inks();
+    assert_eq!(middle.colour.components.len(), want.len());
+    for (got, want) in middle.colour.components.iter().zip(want) {
+        assert!((got - f64::from(want)).abs() < 1e-3, "{:?}, not {want}", middle.colour.components);
+    }
+}
+
+/// A group with a mixed-model gradient uses a picture when its vector fallback has no room for
+/// the stop at the moved midpoint.
+#[test]
+fn a_mixed_model_gradient_without_room_in_a_vector_fallback_uses_a_picture() {
+    use super::write::Writer;
+
+    let geom = GradientGeom { start: Point::ZERO, end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+    let start = GradientStop { midpoint: 0.25, ..GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)) };
+    let end = GradientStop::new(1.0, Color::rgb(0.9, 0.2, 0.1));
+    let square = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(Paint::solid(Color::WHITE))]);
+    let mut group = Node::group(NodeId(2), vec![Arc::new(square)]);
+    group.appearance.items.push(fill(gradient(GradientKind::Linear, geom, vec![start, end])));
+    let mut clip = Clipboard { nodes: vec![group], ..Clipboard::default() };
+    clip.source_settings.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let payload = to_objects(&clip);
+    assert_eq!(payload.nodes[0].requires, ["vectorcraft_container_paint"]);
+    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Nodes(_))));
+
+    let mut writer = Writer::new(&clip, usize::MAX);
+    writer.stop_room = 0;
+    let payload = writer.payload().expect("the group is copied");
+    assert_eq!(payload.nodes[0].requires, ["vectorcraft_container_paint"]);
+    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Image { .. })));
+}
+
+/// Copies preserve the document's Spot Colors setting and write the gradient stops it shows
+/// between two partially tinted Lab spot inks.
+#[test]
+fn a_copy_keeps_how_its_document_shows_lab_spot_colors() {
+    let inks = [("Warm Ink", Color::lab(70.0, 40.0, 70.0), 0.6), ("Cool Ink", Color::lab(55.0, -20.0, -45.0), 0.4)];
+    for spot_use_lab in [true, false] {
+        let mut d = vectorcraft_doc::Document::new(100.0, 100.0);
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        d.spot_use_lab = spot_use_lab;
+        d.swatches.extend(inks.map(|(name, lab, _)| Swatch { name: name.into(), paint: Paint::solid(lab), global: true, spot: true }));
+        let stops = inks
+            .into_iter()
+            .zip([0.0, 1.0])
+            .map(|((name, lab, tint), at)| GradientStop {
+                swatch: Some(name.into()),
+                tint,
+                ..GradientStop::new(at, d.linked_color(lab, true).tinted(tint))
+            })
+            .collect();
+        let geom = GradientGeom { start: Point::ZERO, end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+        let blend = gradient(GradientKind::Linear, geom, stops);
+        let Paint::Gradient(source) = &blend else { panic!("a gradient") };
+        let shown = vectorcraft_doc::inks::shown_gradient(&d, &source.gradient).expect("the inks mix");
+        let square = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(blend)]);
+        let clip = Clipboard::gather(&d, vec![square]);
+        assert_eq!(clip.shown_document().spot_use_lab, spot_use_lab);
+
+        let payload = to_objects(&clip);
+        let CoKind::Path(p) = &payload.nodes[0].kind else { panic!("{:?}", payload.nodes[0].kind) };
+        let [CoPaint::Gradient(copied)] = p.fills.as_slice() else { panic!("{:?}", p.fills) };
+        assert_eq!(copied.stops.len(), shown.stops.len(), "spot_use_lab={spot_use_lab}");
+        for (got, want) in copied.stops.iter().zip(&shown.stops) {
+            let inks = want.color.inks();
+            assert_eq!((got.colour.space, got.colour.components.len()), (ColourSpace::Cmyk, inks.len()));
+            for (got, want) in got.colour.components.iter().zip(inks) {
+                assert!((got - f64::from(want)).abs() < 1e-3, "spot_use_lab={spot_use_lab}: {got} vs {want}");
+            }
+        }
+    }
+}
+
+/// The colors of spot swatches "Gold" and "Sky", and a square with a gradient from one to the other.
+fn gold_to_sky() -> (Vec<Swatch>, Node) {
+    let inks = [("Gold", Color::rgb(1.0, 0.2, 0.0)), ("Sky", Color::rgb(0.2, 0.6, 1.0))];
+    let stops = inks.iter().zip([0.0, 1.0]).map(|((name, c), at)| GradientStop { swatch: Some((*name).into()), ..GradientStop::new(at, *c) });
+    let geom = GradientGeom { start: Point::new(20.0, 20.0), end: Point::new(60.0, 20.0), aspect: 1.0, focal: None };
+    let blend = gradient(GradientKind::Linear, geom, stops.collect());
+    let square = path(1, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), vec![fill(blend)]);
+    let swatches = inks.map(|(name, c)| Swatch { name: name.into(), paint: Paint::solid(c), global: true, spot: true });
+    (swatches.into(), square)
+}
+
+/// Half of each ink of [`gold_to_sky`] printed over the other in display RGB: what half of one lets
+/// through times what half of the other does.
+const GOLD_OVER_SKY: [f32; 3] = [0.6, 0.6 * 0.8, 0.5];
+
+/// A gradient between two spot inks is copied with the stops that show the inks printed over each
+/// other, in the way the color mode of its document mixes them. It needs no fallback.
+#[test]
+fn a_gradient_between_two_spot_inks_is_copied_as_the_canvas_shows_it() {
+    use vectorcraft_doc::ColorMode;
+
+    let (swatches, square) = gold_to_sky();
+    let Paint::Gradient(own) = square.appearance.items[0].paint().clone() else { panic!("a gradient") };
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        let mut clip = Clipboard { nodes: vec![square.clone()], swatches: swatches.clone(), ..Clipboard::default() };
+        clip.source_settings.color_mode = mode;
+        let payload = to_objects(&clip);
+        assert!(payload.nodes[0].requires.is_empty() && payload.nodes[0].fallback.is_none(), "{mode:?}: {:?}", payload.nodes[0].requires);
+
+        let back = round_trip(&clip).0;
+        let Paint::Gradient(g) = back.nodes[0].appearance.items[0].paint() else { panic!("a gradient") };
+        let shown = vectorcraft_doc::inks::shown_gradient(&clip.shown_document(), &own.gradient).expect("the inks mix");
+        assert_eq!(g.gradient.stops.len(), shown.stops.len(), "{mode:?}");
+        let middle = g.gradient.sample_keep_model(0.5).0;
+        let want = shown.sample_keep_model(0.5).0;
+        assert_eq!(middle.model(), want.model(), "{mode:?}");
+        let apart = |a: [f32; 3], b: [f32; 3]| a.into_iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(apart(middle.to_rgb(), want.to_rgb()) < 0.005, "{mode:?}: {middle:?}, not {want:?}");
+        if mode == ColorMode::Rgb {
+            assert!(apart(middle.to_rgb(), GOLD_OVER_SKY) < 0.005, "{middle:?}");
+        }
+    }
+}
+
+/// Gradients share the stop budget. A square whose gradient exceeds it and a placed document whose
+/// expanded art exceeds it each get a picture fallback.
+#[test]
+fn a_copy_without_room_for_all_gradient_stops_gives_the_second_square_a_picture() {
+    use super::write::Writer;
+
+    let (swatches, square) = gold_to_sky();
+    let mut second = square.clone();
+    second.id = NodeId(2);
+    let clip = Clipboard { nodes: vec![square, second], swatches, ..Clipboard::default() };
+    let payload = to_objects(&clip);
+    let CoKind::Path(p) = &payload.nodes[0].kind else { panic!("{:?}", payload.nodes[0].kind) };
+    let [CoPaint::Gradient(g)] = p.fills.as_slice() else { panic!("{:?}", p.fills) };
+    let added = g.stops.len() - 2;
+    assert!(added > 0, "{:?}", g.stops);
+    for room in [2 * added, 2 * added - 1] {
+        let mut writer = Writer::new(&clip, usize::MAX);
+        writer.stop_room = room;
+        let payload = writer.payload().expect("both squares are copied");
+        let [first, second] = payload.nodes.as_slice() else { panic!("{:?}", payload.nodes) };
+        let has_gradient = |node: &CoNode| matches!(&node.kind, CoKind::Path(p) if matches!(p.fills.as_slice(), [CoPaint::Gradient(_)]));
+        assert!(has_gradient(first));
+        assert!(first.requires.is_empty() && first.fallback.is_none());
+        if room == 2 * added {
+            assert!(has_gradient(second));
+            assert!(second.requires.is_empty() && second.fallback.is_none());
+        } else {
+            assert_eq!(second.requires, ["vectorcraft_gradient_method"]);
+            assert!(matches!(second.fallback, Some(Fallback::Image { .. })));
+        }
+    }
+
+    let (_dir, placed) = copy_placed_document("clipboard-placed-spot-gradient-room", &clip.to_document());
+    let mut writer = Writer::new(&placed, usize::MAX);
+    writer.stop_room = 2 * added - 1;
+    assert!(matches!(writer.fallback(&placed.nodes[0], 1.0), Some(Fallback::Image { .. })));
+    assert_eq!(writer.stop_room, 2 * added - 1, "the dropped objects give their room back");
+}
+
+/// Text frames keep their separate editable stories and vector fallbacks when the joined story
+/// would exceed the gradient stop budget.
+#[test]
+fn a_joined_story_without_room_for_its_gradient_stops_keeps_separate_stories() {
+    let (swatches, square) = gold_to_sky();
+    let mut style = styled(12.0, Color::BLACK);
+    style.fill = square.appearance.items[0].paint().clone();
+    let frame = |id: u64, y: f64, text: &str| {
+        let mut t = TextObject::point(Point::ZERO, text, style.clone());
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, y, 90.0, y + 20.0)) };
+        text_node(id, t)
+    };
+    let apart = Clipboard { nodes: vec![frame(1, 0.0, "one two "), frame(2, 40.0, "three")], swatches, ..Clipboard::default() };
+    let threaded = Clipboard { text_threads: vec![vec![NodeId(1), NodeId(2)]], ..apart.clone() };
+    assert_eq!(to_objects(&threaded).stories.len(), 1, "the frames share a story");
+
+    let copy = |clip: &Clipboard, room: usize| {
+        let mut writer = super::write::Writer::new(clip, usize::MAX);
+        writer.stop_room = room;
+        writer.payload().expect("both frames are copied")
+    };
+    let editable_with_outlines = |payload: &Payload| {
+        payload.nodes.len() == 2 && payload.nodes.iter().all(|n| n.requires.is_empty() && matches!(n.fallback, Some(Fallback::Nodes(_))))
+    };
+    // The least room for the separate frames and their vector fallbacks.
+    let (mut short, mut room) = (0, 1 << 14);
+    assert!(!editable_with_outlines(&copy(&apart, short)) && editable_with_outlines(&copy(&apart, room)));
+    while room - short > 1 {
+        let middle = usize::midpoint(short, room);
+        *(if editable_with_outlines(&copy(&apart, middle)) { &mut room } else { &mut short }) = middle;
+    }
+    let payload = copy(&threaded, room);
+    assert_eq!(payload.stories.len(), 2, "room for {room} stops");
+    assert!(editable_with_outlines(&payload), "room for {room} stops");
+}
+
+/// A joined story that turns out too large gives back the room that its first gradient took, so the next
+/// thread still gets its shared story.
+#[test]
+fn a_thread_that_cannot_be_joined_leaves_its_room_to_the_next() {
+    let (swatches, square) = gold_to_sky();
+    let frame = |id: u64, text: &str, size: f64, ramp: bool| {
+        let mut style = styled(size, Color::BLACK);
+        if ramp {
+            style.fill = square.appearance.items[0].paint().clone();
+        }
+        let mut t = TextObject::point(Point::ZERO, text, style);
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 20.0)) };
+        text_node(id, t)
+    };
+    // The first thread has two gradients to convert, and the second has one.
+    let nodes = vec![frame(1, "one ", 12.0, true), frame(2, "two", 14.0, true), frame(3, "three ", 12.0, true), frame(4, "four", 14.0, false)];
+    let apart = Clipboard { nodes, swatches, ..Clipboard::default() };
+    let threaded = Clipboard { text_threads: vec![vec![NodeId(1), NodeId(2)], vec![NodeId(3), NodeId(4)]], ..apart.clone() };
+    let CoPaint::Gradient(ramp) = &to_objects(&apart).stories[0].runs[0].attrs.fill else { panic!("a gradient") };
+    let added = ramp.stops.len() - 2;
+    assert!(added > 0, "{:?}", ramp.stops);
+
+    let copy = |clip: &Clipboard, room: usize| {
+        let mut writer = super::write::Writer::new(clip, usize::MAX);
+        writer.stop_room = room;
+        writer.payload().expect("the frames are copied")
+    };
+    let complete = |payload: &Payload| payload.nodes.iter().all(|n| n.requires.is_empty() && !matches!(n.fallback, Some(Fallback::Image { .. })));
+    // The least room for the separate frames.
+    let (mut short, mut room) = (0, 1 << 14);
+    assert!(!complete(&copy(&apart, short)) && complete(&copy(&apart, room)));
+    while room - short > 1 {
+        let middle = usize::midpoint(short, room);
+        *(if complete(&copy(&apart, middle)) { &mut room } else { &mut short }) = middle;
+    }
+    let frames = |room: usize| copy(&threaded, room).stories.iter().map(|story| story.frames.len()).collect::<Vec<_>>();
+    assert_eq!(frames(room), [1, 1, 1, 1], "room for no story more");
+    assert_eq!(frames(room + added), [1, 1, 2], "room for one gradient more");
+    assert_eq!(frames(room + 3 * added), [2, 2], "room for all");
+}
+
+/// A gradient swatch without room for its stops is left out with the link to it. The object that uses it
+/// keeps its gradient.
+#[test]
+fn a_gradient_swatch_without_room_for_its_stops_is_left_out() {
+    let (mut swatches, mut square) = gold_to_sky();
+    let blend = square.appearance.items[0].paint().clone();
+    swatches.push(Swatch { name: "Blend".into(), paint: blend, global: false, spot: false });
+    let Paint::Gradient(g) = square.appearance.items[0].paint_mut() else { panic!("a gradient") };
+    g.swatch = Some("Blend".into());
+    let clip = Clipboard { nodes: vec![square], swatches, ..Clipboard::default() };
+    let gradient_of = |payload: &Payload| {
+        assert!(payload.nodes[0].requires.is_empty() && payload.nodes[0].fallback.is_none(), "{:?}", payload.nodes[0].requires);
+        let CoKind::Path(p) = &payload.nodes[0].kind else { panic!("{:?}", payload.nodes[0].kind) };
+        let [CoPaint::Gradient(g)] = p.fills.as_slice() else { panic!("{:?}", p.fills) };
+        g.clone()
+    };
+    let added = gradient_of(&to_objects(&clip)).stops.len() - 2;
+    for (room, linked) in [(2 * added, true), (2 * added - 1, false), (added, false)] {
+        let mut writer = super::write::Writer::new(&clip, usize::MAX);
+        writer.stop_room = room;
+        let payload = writer.payload().expect("the square is copied");
+        let shown = gradient_of(&payload);
+        assert_eq!(shown.stops.len(), added + 2, "room {room}");
+        let entry = payload.swatches.iter().position(|s| s.name == "Blend");
+        assert_eq!((shown.swatch.map(|id| id.0 as usize), entry.is_some()), (entry, linked), "room {room}");
+        let empty = payload.swatches.iter().filter(|s| matches!(s.paint, CoPaint::None)).count();
+        assert_eq!(empty, 0, "room {room}: no swatch is without a paint");
+    }
+}
+
+/// The objects that a placed document is copied as show its own spot inks printed over each other,
+/// though the clipboard has no swatches of theirs.
+#[test]
+fn a_placed_documents_spot_ink_gradient_is_copied_as_the_canvas_shows_it() {
+    fn gradients(nodes: &[CoNode], found: &mut Vec<craft_objects::model::Gradient>) {
+        for n in nodes {
+            match &n.kind {
+                CoKind::Path(p) => found.extend(p.fills.iter().filter_map(|f| if let CoPaint::Gradient(g) = f { Some(g.clone()) } else { None })),
+                CoKind::Group(g) => gradients(&g.children, found),
+                _ => {}
+            }
+        }
+    }
+
+    let (swatches, square) = gold_to_sky();
+    let source = Clipboard { nodes: vec![square], swatches, ..Clipboard::default() }.to_document();
+    let (_dir, clip) = copy_placed_document("clipboard-placed-spot-gradient", &source);
+    assert!(clip.swatches.iter().all(|s| !["Gold", "Sky"].contains(&s.name.as_str())), "the swatches are in the placed file");
+
+    let payload = to_objects(&clip);
+    let Some(Fallback::Nodes(nodes)) = &payload.nodes[0].fallback else { panic!("{:?}", payload.nodes[0].fallback) };
+    let mut found = vec![];
+    gradients(nodes, &mut found);
+    let [g] = found.as_slice() else { panic!("one gradient: {found:?}") };
+    let middle = g.stops.iter().find(|s| (s.offset - 0.5).abs() < 1e-6).expect("a stop in the middle");
+    assert_eq!(middle.colour.components.len(), GOLD_OVER_SKY.len());
+    for (got, want) in middle.colour.components.iter().zip(GOLD_OVER_SKY) {
+        assert!((got - f64::from(want)).abs() < 0.005, "{:?}, not {GOLD_OVER_SKY:?}", middle.colour);
     }
 }
 
@@ -2012,6 +2351,47 @@ fn expand_for_clipboard(clip: &Clipboard) -> crate::Result<serde_json::Value> {
     s.execute("select.set", &json!({ "ids": [id] })).unwrap();
     let mut paint = |_: &mut vectorcraft_doc::Document, _: NodeId| Ok(());
     s.execute_with("object.expand", &json!({ "fill": false }), |s, _, p| expand_painting(s, p, &mut paint))
+}
+
+/// An envelope around a Repeat of a symbol instance with a sampled color becomes the same art for the
+/// clipboard as with Envelope Distort › Expand. The envelope maps from the square that stands for the instance,
+/// and the symbol's art has another place and size.
+#[test]
+fn clipboard_expansion_keeps_the_place_of_sampled_instances_in_an_envelope() {
+    use crate::cmd::expand::expand_painting;
+    use vectorcraft_doc::{RepeatSpec, Symbol};
+
+    let mut s = crate::Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let art = path(9001, shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 30.0)), vec![fill(Paint::solid(Color::BLACK))]);
+    doc.symbols.push(Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(art) });
+    let mut dot = Node::new(NodeId(9002), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::translate((60.0, 60.0)) });
+    dot.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let repeat = Node::new(NodeId(9003), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(dot)], 90.0, 10.0)));
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, repeat).unwrap();
+    doc.fix_next_id();
+    s.execute("select.set", &json!({"ids": [9003]})).unwrap();
+    let envelope = s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap()["id"].as_u64().unwrap();
+
+    let sides = |s: &crate::Session| {
+        let art = &s.doc().unwrap().doc.layers[0];
+        art.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Envelope { .. } | NodeKind::SymbolInstance { .. }), "expanded"));
+        let bounds = art.geometric_bounds().unwrap();
+        [bounds.x0, bounds.y0, bounds.x1, bounds.y1]
+    };
+    s.execute("select.set", &json!({"ids": [envelope]})).unwrap();
+    s.execute("object.envelope.expand", &json!({})).unwrap();
+    let expanded = sides(&s);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [envelope]})).unwrap();
+    let mut paint = |_: &mut vectorcraft_doc::Document, _: NodeId| Ok(());
+    s.execute_with("object.expand", &json!({"fill": false}), |s, _, p| expand_painting(s, p, &mut paint)).unwrap();
+    let copied = sides(&s);
+    for (a, b) in expanded.into_iter().zip(copied) {
+        assert!((a - b).abs() < 1e-6, "{expanded:?} became {copied:?}");
+    }
 }
 
 /// The gradient of a group is fitted to the frame of a placed document, which the strokes of the document
@@ -3438,7 +3818,7 @@ fn an_object_with_brush_art_too_large_for_a_picture_leaves_the_format_out() {
     // 518,400 pt wide, which the smallest scale brings to more than 4096 pixels.
     let (doc, stroke) = nib(1296.0, 400.0);
     let clip = Clipboard::gather(&doc, vec![clipped_by_stroked_square(stroke)]);
-    assert!(super::to_objects_with_limit(&clip, usize::MAX).is_none());
+    assert_eq!(clip.objects_bundle_or_note(usize::MAX).err().as_deref(), Some(super::NO_FALLBACK_FOR_OBJECTS));
 }
 
 /// A path whose brush draws its art far to one side copies with a picture that reaches the art, and
@@ -3589,7 +3969,27 @@ fn offer_budget_counts_identical_stored_images_once() {
     let payload = super::to_objects_with_limit(&clip, png.len()).expect("stored image fits once");
     assert_eq!(payload.assets.len(), 1);
     assert_eq!(payload.nodes.len(), 2);
-    assert!(super::to_objects_with_limit(&clip, png.len() - 1).is_none());
+    assert_eq!(super::payload_or_note(&clip, png.len() - 1).err().as_deref(), Some(super::TOO_MUCH_FOR_OBJECTS));
+    // The clipboard takes the whole bundle, which is larger than its images.
+    let bundle = clip.objects_bundle_or_note(usize::MAX).unwrap();
+    assert_eq!(clip.objects_bundle_or_note(bundle.len()).as_ref(), Ok(&bundle));
+    assert!(bundle.len() > png.len());
+    assert_eq!(clip.objects_bundle_or_note(bundle.len() - 1).err().as_deref(), Some(super::TOO_MUCH_FOR_OBJECTS));
+}
+
+/// Copy says that the art is too large only when the encoder refuses it for its size.
+#[test]
+fn a_payload_the_encoder_refuses_is_noted_with_its_reason() {
+    let square = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)))]);
+    let mut payload = to_objects(&Clipboard { nodes: vec![square], ..Clipboard::default() });
+    let mut no_nodes = Limits::DEFAULT;
+    no_nodes.nodes = 0;
+    let over = bundle::encode(&payload, &no_nodes).unwrap_err();
+    assert_eq!(super::encode_note(&over), super::TOO_MUCH_FOR_OBJECTS);
+    let twice = payload.nodes[0].clone();
+    payload.nodes.push(twice);
+    let broken = bundle::encode(&payload, &Limits::DEFAULT).unwrap_err();
+    assert_eq!(super::encode_note(&broken), super::NOT_MADE_FOR_OBJECTS);
 }
 
 /// A clipboard with an instance of symbol "S`last`". "S0" is a filled square, and each symbol after it is
@@ -3779,7 +4179,7 @@ fn a_copy_whose_images_draw_too_much_symbol_art_leaves_the_format_out() {
         if drawn_before {
             assert_eq!(w.symbols.spend(MAX_SYMBOL_NODES), Err(NoRoom));
         }
-        assert_eq!(w.payload().is_some(), offered, "{what}");
+        assert_eq!(w.payload().err(), (!offered).then_some(super::TOO_MUCH_FOR_OBJECTS), "{what}");
     }
 }
 
@@ -3803,6 +4203,47 @@ fn a_png_with_much_hidden_symbol_art_counts_as_the_most_that_one_draws() {
     children.push(Arc::new(large.nodes[0].clone()));
     let group = Node::group(NodeId(9500), vec![Arc::new(small_square(9501, 0.0)), Arc::new(layer)]);
     assert_eq!(SymbolBudget::default().fallback(&doc, &group, true, false), Ok(()));
+}
+
+/// Symbol art that a PNG may leave out does not make it too much: that of transparent objects, in clip groups and
+/// layers, and in Repeaters. Every copy of another Repeat draws it.
+#[test]
+fn a_png_is_refused_only_for_symbol_art_that_it_draws() {
+    use super::budget::{NoRoom, SymbolBudget};
+    use vectorcraft_doc::RepeatSpec;
+    use vectorcraft_doc::node::LayerColor;
+
+    // An instance of "S22" shows more than one PNG draws, and one of "S21" about half as much.
+    let large = doubling_symbols(22);
+    let doc = large.to_document();
+    let group = |n: Node| Node::group(NodeId(9500), vec![Arc::new(small_square(9501, 0.0)), Arc::new(n)]);
+    let instance = |level: usize| Node::new(NodeId(9502), NodeKind::SymbolInstance { symbol: format!("S{level}"), xf: Affine::IDENTITY });
+    let mut transparent = instance(22);
+    transparent.opacity = 0.0;
+    let layer = |clips: bool| {
+        let mut layer = Node::layer(NodeId(9503), "Layer", LayerColor::Preset(1));
+        let NodeKind::Layer { children, clip, .. } = &mut layer.kind else { panic!("a layer") };
+        *clip = clips;
+        children.extend([small_square(9504, 0.0), instance(22)].map(Arc::new));
+        layer
+    };
+    let boundary = path(9505, shapes::rectangle(Rect::new(-50.0, -50.0, 50.0, 50.0)), vec![]);
+    let repeater = RepeatSpec::repeater(vec![Arc::new(instance(22))], Arc::new(boundary));
+    assert!(repeater.instances(Some(&doc)) > 0);
+    let radial = RepeatSpec::radial(vec![Arc::new(instance(21))], 3, Some(40.0));
+    assert_eq!(radial.instances(Some(&doc)), 3);
+    for (what, n, fits) in [
+        ("an instance", group(instance(22)), Err(NoRoom)),
+        ("a transparent instance", group(transparent), Ok(())),
+        ("a layer", group(layer(false)), Err(NoRoom)),
+        ("a clipping layer", group(layer(true)), Ok(())),
+        ("a clip group", clip_group(9506, small_square(9501, 0.0), instance(22)), Ok(())),
+        ("a Repeater", Node::new(NodeId(9507), NodeKind::Repeat(repeater)), Ok(())),
+        ("a smaller instance", group(instance(21)), Ok(())),
+        ("three copies of the smaller instance", Node::new(NodeId(9507), NodeKind::Repeat(radial)), Err(NoRoom)),
+    ] {
+        assert_eq!(SymbolBudget::default().fallback(&doc, &n, true, false), fits, "{what}");
+    }
 }
 
 /// The objects in placed documents are estimated, so many of them in one PNG count as all that it draws and
@@ -3833,7 +4274,7 @@ fn an_instance_that_has_no_room_and_no_image_leaves_the_format_out() {
     for (room, offered) in [(S3_OBJECTS, true), (S3_OBJECTS - 1, false)] {
         let mut w = super::write::Writer::new(&clip, usize::MAX);
         w.symbols = SymbolBudget::with_room(room);
-        assert_eq!(w.payload().is_some(), offered, "room for {room} objects");
+        assert_eq!(w.payload().is_ok(), offered, "room for {room} objects");
     }
 }
 
@@ -3873,7 +4314,7 @@ fn a_group_without_a_fallback_keeps_the_format_only_when_its_members_show_it() {
         let clip = Clipboard { nodes: vec![group.clone()], ..clip.clone() };
         let mut w = super::write::Writer::new(&clip, usize::MAX);
         w.symbols = SymbolBudget::with_room(room);
-        w.payload()
+        w.payload().ok()
     };
 
     // A fill over one square makes two objects, and the group holds no symbol art.
@@ -4178,6 +4619,13 @@ fn pngs_count_the_steps_of_a_blend_in_a_scaled_symbol_at_its_placed_size() {
     }
 }
 
+/// A black bar 100 pt long and 4 pt high with its long side at `y`, turned by 45 degrees around the origin.
+fn turned_bar(id: u64, y: f64) -> Node {
+    let mut bar = path(id, shapes::rectangle(Rect::new(0.0, y, 100.0, y + 4.0)), vec![fill(Paint::solid(Color::BLACK))]);
+    bar.transform(craft_geom::rotate_deg(45.0), true);
+    bar
+}
+
 /// A PNG counts the steps of a Smooth Color blend of one color in a turned symbol, which has more of them than
 /// the symbol's art when its keys are narrower where they are turned to.
 #[test]
@@ -4185,12 +4633,7 @@ fn pngs_count_the_steps_that_a_smooth_color_blend_makes_in_a_turned_symbol() {
     use vectorcraft_doc::blend::blend_steps;
     use vectorcraft_doc::{BlendSpacing, BlendSpec};
 
-    // Bars 100 pt long and 4 pt high, 3,000 pt apart across their length, turned by 45 degrees.
-    let turned = [(1, 0.0), (2, 3000.0)].map(|(id, y)| {
-        let mut bar = path(id, shapes::rectangle(Rect::new(0.0, y, 100.0, y + 4.0)), vec![fill(Paint::solid(Color::BLACK))]);
-        bar.transform(craft_geom::rotate_deg(45.0), true);
-        bar
-    });
+    let turned = [turned_bar(1, 0.0), turned_bar(2, 3000.0)];
     let back = craft_geom::rotate_deg(-45.0);
     let [made, drawn] = [Affine::IDENTITY, back].map(|xf| {
         let keys = turned.clone().map(|mut key| {
@@ -4208,24 +4651,438 @@ fn pngs_count_the_steps_that_a_smooth_color_blend_makes_in_a_turned_symbol() {
     assert_png_objects(&clip.to_document(), &clip.nodes[0], false, 4 + 1000, "turned");
 }
 
-/// The steps of a blend in the symbol of an inline graphic count at the size that the type and its transform
-/// give the graphic.
+/// Repeats and Align to Path turn the blends in them, whose bars then make the most steps there can be.
+#[test]
+fn pngs_count_the_steps_of_blends_that_a_repeat_or_align_to_path_turns() {
+    use vectorcraft_doc::{BlendOrientation, BlendSpacing, RepeatSpec};
+
+    let bars = || blend(3, vec![turned_bar(1, 0.0), turned_bar(2, 3000.0)], BlendSpacing::SmoothColor);
+    let doc = Clipboard::default().to_document();
+    // The blend, its two keys and its steps.
+    let most = 3 + 1000;
+    let radial = RepeatSpec::radial(vec![Arc::new(bars())], 3, Some(40.0));
+    assert_eq!(radial.instances(Some(&doc)), 3);
+    let radial = Node::new(NodeId(9002), NodeKind::Repeat(radial));
+    // Each copy is a group of its own.
+    assert_png_objects(&doc, &radial, true, 1 + 3 * (1 + most), "a Radial Repeat");
+
+    let mut aligned = blend(9003, vec![bars(), small_square(4, 5000.0)], BlendSpacing::Steps(1));
+    let NodeKind::Blend { spec, .. } = &mut aligned.kind else { panic!("a blend") };
+    spec.orientation = BlendOrientation::AlignToPath;
+    // The step counts as the larger key.
+    assert_png_objects(&doc, &aligned, true, 1 + most + 1 + most, "Align to Path");
+}
+
+/// The steps that turned pairs of keys ask for are counted one pair at a time, and all of them together as no
+/// more than a blend makes.
+#[test]
+fn pngs_count_no_more_steps_than_a_turned_blend_can_make() {
+    use vectorcraft_doc::BlendSpacing;
+    use vectorcraft_doc::blend::MAX_BLEND_STEPS;
+
+    // Each of the 101 pairs asks for 1,000 steps.
+    let bars: Vec<Node> = (0..102_u32).map(|k| turned_bar(100 + u64::from(k), if k % 2 == 0 { 0.0 } else { 3000.0 })).collect();
+    let mut clip = doubling_symbols(0);
+    clip.symbols[0].art = Arc::new(blend(3, bars, BlendSpacing::SmoothColor));
+    clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S0".into(), xf: craft_geom::rotate_deg(-45.0) };
+    // The instance, the blend, its keys and its steps.
+    assert_png_objects(&clip.to_document(), &clip.nodes[0], false, 2 + 102 + MAX_BLEND_STEPS as u64, "turned");
+}
+
+/// The steps of a blend in a Repeater count at the size of the copies.
+#[test]
+fn pngs_count_the_steps_of_a_blend_that_a_repeater_enlarges() {
+    use vectorcraft_doc::{BlendSpacing, RepeatKind, RepeatSpec};
+
+    // Keys 200 pt apart make 49 steps, and 399 in copies that fill 800 percent of their cells.
+    let source = blend(3, vec![small_square(1, 0.0), small_square(2, 200.0)], BlendSpacing::Distance(4.0));
+    let boundary = path(4, shapes::rectangle(Rect::new(-200.0, -150.0, 400.0, 160.0)), vec![]);
+    let doc = Clipboard::default().to_document();
+    for (content, steps) in [(100.0, 49), (800.0, 399)] {
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(source.clone())], Arc::new(boundary.clone()));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.content = content;
+        let copies = spec.instances(Some(&doc)) as u64;
+        assert!(copies > 1, "{copies} copies");
+        // Each copy is a group of the blend, its keys and its steps. The boundary counts once.
+        let objects = 1 + copies * (1 + 3 + steps) + 1;
+        assert!(objects > 512, "a PNG counts at least 512 objects");
+        assert_png_objects(&doc, &Node::new(NodeId(9002), NodeKind::Repeat(spec)), true, objects, &format!("{content} percent"));
+    }
+}
+
+/// Each Template copy counts only the source it draws, at the size its area gives it.
+#[test]
+fn pngs_count_the_steps_of_a_blend_at_the_size_that_a_template_gives_it() {
+    use vectorcraft_doc::repeater::RepeaterGeometry;
+    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
+    use vectorcraft_doc::{BlendSpacing, RepeatKind, RepeatSpec};
+
+    let mut square = small_square(1, 0.0);
+    square.name = Some("Square".into());
+    // The blend makes 799 steps in an area of its own size.
+    let mut blended = blend(4, vec![small_square(2, 0.0), small_square(3, 200.0)], BlendSpacing::Distance(0.25));
+    blended.name = Some("Blend".into());
+    let area = |name: &str, bounds| TemplateArea { name: name.into(), bounds };
+    let areas = vec![area("Square", Rect::new(0.0, 0.0, 80.0, 80.0)), area("Blend", Rect::new(0.0, 100.0, 210.0, 110.0))];
+    let boundary = path(5, shapes::rectangle(Rect::new(-300.0, -300.0, 300.0, 300.0)), vec![]);
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(square), Arc::new(blended)], Arc::new(boundary));
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.geometry = RepeaterGeometry::Template;
+    grid.template = RepeaterTemplate::new(areas).map(Box::new);
+    let doc = Clipboard::default().to_document();
+    let placements = spec.transforms_by_source(Some(&doc));
+    let squares = placements.iter().filter(|(_, source)| *source == Some(0)).count() as u64;
+    let blends = placements.iter().filter(|(_, source)| *source == Some(1)).count() as u64;
+    assert!(squares > 0 && blends > 0);
+    // Each copy counts as a group of its source. The boundary counts once.
+    let objects = 1 + squares * (1 + 1) + blends * (1 + 3 + 799) + 1;
+    assert_png_objects(&doc, &Node::new(NodeId(9002), NodeKind::Repeat(spec)), true, objects, "a Template");
+}
+
+/// A Repeater in a slanted symbol fits its sources to its slanted cells again, and a blend in them counts at the
+/// size that they take there.
+#[test]
+fn pngs_count_the_steps_of_a_blend_in_a_repeater_of_a_slanted_symbol() {
+    use vectorcraft_doc::{BlendSpacing, RepeatKind, RepeatSpec};
+
+    // Keys 200 pt apart in cells three times as wide as the blend and as high as it is.
+    let source = blend(3, vec![small_square(1, 0.0), small_square(2, 200.0)], BlendSpacing::Distance(4.0));
+    let boundary = path(4, shapes::rectangle(Rect::new(-200.0, -150.0, 400.0, 160.0)), vec![]);
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(boundary));
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.extent_w *= 3.0;
+    let mut clip = doubling_symbols(1);
+    clip.symbols[0].art = Arc::new(Node::new(NodeId(5), NodeKind::Repeat(spec.clone())));
+    let instance = |symbol: &str, xf: Affine| Node::new(NodeId(20), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+    let (slant, turn, wide) = (Affine::new([1.0, 1.0, 0.0, 1.0, 0.0, 0.0]), craft_geom::rotate_deg(45.0), Affine::scale_non_uniform(2.0, 1.0));
+    clip.symbols[1].art = Arc::new(instance("S0", turn));
+    let doc = clip.to_document();
+    // The slant turns the rows by 45 degrees, where the blend is lower than its cell by a factor of the square root
+    // of 2, which the copies are enlarged by. The slant stretches by 1.62, which rounds up to 2^0.75, so the keys are
+    // 200 * 2^1.25 pt apart. A turn in a symbol twice as wide slants too: the copies are 1.25 times as large, which
+    // rounds up to 2^0.5, and the keys are 200 * 2^1.5 pt apart. The turned instance counts as an object of the art
+    // and as the art it shows.
+    for (what, n, placed, steps, more) in
+        [("slanted", instance("S0", slant), slant, 118, 0), ("turned in a wide symbol", instance("S1", wide), wide * turn, 140, 2)]
+    {
+        let mut drawn = spec.clone();
+        drawn.transform(placed, false);
+        let copies = drawn.transforms_by_source(Some(&doc)).len() as u64;
+        // The instance, the Repeater, a group of the blend, its keys and its steps for each copy, and the boundary.
+        let objects = more + 2 + copies * (1 + 3 + steps) + 1;
+        assert!(objects > 512, "a PNG counts at least 512 objects");
+        assert_png_objects(&doc, &n, false, objects, what);
+    }
+}
+
+/// A Repeater that is the source of another one in a slanted symbol lays its copies out for the slant and then for
+/// the turned copy of the outer one, which gives it other cells than one placement by both.
+#[test]
+fn pngs_count_the_copies_of_a_repeater_in_a_turned_copy_of_a_slanted_one() {
+    use vectorcraft_doc::pattern::place_art;
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    let boundary = |id: u64, bounds: Rect| Arc::new(path(id, shapes::rectangle(bounds), vec![]));
+    let inner = RepeatSpec::repeater(vec![Arc::new(small_square(1, 0.0))], boundary(2, Rect::new(-101.0, -103.0, 102.0, 104.0)));
+    let inner = Node::new(NodeId(3), NodeKind::Repeat(inner));
+    let mut outer = RepeatSpec::repeater(vec![Arc::new(inner)], boundary(4, Rect::new(-400.0, -410.0, 400.0, 410.0)));
+    let RepeatKind::Repeater(grid) = &mut outer.kind else { panic!("a Repeater") };
+    grid.copy_rotation = 90.0;
+    let mut clip = doubling_symbols(0);
+    clip.symbols[0].art = Arc::new(Node::new(NodeId(5), NodeKind::Repeat(outer.clone())));
+    let doc = clip.to_document();
+    let slant = Affine::new([1.0, 1.0, 0.0, 1.0, 0.0, 0.0]);
+
+    let mut drawn = outer.clone();
+    drawn.transform(slant, false);
+    let copies = drawn.transforms_by_source(Some(&doc));
+    let (first, _) = copies[0];
+    let made = |source: &Node, placed: Affine| {
+        let mut copy = source.clone();
+        place_art(&mut copy, placed, false);
+        let NodeKind::Repeat(repeat) = &copy.kind else { panic!("a Repeater") };
+        repeat.instances(Some(&doc)) as u64
+    };
+    let in_order = made(&drawn.repeated()[0], first);
+    assert_ne!(in_order, made(&outer.repeated()[0], first * slant), "the cells differ from those of one placement");
+    // The instance, the outer Repeater, a group of the inner one, its boundary, and a group of a square for each
+    // of its copies, and the outer boundary.
+    let objects = 2 + copies.len() as u64 * (1 + 1 + 2 * in_order + 1) + 1;
+    assert!(objects > 512, "a PNG counts at least 512 objects");
+    let instance = Node::new(NodeId(20), NodeKind::SymbolInstance { symbol: "S0".into(), xf: slant });
+    assert_png_objects(&doc, &instance, false, objects, "a turned copy");
+}
+
+/// A step between a Repeater and a key of other proportions stretches the Repeater unevenly, so the blends in it
+/// count the most steps there can be.
+#[test]
+fn pngs_count_the_most_steps_of_a_blend_in_a_repeater_that_a_step_stretches() {
+    use vectorcraft_doc::{BlendSpacing, RepeatSpec};
+
+    let doc = Clipboard::default().to_document();
+    let source = blend(3, vec![small_square(1, 0.0), small_square(2, 200.0)], BlendSpacing::Distance(4.0));
+    let boundary = path(4, shapes::rectangle(Rect::new(-200.0, -150.0, 400.0, 160.0)), vec![]);
+    let spec = RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(boundary));
+    let copies = spec.instances(Some(&doc)) as u64;
+    assert!(copies > 0);
+    let wide = path(6, shapes::rectangle(Rect::new(1000.0, 0.0, 1700.0, 320.0)), vec![fill(Paint::solid(Color::BLACK))]);
+    let keys = vec![Node::new(NodeId(5), NodeKind::Repeat(spec)), wide];
+    // The Repeater, a group of the blend, its keys and its steps for each copy, and the boundary.
+    let repeater = |steps: u64| 1 + copies * (1 + 3 + steps) + 1;
+    let objects = 1 + repeater(49) + 1 + repeater(1000);
+    assert_png_objects(&doc, &blend(7, keys, BlendSpacing::Steps(1)), true, objects, "stretched by a step");
+}
+
+/// A blend in a symbol counts the steps that Smooth Color makes in the colors that the instance gives its keys.
+#[test]
+fn pngs_count_the_steps_of_a_blend_in_the_colors_of_the_instance() {
+    use super::budget::MAX_WAYS;
+    use vectorcraft_doc::{BlendSpacing, SymbolOverride};
+
+    // Bars 1 pt wide and 1,000 pt apart make 254 steps from black to white, half of them at half the
+    // difference, and 999 in one color.
+    let bar = |id: u64, x: f64, color: Color| path(id, shapes::rectangle(Rect::new(x, 0.0, x + 1.0, 10.0)), vec![fill(Paint::solid(color))]);
+    let mut clip = doubling_symbols(1);
+    clip.symbols[0].art = Arc::new(blend(3, vec![bar(1, 0.0, Color::BLACK), bar(2, 1000.0, Color::WHITE)], BlendSpacing::SmoothColor));
+    let red = |level: f32| Color::Rgb { r: level, g: 0.0, b: 0.0 };
+    let plain = Node::new(NodeId(20), NodeKind::SymbolInstance { symbol: "S0".into(), xf: Affine::IDENTITY });
+    let stained = |color: Color, opacity: f32| {
+        let mut stain = FillLayer::new(Paint::solid(color));
+        stain.opacity = opacity;
+        let mut instance = plain.clone();
+        instance.appearance = Appearance { items: vec![AppearanceItem::Fill(stain)], ..Default::default() }.into();
+        instance
+    };
+    let mut tinted = plain.clone();
+    tinted.extras_mut().symbol_overrides = vec![SymbolOverride { fill: Some(Paint::solid(red(1.0))), tint: Some(1.0), ..Default::default() }];
+
+    let doc = clip.to_document();
+    for (what, instance, steps) in [("stained", stained(red(1.0), 1.0), 999), ("tinted", tinted, 999)] {
+        // The instance, the blend, its keys and its steps.
+        assert_png_objects(&doc, &instance, false, 4 + steps, what);
+    }
+
+    // Past the limit, the art counts the most steps that it can have in any colors.
+    let past = 6;
+    let instances = (0..MAX_WAYS + past).map(|k| Arc::new(stained(red(k as f32 / 100.0), 0.5))).collect();
+    clip.symbols[1].art = Arc::new(Node::group(NodeId(11), instances));
+    let (each, past) = (MAX_WAYS as u64, past as u64);
+    // The outer instance, the group, and each instance in it as an object and as the art it shows.
+    let objects = 2 + each + past + each * (4 + 127) + past * (4 + 999);
+    assert_png_objects(&clip.to_document(), &clip.nodes[0], false, objects, "many stains");
+}
+
+/// Instances that a stain gives one color are spaced by distance as the keys of a blend, also in art with more
+/// stains than are counted one by one.
+#[test]
+fn pngs_count_the_steps_between_instances_that_a_stain_gives_one_color() {
+    use super::budget::MAX_WAYS;
+    use vectorcraft_doc::blend::blend_steps;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    let stained = |id: u64, symbol: &str, x: f64, color: Color| {
+        let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::translate((x, 0.0)) });
+        n.appearance = Appearance { items: vec![fill(Paint::solid(color))], ..Default::default() }.into();
+        n
+    };
+    let keys = |colors: [Color; 2]| [stained(1, "S0", 0.0, colors[0]), stained(2, "S0", 10_000.0, colors[1])];
+    let [apart, alike] = [[Color::BLACK, Color::WHITE], [Color::BLACK, Color::BLACK]]
+        .map(|colors| blend_steps(&keys(colors).map(Arc::new), &BlendSpec { spacing: BlendSpacing::SmoothColor, ..BlendSpec::default() })[0]);
+    assert!(alike > apart, "{alike} steps in one color and {apart} in two");
+
+    let mut clip = doubling_symbols(2);
+    clip.symbols[1].art = Arc::new(blend(3, keys([Color::BLACK, Color::WHITE]).to_vec(), BlendSpacing::SmoothColor));
+    let each = MAX_WAYS as u64 + 6;
+    let instances = (0..each).map(|k| Arc::new(stained(100 + k, "S1", 0.0, Color::Rgb { r: k as f32 / 100.0, g: 0.0, b: 0.0 }))).collect();
+    clip.symbols[2].art = Arc::new(Node::group(NodeId(12), instances));
+    // Each key and step is an instance that shows a group of a square.
+    let drawn = 2 + alike as u64;
+    // The outer instance and the group, and each instance in it with the group of its art, the blend, and the keys
+    // and steps.
+    let objects = 2 + each * (1 + 1 + 1 + 3 * drawn);
+    assert_png_objects(&clip.to_document(), &clip.nodes[0], false, objects, "stained instances");
+}
+
+/// Each copy of a Repeater that places one source at a time counts the one that it draws, in any order of the
+/// sources and whether or not one of them holds a blend.
+#[test]
+fn pngs_count_the_one_source_that_each_repeater_copy_draws() {
+    use vectorcraft_doc::repeater::BackdropSample;
+    use vectorcraft_doc::repeater_sources::SourceSelection;
+    use vectorcraft_doc::{BlendSpacing, RepeatKind, RepeatSpec};
+
+    let doc = Clipboard::default().to_document();
+    let boundary = Arc::new(path(4, shapes::rectangle(Rect::new(-200.0, -150.0, 400.0, 160.0)), vec![]));
+    let squares = Node::group(NodeId(3), (0..51_u32).map(|k| Arc::new(small_square(100 + u64::from(k), 4.0 * f64::from(k)))).collect());
+    let blended = blend(3, vec![small_square(1, 0.0), small_square(2, 200.0)], BlendSpacing::Distance(4.0));
+    // Black over the left half of the boundary, and white over the right one.
+    let halves = Affine::translate((-200.0, -150.0)) * Affine::scale_non_uniform(300.0, 310.0);
+    let sample = Arc::new(BackdropSample::new(2, 1, halves, vec![[0; 3], [255; 3]]).unwrap());
+    let orders = [SourceSelection::Cycle, SourceSelection::Random, SourceSelection::Backdrop];
+    for (art, large) in [("squares", squares), ("a blend", blended)] {
+        for order in orders {
+            let what = format!("{art}, {order:?}");
+            let mut spec = RepeatSpec::repeater(vec![Arc::new(small_square(5, 0.0)), Arc::new(large.clone())], boundary.clone());
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+            grid.source_selection = order;
+            grid.backdrop.sample = Some(sample.clone());
+            let placements = spec.transforms_by_source(Some(&doc));
+            let [small, large] = [0, 1].map(|index| placements.iter().filter(|(_, source)| *source == Some(index)).count() as u64);
+            assert!(small > 0 && large > 0, "{what}: {small} and {large} copies");
+            assert_eq!(small + large, placements.len() as u64, "{what}");
+            // The blend counts as itself, two keys and 49 steps, and the group as itself and its members.
+            let objects = 1 + small * (1 + 1) + large * (1 + 52) + 1;
+            assert!(objects > 512, "a PNG counts at least 512 objects");
+            assert_png_objects(&doc, &Node::new(NodeId(9002), NodeKind::Repeat(spec)), true, objects, &what);
+        }
+    }
+}
+
+/// Copies that a Repeater paints in one sampled color space the steps of a Smooth Color blend by distance,
+/// also when the blend is in a symbol.
+#[test]
+fn pngs_count_the_steps_by_distance_of_a_blend_in_one_sampled_color() {
+    use vectorcraft_doc::repeater::BackdropMode;
+    use vectorcraft_doc::{BlendSpacing, RepeatKind, RepeatSpec};
+
+    // Bars 1 pt wide and 1,000 pt apart make 254 steps from black to white, and 999 in one color.
+    let bar = |id: u64, x: f64, color: Color| path(id, shapes::rectangle(Rect::new(x, 0.0, x + 1.0, 10.0)), vec![fill(Paint::solid(color))]);
+    let source = blend(3, vec![bar(1, 0.0, Color::BLACK), bar(2, 1000.0, Color::WHITE)], BlendSpacing::SmoothColor);
+    let mut clip = doubling_symbols(0);
+    clip.symbols[0].art = Arc::new(source.clone());
+    let mut instance = clip.nodes[0].clone();
+    let doc = clip.to_document();
+    let boundary = Arc::new(path(4, shapes::rectangle(Rect::new(-1200.0, -20.0, 2200.0, 30.0)), vec![]));
+    let repeater = |source: &Node, content: f64, colorizer: BackdropMode| {
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(source.clone())], boundary.clone());
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.content = content;
+        grid.backdrop.colorizer = colorizer;
+        let copies = spec.transforms_by_source(Some(&doc)).len() as u64;
+        assert!(copies > 0);
+        (Node::new(NodeId(9002), NodeKind::Repeat(spec)), copies)
+    };
+    for (content, colorizer, steps) in
+        [(100.0, BackdropMode::None, 254), (100.0, BackdropMode::BackdropContent, 999), (10.0, BackdropMode::BackdropContent, 999)]
+    {
+        let (n, copies) = repeater(&source, content, colorizer);
+        // Each copy is a group of the blend, its keys and its steps. The boundary counts once.
+        assert_png_objects(&doc, &n, true, 1 + copies * (1 + 3 + steps) + 1, &format!("{content} percent, {steps} steps"));
+    }
+
+    // Each copy shows the instance, the blend, its keys and its steps.
+    let (n, copies) = repeater(&instance, 100.0, BackdropMode::BackdropContent);
+    assert_png_objects(&doc, &n, false, copies * (4 + 999), "an instance in a Repeater");
+
+    // An expanded copy keeps its color on the instance.
+    instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    assert_png_objects(&doc, &instance, false, 4 + 999, "an instance with a sampled color");
+}
+
+/// Type "A" followed by an inline graphic of symbol "S0" at `size` points, placed by `xf`.
+fn type_with_graphic(id: u64, doc: &vectorcraft_doc::Document, size: f64, xf: Affine) -> Node {
+    let mut text = TextObject::point(Point::ZERO, "A", CharStyle::default());
+    text.runs.push(TextRun::inline(vectorcraft_doc::InlineArt::new("S0"), CharStyle { size, ..CharStyle::default() }));
+    text.xf = xf;
+    assert!(doc.resolve_text_inline(&mut text));
+    Node::new(NodeId(id), NodeKind::Text(Box::new(text)))
+}
+
+/// The steps of a blend in the symbol of an inline graphic count at the size and angle that the type and its
+/// transform give the graphic.
 #[test]
 fn pngs_count_the_steps_of_a_blend_in_an_inline_graphic_at_its_size_in_the_type() {
-    use vectorcraft_doc::{BlendSpacing, InlineArt};
+    use vectorcraft_doc::BlendSpacing;
 
     // Keys 200 pt apart and 10 pt high.
     let mut clip = doubling_symbols(0);
     clip.symbols[0].art = Arc::new(blend(3, vec![small_square(1, 0.0), small_square(2, 200.0)], BlendSpacing::Distance(4.0)));
     let doc = clip.to_document();
     // A graphic is as high as its characters are large, so this one is 8 times its symbol's size.
-    let mut text = TextObject::point(Point::ZERO, "A", CharStyle::default());
-    text.runs.push(TextRun::inline(InlineArt::new("S0"), CharStyle { size: 80.0, ..CharStyle::default() }));
-    text.xf = Affine::scale(2.0);
-    assert!(doc.resolve_text_inline(&mut text));
-    let text = Node::new(NodeId(9003), NodeKind::Text(Box::new(text)));
+    let text = type_with_graphic(9003, &doc, 80.0, Affine::scale(2.0));
     // The keys are 3,200 pt apart. With the group that holds the art, the blend and its two keys.
     assert_png_objects(&doc, &text, false, 4 + 799, "an inline graphic");
+
+    clip.symbols[0].art = Arc::new(blend(3, vec![turned_bar(1, 0.0), turned_bar(2, 3000.0)], BlendSpacing::SmoothColor));
+    let doc = clip.to_document();
+    // The art is about 2,200 pt high, so the graphic is larger than its symbol.
+    let text = type_with_graphic(9003, &doc, 80.0, craft_geom::rotate_deg(-45.0) * Affine::scale(100.0));
+    assert_png_objects(&doc, &text, false, 4 + 1000, "an inline graphic in turned type");
+}
+
+/// Type in the keys of a blend is counted for the keys and for the steps on both sides of each, and is laid
+/// out once for all of them.
+#[test]
+fn counting_a_blend_of_type_lays_out_each_key_once() {
+    use super::budget::SymbolBudget;
+    use vectorcraft_doc::BlendSpacing;
+
+    let mut clip = doubling_symbols(0);
+    clip.symbols[0].art = Arc::new(blend(3, vec![small_square(1, 0.0), small_square(2, 200.0)], BlendSpacing::Steps(2)));
+    let doc = clip.to_document();
+    let keys = (0..3_u32).map(|k| type_with_graphic(9010 + u64::from(k), &doc, 12.0, Affine::translate((0.0, 50.0 * f64::from(k))))).collect();
+    let n = blend(9000, keys, BlendSpacing::Steps(2));
+    let mut budget = SymbolBudget::default();
+    // Each of the three keys and four steps shows a group, the blend in it and the two keys of that.
+    assert_eq!(budget.room_for(&doc, &n), Ok(7 * 4));
+    assert_eq!(budget.layouts, 3);
+}
+
+/// Repeaters in the keys of a blend are laid out once each for the sizes of their copies.
+#[test]
+fn counting_a_blend_of_repeaters_lays_out_each_key_once() {
+    use super::budget::SymbolBudget;
+    use vectorcraft_doc::{BlendSpacing, RepeatSpec};
+
+    let doc = doubling_symbols(0).to_document();
+    let instance = |id: u64, x: f64| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "S0".into(), xf: Affine::translate((x, 0.0)) });
+    let boundary = Arc::new(path(4, shapes::rectangle(Rect::new(-30.0, -30.0, 80.0, 30.0)), vec![]));
+    let source = Arc::new(blend(3, vec![instance(1, 0.0), instance(2, 50.0)], BlendSpacing::Steps(2)));
+    let spec = RepeatSpec::repeater(vec![source], boundary);
+    let copies = spec.instances(Some(&doc)) as u64;
+    assert!(copies > 0);
+    let keys = [9010, 9011, 9012].map(|id| Node::new(NodeId(id), NodeKind::Repeat(spec.clone()))).to_vec();
+    let mut budget = SymbolBudget::default();
+    // Three keys and four steps, each with the copies of two keys and two steps that show 2 objects.
+    assert_eq!(budget.room_for(&doc, &blend(9000, keys, BlendSpacing::Steps(2))), Ok(7 * copies * 4 * 2));
+    assert_eq!(budget.layouts, 3);
+}
+
+#[test]
+fn counting_a_repeater_of_plain_blended_paths_skips_layout() {
+    use super::budget::SymbolBudget;
+    use vectorcraft_doc::{BlendSpacing, RepeatSpec};
+
+    let doc = Clipboard::default().to_document();
+    let source = Arc::new(blend(3, vec![small_square(1, 0.0), small_square(2, 50.0)], BlendSpacing::Steps(2)));
+    let boundary = Arc::new(path(4, shapes::rectangle(Rect::new(-30.0, -30.0, 80.0, 30.0)), vec![]));
+    let repeat = Node::new(NodeId(9000), NodeKind::Repeat(RepeatSpec::repeater(vec![source], boundary)));
+    let mut budget = SymbolBudget::default();
+    assert_eq!(budget.room_for(&doc, &repeat), Ok(0));
+    assert_eq!(budget.layouts, 0);
+}
+
+/// Type that changes between two counts is laid out for each of them.
+#[test]
+fn the_graphics_of_changed_type_count_at_their_new_size() {
+    use super::budget::SymbolBudget;
+    use vectorcraft_doc::BlendSpacing;
+
+    let mut clip = doubling_symbols(1);
+    let instance = |id: u64, x: f64| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "S1".into(), xf: Affine::translate((x, 0.0)) });
+    clip.symbols[1].art = Arc::new(small_square(1, 0.0));
+    clip.symbols[0].art = Arc::new(blend(3, vec![instance(1, 0.0), instance(2, 200.0)], BlendSpacing::Distance(4.0)));
+    let doc = clip.to_document();
+    let mut text = type_with_graphic(9003, &doc, 10.0, Affine::IDENTITY);
+    let mut kept = SymbolBudget::default();
+    let small = kept.room_for(&doc, &text).unwrap();
+    let NodeKind::Text(t) = &mut text.kind else { panic!("type") };
+    t.runs.last_mut().unwrap().style.size = 80.0;
+    let large = kept.room_for(&doc, &text).unwrap();
+    assert!(small < large, "{small} objects, {large} when larger");
+    let mut fresh = SymbolBudget::default();
+    assert_eq!(fresh.room_for(&doc, &text), Ok(large));
 }
 
 /// A blend in a symbol placed larger than the scales a PNG counts by has the most steps its spacing can

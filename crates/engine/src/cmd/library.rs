@@ -24,14 +24,14 @@
 //! A text item is kept as a native document of one type object with the resources it uses, and a
 //! thumbnail. It is placed as it was added, without its formatting, or into type.
 
-mod layers;
+pub(super) mod layers;
 mod linked;
 mod text;
 
 pub use linked::LinkedGraphic;
 pub use text::TEXT_ITEM_LOSSES;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -108,6 +108,19 @@ pub struct Library {
     /// written. Another one in a library file says that the file is a copy ([`linked`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub links_owner: Option<String>,
+    /// The last move that brought each linked file here ([`linked`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub links_moved: BTreeMap<String, LinkMove>,
+}
+
+/// The source and count recorded when a linked file moves to another library.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkMove {
+    /// The ID of the library the linked file came from.
+    pub from: String,
+    /// One more than the highest count of any claim to the linked file at the time of the move.
+    pub count: u32,
 }
 
 /// A user-named group of a library's items.
@@ -290,6 +303,8 @@ pub struct Libraries {
     saves: u64,
     /// The value of `saves` after the last save of each item.
     saved_at: HashMap<EditedItem, u64>,
+    /// What the library files of the folder claimed when a library with linked files was last compared with them.
+    other_claims: linked::KnownClaims,
 }
 
 impl Libraries {
@@ -307,6 +322,7 @@ impl Libraries {
     pub fn set_dir(&mut self, dir: Option<String>) {
         self.dir = dir;
         self.libs.clear();
+        self.other_claims.clear();
         if let Some(dir) = self.dir.clone() {
             let (paths, listed) = library_paths(&dir);
             if let Err(e) = listed {
@@ -667,6 +683,7 @@ impl Library {
             name: String::new(),
             groups: vec![],
             links_owner: None,
+            links_moved: BTreeMap::new(),
             colors: self.colors.iter().filter(|c| has(ItemKind::Color, &c.name)).cloned().collect(),
             color_themes: self.color_themes.iter().filter(|t| has(ItemKind::ColorTheme, &t.name)).cloned().collect(),
             gradients: self.gradients.iter().filter(|g| has(ItemKind::Gradient, &g.name)).cloned().collect(),
@@ -1017,6 +1034,7 @@ fn clean_gradient(g: &mut GradientPaint) -> bool {
     }
     g.angle = g.geom.map_or(g.angle, |geom| geom.angle_deg());
     g.geom = None;
+    g.shape = None;
     g.freeform = None;
     g.swatch = None;
     if !g.angle.is_finite() {
@@ -1215,14 +1233,20 @@ fn read_library(path: &str) -> Option<Library> {
     Some(lib)
 }
 
-/// The library files in folder `dir`. Of a file and the symbolic links to it only one is listed, the
-/// file itself when it is there: two libraries kept in one file would undo each other's changes. With an
-/// error some may be missing, as in [`library_entries`].
+/// The library files in folder `dir`, without folders and devices that have a library's extension. Of a
+/// file and the symbolic links to it only one is listed, the file itself when it is there: two libraries
+/// kept in one file would undo each other's changes. With an error some may be missing, as in
+/// [`library_entries`].
 #[cfg(not(target_arch = "wasm32"))]
 fn library_paths(dir: &str) -> (Vec<String>, std::io::Result<()>) {
     let (mut v, listed) = library_entries(std::path::Path::new(dir));
     let mut files = HashSet::new();
-    v.retain(|(_, path)| std::fs::canonicalize(path).map_or(true, |file| files.insert(file)));
+    v.retain(|(_, path)| {
+        std::fs::canonicalize(path).map_or(true, |file| {
+            // One whose kind can't be read is listed: it may be a library.
+            crate::file_access::unconfined(|| std::fs::metadata(&file)).map_or(true, |m| m.is_file()) && files.insert(file)
+        })
+    });
     (v.into_iter().map(|(_, path)| path).collect(), listed)
 }
 
@@ -1423,7 +1447,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Use Library Item",
             [],
             None,
-            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic, and text that isn't put inline; default: the first artboard's centre), place?: copy|linked (graphic; default: copy) | copy|withoutStyles|inline (text; default: copy), id?: type object, start?: byte, end?: byte, clear?: [id…] (text put inline; default: the type the Type tool edits, over its selection or at its caret, or with another `id` the end of its text; one of `start` and `end` alone is a caret; `clear` as in text.editRange), selectedText?: {id, start, end, clear?} (text put inline: the journal records the Type tool's selection here, for a replay), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; its area type keeps its lines: an object that would wrap type of another of the layers its art came from is placed without its text wrap options (objects in it keep theirs unless they would change its lines too), and `warning` tells when one keeps them because it wraps type of its own layer or holds area type; with `place: \"linked\"` the graphic is placed as a placed document linked to a file of its own, kept in the library folder, one undo step: a save of the graphic (library.editGraphic) writes the file again, and the link then updates as Preferences > File Handling > Update Links says; the link follows the graphic when it is renamed or moved to another library, and is missing once the graphic or its library is deleted; an error without a library folder (the web app, sessions without a window), when the library's file is gone and where the automation roots don't let the file be read; text: copy places it centered on `center` as a graphic, with its formatting and styles; withoutStyles places its text there with the default character and paragraph attributes and no styles; inline puts its text, with its formatting, into a type object in place of the range, the caret after it, one undo step (typing in progress is a step of its own); colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number; the same pattern is reused, whatever name the document gives it, or, when its art links to the document's own color of a name, under the item's name, the pattern's name in the item or a numbered copy of one; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; the patterns its characters are painted with come along, a pattern whose name the document gives another one under a number) and apply it to the selected text, one undo step; colorTheme: refused (library.addToSwatches adds one) → {kind, ids?, linked?: true (a graphic placed linked), style?, id?, caret?, warning?: as symbol.addFromLibrary (a graphic: its type can flow another way), warnings?: [as symbol.addFromLibrary's warning, for a graphic, as separate strings]} (id and caret: the type object and the byte in it where the caret goes, after the text put inline; in threaded text that can be another frame, and between two frames it is the one the text was put into). A graphic with a Mockup whose settings can't be used is placed as a plain group with a `warning`.",
+            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic, and text that isn't put inline; default: the first artboard's centre), place?: copy|linked (graphic; default: copy) | copy|withoutStyles|inline (text; default: copy), id?: type object, start?: byte, end?: byte, clear?: [id…] (text put inline; default: the type the Type tool edits, over its selection or at its caret, or with another `id` the end of its text; one of `start` and `end` alone is a caret; `clear` as in text.editRange), selectedText?: {id, start, end, clear?} (text put inline: the journal records the Type tool's selection here, for a replay), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; its area type keeps its lines: an object that would wrap type of another of the layers its art came from is placed without its text wrap options (objects in it keep theirs unless they would change its lines too), and `warning` tells when one keeps them because it wraps type of its own layer or holds area type; with `place: \"linked\"` the graphic is placed as a placed document linked to a file of its own, kept in the library folder, one undo step: a save of the graphic (library.editGraphic) writes the file again, and the link then updates as Preferences > File Handling > Update Links says; the link follows the graphic when it is renamed or moved to another library, and is missing once the graphic or its library is deleted; an error without a library folder (the web app, sessions without a window), when the library's file is gone and where the automation roots don't let the file be read; text: copy places it centered on `center` as a graphic, with its formatting and styles; withoutStyles places its text there with the attributes of the document's [Normal Character Style] and [Normal Paragraph Style] and no styles; inline puts its text, with its formatting, into a type object in place of the range, the caret after it, one undo step (typing in progress is a step of its own); colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number; the same pattern is reused, whatever name the document gives it, or, when its art links to the document's own color of a name, under the item's name, the pattern's name in the item or a numbered copy of one; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; the patterns its characters are painted with come along, a pattern whose name the document gives another one under a number) and apply it to the selected text, one undo step; colorTheme: refused (library.addToSwatches adds one) → {kind, ids?, linked?: true (a graphic placed linked), style?, id?, caret?, warning?: as symbol.addFromLibrary (a graphic: its type can flow another way), warnings?: [as symbol.addFromLibrary's warning, for a graphic, as separate strings]} (id and caret: the type object and the byte in it where the caret goes, after the text put inline; in threaded text that can be another frame, and between two frames it is the one the text was put into). A graphic with a Mockup whose settings can't be used is placed as a plain group with a `warning`.",
             has_doc,
             use_item
         ),
@@ -1468,7 +1492,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Library Items",
             [],
             None,
-            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library (one kept in the same file is an error)} move items to another library: they are added there as library.copyItems adds them, then, once its file is known to be flushed, removed from the library they were in and from its groups; a document open to edit one of them keeps saving to it, or has no file from then on when `to` had the item already; all are moved or, on an error, none (both libraries keep them when the file of the first is left damaged or the file of `to` can't be written again); not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
+            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library (one kept in the same file is an error)} move items to another library: they are added there as library.copyItems adds them, then, once its file is known to be flushed, removed from the library they were in and from its groups; a document open to edit one of them keeps saving to it, or has no file from then on when `to` had the item already; all are moved or, on an error, none (both libraries keep them when the file of the first is left damaged or the file of `to` can't be written again); a graphic that is placed linked can't be moved while the library folder is missing, or it or a library file in it can't be read; not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
             always,
             move_items
         ),
@@ -2118,9 +2142,7 @@ pub(crate) fn save_item(s: &mut Session, at: &EditedItem, doc: &Document, change
     }
     // The library has the art by now: a file that can't be written leaves only the links behind, until the
     // next save, which tries again also when nothing changed since.
-    if let Err(e) = s.libraries.write_links_of(at, changed) {
-        warnings.push(format!("the graphic was saved, but its linked copies still show the art from before: {e}"));
-    }
+    warnings.extend(s.libraries.write_links_of(at, changed));
     Ok(json!({ "library": at.library, "kind": at.item.kind, "item": at.item.item, "name": name, "warnings": warnings }))
 }
 
@@ -2791,11 +2813,12 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
     // The file is written also when `to` has every item already: another program may have changed it.
     let links: Vec<Vec<String>> = items.graphics.iter().map(|g| g.linked_files.clone()).collect();
     let moved_links = links.concat();
+    let moves = s.libraries.next_link_moves(&from, lib, &moved_links)?;
     let ((got, handed), unflushed) = s
         .libraries
         .change_noting(&to, |lib| {
             let got = lib.receive(items, cmd)?;
-            let handed = lib.take_over_links(&got, links);
+            let handed = lib.take_over_links(&got, links, moves);
             Ok((got, handed))
         })
         .map_err(|e| e.error)?;

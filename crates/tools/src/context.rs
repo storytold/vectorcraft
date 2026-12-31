@@ -335,6 +335,8 @@ pub struct ToolContext<'a> {
     pub glyph_snap: GlyphSnap,
     /// View → Show Corner Widget: paths show draggable Live Corners widgets in their corners.
     pub corner_widgets: bool,
+    /// View → Show Edges: the Shared Points tool marks the edges under the pointer and the selected ones.
+    pub edges: bool,
     /// The Control bar's Show Shape Widgets: selected live shapes show their corner, pie and side
     /// widgets to the Selection tool and the shape tools. Direct Selection's corner widgets follow
     /// [`Self::corner_widgets`] alone.
@@ -586,9 +588,6 @@ pub struct ToolContext<'a> {
     pub plane_widget: Option<distort::perspective::widget::WidgetCorner>,
     /// What Automatic Plane Positioning takes a point from (Perspective Grid Options).
     pub plane_targets: distort::perspective::widget::PlaneTargets,
-    /// General › Use Precise Cursors, or Caps Lock while it is on: the drawing tools' pointers are
-    /// crosshairs ([`crate::Cursor::precise`]), and the Blob Brush and the Eraser show no tip outline.
-    pub precise_cursors: bool,
     /// The objects of the Global Edit in progress (Select › Start Global Edit), the one it started
     /// from first, each with its transform; empty while Global Edit is off.
     pub global_edit: &'a [(NodeId, craft_geom::Affine)],

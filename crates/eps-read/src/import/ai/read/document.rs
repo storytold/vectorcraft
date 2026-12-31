@@ -1,8 +1,8 @@
 use super::super::{brush, plates};
-use super::art::{SymbolPdfs, element_name, join_and, sane};
+use super::art::{SymbolPdfs, element_name, sane};
 use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
-use super::ops::{appearance_from_art_style, same_fitted_place};
+use super::ops::{OwnBrushes, StyleBrushes, StyleParts, appearance_from_art_style, part_of_art_style, same_fitted_place};
 use super::placed_pdf::{PaintsUsed, PlacedInk, PlacedParts};
 use super::profile::IntoProfile;
 use super::types::{
@@ -12,7 +12,9 @@ use super::{
     Affine, Arc, Artboard, BTreeSet, CANVAS_CENTRE, ColorMode, Document, FilePaints, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask,
     Paint, Point, Reader, Rect, Structure, Swatch, Tok, TypePaint, Unit, Unread, V, obj,
 };
+use crate::import::ai::envelope::compared_pages;
 use crate::import::ai::obj::{Names, ReadAs};
+use crate::import::ai::style::ArtStyle;
 use crate::import::ai::type_paint::{Apart, NewNames};
 use crate::import::ai::{EVEN_ALONG_CURVES_KEY, NameEncoding, StepRoom, for_copies};
 use vectorcraft_color::GradientKind;
@@ -154,14 +156,7 @@ impl AiArtboard {
 fn pages_of(to_doc: Option<Affine>, artboards: &[AiArtboard], first: Option<Rect>, art_box: Option<Rect>) -> Vec<Rect> {
     let Some(to_doc) = to_doc else { return vec![] };
     let boards: Vec<Rect> = if artboards.is_empty() { first.into_iter().collect() } else { artboards.iter().map(|b| b.rect).collect() };
-    let mut pages: Vec<Rect> = vec![];
-    for page in boards.into_iter().chain(art_box).map(|r| to_doc.transform_rect_bbox(r)) {
-        let same = |p: &Rect| [p.x0 - page.x0, p.y0 - page.y0, p.x1 - page.x1, p.y1 - page.y1].iter().all(|d| d.abs() <= 0.5);
-        if !pages.iter().any(same) {
-            pages.push(page);
-        }
-    }
-    pages
+    compared_pages(boards.into_iter().chain(art_box).map(|r| to_doc.transform_rect_bbox(r)))
 }
 
 /// The number of entry `key` in `o` when it is written as one finite number of the type `ty`
@@ -669,7 +664,7 @@ pub struct PaletteSwatches {
     pub patterns: Vec<PatternDef>,
     /// The image blobs the art of `patterns` shows, by key.
     pub images: std::collections::BTreeMap<String, ImageBlob>,
-    /// The notes for omitted patterns or appearance left out of their tiles.
+    /// The notes for omitted patterns, appearance left out of their tiles, and definitions left out for a limit.
     pub notes: Vec<String>,
 }
 
@@ -889,6 +884,7 @@ pub fn palette(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mu
         .then_some(TYPED_TILES_LEFT_OUT)
         .into_iter()
         .chain(pattern_appearance_note(&r, &added, &renamed))
+        .chain(r.definitions_note())
         .map(str::to_owned)
         .collect();
     Some(PaletteSwatches { swatches, groups, patterns: added, images, notes })
@@ -902,7 +898,8 @@ pub struct Brushes {
     pub patterns: Vec<PatternDef>,
     /// The image blobs the art of `patterns` shows, by key.
     pub images: std::collections::BTreeMap<String, ImageBlob>,
-    /// The notes about brushes, brush settings, and brush art appearance left out.
+    /// The notes about brushes, brush settings, and brush art appearance left out, and about definitions left
+    /// out for a limit.
     pub notes: Vec<String>,
 }
 
@@ -954,7 +951,58 @@ pub fn brushes(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mu
     if !notes.iter().any(|w| w == APPEARANCE_LEFT_OUT) {
         notes.extend(pattern_appearance_note(&r, &added, &renamed).map(str::to_owned));
     }
+    notes.extend(r.definitions_note().map(str::to_owned));
     Some(Brushes { brushes: lib, patterns: added, images, notes })
+}
+
+/// What [`Reader::graphic_styles`] makes of the style list.
+struct ListedStyles {
+    styles: Vec<GraphicStyle>,
+    /// The id of each of them by its name in the file.
+    ids: HashMap<String, u32>,
+    /// The patterned styles that aren't read.
+    warning: Option<String>,
+    /// The other styles that aren't read, or only in part ([`StyleLosses::notes`]).
+    notes: Vec<String>,
+}
+
+/// The listed styles that aren't read whole.
+#[derive(Default)]
+struct StyleLosses {
+    /// A sentence for each patterned style, which isn't read.
+    patterned: Vec<String>,
+    /// The others that aren't read, by name.
+    left_out: Vec<String>,
+    /// Those read in part, by name, each with what it goes without.
+    in_part: Vec<String>,
+}
+
+impl StyleLosses {
+    /// The notes on the styles without a pattern: one names those read in part, and one those that
+    /// aren't read.
+    fn notes(&self) -> Vec<String> {
+        let mut notes = vec![];
+        // The translations find a message by the text it is formatted with, so each starts here as
+        // `GRAPHIC_STYLES_IN_PART` and `GRAPHIC_STYLES_LEFT_OUT` say it does.
+        if !self.in_part.is_empty() {
+            notes.push(format!("Some graphic styles came in without parts that could not be read: {}", at_most(&self.in_part)));
+        }
+        if !self.left_out.is_empty() {
+            notes.push(format!("Some graphic styles could not be read and were left out: {}", at_most(&self.left_out)));
+        }
+        notes
+    }
+}
+
+/// The first of `names`, separated by commas, and how many more there are.
+fn at_most(names: &[String]) -> String {
+    /// The most names given.
+    const SHOWN: usize = 20;
+    let shown = names.get(..SHOWN).unwrap_or(names).join(", ");
+    match names.len().saturating_sub(SHOWN) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
 }
 
 #[derive(Default)]
@@ -967,7 +1015,10 @@ pub struct GraphicStyles {
     pub canvas_scale: f64,
     /// [`Structure::symbols_own_size`].
     pub own_size: bool,
+    /// Why no style is read, or the patterned styles that aren't.
     pub warning: Option<String>,
+    /// The styles without a pattern that aren't read, or only in part ([`StyleLosses::notes`]).
+    pub notes: Vec<String>,
     /// The note when a recovered tile or arrowhead has incomplete appearance.
     pub appearance_note: Option<&'static str>,
 }
@@ -976,7 +1027,8 @@ pub struct GraphicStyles {
 /// style library has none), as [`read`] makes them, with ids from 1, and the data's declared large
 /// canvas scale (1 when it declares none). `large_canvas`: as [`read`] takes it. The styles are
 /// those the list names before reading stops, and none when the data has no style list or lists no
-/// style this reads. `visible_space` is the transform to an EPS's interpreted page, when present.
+/// style this reads. The notes name the styles read in part and those that aren't read.
+/// `visible_space` is the transform to an EPS's interpreted page, when present.
 /// `pattern_placement_known` allows reusable patterns when the visible pages have a common basis.
 /// `mode`: as [`palette`] takes it. If a nonempty style list yields no styles, the result carries
 /// the reader's warning. `names` reads the style names and keeps the notes on them.
@@ -994,12 +1046,13 @@ pub fn graphic_styles(
     }
     let mut r = read_definitions(data, mode, names.encoding, large_canvas, false);
     // No layer checks the symbols here: the heads of those defined after the styles.
-    r.read_arrowheads();
+    r.read_arrowheads(true);
     let space = match visible_space {
         Some(page) => page * Affine::scale(r.large_canvas.unwrap_or(1.0)),
         None => r.ensure_space(),
     };
-    let (mut styles, _, mut warning) = r.graphic_styles(space);
+    let brushes = r.style_brushes();
+    let ListedStyles { mut styles, mut warning, notes, .. } = r.graphic_styles(space, &brushes);
     if styles.is_empty() && warning.is_none() && r.style_list_filled.unwrap_or_else(|| style_list_has_content(data)) {
         warning = Some(STYLES_UNREAD.to_string());
     }
@@ -1104,6 +1157,7 @@ pub fn graphic_styles(
         canvas_scale: r.canvas_scale,
         own_size: r.symbols_own_size,
         warning,
+        notes,
         appearance_note,
     }
 }
@@ -1136,6 +1190,7 @@ fn style_list_has_content(data: &[u8]) -> bool {
 }
 
 /// The symbols of a `.ai` file's editing data, as [`symbols`] reads them.
+#[derive(Default)]
 pub struct Symbols {
     /// The symbols in the Symbols panel's order, each with its Symbol Options.
     pub symbols: Vec<(Symbol, crate::symbol_guides::Options)>,
@@ -1161,15 +1216,20 @@ pub struct Symbols {
     pub scale: Option<f64>,
     /// A symbol holds a blend that kept its drawn steps.
     pub blends_drawn: bool,
+    /// The note when definitions of symbols, patterns or brush art were left out for a limit.
+    pub limit_note: Option<&'static str>,
+    /// The notes on the look of type in the definitions that was left out for a limit.
+    pub text_notes: Vec<&'static str>,
 }
 
 /// The symbols of the editing data `data`, for a file whose layers aren't read (a symbol library
 /// has none), as [`read`] makes them: in the symbol list's order, without those that hold an
 /// instance of a symbol the data doesn't define, and with links to graphic styles kept in `visible`.
 /// The symbols are those defined before reading stops and before the first layer; `None` when there
-/// are none, or when a scale given later, which their art is drawn at, makes a blend steps that a symbol can't have. Art they give no color is black in the color mode the header gives, or else in that of
-/// `visible`. `names` reads their names and keeps the notes on those it brings in. `scale`: how many
-/// times as large their art is to be drawn, from the data's declared large canvas scale (1 when it
+/// are none, or when a scale given later, which their art is drawn at, makes a blend steps that a symbol can't have.
+/// Where definitions were left out for a limit, it has the note on them in place of `None`. Art they give no color is
+/// black in the color mode the header gives, or else in that of `visible`. `names` reads their names and keeps
+/// the notes on those it brings in. `scale`: how many times as large their art is to be drawn, from the data's declared large canvas scale (1 when it
 /// declares none); their blends that would then make another number of steps are their drawn steps,
 /// or the steps they make now where those weren't kept. It isn't asked for data VectorCraft wrote, whose
 /// symbols are at their own size.
@@ -1178,13 +1238,15 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names, scale: i
     let mut r = read_definitions(data, visible.color_mode, names.encoding, false, true);
     r.check_symbols();
     r.order_symbols();
+    let limit_note = r.definitions_note();
+    let none_read = || limit_note.map(|_| Symbols { limit_note, ..Symbols::default() });
     if r.doc.symbols.is_empty() {
-        return None;
+        return none_read();
     }
     let scale = if r.symbols_own_size { None } else { scale(r.canvas_scale) };
     // (As in [`Reader::finish`]: a large canvas scale given after the first layer, when the art is drawn at it.)
     if scale == Some(r.canvas_scale) && r.has_barred_symbol() {
-        return None;
+        return none_read();
     }
     let mut room = StepRoom::default();
     let mut steps_back = false;
@@ -1196,7 +1258,9 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names, scale: i
     }
     let guides_warning = crate::symbol_guides::settle(&mut r.doc, &r.symbol_guides);
     let space = r.ensure_space();
-    let (styles, mut ids, _) = r.graphic_styles(space);
+    r.read_arrowheads(true);
+    let brushes = r.style_brushes();
+    let ListedStyles { styles, mut ids, .. } = r.graphic_styles(space, &brushes);
     r.settle_definitions(&mut []);
     ids.retain(|name, id| visible.graphic_style_by_id(*id).is_some_and(|style| style.name == *name));
     let links = r.style_links.iter().filter_map(|(node, name)| Some((*node, *ids.get(name)?))).collect();
@@ -1268,7 +1332,21 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names, scale: i
     absorb_used(names, &mut r, &used, &paints, &[]);
     let blends_drawn = steps_back || symbols.iter().any(|(s, _)| r.symbol_blends_drawn.contains(&s.name));
     let appearance_note = symbols.iter().any(|(s, _)| r.symbol_appearance_left_out.contains(&s.name)).then_some(APPEARANCE_LEFT_OUT);
-    Some(Symbols { symbols, guides_warning, inks_warning, swatch_warnings, appearance_note, images, patterns, swatches, scale, blends_drawn })
+    let text_notes = r.definition_text_notes().collect();
+    Some(Symbols {
+        symbols,
+        guides_warning,
+        inks_warning,
+        swatch_warnings,
+        appearance_note,
+        images,
+        patterns,
+        swatches,
+        scale,
+        blends_drawn,
+        limit_note,
+        text_notes,
+    })
 }
 
 /// Gives the spot inks of placed PDFs (`placed`) their swatches in `doc`, each new name under the ink's
@@ -1449,7 +1527,7 @@ impl Reader<'_> {
 /// [`super::member_looks::MAX_PAINT_WORK`],
 /// [`super::containers::MAX_TYPE_CUT_WORK`]), which are the layers' reader's, and works out no geometry
 /// effect for one. It reads no placed PDF in a symbol.
-fn reader_aside(data: &[u8]) -> Reader<'_> {
+fn reader_aside(data: &[u8]) -> Box<Reader<'_>> {
     let mut r = Reader::new(data);
     r.make_no_checks();
     r.read_no_symbol_pdfs();
@@ -1571,7 +1649,7 @@ impl<'a> Reader<'a> {
     /// Take the author and custom colors that the header of a program gives (`outer`, from
     /// [`Self::header_of`]), where the editing data's own header gives none: the program of an EPS
     /// whose editing data is kept apart from it.
-    pub(super) fn program_header(&mut self, outer: Reader<'_>) {
+    pub(super) fn program_header(&mut self, outer: Box<Reader<'_>>) {
         if self.author.is_none() {
             self.author = outer.author;
         }
@@ -1594,7 +1672,7 @@ impl<'a> Reader<'a> {
 
     /// A reader that has read the header of the program `ps` (its comment lines up to
     /// `%%EndComments`), its names that aren't UTF-8 read in `names`.
-    pub(super) fn header_of(ps: &[u8], names: NameEncoding) -> Reader<'_> {
+    pub(super) fn header_of(ps: &[u8], names: NameEncoding) -> Box<Reader<'_>> {
         let mut end = 0;
         for line in ps.split_inclusive(|&b| b == b'\n' || b == b'\r') {
             if !line.starts_with(b"%") && !line.trim_ascii().is_empty() {
@@ -1756,7 +1834,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Record a visible wrap object other than a clipping path.
-    fn note_object_wrap(&mut self) {
+    pub(super) fn note_object_wrap(&mut self) {
         let Some(f) = self.frames.last_mut() else { return };
         let Some((object, before)) = f.children.split_last() else { return };
         if f.clips.last().copied() != Some(before.len()) && is_wrap_object(object) {
@@ -2235,8 +2313,9 @@ impl<'a> Reader<'a> {
     }
 
     /// Draw the symbols of `doc` `k` times as large, their instances staying as large as they were
-    /// ([`crate::import::scale_read_symbols`]), those in the remembered drawn steps of blends too. The
-    /// blends of the symbols that would then make another number of steps are their drawn steps again.
+    /// ([`crate::import::scale_read_symbols`]), those in the remembered drawn steps of blends and in the
+    /// art kept beside the document ([`Self::art_apart`]) too. The blends of the symbols that would then
+    /// make another number of steps are their drawn steps again.
     fn scale_symbols(&mut self, doc: &mut Document, k: f64) {
         let mut room = StepRoom::default();
         let back = crate::import::put_back_in_symbols(doc, &self.drawn_steps, k, &mut room);
@@ -2247,8 +2326,13 @@ impl<'a> Reader<'a> {
         self.step_copies = room.into_copies();
         let foreign = for_copies(&self.step_copies, &self.foreign_groups);
         self.foreign_groups.extend(foreign);
+        let back = Affine::scale(1.0 / k);
         for step in self.drawn_steps.objects_mut() {
-            crate::import::place_instances_by(step, Affine::scale(1.0 / k));
+            crate::import::place_instances_by(step, back);
+        }
+        // A brush's art holds no instances: its reader has no symbols.
+        for n in self.art_apart(None) {
+            crate::import::place_instances_in(n, back);
         }
     }
 
@@ -2390,12 +2474,15 @@ impl<'a> Reader<'a> {
     /// The patterns the file's art styles paint with, by their names in the file.
     pub(super) fn style_patterns(&self) -> impl Iterator<Item = &String> {
         use crate::import::ai::style::StyleItem;
-        self.styles.values().flat_map(|st| st.items.iter().chain(&st.simple_pattern).chain(st.one_paint.iter().flatten().flatten())).filter_map(|i| {
-            match i {
+        let partial = self.style_list.iter().filter_map(|raw| Some(&self.styles.get(&self.names.quiet(raw))?.partial.as_ref()?.style));
+        self.styles
+            .values()
+            .chain(partial)
+            .flat_map(|st| st.items.iter().chain(&st.simple_pattern).chain(st.one_paint.iter().flatten().flatten()))
+            .filter_map(|i| match i {
                 StyleItem::Pattern { name, .. } | StyleItem::Stroke { pattern: Some((name, ..)), .. } => Some(name),
                 _ => None,
-            }
-        })
+            })
     }
 
     /// The swatches of the file's named colors and patterns, added to `doc`'s, and the new name of
@@ -2665,42 +2752,71 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// The appearance of listed art style `st`, named `name`, whose tiles `space` places, with its
+    /// `brushes`. Of a style that [`appearance_from_art_style`] doesn't read, the part that is read
+    /// ([`part_of_art_style`]); `losses` says what it goes without. `None`, with the reason in `losses`,
+    /// for a style that isn't read at all and for one with a pattern that isn't read whole.
+    fn listed_appearance(&self, name: &str, st: &ArtStyle, space: Affine, brushes: &OwnBrushes, losses: &mut StyleLosses) -> Option<Appearance> {
+        let patterned = st.patterned() || st.partial.as_ref().is_some_and(|rest| rest.pattern_left_out || rest.style.patterned());
+        let scribbled = st.scribbled_pattern();
+        if patterned && (scribbled || !st.plain) {
+            let detail = if scribbled { "Scribble on its pattern could not be recreated." } else { "Its pattern settings are unsupported." };
+            losses.patterned.push(format!("{} `{name}`. {detail}", crate::import::GRAPHIC_STYLE_LOOK_UNREAD));
+            return None;
+        }
+        let mut tile_unread = false;
+        let mut pattern = |tile: &str, matrix: Option<[f64; 6]>, controls: &[f64]| {
+            let paint = super::ops::style_pattern(tile, matrix, controls, &self.pattern_tiles, &self.v7_patterns, &self.global_names, space);
+            if paint.is_none() {
+                tile_unread = true;
+                let tile = obj::paint_text(tile);
+                losses.patterned.push(format!("{} `{name}`. Tile `{tile}` could not be restored.", crate::import::GRAPHIC_STYLE_TILE_UNREAD));
+            }
+            paint
+        };
+        let mut parts = StyleParts { gradients: &self.gradients, arrowheads: &self.arrowheads, pattern: &mut pattern, brushes: &brushes.whole };
+        if let Some(whole) = appearance_from_art_style(st, &mut parts) {
+            return Some(whole);
+        }
+        if patterned {
+            if !tile_unread {
+                losses.patterned.push(format!("{} `{name}`. Its appearance settings are unsupported.", crate::import::GRAPHIC_STYLE_LOOK_UNREAD));
+            }
+            return None;
+        }
+        if st.partial.is_some() {
+            parts.brushes = &brushes.part;
+        }
+        let Some((part, left_out)) = part_of_art_style(st, &mut parts) else {
+            losses.left_out.push(format!("`{name}`"));
+            return None;
+        };
+        if !left_out.is_empty() {
+            losses.in_part.push(format!("`{name}` ({})", at_most(&left_out)));
+        }
+        Some(part)
+    }
+
     /// The graphic styles of the style list, in its order: each listed name the art styles define with
-    /// an appearance [`appearance_from_art_style`] reads, once (a name listed again, empty or not
-    /// defined is left out), with ids from 1. Also the id of each kept name and every unread patterned style.
-    fn graphic_styles(&self, space: Affine) -> (Vec<GraphicStyle>, HashMap<String, u32>, Option<String>) {
+    /// an appearance [`Self::listed_appearance`] reads, once (a name listed again or empty is left out),
+    /// with ids from 1. `brushes`: [`Self::style_brushes`].
+    fn graphic_styles(&self, space: Affine, brushes: &StyleBrushes) -> ListedStyles {
         let mut styles: Vec<GraphicStyle> = vec![];
         let mut ids = HashMap::new();
-        let mut notes = Vec::new();
+        let mut losses = StyleLosses::default();
         let mut seen = std::collections::HashSet::new();
+        let none = OwnBrushes::default();
         for raw in &self.style_list {
             let name = self.names.quiet(raw);
             if name.is_empty() || !seen.insert(name.clone()) {
                 continue;
             }
-            let Some(st) = self.styles.get(&name) else { continue };
-            let (patterned, scribbled) = (st.patterned(), st.scribbled_pattern());
-            if patterned && (scribbled || !st.plain) {
-                let detail = if scribbled { "Scribble on its pattern could not be recreated." } else { "Its pattern settings are unsupported." };
-                notes.push(format!("{} `{name}`. {detail}", crate::import::GRAPHIC_STYLE_LOOK_UNREAD));
-                continue;
-            }
-            let mut tile_unread = false;
-            let pattern = |tile: &str, matrix, controls: &[f64]| {
-                let paint = super::ops::style_pattern(tile, matrix, controls, &self.pattern_tiles, &self.v7_patterns, &self.global_names, space);
-                if paint.is_none() {
-                    tile_unread = true;
-                    let tile = obj::paint_text(tile);
-                    notes.push(format!("{} `{name}`. Tile `{tile}` could not be restored.", crate::import::GRAPHIC_STYLE_TILE_UNREAD));
-                }
-                paint
-            };
-            let Some(mut appearance) = appearance_from_art_style(st, &self.gradients, &self.arrowheads, pattern) else {
-                if patterned && !tile_unread {
-                    notes.push(format!("{} `{name}`. Its appearance settings are unsupported.", crate::import::GRAPHIC_STYLE_LOOK_UNREAD));
-                }
+            let Some(st) = self.styles.get(&name) else {
+                losses.left_out.push(format!("`{name}`"));
                 continue;
             };
+            let own = brushes.get(&name).unwrap_or(&none);
+            let Some(mut appearance) = self.listed_appearance(&name, st, space, own, &mut losses) else { continue };
             // A Large Canvas copy's styles are at its art's scale ([`Self::ensure_space`]).
             if let Some(s) = self.large_canvas.filter(|s| *s != 1.0) {
                 appearance.scale_strokes(s);
@@ -2715,7 +2831,8 @@ impl<'a> Reader<'a> {
             }
             styles.push(style);
         }
-        (styles, ids, (!notes.is_empty()).then(|| notes.join(" ")))
+        let warning = (!losses.patterned.is_empty()).then(|| losses.patterned.join(" "));
+        ListedStyles { styles, ids, warning, notes: losses.notes() }
     }
 
     /// Link the objects of `links` in `doc`'s layers, symbols and patterns to their graphic styles
@@ -2751,13 +2868,9 @@ impl<'a> Reader<'a> {
 
     /// An error that names everything in the data that isn't read, when there is any.
     fn check_supported(&mut self) -> Result<(), Unread> {
-        if !self.unknown.is_empty() {
-            let ops: Vec<String> = self.unknown.iter().map(|o| format!("`{o}`")).collect();
-            self.unsupported.insert(format!("operators VectorCraft doesn't know ({})", ops.join(", ")));
-        }
-        if !self.unsupported.is_empty() {
-            let list: Vec<&str> = self.unsupported.iter().map(String::as_str).collect();
-            let error = format!("it has {}, which VectorCraft doesn't read from it yet", join_and(&list));
+        let ops: Vec<String> = self.unknown.iter().map(|op| format!("`{op}`")).collect();
+        if !self.unsupported.is_empty() || !ops.is_empty() {
+            let error = super::super::unread_error(self.unsupported.iter().chain(&ops));
             // The mode that the colors of the brushes' art count toward, as in [`Self::finish`].
             if let Some((lib, _)) = self.brush_library() {
                 self.count_brush_art_colors(&lib);
@@ -2975,6 +3088,7 @@ impl<'a> Reader<'a> {
         if super::assets::apply(&mut self.doc, &self.assets, &held) {
             self.warn(super::assets::CUT);
         }
+        self.read_arrowheads(true);
         let mut doc = std::mem::replace(&mut self.doc, Document::new(1.0, 1.0));
         // A Large Canvas copy's symbols are at its art's scale too ([`Self::ensure_space`]), except
         // in data VectorCraft wrote. The importer makes the type in them at the same scale.
@@ -3040,6 +3154,7 @@ impl<'a> Reader<'a> {
             };
             take_ruler_guides(&mut doc.layers, &pick, 0);
         }
+        let style_brushes = self.style_brushes();
         let mut brushes = self.brush_library();
         if let Some((lib, _)) = &brushes {
             self.count_brush_art_colors(lib);
@@ -3117,8 +3232,8 @@ impl<'a> Reader<'a> {
             unset += vectorcraft_doc::swatches::map_shared_paints(n, &mut |p| settle_black(p, black));
         }
         // The file's graphic styles in place of the defaults, and the objects linked to them.
-        let (styles, ids, warning) = self.graphic_styles(to_doc);
-        self.warnings.extend(warning);
+        let ListedStyles { styles, ids, warning, notes } = self.graphic_styles(to_doc, &style_brushes);
+        self.warnings.extend(warning.into_iter().chain(notes));
         let styles_read = !styles.is_empty();
         if styles_read {
             let links = self.style_links.iter().filter_map(|(node, name)| Some((*node, *ids.get(name)?))).collect();
@@ -3249,6 +3364,7 @@ impl<'a> Reader<'a> {
                 dashed: self.dashed_type,
                 dash_checks: self.dash_checks,
                 masked: self.masked_looks,
+                alpha_masked: self.alpha_masked,
                 envelopes: self.typed_envelopes,
                 checks: self.envelope_checks,
                 spent: self.envelope_spent,
@@ -3271,6 +3387,7 @@ impl<'a> Reader<'a> {
             template_layers_flagged: self.template_layers_flagged,
             xml_ids: self.xml_ids,
             text_looks: self.text_looks.into_iter().map(|(group, slot)| (slot, group)).collect(),
+            looks_beside: self.looks_beside,
             type_left_plain: self.type_left_plain.into_iter().map(|(slot, beside)| TypeLeftPlain { slot, beside }).collect(),
             bindings,
             bindings_skipped,
@@ -4150,6 +4267,38 @@ mod tests {
 
     use super::*;
     use std::rc::Rc;
+
+    /// An instance in the drawn art of a live envelope and one in the saved look of an object in an opacity
+    /// mask stay as large as one on a layer does when the symbols are drawn ten times as large.
+    #[test]
+    fn instances_in_drawn_envelopes_and_masked_looks_stay_as_large_when_their_symbols_grow() {
+        fn placed(n: &Node) -> Vec<Affine> {
+            let mut found = vec![];
+            n.walk(&mut |n| {
+                if let NodeKind::SymbolInstance { xf, .. } = &n.kind {
+                    found.push(*xf);
+                }
+            });
+            found
+        }
+        let at = Affine::translate((30.0, 40.0));
+        let dot = |id: u64| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: at });
+        let mut doc = Document::new(100.0, 100.0);
+        let square = Node::path(NodeId(900), craft_geom::shapes::rectangle(Rect::new(-2.0, -2.0, 2.0, 2.0)), Appearance::default());
+        doc.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(square), dynamic: false });
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(dot(901)));
+        let mut reader = Reader::new(&[]);
+        reader.envelopes_drawn.push((NodeId(902), Node::group(NodeId(903), vec![Arc::new(dot(904))])));
+        reader.masked_looks.insert(NodeId(905), Node::group(NodeId(906), vec![Arc::new(dot(907))]));
+        reader.scale_symbols(&mut doc, 10.0);
+        let size = doc.symbols[0].art.geometric_bounds().expect("a box");
+        assert!((size.width() - 40.0).abs() < 1e-9, "the symbol is ten times as large: {size:?}");
+        let on_layer = placed(&doc.layers[0]);
+        let [xf] = on_layer.as_slice() else { panic!("one instance on the layer: {on_layer:?}") };
+        assert!((*xf * Point::new(20.0, 20.0) - at * Point::new(2.0, 2.0)).hypot() < 1e-9, "drawn where it was: {xf:?}");
+        assert_eq!(placed(&reader.envelopes_drawn[0].1), [*xf]);
+        assert_eq!(placed(&reader.masked_looks[&NodeId(905)]), [*xf]);
+    }
 
     /// A visible group holds the wrap objects shown in it, at any depth, as type flows around them there.
     #[test]

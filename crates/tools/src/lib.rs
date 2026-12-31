@@ -89,7 +89,7 @@ pub use context::{
     DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, RulerTicks, ScreenFrame, ToolContext, anchor_size_delta,
     box_handle_side, in_isolation, nudge_step, ordinary_isolation,
 };
-pub use cursor::{Cursor, TipRing};
+pub use cursor::{BrushCircle, Cursor, TipRing};
 pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 pub use kept_patterns::KeptPatterns;
@@ -267,6 +267,10 @@ pub trait Tool: Send {
     fn set_new_type(&mut self, _new_type: bool) {}
 
     fn set_option(&mut self, _key: &str, _value: &Value) {}
+    /// Set an option with the current document and selection.
+    fn set_option_on(&mut self, key: &str, value: &Value, _drawing: Option<(&Document, &Selection)>) {
+        self.set_option(key, value);
+    }
     /// Whether [`Self::set_option`] takes `value` for option `key` as it is: an error names an
     /// option the tool doesn't have, a value of the wrong type or a number out of range
     /// (`tool.setOption` checks every option it is given with this before it sets any). A tool
@@ -281,6 +285,11 @@ pub trait Tool: Send {
     }
     /// Is an interaction in progress (drag, open pen path)?
     fn busy(&self) -> bool {
+        false
+    }
+    /// Is the pointer loaded with text from a port, with no press placing it? The tool is
+    /// [`Self::busy`] then, and commands still run.
+    fn holds_loaded_text(&self) -> bool {
         false
     }
     /// Can releasing the held press edit the document?
@@ -339,6 +348,14 @@ pub trait Tool: Send {
     /// The outline of the tool's brush tip while its center is at the pointer. The canvas shows it
     /// as part of the pointer, so the tool does not also draw it in [`Self::overlays`].
     fn pointer_ring(&self, _cx: &ToolContext) -> Option<TipRing> {
+        None
+    }
+    /// The circle of the tool's brush while the tool shows one about the pointer. The canvas shows
+    /// it round the tool's own cursor as part of the pointer, and draws it itself for a finger or
+    /// a window with no painted pointer, so the tool does not also draw it in [`Self::overlays`].
+    /// Only the cursors the canvas knows as those of a tool with a brush take it (`takes_circle` in
+    /// the egui app).
+    fn pointer_circle(&self, _cx: &ToolContext) -> Option<BrushCircle> {
         None
     }
     /// Does the tool want typed text (Type tool editing)? Single-key shortcuts are suppressed.
@@ -506,14 +523,22 @@ pub trait Tool: Send {
     /// A press on the canvas went to a view tool, the borrowed selection tool, or the Plane
     /// Switching Widget. The Live Paint Bucket counts it among the clicks a triple-click compares.
     fn press_elsewhere(&mut self) {}
-    /// Time passes while the pointer button is held (`dt` seconds since the last tick, whether or
-    /// not the pointer moved): tools that keep working while the brush holds still (Twirl, Pucker,
-    /// Bloat) act on it. The host supplies the time, so tests and agents drive it exactly.
+    /// Time passes (`dt` seconds since the last tick, whether or not the pointer moved): tools
+    /// that keep working while the brush holds still (Twirl, Pucker, Bloat) act on it while the
+    /// pointer button is held, and a tool that counts time with no button held (the Gradient
+    /// tool's joined click) acts on it then too. The host supplies the time, so tests and agents
+    /// drive it exactly.
     fn tick(&mut self, _cx: &ToolContext, _dt: f64) -> Vec<Action> {
         vec![]
     }
     /// Does the tool want [`Tool::tick`]s now (the host keeps time only then)?
     fn wants_ticks(&self) -> bool {
+        false
+    }
+    /// Does the tool count time with no pointer button held ([`Tool::tick`]), so that the host
+    /// ticks it also when the canvas did not start the press? Only the Gradient tool's waiting
+    /// joined click does; a stroke a control request started gets no time from a hold on the canvas.
+    fn wants_ticks_without_press(&self) -> bool {
         false
     }
     /// Does the tool build a stroke from the drag's samples (the Pencil and the other freehand
@@ -1170,6 +1195,7 @@ pub(crate) mod testutil {
             snap_to_glyph: false,
             glyph_snap: GlyphSnap::default(),
             corner_widgets: true,
+            edges: true,
             shape_widgets: true,
             radial_repeat_center: false,
             fill_active: true,
@@ -1252,7 +1278,6 @@ pub(crate) mod testutil {
             screen: None,
             plane_widget: Some(Default::default()),
             plane_targets: distort::perspective::widget::PlaneTargets::ALL,
-            precise_cursors: false,
             global_edit: &[],
             interaction_doc: None,
             interaction_base: None,

@@ -155,7 +155,7 @@ impl Writer<'_> {
                 return 0.0;
             }
             match &n.kind {
-                NodeKind::Group { .. } | NodeKind::Layer { .. } => nodes.extend(drawn_members(&n).into_iter().map(|c| (c, around))),
+                NodeKind::Group { .. } | NodeKind::Layer { .. } => nodes.extend(drawn_members(&n).into_iter().rev().map(|c| (c, around))),
                 NodeKind::Path { .. } | NodeKind::Compound { .. } => {}
                 _ if self.draws(&n, &translucent) => return 0.0,
                 _ => {
@@ -176,7 +176,8 @@ impl Writer<'_> {
 
     /// The least written opacity of the fill or stroke `i` of `n`, including its gradient stops, unless
     /// its brush has art of its own, which leaves them out. Returns `None` for transparent paint and zero
-    /// for unknown opacity, as when `search`, for translucent art, finds some in its pattern or brush.
+    /// for unknown opacity, as when `search`, for translucent art, finds some in its pattern or brush. A
+    /// pattern written as one paint counts with the opacity of that paint.
     fn least_item_opacity(&self, n: &Node, i: &AppearanceItem, search: &DrawnSearch) -> Option<f64> {
         let row_opacity = written_opacity(i.opacity());
         if row_opacity <= 0.0 {
@@ -191,8 +192,21 @@ impl Writer<'_> {
         if !own_art && clear_gradient(i.paint()) {
             return vectorcraft_effects::item_paints_without_input(i).then_some(0.0);
         }
-        let opacity = if own_art { row_opacity } else { row_opacity * least_stop(i) };
-        let unknown = opacity < 1.0 && (brush.is_some() || !plain) || self.paint_draws(n, i, DrawnPlace::default(), search);
+        let stand_in = if own_art { None } else { self.pattern_stand_in(i.paint(), DrawnPlace::default()) };
+        let (opacity, faint_art) = match stand_in {
+            Some(found) => {
+                let opacity = written_opacity(i.opacity() * found.opacity);
+                if found.paint.is_none() || opacity <= 0.0 {
+                    return vectorcraft_effects::item_paints_without_input(i).then_some(0.0);
+                }
+                (opacity, false)
+            }
+            None => {
+                let opacity = if own_art { row_opacity } else { row_opacity * least_stop(i) };
+                (opacity, self.paint_draws(n, i, DrawnPlace::default(), search))
+            }
+        };
+        let unknown = opacity < 1.0 && (brush.is_some() || !plain) || faint_art;
         Some(if unknown { 0.0 } else { opacity })
     }
 

@@ -953,18 +953,14 @@ mod tests {
     #[test]
     fn what_is_written_again_for_repeated_entities_counts_as_dropped() {
         let long = "a".repeat(1000);
-        let warned = |repeated: &str, sheet: &str, body: &str| {
+        let dropped = |repeated: &str, sheet: &str, body: &str| {
             let svg = format!(
                 r#"<!DOCTYPE svg [<!ENTITY r "<path {repeated}/>">]><svg xmlns="http://www.w3.org/2000/svg" style="--f:{long};--c:red"><style>{sheet}</style>{body}</svg>"#
             );
             let mut room = 5000;
             let out = resolve(&svg, &svg, &crate::import::parse(&svg).unwrap(), &mut room).unwrap();
-            (out.dropped, out.warnings.len())
-        };
-        let dropped = |repeated: &str, sheet: &str, body: &str| {
-            let (dropped, warnings) = warned(repeated, sheet, body);
-            assert_eq!(warnings, 0);
-            dropped
+            assert_eq!(out.warnings, Vec::<String>::new());
+            out.dropped
         };
         assert_eq!(dropped("font-family='var(--f)'", "", "&r;&r;&r;"), 2 * long.len());
         let sheet = format!("path[style]{{stroke:red}}path{{font-family:{long}}}");
@@ -973,8 +969,8 @@ mod tests {
         // `opacity:1` without the variable, before the style sheet's `stroke:red;` and `opacity:1;` go in.
         let sheet = "path[style]{stroke:red}";
         assert_eq!(dropped("style='--g:0;opacity:1'", sheet, "&r;&r;&r;"), 2 * (9 + 11 + 10));
-        // Each has its own `style` written in one place, which is no XML: the style sheet stays.
-        assert_eq!(warned("", "path[style]{stroke:red}path{opacity:1}", "&r;&r;&r;"), (3 * 10, 1));
+        // `opacity:1;` in the `style` that the element is given.
+        assert_eq!(dropped("", "path[style]{stroke:red}path{opacity:1}", "&r;&r;&r;"), 2 * 10);
         assert_eq!(dropped("", "g{--g:var(--f)}", r#"<g/><g/><g fill="var(--c)"/>"#), 0);
         let sheet = format!("path[style]{{stroke:red}}path{{font-family:{long};fill:var(--c)}}");
         assert_eq!(dropped("", &sheet, "<path/><path/>"), 0);

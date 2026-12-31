@@ -1808,7 +1808,7 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut sampled = None;
     Row::new().show(ui, |ui, _| {
         let views = [
-            ("swatch-book", tl!("Swatches"), ChipView::Swatches),
+            ("dc-swatches-panel", tl!("Swatches"), ChipView::Swatches),
             ("palette", tl!("Color Mixer (Shift-click the chip)"), ChipView::Mixer),
             ("dc-gradient", tl!("Gradient"), ChipView::Gradient),
         ];
@@ -2162,7 +2162,7 @@ pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui, per_row: Option<u
     let press_id = ui.scope_id().with(("recent-colors", "secondary-press"));
     // Measuring passes share the row's ID and input; leave the remembered press for the drawing pass.
     if !ui.is_sizing_pass() {
-        let mut pressed_on = ui.ctx().data(|d| d.get_temp::<Option<(Option<u64>, usize, Color)>>(press_id)).flatten();
+        let mut pressed_on = secondary_press::<(Option<u64>, usize, Color)>(ui.ctx(), press_id);
         for event in ui.input(|i| i.events.clone()) {
             match event {
                 egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, .. } => {
@@ -2184,10 +2184,30 @@ pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui, per_row: Option<u
                 _ => {}
             }
         }
-        ui.ctx().data_mut(|d| d.insert_temp(press_id, pressed_on));
+        keep_secondary_press(ui.ctx(), press_id, pressed_on);
     }
     // The stored color of the cell clicked, in its own model: colors in two models can draw alike.
     picked.and_then(|i| stored.get(i).copied())
+}
+
+/// Where [`keep_secondary_press`] keeps a press.
+fn secondary_press_slot() -> egui::Id {
+    egui::Id::unique("chip-row-secondary-press")
+}
+
+/// The secondary press on a chip of the row `row`, as [`keep_secondary_press`] kept it.
+pub(crate) fn secondary_press<T: Clone + Send + Sync + 'static>(ctx: &egui::Context, row: egui::Id) -> Option<T> {
+    ctx.data(|d| d.get_temp::<(egui::Id, T)>(secondary_press_slot())).filter(|(of, _)| *of == row).map(|(_, pressed)| pressed)
+}
+
+/// Keeps the secondary press on a chip of the row `row`, or forgets that row's press. All rows of one kind share one
+/// slot, as a row's id can change with the document or the window it shows in.
+pub(crate) fn keep_secondary_press<T: Clone + Send + Sync + 'static>(ctx: &egui::Context, row: egui::Id, pressed: Option<T>) {
+    if let Some(pressed) = pressed {
+        ctx.data_mut(|d| d.insert_temp(secondary_press_slot(), (row, pressed)));
+    } else if secondary_press::<T>(ctx, row).is_some() {
+        ctx.data_mut(|d| d.remove::<(egui::Id, T)>(secondary_press_slot()));
+    }
 }
 
 /// A colour as command JSON, keeping its model.
@@ -2201,6 +2221,20 @@ pub(crate) fn swatch_paint_params(p: &Paint) -> Value {
         v["keepModel"] = json!(true);
     }
     v
+}
+
+/// [`swatch_paint_params`] to store `p` in a swatch. A gradient that keeps an aspect ratio and focal
+/// point without a vector ([`vectorcraft_color::GradientPaint::shape`]) is placed on the box swatches
+/// are stored on, so that the params give its focal point beside a vector.
+pub(crate) fn stored_paint_params(p: &Paint) -> Value {
+    match p {
+        Paint::Gradient(g) if g.geom.is_none() && g.own_shape().is_some() => {
+            let mut placed = g.clone();
+            placed.pin(vectorcraft_doc::GraphicStyle::UNIT_BOX);
+            swatch_paint_params(&Paint::Gradient(placed))
+        }
+        _ => swatch_paint_params(p),
+    }
 }
 
 /// A CMYK ink percent row's rule over `range`: [`whole_steps`], showing and taking the decimals that the scope's
@@ -2770,6 +2804,21 @@ mod tests {
         let p = paint_params(&g);
         assert_eq!(p["gradient"]["kind"], "linear");
         assert_eq!(p["gradient"]["stops"].as_array().unwrap().len(), 2);
+        // A shape kept without a vector is stored with a vector and its focal point, and applied as fractions.
+        let mut oval = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::new(vectorcraft_color::GradientKind::Radial, vec![]));
+        oval.pin(vectorcraft_doc::GraphicStyle::UNIT_BOX);
+        if let Some(geom) = &mut oval.geom {
+            geom.aspect = 0.5;
+            geom.set_focal(Some(craft_geom::Point::new(0.6, 0.5)));
+        }
+        let shape = oval.own_shape();
+        let fitted = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint { geom: None, shape, ..oval }));
+        let stored = stored_paint_params(&fitted)["gradient"].clone();
+        assert_eq!(stored["aspect"], json!(50.0));
+        assert!((stored["focal"][0].as_f64().unwrap() - 0.6).abs() < 1e-9, "{stored}");
+        let applied = swatch_paint_params(&fitted)["gradient"].clone();
+        assert_eq!((applied.get("start"), applied.get("focal")), (None, None));
+        assert!((applied["focalOffset"][0].as_f64().unwrap() - 0.2).abs() < 1e-9, "{applied}");
         assert_eq!(paint_params(&vectorcraft_doc::pattern::pattern_paint("Dots")), json!({"pattern": "Dots"}));
         assert_eq!(p["gradient"]["stops"][0]["midpoint"], json!(0.5));
         let tint = Paint::Solid { color: Color::gray(0.5), swatch: Some("Ink".into()), tint: 0.5 };

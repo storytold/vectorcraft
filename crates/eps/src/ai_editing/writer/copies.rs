@@ -27,6 +27,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -37,13 +38,13 @@ use vectorcraft_brush::{Brush, type_size};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::live::{EnvelopeKind, gradient_lines, paint_lines, with_copy_room_of, without_copies};
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Document, FillLayer, LinkInfo, Node, NodeId, NodeKind, PatternDef, StrokeLayer, SymbolBoxes, TextKind};
-use vectorcraft_effects::{BakedCopies, with_copied_anchor_limit, written_anchors};
+use vectorcraft_doc::{Document, FillLayer, LinkInfo, Node, NodeId, NodeKind, PatternDef, RepeatKind, StrokeLayer, SymbolBoxes, TextKind};
+use vectorcraft_effects::{BakedCopies, noting_incomplete_effects_as_drawn, with_copied_anchor_limit, written_anchors};
 
 use super::images::placed_folder;
 use super::meshes::PLACES;
 use super::texts::TextMark;
-use super::{Charges, MAX_NEST, OBJECT_LIMIT, Writer, Xy};
+use super::{Charges, INCOMPLETE_EFFECTS, MAX_NEST, OBJECT_LIMIT, Writer, Xy};
 
 /// The most anchors the copies of art hold in all: 400 copies of a path of 10,000 anchors, or 40 of
 /// one of 100,000. An anchor of a curve takes 63 to 75 bytes in most drawings, so the copies take up
@@ -204,14 +205,20 @@ pub(in crate::ai_editing) fn instance_ids(doc: &Document) -> HashSet<NodeId> {
 
 /// How many objects and layers of `doc`, whose brushes are `brushes`, have each name, in each place that
 /// one is written ([`Writer::art_place`]): on its layers and in its patterns' and brushes' art, and in its
-/// symbols' art. Those in the art of opacity masks count too.
-pub(in crate::ai_editing) fn own_names<'a>(doc: &'a Document, brushes: &'a [Brush]) -> HashMap<&'a str, [usize; 2 * PLACES]> {
+/// symbols' art. Those in the art of opacity masks count too. A name that one of `stand_ins` stands for
+/// counts in its place.
+pub(in crate::ai_editing) fn own_names<'a>(
+    doc: &'a Document,
+    brushes: &'a [Brush],
+    stand_ins: &'a StandIns,
+) -> HashMap<&'a str, [usize; 2 * PLACES]> {
     let global = doc.layers.iter().chain(doc.patterns.iter().flat_map(|p| p.art.iter())).map(|n| &**n);
     let roots = global.chain(brushes.iter().flat_map(Brush::art)).map(|n| (n, 0)).chain(doc.symbols.iter().map(|s| (&*s.art, PLACES)));
     let mut names: HashMap<&str, [usize; 2 * PLACES]> = HashMap::new();
     for (n, place) in roots {
         walk_with_masks(n, &mut |n| {
             if let Some(name) = n.name.as_deref() {
+                let name = stand_ins.long(name).map_or(name, |long| &**long);
                 names.entry(name).or_default().iter_mut().skip(place).take(PLACES).for_each(|left| *left += 1);
             }
         });
@@ -242,6 +249,91 @@ fn shorten_names(n: &mut Node, short: &mut dyn FnMut(&str) -> String) {
     for c in n.children_mut().into_iter().flatten() {
         shorten_names(Arc::make_mut(c), short);
     }
+}
+
+/// Short names, each of which stands for a long one until it is written ([`Writer::name_in_room`]).
+#[derive(Clone)]
+pub(in crate::ai_editing) struct StandIns {
+    /// The long names, by the short ones.
+    names: HashMap<String, Arc<str>>,
+    /// The short names, by the long ones.
+    shorts: HashMap<Arc<str>, String>,
+    /// Drawn at random and part of each short name, so that no object of a document has one.
+    mark: u64,
+}
+
+impl Default for StandIns {
+    fn default() -> Self {
+        Self { names: HashMap::new(), shorts: HashMap::new(), mark: RandomState::new().hash_one(0) }
+    }
+}
+
+impl StandIns {
+    /// The short name that stands for `name`: always the same, so that art with the same names still
+    /// compares alike.
+    fn add(&mut self, name: &str) -> String {
+        if let Some(short) = self.shorts.get(name) {
+            return short.clone();
+        }
+        let (short, long) = (format!("\u{1}{:x}.{}", self.mark, self.names.len()), Arc::<str>::from(name));
+        self.names.insert(short.clone(), long.clone());
+        self.shorts.insert(long, short.clone());
+        short
+    }
+
+    /// The name that `short` stands for.
+    pub(in crate::ai_editing) fn long(&self, short: &str) -> Option<&Arc<str>> {
+        self.names.get(short)
+    }
+}
+
+/// `doc` with short names in place of its objects' and layers' long ones ([`long_names`]), on its layers
+/// and in the art of its symbols and patterns, and the names they stand for. Effects, repeats and blends
+/// then copy the short ones as the document is baked. The names that a repeat finds its sources by stay
+/// ([`finds_by_name`]).
+pub(in crate::ai_editing) fn without_long_names(doc: &Document) -> (Cow<'_, Document>, StandIns) {
+    let mut stand_ins = StandIns::default();
+    let mut short = Cow::Borrowed(doc);
+    for (i, n) in doc.layers.iter().enumerate() {
+        if let Some(n) = shortened(n, false, &mut stand_ins) {
+            short.to_mut().layers[i] = n;
+        }
+    }
+    for (i, s) in doc.symbols.iter().enumerate() {
+        if let Some(n) = shortened(&s.art, false, &mut stand_ins) {
+            let short = short.to_mut();
+            short.keep_inline_sizes_of(doc);
+            short.symbols[i].art = n;
+        }
+    }
+    for (i, p) in doc.patterns.iter().enumerate() {
+        for (j, n) in p.art.iter().enumerate() {
+            if let Some(n) = shortened(n, false, &mut stand_ins) {
+                short.to_mut().patterns[i].art[j] = n;
+            }
+        }
+    }
+    (short, stand_ins)
+}
+
+/// `n` with a name of `stand_ins` in place of each long one in it, its opacity masks' art included, or
+/// `None` when it has none. `n` itself keeps its name with `keep`.
+fn shortened(n: &Node, keep: bool, stand_ins: &mut StandIns) -> Option<Arc<Node>> {
+    let mask = n.extras().mask.as_ref().and_then(|m| shortened(&m.art, false, stand_ins));
+    let members = n.children().into_iter().flatten().map(|c| shortened(c, finds_by_name(n, c), stand_ins)).collect();
+    let changed = crate::ai_editing::with_parts(n, mask, members);
+    let Some(name) = n.name.as_deref().filter(|name| !keep && name.len() > SHORT_TEXT) else { return changed };
+    let mut n = changed.map_or_else(|| n.clone(), Arc::unwrap_or_clone);
+    n.name = Some(stand_ins.add(name));
+    Some(Arc::new(n))
+}
+
+/// Is the name of `c`, a member of `n`, one that finds it among the sources of a repeat: by the areas of
+/// a Repeater's template, or as that of a symbol whose copy the source shows
+/// ([`Document::read_symbols_apart`])?
+fn finds_by_name(n: &Node, c: &Node) -> bool {
+    let NodeKind::Repeat(repeat) = &n.kind else { return false };
+    matches!(c.kind, NodeKind::SymbolInstance { .. }) || matches!(&repeat.kind, RepeatKind::Repeater(grid) if grid.template.is_some())
 }
 
 /// An empty group with all that `n` has but its art, which isn't copied.
@@ -703,8 +795,8 @@ impl Writer<'_> {
         true
     }
 
-    /// The name that an object or a layer named `name` is written with, which is the one `name` stands
-    /// for in a copy ([`Self::art_to_copy`]), or `None` when it is written without one. An object in a
+    /// The name that an object or a layer named `name` is written with, which is the long one that
+    /// `name` stands for ([`Self::stand_ins`]), if any, or `None` when it is written without one. An object in a
     /// copy of symbol, brush or pattern art counts its name toward [`MAX_COPIED_NAMES`], in art that is
     /// taken out again too, because its id is kept. Elsewhere, a definition included, a name is written
     /// as often as objects of the document have it ([`Self::own_names`]) and counts after that: the
@@ -714,12 +806,12 @@ impl Writer<'_> {
     /// without it, with a warning, and doesn't count as left out. A synthetic layer's name is resolved
     /// without using any room.
     pub(super) fn name_in_room<'n>(&mut self, name: &'n str, synthetic: bool) -> Option<Cow<'n, str>> {
-        let long = self.short_names.get(name).cloned();
+        let long = self.stand_ins.long(name).cloned();
         let whole = long.as_deref().unwrap_or(name);
         if !synthetic && (self.copied > 0 || !self.take_own_name(whole)) {
             let names = self.copied_names.saturating_add(whole.len());
             if names > self.max_copied_names {
-                self.warn(OBJECT_LIMIT);
+                self.warn_of_limit();
                 return None;
             }
             self.copied_names = names;
@@ -747,7 +839,7 @@ impl Writer<'_> {
     }
 
     /// `art`, of a symbol or a pattern, as copies are made of it: a short name stands for each long one
-    /// ([`Self::short_names`]), which [`Self::name_in_room`] gives back where it is written. Each copy
+    /// ([`Self::stand_ins`]), which [`Self::name_in_room`] gives back where it is written. Each copy
     /// holds the names of its art in memory, whether or not there is room to write them.
     pub(super) fn art_to_copy(&mut self, art: &Arc<Node>) -> Arc<Node> {
         let key = Arc::as_ptr(art);
@@ -756,7 +848,7 @@ impl Writer<'_> {
         }
         let mut short = art.clone();
         if long_names(art) > 0 {
-            shorten_names(Arc::make_mut(&mut short), &mut |name| self.short_name(name));
+            shorten_names(Arc::make_mut(&mut short), &mut |name| self.stand_ins.add(name));
         }
         self.copied_art.insert(key, (art.clone(), short.clone()));
         short
@@ -771,24 +863,11 @@ impl Writer<'_> {
         let short = long.then(|| {
             let mut short = brush.clone();
             for n in short.art_mut() {
-                shorten_names(n, &mut |name| self.short_name(name));
+                shorten_names(n, &mut |name| self.stand_ins.add(name));
             }
             Rc::new(short)
         });
         self.copied_brushes.insert(brush.name.clone(), short.clone());
-        short
-    }
-
-    /// A short name to stand for `name`, which no object of the document has.
-    fn short_name(&mut self, name: &str) -> String {
-        let taken = |short: &String| self.short_names.contains_key(short) || self.own_names.contains_key(short.as_str());
-        let mut number = self.short_names.len();
-        let mut short = format!("\u{1}{number}");
-        while taken(&short) {
-            number += 1;
-            short = format!("\u{1}{number}");
-        }
-        self.short_names.insert(short.clone(), name.into());
         short
     }
 
@@ -1049,17 +1128,22 @@ impl Writer<'_> {
     /// Type `n`, as an instance on the layers places it, as baking leaves it; `None` when baking doesn't
     /// change it. The copies that its Transforms make count as made. When they don't fit in the room for
     /// copies, the type is baked without them, with a warning, and the whole room counts as made. Type
-    /// of the same id is baked without copies from then on ([`Self::uncopied_type`]).
+    /// of the same id is baked without copies from then on ([`Self::uncopied_type`]). An effect that could
+    /// not be applied in full gives a warning too.
     pub(super) fn baked_type(&mut self, n: &Node) -> Option<Node> {
         let room = if self.uncopied_type.contains(&n.id) { 0 } else { self.copied_anchor_room().min(self.made_room()) };
         let doc = self.scratch_doc();
-        let (baked, copies) = with_copied_anchor_limit(room, || vectorcraft_effects::bake_art(doc, n));
+        let bake = || with_copied_anchor_limit(room, || vectorcraft_effects::bake_art(doc, n));
+        let ((baked, copies), incomplete) = noting_incomplete_effects_as_drawn(bake);
+        if incomplete {
+            self.warn(INCOMPLETE_EFFECTS);
+        }
         let made = if copies.left_out { room.max(copies.anchors) } else { copies.anchors };
         self.made_anchors = self.made_anchors.saturating_add(made);
         if copies.left_out {
             // The type itself is written, so the copy of art it is in lacks nothing.
             self.uncopied_type.insert(n.id);
-            self.warn(OBJECT_LIMIT);
+            self.warn_of_limit();
         }
         baked
     }
@@ -1121,6 +1205,13 @@ impl Writer<'_> {
         }
         self.made_anchors += anchors;
         true
+    }
+
+    /// The warning about the object limit for what is written another way or without a part at it, and
+    /// isn't counted as left out ([`Writer::left_out`]).
+    pub(super) fn warn_of_limit(&mut self) {
+        self.warn(OBJECT_LIMIT);
+        self.limits_told += 1;
     }
 
     /// Art is left out at a limit, with a warning: that on the anchors of copies (`anchors`), or that

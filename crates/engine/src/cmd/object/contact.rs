@@ -8,7 +8,7 @@ use super::{EngineError, Result};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, kurbo::PathEl};
 use std::cell::Cell;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, SymbolBoxes, cancel};
-use vectorcraft_render::effects;
+use vectorcraft_render::effects::{self, preview::BrushBoxes};
 
 /// Objects whose spans across the axis overlap by no more than this pass each other: edges that
 /// line up exactly overlap by rounding errors.
@@ -37,6 +37,8 @@ pub(super) struct Work {
     left: usize,
     /// The steps since the last look at whether the command was canceled.
     unchecked: usize,
+    /// The brushes of the document, read once for all of its objects.
+    brushes: BrushBoxes,
 }
 
 impl Work {
@@ -45,7 +47,7 @@ impl Work {
     }
 
     pub(super) fn up_to(left: usize) -> Self {
-        Self { left, unchecked: 0 }
+        Self { left, unchecked: 0, brushes: BrushBoxes::default() }
     }
 
     /// Takes `steps` from what is left. An error when there is not that much. Every [`CHECK_EVERY`]
@@ -177,7 +179,10 @@ impl Outline {
     /// limits for one object alone bound how far an outline can go past what is left of `work`.
     pub(super) fn of(doc: &Document, n: &Node, preview: bool, horiz: bool, work: &mut Work) -> Result<Option<Self>> {
         let symbols = doc.symbol_boxes();
-        let shapes = || Shapes { doc, symbols: &symbols, preview, left: Some(MAX_SEGMENTS), uncharged: 0, limited: false, found: vec![] };
+        let brushes = std::mem::take(&mut work.brushes);
+        brushes.renew();
+        let shapes =
+            || Shapes { doc, symbols: &symbols, brushes: &brushes, preview, left: Some(MAX_SEGMENTS), uncharged: 0, limited: false, found: vec![] };
         let (mut drawn, mut boxed) = (shapes(), shapes());
         // In a blend's key, `n` counts where the blend draws it.
         let placed = Some(vectorcraft_doc::hit::drawn_transform(doc, n.id)).filter(|m| *m != Affine::IDENTITY).map(|m| {
@@ -200,7 +205,9 @@ impl Outline {
         };
         cancel::check()?;
         let measured = usize::try_from(symbols.bounds_work_used()).unwrap_or(usize::MAX);
-        let used = [boxed.used(), flattened, measured].into_iter().fold(drawn.used(), usize::saturating_add);
+        let used = [boxed.used(), flattened, measured, brushes.used()].into_iter().fold(drawn.used(), usize::saturating_add);
+        limited |= brushes.spent();
+        work.brushes = brushes;
         work.spend(used.saturating_mul(OUTLINE_STEPS))?;
         let outline = Self::new(outline.unwrap_or_default(), work)?;
         Ok(outline.map(|o| Self { limited: limited || symbols.bounds_work_limit_hit(), ..o }))
@@ -493,6 +500,8 @@ fn add_line(out: &mut Vec<Piece>, line: &[(f64, f64)], closed: bool) {
 struct Shapes<'a, 'd> {
     doc: &'d Document,
     symbols: &'a SymbolBoxes<'d>,
+    /// The brush art that the boxes of brushed strokes take in, in preview.
+    brushes: &'a BrushBoxes,
     preview: bool,
     /// How much of [`MAX_SEGMENTS`] is left, or `None` once the object needed more.
     left: Option<usize>,
@@ -620,7 +629,8 @@ impl Shapes<'_, '_> {
         if self.left.is_none() || !self.read(n) {
             return;
         }
-        let b = if self.preview { effects::preview::visual_bounds(self.symbols, n) } else { n.geometric_bounds_with(self.symbols) };
+        let b =
+            if self.preview { effects::preview::shown_visual_bounds(self.symbols, self.brushes, n) } else { n.geometric_bounds_with(self.symbols) };
         if let Some(b) = b {
             self.add(quad(Affine::IDENTITY, b), true);
         }
@@ -635,6 +645,11 @@ impl Shapes<'_, '_> {
                 }
             }
             NodeKind::Group { .. } if n.is_compound_shape() => {
+                // A clip group in it can hold type with inline graphics ([`Self::needs_box`]). The geometry
+                // effects in their art would count in the area.
+                if !self.preview && holds_graphics_with_effects(self.symbols, n) {
+                    return self.boxed(n);
+                }
                 if !self.read(n) {
                     return;
                 }
@@ -793,6 +808,53 @@ impl Shapes<'_, '_> {
             }
         }
     }
+}
+
+/// Does visible type in `n` have an inline graphic whose art, or that of a symbol in it, has effects that can
+/// change its area ([`has_area_effects`])? Type in a clipping path clips by its letters alone, so it does not
+/// count.
+fn holds_graphics_with_effects(symbols: &SymbolBoxes, n: &Node) -> bool {
+    /// Add the symbols of the inline graphics of the visible type in `n` to `out`.
+    fn graphics<'a>(n: &'a Node, out: &mut Vec<&'a str>) {
+        if !n.visible {
+            return;
+        }
+        if let NodeKind::Text(t) = &n.kind {
+            out.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|g| g.symbol.as_str()));
+        }
+        let clip = n.clipping_path().map(std::sync::Arc::as_ptr);
+        n.drawn_children().filter(|c| Some(std::sync::Arc::as_ptr(c)) != clip).for_each(|c| graphics(c, out));
+    }
+    let mut left = vec![];
+    graphics(n, &mut left);
+    let mut seen = std::collections::HashSet::new();
+    while let Some(name) = left.pop() {
+        if !seen.insert(name) {
+            continue;
+        }
+        let Some(symbol) = symbols.symbol(name) else { continue };
+        if symbols.has_effects(name) && has_area_effects(&symbol.art) {
+            return true;
+        }
+        left.extend(vectorcraft_doc::art_symbol_references(&symbol.art, true));
+    }
+    false
+}
+
+/// Does `n` or an object in it have a visible effect that can change its area, its own, one of a fill or stroke,
+/// or one of the frame or path of type? Raster effects, such as a drop shadow, and color adjustments cannot.
+fn has_area_effects(n: &Node) -> bool {
+    let changes = |e: &vectorcraft_doc::Effect| e.visible && !effects::is_raster(&e.id) && !effects::is_adjustment(&e.id);
+    let mut found = false;
+    n.walk(&mut |c| {
+        let type_path = match &c.kind {
+            NodeKind::Text(t) => t.type_path_appearance(),
+            _ => None,
+        };
+        let mut looks = std::iter::once(&*c.appearance).chain(type_path);
+        found = found || looks.any(|a| a.effects.iter().chain(a.items.iter().flat_map(|item| item.effects())).any(changes));
+    });
+    found
 }
 
 /// The path segments of `n` itself.
@@ -1065,6 +1127,67 @@ mod tests {
         assert_eq!((outline.near_edge, outline.far_edge, outline.lo, outline.hi), (-1.0, 1.0, 0.0, 2.0));
     }
 
+    /// Without preview bounds, a compound shape that shows an inline graphic with effects that can change its
+    /// area in a clip group is measured by its box, so a Transform effect in the art of the graphic does not
+    /// move its edge. With a graphic without effects or with a drop shadow alone, or in hidden type, it is
+    /// measured by its area, which the front square cuts.
+    #[test]
+    fn a_compound_shape_with_inline_graphics_has_a_geometric_edge_without_their_effects() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, CharStyle, Effect, InlineArt, NodeId, ShapeMode, Symbol, TextKind, TextObject, TextRun};
+
+        let square = |id, x: f64, size: f64| {
+            let r = Rect::new(x, 0.0, x + size, size);
+            Node::path(NodeId(id), PathData::from_bezpath(&quad(Affine::IDENTITY, r)), Appearance::default_art())
+        };
+        // Type with the symbol as its inline graphic, as the art of "Outer" is with the square.
+        let with_graphic = |id, symbol: &str| {
+            let mut text = TextObject::point(Point::new(10.0, 40.0), "", CharStyle::default());
+            text.runs.push(TextRun::inline(InlineArt::new(symbol), CharStyle::default()));
+            Node::new(NodeId(id), NodeKind::Text(Box::new(text)))
+        };
+        // The box also has the front square, which ends at 150.
+        let moved = Some(("distort.transform", json!({"moveH": 500.0})));
+        let shadow = Some(("stylize.dropShadow", json!({})));
+        let cases = [
+            ("Square", moved.clone(), true, 150.0),
+            ("Outer", moved.clone(), true, 150.0),
+            ("Frame", moved.clone(), true, 150.0),
+            ("Square", Some(("pathfinder.subtract", json!({}))), true, 150.0),
+            ("Outer", None, true, 50.0),
+            ("Square", moved, false, 50.0),
+            ("Square", shadow.clone(), true, 50.0),
+            ("Outer", shadow, true, 50.0),
+        ];
+        for (symbol, effect, visible, far) in cases {
+            let mut art = square(1, 0.0, 10.0);
+            let what = format!("{symbol}, visible: {visible}, effect: {effect:?}");
+            if let Some((id, params)) = effect {
+                art.appearance.effects.push(Effect { id: id.into(), params, visible: true });
+            }
+            // Area type whose frame, the square, is painted and has the effect.
+            let mut framed = TextObject::point(Point::ZERO, "", CharStyle::default());
+            framed.kind = TextKind::Area { frame: art.path_data().unwrap().clone() };
+            framed.type_path_paint = Some(Box::new((*art.appearance).clone()));
+            let framed = Node::new(NodeId(9), NodeKind::Text(Box::new(framed)));
+            let mut doc = Document::new(100.0, 100.0);
+            for (name, art) in [("Square", art), ("Outer", with_graphic(8, "Square")), ("Frame", framed)] {
+                doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+            }
+            let mut text = with_graphic(2, symbol);
+            text.visible = visible;
+            let children = vec![Arc::new(square(3, 0.0, 20.0)), Arc::new(text)];
+            let clipped = Node::new(NodeId(4), NodeKind::Group { children, clip: true });
+            let mut front = square(6, 50.0, 100.0);
+            front.extras_mut().shape_mode = ShapeMode::Subtract;
+            let mut shape = Node::group(NodeId(5), vec![Arc::new(square(7, 0.0, 100.0)), Arc::new(clipped), Arc::new(front)]);
+            shape.extras_mut().compound_shape = true;
+            let outline = Outline::of(&doc, &shape, false, true, &mut Work::new()).unwrap().unwrap();
+            let edges = (outline.near_edge, outline.far_edge);
+            assert!(edges.0.abs() < 0.01 && (edges.1 - far).abs() < 0.01, "{edges:?} for {what}");
+        }
+    }
+
     /// Coincident profiled strokes exceed the stroke outline's sweep budget.
     #[test]
     fn a_stroke_outline_failure_marks_the_box_as_limited() {
@@ -1168,9 +1291,17 @@ mod tests {
     #[test]
     fn a_canceled_outline_stops_at_the_next_member() {
         let (doc, n) = (Document::new(100.0, 100.0), squares(100));
-        let symbols = doc.symbol_boxes();
-        let mut shapes =
-            Shapes { doc: &doc, symbols: &symbols, preview: false, left: Some(MAX_SEGMENTS), uncharged: 0, limited: false, found: vec![] };
+        let (symbols, brushes) = (doc.symbol_boxes(), BrushBoxes::default());
+        let mut shapes = Shapes {
+            doc: &doc,
+            symbols: &symbols,
+            brushes: &brushes,
+            preview: false,
+            left: Some(MAX_SEGMENTS),
+            uncharged: 0,
+            limited: false,
+            found: vec![],
+        };
         canceled(|| shapes.drawn(&n, 0));
         assert!(shapes.found.is_empty());
         assert!(matches!(canceled(|| Outline::of(&doc, &n, false, true, &mut Work::new())), Err(EngineError::Cancelled)));
@@ -1194,9 +1325,17 @@ mod tests {
         let row = squares(50);
         let mut compound = squares(50);
         compound.extras_mut().compound_shape = true;
-        let symbols = doc.symbol_boxes();
-        let shapes =
-            || Shapes { doc: &doc, symbols: &symbols, preview: false, left: Some(MAX_SEGMENTS), uncharged: 0, limited: false, found: vec![] };
+        let (symbols, brushes) = (doc.symbol_boxes(), BrushBoxes::default());
+        let shapes = || Shapes {
+            doc: &doc,
+            symbols: &symbols,
+            brushes: &brushes,
+            preview: false,
+            left: Some(MAX_SEGMENTS),
+            uncharged: 0,
+            limited: false,
+            found: vec![],
+        };
         let (mut area, mut boxed) = (shapes(), shapes());
         area.drawn(&compound, 0);
         boxed.boxed(&row);
@@ -1215,6 +1354,25 @@ mod tests {
         canceled(|| stopped.boxed(&row));
         assert_eq!((over.uncharged, stopped.uncharged), (full + 1, 1));
         assert!(over.found.is_empty() && over.left.is_none() && stopped.left.is_none());
+    }
+
+    /// A brushed stroke with more brush art than one measurement makes counts by its width, and its outline
+    /// is limited, so that the command warns.
+    #[test]
+    fn a_brushed_outline_past_the_brush_art_limit_is_limited() {
+        use craft_geom::SubPath;
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let doc = Document::new(100.0, 100.0);
+        for (count, limited) in [(10, false), (effects::MAX_LOOKED_AT + 1, true)] {
+            let points: Vec<Point> = (0..count).map(|i| Point::new((i % 100) as f64, (i % 2) as f64)).collect();
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            let n = Node::path(NodeId(1), PathData::new(vec![SubPath::polyline(&points, false)]), look);
+            let outline = Outline::of(&doc, &n, true, true, &mut Work::new()).unwrap().unwrap();
+            assert_eq!(outline.limited, limited, "{count} anchors");
+        }
     }
 
     /// An instance that scales the strokes in its symbol's art is measured by its placed art. This

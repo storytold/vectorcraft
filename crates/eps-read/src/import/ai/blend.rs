@@ -57,13 +57,13 @@ use std::sync::Arc;
 use craft_geom::{FillRule, ParamCurve, PathData, Point, SubPath};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::blend::{
-    Lerp, blend_expand, blend_expand_within, blend_key_transforms, blend_steps, blend_steps_made, counts_by_color, depends_on_start, lies_on_a_line,
-    member_pairs_of,
+    Lerp, appearance_weight, blend_expand, blend_expand_within, blend_key_transforms, blend_steps, blend_steps_made, counts_by_color,
+    depends_on_start, lies_on_a_line, member_pairs_of, pairs_read_to_count,
 };
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec, EnvelopeKind, GradientMesh, expanded_group_with_children};
 use vectorcraft_doc::{
-    AppearanceItem, AreaOptions, CharStyle, Dash, Document, Knockout, LineCap, Node, NodeId, NodeKind, ParaStyle, PathEffect, StrokeLayer,
-    SymbolOverride, TextKind, TextObject, WrapShape,
+    Appearance, AppearanceItem, AreaOptions, CharStyle, Dash, Document, Knockout, LineCap, Node, NodeId, NodeKind, ParaStyle, PathEffect,
+    StrokeLayer, SymbolOverride, TextKind, TextObject, WrapShape,
 };
 use vectorcraft_effects::has_geometry;
 
@@ -440,7 +440,8 @@ fn record_ids(words: &[u32]) -> Option<Vec<String>> {
 /// ([`nested_cost`]) before any of them is laid out. In other blends it counts as more than one
 /// by the members and anchors past those drawn ([`paths_cost`]). Once a blend without type matches
 /// the drawn step count, it spends at least two units per drawn object, capped by the remaining
-/// budget. This pays for counting the steps even if the drawn steps cannot be compared. A budget
+/// budget. This pays for counting the steps even if the drawn steps cannot be compared. Counting the
+/// steps of keys with dense width profiles is paid for before that ([`counted_steps`]). A budget
 /// refusal charges the keys and any prepared samples once, with the same drawn-work credit as an
 /// accepted layout.
 ///
@@ -518,7 +519,7 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
         Some(spacing) => spacing,
     };
     let mut spec = BlendSpec { spacing, spine, key_anchors, even_along_curves, ..BlendSpec::default() };
-    let (steps, rounded) = steps_as_drawn(&keys, &mut spec, &mut backwards_line, &drawn)?;
+    let (steps, rounded) = counted_steps(&keys, &mut spec, &mut backwards_line, &drawn, cost, budget)?;
     // Prepare the drawn steps for comparison before sampling the key pairs.
     let Some(compared) = drawn.iter().map(|d| drawn_as(d)).collect::<Option<Vec<_>>>() else {
         *budget -= cost;
@@ -553,29 +554,43 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
     Some(NodeKind::Blend { children: keys, spec: Box::new(spec) })
 }
 
-/// Count steps that match the drawing and report whether Smooth Color spacing was rounded.
-/// If the count differs, use the available reversed line as the blend's own spine and count again.
-fn steps_as_drawn(
+/// The steps that `spec` lays out between each two of `keys`, and whether its spacing was changed to
+/// Specified Steps for them ([`rounded_steps`]). `None` when they and the keys aren't as many as are
+/// `drawn`. The orientation doesn't change how many they are. When they differ, the reversed line, if
+/// there is one, becomes the blend's own spine first and they are counted again.
+///
+/// Each count takes the pairs it prepares ([`counting_work`]) from `budget` first, whether or not the
+/// steps are as many as drawn. A count that would leave less than `cost` takes nothing and gives
+/// `None`. What an earlier count took stays taken when there is no room for the next.
+fn counted_steps(
     keys: &[Arc<Node>],
     spec: &mut BlendSpec,
     backwards_line: &mut Option<(PathData, Vec<u32>)>,
     drawn: &[Arc<Node>],
+    cost: usize,
+    budget: &mut usize,
 ) -> Option<(Vec<usize>, bool)> {
-    let count = |steps: &[usize]| steps.iter().copied().fold(keys.len(), usize::saturating_add);
-    let mut steps = blend_steps(keys, spec);
-    if count(&steps) != drawn.len()
+    let mut count = |spec: &BlendSpec| {
+        let counting = counting_work(keys, spec).div_ceil(OBJECT_WORK);
+        *budget = budget.checked_sub(counting).filter(|left| *left >= cost)?;
+        let steps = blend_steps(keys, spec);
+        let objects = steps.iter().copied().fold(keys.len(), usize::saturating_add);
+        Some((steps, objects))
+    };
+    let (mut steps, mut objects) = count(spec)?;
+    if objects != drawn.len()
         && let Some((spine, key_anchors)) = backwards_line.take()
     {
         (spec.spine, spec.key_anchors) = (Some(spine), key_anchors);
-        steps = blend_steps(keys, spec);
+        (steps, objects) = count(spec)?;
     }
-    let counted = count(&steps);
-    if counted == drawn.len() {
+    if objects == drawn.len() {
         return Some((steps, false));
     }
-    spec.spacing = rounded_steps(spec.spacing, keys, counted, drawn)?;
-    steps = blend_steps(keys, spec);
-    (count(&steps) == drawn.len()).then_some((steps, true))
+    // The steps drawn are compared as drawn, one or two more or fewer than its own.
+    spec.spacing = rounded_steps(spec.spacing, keys, objects, drawn)?;
+    let (steps, objects) = count(spec)?;
+    (objects == drawn.len()).then_some((steps, true))
 }
 
 /// The fewest steps in a pair of keys whose Smooth Color count [`rounded_steps`] lets differ.
@@ -625,7 +640,8 @@ fn laid_as_drawn(
     let mut layouts: Vec<(BlendSpec, Vec<Node>)> = Vec::with_capacity(2);
     // Every step holds the blends of the key it copies: their steps are counted, by what is in them,
     // for both layouts before any of them is laid out, as a turned step can hold another number of
-    // them. A blend without room for those of both takes nothing for them.
+    // them. A blend without room for those of both takes nothing for them but the pairs prepared to
+    // count them.
     let mut inner = 0;
     for orientation in [BlendOrientation::AlignToPage, BlendOrientation::AlignToPath] {
         let mut spec = BlendSpec { orientation, ..spec.clone() };
@@ -638,6 +654,7 @@ fn laid_as_drawn(
         laid.iter_mut().for_each(measure_type_in);
         count_laid(laid.len());
         if nested {
+            pay_for_inner_pairs(&laid, inner, budget)?;
             inner += nested_cost(&laid, budget.saturating_sub(inner))?;
         }
         layouts.push((spec, laid));
@@ -1180,6 +1197,12 @@ const ANCHOR_WORK: usize = 5;
 const RUN_WORK: usize = 100;
 /// The work of each paragraph style a text object keeps of its own paragraphs.
 const PARAGRAPH_WORK: usize = 100;
+/// How many fill and stroke rows an object holds without counting for more: its one fill and one stroke.
+const PLAIN_ROWS: usize = 2;
+/// The work of each fill or stroke row past [`PLAIN_ROWS`].
+const ROW_WORK: usize = 50;
+/// The work of each effect of an object or of a fill or stroke row, besides that of its parameters.
+const EFFECT_WORK: usize = 20;
 /// The work of each tab stop of a paragraph style.
 const TAB_WORK: usize = 10;
 /// The work of each byte of type.
@@ -1212,7 +1235,7 @@ fn text_work(t: &TextObject) -> usize {
         TextKind::Point => 0,
         TextKind::Area { frame: path } | TextKind::OnPath { path, .. } => path_work(path),
     };
-    let frame = t.type_path_paint.as_deref().map_or(0, |look| items_work(&look.items, 1));
+    let frame = t.type_path_paint.as_deref().map_or(0, |look| items_work(&look.items, 1).saturating_add(rows_work(look)));
     let parts = [t.runs.len().saturating_mul(RUN_WORK), type_bytes(t).saturating_mul(BYTE_WORK), paragraph_work(t), outline, frame];
     parts.into_iter().chain(t.runs.iter().map(|r| run_work(&r.style, 1))).fold(OBJECT_WORK, usize::saturating_add)
 }
@@ -1252,16 +1275,27 @@ fn items_work(items: &[AppearanceItem], samples: usize) -> usize {
     items.iter().map(|i| paint_work(i.paint(), samples).saturating_add(points(i))).fold(0, usize::saturating_add)
 }
 
+/// The work of the rows and effects of `look` besides that of the names and lists [`items_work`] counts:
+/// its rows past [`PLAIN_ROWS`], and its effects and those of its rows, with one for each parameter, each
+/// value in a list of one, and each byte of a name. The dashes, pen samples and brush options of its
+/// strokes count the same way ([`appearance_weight`]).
+fn rows_work(look: &Appearance) -> usize {
+    let rows = look.items.len();
+    let effects = look.items.iter().map(|i| i.effects().len()).fold(look.effects.len(), usize::saturating_add);
+    let held = appearance_weight(look).saturating_sub(rows).saturating_sub(items_work(&look.items, 1));
+    held.saturating_add(rows.saturating_sub(PLAIN_ROWS).saturating_mul(ROW_WORK)).saturating_add(effects.saturating_mul(EFFECT_WORK))
+}
+
 /// The work of the names and lists that the fill and stroke of a run of characters in style `s` hold
 /// ([`paint_work`]).
 fn run_work(s: &CharStyle, samples: usize) -> usize {
     paint_work(&s.fill, samples).saturating_add(paint_work(&s.stroke, samples))
 }
 
-/// The work of the names and lists that the fills and strokes of `n` hold, which each step keeps its own
-/// of ([`items_work`]).
+/// The work of the fills, strokes and effects of `n`, which each step keeps its own of: that of the names
+/// and lists they hold ([`items_work`]) and of the rows themselves ([`rows_work`]).
 fn look_work(n: &Node, samples: usize) -> usize {
-    items_work(&n.appearance.items, samples)
+    items_work(&n.appearance.items, samples).saturating_add(rows_work(&n.appearance))
 }
 
 /// The work of the changes that symbol instance `n` has to its symbol's art: one for each, for each
@@ -1307,7 +1341,8 @@ fn object_work(n: &Node) -> usize {
 /// The most work a step between key objects `a` and `b` takes: that of the members it draws, which
 /// [`member_pairs_of`] pairs (a member paired with several is drawn once for each), a member that
 /// doesn't pair further being the heavier of its two. For each run of a step between two text
-/// objects, the runs and bytes of both are gone through too ([`READ_BYTES`]). The points and stops of
+/// objects, the runs and bytes of both are gone through too ([`READ_BYTES`]). The rows and effects of
+/// both count, as a step can hold some of each, and the points and stops of
 /// the fills and strokes of both count as many times as a step can sample them ([`LOOK_SAMPLES`]), and
 /// those of the characters of both for each run of a step, which can lie between the runs that hold the
 /// most.
@@ -1335,6 +1370,30 @@ fn step_work(a: &Node, b: &Node) -> usize {
             (None, None) => 0,
         })
         .fold(group, usize::saturating_add)
+}
+
+/// The work of the pairs of `keys` that [`blend_steps`] reads or prepares to count the steps of a blend
+/// of them with settings `spec` ([`pairs_read_to_count`]), each as the heaviest step between the two
+/// ([`step_work`]).
+fn pairs_work(keys: &[Arc<Node>], spec: &BlendSpec) -> usize {
+    pairs_read_to_count(keys, spec).into_iter().map(|(a, b)| step_work(a, b)).fold(0, usize::saturating_add)
+}
+
+/// [`pairs_work`] of the blends in `n`, at any depth, `n` included, each as often as `times` says for
+/// the number of blends it is in, counting itself and the `around` blends that `n` is in.
+fn inner_pairs_work(n: &Node, around: usize, times: fn(usize) -> usize) -> usize {
+    let (levels, own) = match &n.kind {
+        NodeKind::Blend { children, spec } => (around + 1, pairs_work(children, spec).saturating_mul(times(around + 1))),
+        _ => (around, 0),
+    };
+    n.children().into_iter().flatten().map(|c| inner_pairs_work(c, levels, times)).fold(own, usize::saturating_add)
+}
+
+/// The work of counting the steps of a blend of `keys` with settings `spec` once, before any pair is
+/// prepared: that of the pairs prepared for it and for the blends in its keys, whose steps are counted
+/// with them.
+fn counting_work(keys: &[Arc<Node>], spec: &BlendSpec) -> usize {
+    keys.iter().map(|k| inner_pairs_work(k, 0, |_| 1)).fold(pairs_work(keys, spec), usize::saturating_add)
 }
 
 /// How many objects a blend of `keys` drawn as the steps `drawn` lays out, counted before anything
@@ -1503,6 +1562,16 @@ pub fn nested_cost(laid: &[Node], budget: usize) -> Option<usize> {
     let again = laid.iter().map(|n| object_work(n).saturating_mul(blend_levels(n).saturating_sub(1))).fold(0, usize::saturating_add);
     within(again)?;
     within(laid.iter().map(|n| InnerSteps::of(n).work).fold(again, usize::saturating_add))
+}
+
+/// Take the pairs that [`nested_cost`] prepares to count the inner steps of `laid` from `budget`: each
+/// counts twice for each blend it is in ([`InnerSteps::of`]). `None`, taking nothing, when that leaves
+/// less than `kept`.
+fn pay_for_inner_pairs(laid: &[Node], kept: usize, budget: &mut usize) -> Option<()> {
+    let twice = |levels: usize| levels.saturating_mul(2);
+    let work = laid.iter().map(|n| inner_pairs_work(n, 0, twice)).fold(0, usize::saturating_add);
+    *budget = budget.checked_sub(work.div_ceil(OBJECT_WORK)).filter(|left| *left >= kept)?;
+    Some(())
 }
 
 /// How many blends deep `n` is: 0 without one.
@@ -2229,19 +2298,13 @@ fn same_shape(a: &Node, b: &Node, marks: Marks, pairs: &Cell<usize>) -> bool {
         }
         if ways && let Some(t) = t.get(j) {
             // An area under 1 square point says nothing about the way a subpath runs.
-            let (x, y) = (filled_area(s), filled_area(t));
+            let (x, y) = (s.area(), t.area());
             let known = x.abs().min(y.abs()) > 1.0;
             same_way |= known && (x < 0.0) == (y < 0.0);
             other_way |= known && (x < 0.0) != (y < 0.0);
         }
         !(same_way && other_way)
     })
-}
-
-/// The signed area that subpath `s` fills: an open one is filled as if a line closed it.
-fn filled_area(s: &SubPath) -> f64 {
-    let ends = s.anchors.last().zip(s.anchors.first()).filter(|_| !s.closed);
-    s.area() + ends.map_or(0.0, |(end, start)| 0.5 * end.p.to_vec2().cross(start.p.to_vec2()))
 }
 
 /// Take `n` from `left`; false, with `left` as it was, when it has fewer.
@@ -4802,6 +4865,132 @@ mod tests {
         assert_eq!((result, budget, STEP_PAIRS_PREPARED.get()), (None, 2, before), "the second contour puts the steps over budget");
     }
 
+    /// `zigzag` of four anchors with a look of its own.
+    fn square_with(id: u64, x: f64, look: Appearance) -> Arc<Node> {
+        let mut n = zigzag(id, x, 4);
+        Arc::make_mut(&mut n).appearance = look.into();
+        n
+    }
+
+    /// The fill and stroke rows past two, the effects and their parameters count in every step that copies
+    /// them, in the key objects and as at least as many as a step holds: 12 fills and three effects with a
+    /// list of 200 numbers each make a square of 120 thousandths of an object one of 1,349.
+    #[test]
+    fn rows_and_effects_of_key_objects_count() {
+        let effect =
+            || vectorcraft_doc::Effect { id: "distort.roughen".into(), params: serde_json::json!({ "values": vec![0.5; 200] }), visible: true };
+        let look = |fills: usize, effects: usize| {
+            let fill = |_| AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK)));
+            Appearance { items: (0..fills).map(fill).collect(), effects: (0..effects).map(|_| effect()).collect(), ..Default::default() }
+        };
+        let own = |look: Appearance| object_work(&square_with(1, 0.0, look));
+        assert_eq!([own(look(0, 0)), own(look(2, 0)), own(look(12, 0))], [120, 120, 120 + 10 * ROW_WORK]);
+        // Each effect: itself, 15 bytes of its id, one parameter of six bytes and 200 numbers.
+        let each = EFFECT_WORK + 1 + 15 + 1 + 6 + 200;
+        assert_eq!(own(look(12, 3)), 120 + 10 * ROW_WORK + 3 * each);
+        let mut on_row = look(1, 0);
+        on_row.fill_mut().expect("a fill").effects.push(effect());
+        assert_eq!(own(on_row), 120 + each);
+        let mut type_frame = TextObject::point(Point::ZERO, "A", CharStyle::default());
+        let plain = text_work(&type_frame);
+        type_frame.type_path_paint = Some(Box::new(look(12, 3)));
+        assert_eq!(text_work(&type_frame) - plain, 10 * ROW_WORK + 3 * each);
+
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() };
+        for (a, b) in [(look(12, 3), look(12, 3)), (look(12, 0), look(4, 3))] {
+            let keys = [square_with(1, 0.0, a), square_with(2, 100.0, b)];
+            let counted = step_work(&keys[0], &keys[1]);
+            for n in blend_expand(&keys, &spec) {
+                assert!(object_work(&n) <= counted, "{} of {counted}", object_work(&n));
+            }
+        }
+        // Two layouts of two keys and three steps of 1,349 thousandths, less four times the drawn 600.
+        let keys = [square_with(1, 0.0, look(12, 3)), square_with(2, 100.0, look(12, 3))];
+        let drawn = vec![zigzag(3, 50.0, 4); 5];
+        let (mut exact, mut short) = (12, 11);
+        assert_eq!(paths_cost(&keys, &[3], &drawn, &mut exact), Some(()));
+        assert_eq!(paths_cost(&keys, &[3], &drawn, &mut short), None);
+        assert_eq!((exact, short), (0, 1));
+    }
+
+    /// A stroke of `color` with a width profile of 1,000 points, and no fill.
+    fn dense_stroke(color: Color) -> Appearance {
+        let mut look = Appearance::basic(Paint::None, Paint::solid(color), 1.0);
+        let points = (0..1_000u32).map(|i| (f64::from(i) / 999.0, 0.5 + f64::from(i % 2), 0.5)).collect();
+        look.stroke_mut().expect("a stroke").profile = Some(vectorcraft_doc::WidthProfile { points });
+        look
+    }
+
+    /// A Smooth Color blend drawn with one step more than it counts by color has its steps counted a
+    /// second time, as Specified Steps, and that count is taken from the budget too. Without room for the
+    /// second, the first stays taken.
+    #[test]
+    fn counting_the_steps_of_a_rounded_color_blend_is_paid_for_twice() {
+        let keys = [square_with(1, 0.0, dense_stroke(Color::BLACK)), square_with(2, 20.0, dense_stroke(Color::WHITE))];
+        let smooth = BlendSpec { spacing: BlendSpacing::SmoothColor, ..BlendSpec::default() };
+        let by_color = blend_steps(&keys, &smooth).iter().sum::<usize>();
+        assert!((ROUNDED_STEPS..MAX_STEPS).contains(&by_color), "{by_color}");
+        let more = by_color + 1;
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let drawn: Vec<Arc<Node>> = (0..more + 2).map(|i| square_with(3, 20.0 * i as f64 / (more + 1) as f64, look.clone())).collect();
+        let counted = |mut budget: usize| {
+            let mut spec = smooth.clone();
+            let steps = counted_steps(&keys, &mut spec, &mut None, &drawn, 10, &mut budget);
+            (steps, budget)
+        };
+        let units = |spacing: BlendSpacing| counting_work(&keys, &BlendSpec { spacing, ..BlendSpec::default() }).div_ceil(OBJECT_WORK);
+        let (first, second) = (units(BlendSpacing::SmoothColor), units(BlendSpacing::Steps(more as u32)));
+        assert!(first > 0 && second > 0, "both counts prepare the pair: {first}, {second}");
+        assert_eq!(counted(first + second + 10), (Some((vec![more], true)), 10));
+        assert_eq!(counted(first + second + 9), (None, second + 9), "no room for the second count");
+        assert_eq!(counted(first + 9), (None, first + 9), "no room for the first count");
+    }
+
+    /// Counting the steps between key objects with dense width profiles is taken from the budget before
+    /// it is done, also when the steps aren't as many as drawn. Without room for it nothing is counted.
+    #[test]
+    fn counting_the_steps_of_dense_width_profiles_is_paid_for() {
+        let (mut edit, drawn, roles) = two_keys();
+        let stroked = || dense_stroke(Color::BLACK);
+        for (key, x) in edit.children_mut().into_iter().flatten().zip([0.0, 100.0]) {
+            *key = square_with(key.id.0, x, stroked());
+        }
+        let keys: Vec<Arc<Node>> = edit.children().into_iter().flatten().take(2).cloned().collect();
+        // A key of 1,120 and 32 samples for each of the 2,000 points of both, and nothing for a pair
+        // without steps.
+        let counting = |spacing: BlendSpacing| counting_work(&keys, &BlendSpec { spacing, ..BlendSpec::default() });
+        assert_eq!([counting(BlendSpacing::Steps(3)), counting(BlendSpacing::Distance(1e6))], [1_120 + 64_000, 0]);
+        // Profiles on the groups themselves count with their plain squares.
+        let groups = [1, 2].map(|id: u64| {
+            let mut n = Node::group(NodeId(id), vec![zigzag(id * 10, 100.0 * id as f64, 4)]);
+            n.appearance = stroked().into();
+            Arc::new(n)
+        });
+        let three = BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() };
+        assert_eq!(counting_work(&groups, &three), 1_100 + 64_000 + 120);
+        let nine = Record { ids: vec!["A".into(), "B".into()], spacing: Some(BlendSpacing::Distance(10.0)), orientation: None };
+        let mut budget = 145;
+        for left in [79, 13, 13] {
+            assert!(live_blend(&edit, &drawn, &nine, &roles, &mut budget).is_none());
+            assert_eq!(budget, left);
+        }
+        // The pairs of the blends inside a step are paid for, twice, before their three steps are counted
+        // too. A deeper blend beside such a blend doesn't make its pairs count more often.
+        let blend = |id: u64, children: Vec<Arc<Node>>, spacing: BlendSpacing| {
+            Arc::new(Node::new(NodeId(id), NodeKind::Blend { children, spec: Box::new(BlendSpec { spacing, ..BlendSpec::default() }) }))
+        };
+        let dense = blend(9, keys.clone(), BlendSpacing::Steps(3));
+        let pay = |mut budget: usize, kept: usize| {
+            let paid = pay_for_inner_pairs(std::slice::from_ref(&*dense), kept, &mut budget).is_some();
+            (paid, budget)
+        };
+        assert_eq!([pay(131, 0), pay(130, 0), pay(200, 69), pay(200, 70)], [(true, 0), (false, 130), (true, 69), (false, 200)]);
+        let far = |id: u64, inner: Arc<Node>| blend(id, vec![inner, zigzag(id * 10, 60.0, 4)], BlendSpacing::Distance(1e6));
+        let deep = far(12, far(11, zigzag(7, 0.0, 4)));
+        let beside = Node::group(NodeId(8), vec![dense, deep]);
+        assert_eq!(inner_pairs_work(&beside, 0, |levels| 2 * levels), 2 * 65_120);
+    }
+
     /// Straight lines of six anchors paired with closed contours count as the ten they fold out to, so a
     /// blend that they put over the budget is refused before its keys are prepared.
     #[test]
@@ -5104,6 +5293,46 @@ mod tests {
             assert_eq!(waiting.settle(&mut doc, Some), usize::from(wrap_above));
             assert_eq!(doc.node(NodeId(11)).map(|n| matches!(n.kind, NodeKind::Blend { .. })), Some(!wrap_above));
             assert_eq!([compared, around(&mut doc)], [outlines.clone(), outlines]);
+        }
+    }
+
+    /// Area type wraps around the wrap objects above it in its top-level layer. Type above such an object or in
+    /// another layer does not, and neither does type above it in a group with options.
+    #[test]
+    fn area_type_wraps_only_around_the_objects_above_it_in_its_layer() {
+        let wrap = |mut n: Node| {
+            n.extras_mut().wrap = Some(Default::default());
+            n
+        };
+        let rect = |side| craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, side, side));
+        let square = || wrap(Node::path(NodeId(41), rect(10.0), Default::default()));
+        let text = || {
+            let mut t = TextObject::point(Point::ZERO, "Area", CharStyle::default());
+            t.kind = TextKind::Area { frame: rect(50.0) };
+            Node::new(NodeId(40), NodeKind::Text(Box::new(t)))
+        };
+        let group = |art: Vec<Node>| wrap(Node::group(NodeId(42), art.into_iter().map(Arc::new).collect()));
+        let cases = [
+            ("type below", vec![vec![text(), square()]], vec![NodeId(41)]),
+            ("type above", vec![vec![square(), text()]], vec![]),
+            ("type in the layer below", vec![vec![text()], vec![square()]], vec![]),
+            ("type below a group", vec![vec![text(), group(vec![square()])]], vec![NodeId(41), NodeId(42)]),
+            ("type above in a group", vec![vec![group(vec![square(), text()])]], vec![]),
+        ];
+        for (what, layers, wrapped) in cases {
+            let mut doc = Document::new(200.0, 100.0);
+            doc.layers = (50..)
+                .zip(layers)
+                .map(|(id, art)| {
+                    let mut layer = Node::layer(NodeId(id), "", vectorcraft_doc::LayerColor::Preset(0));
+                    layer.children_mut().unwrap().extend(art.into_iter().map(Arc::new));
+                    Arc::new(layer)
+                })
+                .collect();
+            let sources: HashSet<NodeId> = vectorcraft_doc::text::wrap_ids_with_area_type_below(&doc).collect();
+            let wraps = |id: &NodeId| doc.node(*id).is_some_and(|n| wraps_drawn(&doc, n, &sources));
+            let found: Vec<_> = [NodeId(41), NodeId(42)].into_iter().filter(wraps).collect();
+            assert_eq!(found, wrapped, "{what}");
         }
     }
 

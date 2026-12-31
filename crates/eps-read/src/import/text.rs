@@ -95,9 +95,19 @@ pub fn document_font_kept(
     version: Option<&str>,
     widths: Option<&vectorcraft_pdf::FontWidths>,
 ) -> (String, String, Option<String>, Option<String>) {
+    document_font_with_fallback(name, version, widths, name)
+}
+
+/// Resolves the full PostScript name and uses `fallback_name` when no installed face has it.
+pub(super) fn document_font_with_fallback(
+    name: &str,
+    version: Option<&str>,
+    widths: Option<&vectorcraft_pdf::FontWidths>,
+    fallback_name: &str,
+) -> (String, String, Option<String>, Option<String>) {
     match named_font(name, version, widths) {
         Some((family, style, version)) => (family, style, version, None),
-        None => fallback_font(name),
+        None => fallback_font(fallback_name),
     }
 }
 
@@ -490,11 +500,17 @@ impl Interp<'_> {
                         self.group_glyphs(start, &name);
                     }
                     None => {
-                        let ch = (&*name != ".notdef").then(|| any_char(&name).unwrap_or('\u{2022}'));
+                        let ch = if &*name == ".notdef" { None } else { any_char(&name) };
                         // In a CIDFont only named, the character is set as it is, not read through
                         // the CMap: one code, in a copy of the composite font.
                         let named = self.holding_codes(&[0], |it| {
                             let Some(mut named) = it.named_cid_font()? else { return Ok(false) };
+                            if ch.is_none() && &*name != ".notdef" {
+                                // A glyph that is left out doesn't move the point, also down a column.
+                                it.user_point()?;
+                                it.note_unnamed(&name, ch);
+                                return Ok(true);
+                            }
                             named.codes.push(0, ch.filter(|c| !c.is_control()));
                             it.show_named_cid(&named, &Spacing::Plain, Draw::Fill)?;
                             Ok(true)
@@ -1072,14 +1088,19 @@ impl Interp<'_> {
     }
 
     /// `glyphshow` of glyph `name`, which says character `ch`, in a font that isn't a Type 3 font:
-    /// the glyph of that name in the font program the file carries, else `ch` as it is.
+    /// the glyph of that name in the font program the file carries, else `ch` as it is. A name that says no
+    /// character is left out there, with a warning.
     fn show_glyph(&mut self, name: &str, ch: Option<char>) -> Res {
         self.spend(16)?;
         let carried = match self.g.font.clone() {
             Some(font) => self.embedded(&font)?.map(|data| (font, data)),
             None => None,
         };
-        let Some((font, data)) = carried else { return self.show_chars(None, vec![ch], &[0], &Spacing::Plain) };
+        let Some((font, data)) = carried else {
+            self.show_chars(None, vec![ch], &[0], &Spacing::Plain)?;
+            self.note_unnamed(name, ch);
+            return Ok(());
+        };
         let said = named_char(0, name);
         let gid = {
             let f = font.borrow();
@@ -1091,13 +1112,21 @@ impl Interp<'_> {
         self.show_chars(Some((data, vec![glyph])), vec![ch], &[0], &Spacing::Plain)
     }
 
+    /// Glyph `name`, shown by name in a font that the file only names, is left out when it says no character
+    /// (`ch`). `.notdef` gives no warning.
+    fn note_unnamed(&mut self, name: &str, ch: Option<char>) {
+        if ch.is_none() && name != ".notdef" {
+            self.note_left_out(Unsure { no_glyph: true, ..Unsure::default() }, Draw::Fill);
+        }
+    }
+
     /// [`Self::show_plain`] for codes `s` that stand for `chars`, with the glyphs of the font
     /// program the font carries, if it carries one.
     fn show_chars(&mut self, plain: Option<(Embedded, Vec<Plain>)>, chars: Vec<Option<char>>, s: &[u8], spacing: &Spacing) -> Res {
         let at = self.user_point()?;
         let (_, f1) = self.font()?;
         if let Some((data, glyphs)) = &plain
-            && glyphs.iter().any(|g| g.ch.is_none() && g.gid != 0)
+            && self.draws_glyphs_without_characters(data, glyphs)?
         {
             return self.show_type42_outlines(data, glyphs, s, spacing, at, f1);
         }
@@ -1106,11 +1135,11 @@ impl Interp<'_> {
         // glyph that font can't hold, or differs from the one it has, keeps the string as outlines.
         let kept = match &plain {
             Some((data, glyphs)) => match self.keep_file_glyphs(data, glyphs)? {
-                Some(true) => true,
-                Some(false) => return self.show_type42_outlines(data, glyphs, s, spacing, at, f1),
-                None => false,
+                KeptGlyphs::Font(kept) => Some(kept),
+                KeptGlyphs::Outlines => return self.show_type42_outlines(data, glyphs, s, spacing, at, f1),
+                KeptGlyphs::No => None,
             },
-            None => false,
+            None => None,
         };
         let mut codes = Decoded::default();
         for (c, &code) in chars.into_iter().zip(s) {
@@ -1118,37 +1147,42 @@ impl Interp<'_> {
         }
         let widths: Option<Vec<Option<f64>>> = plain.map(|(_, glyphs)| glyphs.iter().map(|g| Some(g.width)).collect());
         let made = Made { draw: Draw::Fill, shown: &mut vec![] };
-        self.show_codes(&codes, widths.as_deref().map(|of| Widths { of, kept }), spacing, false, s, made).map(drop)
+        self.show_codes(&codes, widths.as_deref().map(|of| Widths { of, kept: kept.as_deref() }), spacing, false, s, made).map(drop)
+    }
+
+    /// Whether some of `glyphs` in font program `data` stand for no character, so that only their
+    /// outlines show them. Glyph 0, which a font shows for missing characters, counts when it has an outline.
+    fn draws_glyphs_without_characters(&mut self, data: &Embedded, glyphs: &[Plain]) -> Res<bool> {
+        let mut missing = false;
+        for g in glyphs.iter().filter(|g| g.ch.is_none()) {
+            if g.gid != 0 {
+                return Ok(true);
+            }
+            missing = true;
+        }
+        Ok(missing && self.carried_glyph(data, 0, Draw::Fill)?.is_some_and(|(outline, _)| !outline.elements().is_empty()))
     }
 
     /// The glyphs of codes `glyphs` in font program `data` (the current font's) gathered for the
     /// font kept from the file for their family and style, when that family isn't installed and
-    /// the type shows: `Some(true)` gathered, `Some(false)` a character's glyph differs from the
-    /// one that font has for it, has no room there or can't be written there
-    /// ([`super::file_fonts::FileFontGlyphs::fits`]), `None` not kept (the family is available, the type draws nothing
-    /// or is drawn apart, or a glyph for a visible character has unsupported outlines or can't be read).
-    fn keep_file_glyphs(&mut self, data: &Embedded, glyphs: &[Plain]) -> Res<Option<bool>> {
+    /// the type shows. Characters whose outlines aren't supported are left out of that font, with a
+    /// warning, and show in the fallback font.
+    fn keep_file_glyphs(&mut self, data: &Embedded, glyphs: &[Plain]) -> Res<KeptGlyphs> {
         if self.g.paint.is_none() || self.g.null || self.out.apart > 0 {
-            return Ok(None);
+            return Ok(KeptGlyphs::No);
         }
         let (name, _) = self.font()?;
         let (family, style) = family_style(&name);
         let db = vectorcraft_text::FontDb::global();
         if family.is_empty() || db.find_family(&family).is_some_and(|name| db.has_installed_family(&name) || db.composite_font(&name).is_some()) {
-            return Ok(None);
-        }
-        if let Embedded::TrueType(font) = data
-            && glyphs.iter().any(|g| g.gid != 0 && g.ch.is_some_and(|ch| !ch.is_control()) && !font.drawn(g.gid))
-        {
-            self.out.warn(OTHER_OUTLINES);
-            return Ok(None);
+            return Ok(KeptGlyphs::No);
         }
         let mut held = 0;
         let file = match self.file_glyphs(data, glyphs, &mut held) {
             Ok(Some(file)) => file,
             none => {
                 self.unalloc(held);
-                return none.map(|_| None);
+                return none.map(|_| KeptGlyphs::No);
             }
         };
         let postscript = match name.split_once('+') {
@@ -1159,14 +1193,26 @@ impl Interp<'_> {
         let (ascent, descent) = metrics.unwrap_or_default();
         let info = || FileFontInfo { family: family.clone(), style: style.clone(), postscript, ascent, descent, fs_type };
         let font = self.out.file_glyphs.font(&family, &style, info);
-        if !self.out.file_glyphs.fits(font, &file) {
+        let left_out: HashSet<char> = glyphs.iter().filter(|g| !data.drawn(g.gid)).filter_map(|g| g.ch.filter(|c| !c.is_control())).collect();
+        let both = file.iter().any(|g| left_out.contains(&g.ch));
+        if both || mixed_file_clusters(glyphs, &left_out) || !self.out.file_glyphs.fits(font, &file) {
             self.unalloc(held);
-            return Ok(Some(false));
+            return Ok(KeptGlyphs::Outlines);
         }
         // Spaces alone only move the point ([`Self::show_codes`]): no type is drawn in their font.
         if file.iter().all(|g| g.ch.is_whitespace()) {
             self.unalloc(held);
-            return Ok(None);
+            return Ok(KeptGlyphs::No);
+        }
+        // Beside a font kept from the file, characters fall back to a regular or bold face, upright or
+        // italic. In another style that is not the face their widths are measured in.
+        if !left_out.is_empty() && !["Regular", "Italic", "Bold", "Bold Italic"].contains(&style.as_str()) {
+            self.unalloc(held);
+            return Ok(KeptGlyphs::No);
+        }
+        if !self.out.file_glyphs.leave_out(font, left_out) {
+            self.unalloc(held);
+            return Ok(KeptGlyphs::Outlines);
         }
         self.out.file_glyphs.restrict(font, fs_type, &file);
         for g in file {
@@ -1175,11 +1221,12 @@ impl Interp<'_> {
                 self.unalloc(bytes);
             }
         }
-        Ok(Some(true))
+        Ok(KeptGlyphs::Font(glyphs.iter().map(|g| g.ch.is_some_and(|ch| self.out.file_glyphs.has(font, ch))).collect()))
     }
 
     /// The glyphs of the characters that codes `glyphs` in font program `data` stand for, each
-    /// character and glyph once; `None` when there is none or one can't be read. `held` goes up by
+    /// character and glyph once, but for those whose outlines aren't supported, which give a warning;
+    /// `None` when there is none or one can't be read. `held` goes up by
     /// the bytes of the compact outlines, which are counted against the memory limit.
     fn file_glyphs(&mut self, data: &Embedded, glyphs: &[Plain], held: &mut usize) -> Res<Option<Vec<FileGlyph>>> {
         let mut file = vec![];
@@ -1187,6 +1234,12 @@ impl Interp<'_> {
         for g in glyphs {
             let Some(ch) = g.ch.filter(|c| !c.is_control()) else { continue };
             if !read.insert((ch, g.gid)) {
+                continue;
+            }
+            if !data.drawn(g.gid) {
+                if !ch.is_whitespace() {
+                    self.out.warn(OTHER_OUTLINES);
+                }
                 continue;
             }
             let Some((mut outline, advance)) = self.carried_glyph(data, g.gid, Draw::Fill)? else { return Ok(None) };
@@ -1221,22 +1274,22 @@ impl Interp<'_> {
         made: Made,
     ) -> Res<bool> {
         let Made { draw, shown } = made;
-        let kept = widths.is_some_and(|w| w.kept);
-        let widths = widths.map(|w| w.of);
+        let kept = widths.is_some_and(|w| w.kept.is_some());
         let at = self.user_point()?;
         let (_, f1) = self.font()?;
         let text = &codes.text;
         let xf = self.xf();
         let (mut t, layout) = self.set_placed_text(text, at, vertical)?;
-        if kept {
-            // The font kept from the file has its glyphs' widths and no kerning.
+        if kept && !widths.is_some_and(|w| w.falls_back(&codes.codes)) {
+            // The font kept from the file has its glyphs' widths and no kerning. Characters shown in
+            // the fallback font keep the Kerning of 0 their widths are measured with.
             set_kerning(&mut t, None);
         }
         // `kshow`'s procedure can change it, and the type keeps the paint it has now.
         let shading = self.g.shading.clone();
+        let paints = !self.g.paint.is_none() && !self.g.null;
         let size = t.runs.first().map_or(1.0, |r| r.style.size);
-        let kept_widths = widths.filter(|_| kept);
-        let natural = advances(text, &layout, &codes.codes, kept_widths, size);
+        let natural = advances(text, &layout, &codes.codes, widths, size);
         // Not held while `kshow`'s procedure runs.
         drop(layout);
         // Each code's move (user space) and that move in text space, along the baseline (down the
@@ -1251,7 +1304,7 @@ impl Interp<'_> {
         let start = self.out.drawn.len();
         let mut pen = at;
         for (i, &(code, n)) in codes.codes.iter().enumerate() {
-            let own = match widths.and_then(|w| w.get(i).copied().flatten()) {
+            let own = match widths.and_then(|w| w.of.get(i).copied().flatten()) {
                 Some(width) => width,
                 None => natural.get(k..k + n).map_or(0.0, |w| w.iter().sum::<f64>()) / size,
             };
@@ -1276,7 +1329,9 @@ impl Interp<'_> {
         let across = moves.iter().any(|m| m.2.abs() > size * 1e-3);
         // Nothing shows on the null device (`nulldevice`, a Type 3 glyph only measured);
         // `charpath` adds the outlines there too.
-        let mut painted = draw == Draw::Path || (!self.g.paint.is_none() && !self.g.null);
+        let mut painted = draw == Draw::Path || paints || (!self.g.paint.is_none() && !self.g.null);
+        // Codes without a character are missing where the string shows.
+        shown.extend(codes.codes.iter().enumerate().filter(|(_, (_, n))| painted && !across && *n == 0).map(|(i, _)| i..i + 1));
         // What the copy of its paint that each run of a type object has takes.
         let paint_of_run = |t: &TextObject| t.runs.first().map_or(0, |r| super::graphics::paint_bytes(&r.style.fill));
         // How many text objects this adds to the art.
@@ -1291,7 +1346,7 @@ impl Interp<'_> {
                     let visible = draw == Draw::Path || (!interp.g.paint.is_none() && !interp.g.null);
                     painted |= visible;
                     if !visible || c.trim().is_empty() {
-                        return Ok(false);
+                        return Ok(visible && n == 0);
                     }
                     let (mut t, ..) = interp.set_text_in(&c, pen, vertical)?;
                     if draw == Draw::Path {
@@ -1355,13 +1410,16 @@ impl Interp<'_> {
                         }
                         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
                         t.cached_bounds = Some(layout.bounds);
-                        let kept = kept_widths.map(|w| w.get(stretch.codes.clone()).unwrap_or_default());
-                        (t, advances(&part, &layout, own, kept, size))
+                        let widths = widths.map(|w| w.part(stretch.codes.clone()));
+                        (t, advances(&part, &layout, own, widths, size))
                     }
                     (None, None) => break,
                 };
                 let mut kept_bytes = copied;
                 let own_moves = moves.get(stretch.codes.clone()).unwrap_or_default();
+                if kept {
+                    super::file_fonts::mark(&mut t);
+                }
                 let lead = stretch.lead + track(self, &mut t, own, own_moves, &natural, size, &mut kept_bytes)?;
                 if lead != Vec2::ZERO {
                     t.xf = Affine::translate(xf * Point::new(lead.x, lead.y) - xf * Point::ZERO) * t.xf;
@@ -1371,16 +1429,11 @@ impl Interp<'_> {
                     // The path has only the outlines of the type.
                     self.unalloc(kept_bytes);
                     shown.push(stretch.codes);
+                } else if self.push_type(t, shading.clone())? {
+                    pushed += 1;
+                    shown.push(stretch.codes);
                 } else {
-                    if kept {
-                        super::file_fonts::mark(&mut t);
-                    }
-                    if self.push_type(t, shading.clone())? {
-                        pushed += 1;
-                        shown.push(stretch.codes);
-                    } else {
-                        self.unalloc(kept_bytes);
-                    }
+                    self.unalloc(kept_bytes);
                 }
             }
         }
@@ -1502,7 +1555,9 @@ impl Interp<'_> {
         let mut text = String::new();
         let mut pen = at;
         for (i, (g, &code)) in glyphs.iter().zip(s).enumerate() {
-            if let Some((outline, _)) = self.carried_glyph(data, g.gid, Draw::Fill)? {
+            if g.draws()
+                && let Some((outline, _)) = self.carried_glyph(data, g.gid, Draw::Fill)?
+            {
                 self.type42_paint(outline, pen, f1, Draw::Fill)?;
             }
             let d = spacing.advance(i, i64::from(code), f1 * Point::new(g.width, 0.0) - f1 * Point::ZERO);
@@ -1512,11 +1567,21 @@ impl Interp<'_> {
             if !(pen.x.is_finite() && pen.y.is_finite()) {
                 return ps_err("undefinedresult", "a show");
             }
-            text.push(g.ch.unwrap_or('\u{2022}'));
+            text.extend(g.ch);
         }
         self.g.cur = Some(self.xf() * pen);
-        self.group_shown(start, kerned, &text);
+        let name = self.glyph_group_name(text);
+        self.group_shown(start, kerned, &name);
         Ok(())
+    }
+
+    /// The name of a group of glyphs that show `text`: `text`, or the current font's name when no character is known.
+    fn glyph_group_name(&self, text: String) -> String {
+        if !text.trim().is_empty() {
+            return text;
+        }
+        let name = self.g.font.as_ref().and_then(|f| f.borrow().get(&Key::name("FontName")).and_then(font_name));
+        name.map_or(text, |name| name.to_string())
     }
 
     /// Glyph outline `outline` (glyph space) under font matrix `fm` at user point `at`: filled, or
@@ -1528,21 +1593,20 @@ impl Interp<'_> {
     }
 
     /// Glyph `gid` of font program `data`: its outline and advance width, in ems (y up), or `None`
-    /// when it can't be read. Unsupported TrueType outlines are empty and warn when a nonzero
-    /// glyph needs its outline.
+    /// when it can't be read. Unsupported TrueType outlines are empty and warn when a
+    /// glyph needs its outline: for a fill that puts art in the document ([`Self::paints`]), or for
+    /// the current path once that is painted, measured or used ([`GState::path_unsure`]).
     /// What reading it goes through is counted against the operation budget:
     /// a TrueType glyph's components and points before it is drawn ([`super::type42::glyph_ops`]),
     /// since its outline doesn't show the components that draw nothing, and the bytes of a Type 1
     /// glyph's charstrings after they are run. The outline's own elements are counted by
     /// [`Self::spend_outline`].
     pub(super) fn carried_glyph(&mut self, data: &Embedded, gid: u32, draw: Draw) -> Res<Option<(craft_geom::BezPath, f64)>> {
-        if let Embedded::TrueType(font) = data
-            && gid != 0
-        {
+        if let Embedded::TrueType(font) = data {
             if font.drawn(gid) {
                 self.spend(super::type42::glyph_ops(&font.data, gid, self.ops_left()))?;
-            } else if draw != Draw::No {
-                self.out.warn(OTHER_OUTLINES);
+            } else {
+                self.note_drawn(Unsure { undrawn: true, ..Unsure::default() }, draw);
             }
         }
         let glyph = data.glyph(gid);
@@ -1597,7 +1661,9 @@ impl Interp<'_> {
             let (_, f1) = self.font()?;
             let mut pen = self.user_point()?;
             for g in &glyphs {
-                if let Some((outline, _)) = self.carried_glyph(&data, g.gid, Draw::Path)? {
+                if g.draws()
+                    && let Some((outline, _)) = self.carried_glyph(&data, g.gid, Draw::Path)?
+                {
                     self.type42_paint(outline, pen, f1, Draw::Path)?;
                 }
                 pen += f1 * Point::new(g.width, 0.0) - f1 * Point::ZERO;
@@ -1606,13 +1672,19 @@ impl Interp<'_> {
             return Ok(());
         }
         let at = self.user_point()?;
-        let (t, layout, adv) = self.set_type(s, at)?;
+        let set = self.set_type(s, at)?;
+        self.outline_type(set, at)
+    }
+
+    /// The glyph outlines of type set at user point `at` ([`Self::set_text`]) added to the path, and the current
+    /// point moved past it.
+    fn outline_type(&mut self, (t, layout, moved): (TextObject, TextLayout, Vec2), at: Point) -> Res {
         for g in &layout.glyphs {
             let mut o = g.outline.clone();
             o.apply_affine(t.xf);
             self.extend_path(o)?;
         }
-        self.g.cur = Some(self.xf() * (at + adv));
+        self.g.cur = Some(self.xf() * (at + moved));
         Ok(())
     }
 }
@@ -1837,18 +1909,13 @@ struct NamedCid {
 }
 
 impl NamedCid {
-    /// Combine uncertainty for the codes in the text objects or outlines made of these, which
-    /// [`Interp::show_codes`] gives as `shown`, and for those that stand for no character. Spaces
-    /// count only when an object keeps them, because whitespace alone adds none.
+    /// Combine uncertainty for the codes [`Interp::show_codes`] gives as `shown`: those in the text
+    /// objects or outlines made of these, and those that stand for no character where they would
+    /// show. Spaces count only when an object keeps them, because whitespace alone adds none.
     fn drawn_unsure(&self, shown: &[Range<usize>]) -> Unsure {
         let mut unsure = Unsure::default();
         for codes in shown {
             unsure.include(Unsure::together(self.unsure.get(codes.clone()).unwrap_or_default()));
-        }
-        for (&(_, n), &code_unsure) in self.codes.codes.iter().zip(&self.unsure) {
-            if n == 0 {
-                unsure.include(code_unsure);
-            }
         }
         unsure
     }
@@ -1952,7 +2019,7 @@ fn missing_cid_text(glyphs: &[Mapped]) -> Option<NamedCid> {
     let mut unsure = Vec::with_capacity(glyphs.len());
     for g in glyphs {
         codes.push(g.value, g.text.iter().flat_map(|(_, t)| t.chars()));
-        unsure.push(g.unsure);
+        unsure.push(Unsure { no_font: g.text.is_none(), ..g.unsure });
     }
     Some(NamedCid { codes, font: DictRef::new(font), vertical: g.vertical, ems, unsure })
 }
@@ -2149,7 +2216,7 @@ impl Interp<'_> {
             }
         };
         let mut glyphs = Vec::with_capacity(chars.len());
-        let mut all_unsure = Unsure { near: false, unmapped: chars.iter().any(|c| c.known == Known::Not) };
+        let mut all_unsure = Unsure { unmapped: chars.iter().any(|c| c.known == Known::Not), ..Unsure::default() };
         let notdef_name: Rc<str> = Rc::from(".notdef");
         for c in chars {
             // Set below, once the font its text is in is known.
@@ -2204,7 +2271,7 @@ impl Interp<'_> {
             self.resolve_cid_notdef(&mut g, c.notdef.and_then(|(number, _)| fonts.get(number)), &notdef_name)?;
             // Text from a notdef descendant still needs the stand-in warning.
             let own_unicode = c.unicode.is_some() && matches!(&g.text, Some((None, _)));
-            g.unsure = Unsure { near: c.known == Known::Nearly && !own_unicode, unmapped: c.known == Known::Not };
+            g.unsure = Unsure { near: c.known == Known::Nearly && !own_unicode, unmapped: c.known == Known::Not, ..Unsure::default() };
             all_unsure.include(g.unsure);
             glyphs.push(g);
         }
@@ -2237,7 +2304,7 @@ impl Interp<'_> {
     /// of that name and its character collection's CID → Unicode CMap (a code it doesn't map
     /// stands for none), set as type in the font of its CIDFont's name, vertical over a vertical
     /// CMap (`WMode` 1). Control codes stand for no character. Type in a CMap VectorCraft can't
-    /// read is left out, with a warning, each of its codes moving the point one em.
+    /// read is left out, with a warning where it shows, each of its codes moving the point one em.
     /// Over other CMaps, see [`Self::missing_cid_type`].
     /// Inside a `cshow` procedure over such type, with the CIDFont current, the string must be the
     /// one byte the procedure was given, else a `rangecheck` error, and it stands for the code
@@ -2255,19 +2322,18 @@ impl Interp<'_> {
         self.spend(s.len() as u64)?;
         let (decoded, read) = match self.predefined_codes(&cmap) {
             Some(codes) => (codes.codes(s), true),
-            None => {
-                self.out.warn(UNREAD_CMAP);
-                (super::predefined_cmap::unread_codes(&cmap, s), false)
-            }
+            None => (super::predefined_cmap::unread_codes(&cmap, s), false),
         };
         let near = read && super::predefined_cmap::read_by_near(&cmap);
         let Some(mut named) = self.named_cid_font()? else { return Ok(None) };
         let mut chars = decoded.text.chars();
         for &(code, n) in &decoded.codes {
             named.codes.push(code, chars.by_ref().take(n).filter(|c| !c.is_control()));
-            // Control codes are the same characters in the stand-in.
-            let control = u8::try_from(code).is_ok_and(|b| b.is_ascii_control());
-            named.unsure.push(Unsure { near: near && !control, unmapped: false });
+            // Control codes are the same characters in the stand-in. Without one, they and a space draw nothing.
+            let byte = u8::try_from(code).ok();
+            let control = byte.is_some_and(|b| b.is_ascii_control());
+            let unread = !read && !control && byte != Some(b' ');
+            named.unsure.push(Unsure { near: near && !control, unread, ..Unsure::default() });
         }
         self.note_read(Unsure::together(&named.unsure));
         if !read {
@@ -2318,24 +2384,34 @@ impl Interp<'_> {
         {
             return Ok(None);
         }
-        if glyphs.iter().any(|g| g.text.is_none()) {
-            self.out.warn(MISSING_CID_FONT);
+        let named = missing_cid_text(&glyphs);
+        if let Some(named) = &named {
+            self.note_read(Unsure::together(&named.unsure));
         }
-        Ok(missing_cid_text(&glyphs))
+        Ok(named)
     }
 
-    /// Characters that `unsure` says may differ from the file's were read, to be shown, measured or
-    /// added to a path. The note stays only when the document has none of them
+    /// Characters that `unsure` says may differ from the file's or are left out were read, to be shown,
+    /// measured or added to a path. The notes stay only when none of them is shown
     /// ([`drop_unshown_note`]).
     fn note_read(&mut self, unsure: Unsure) {
-        if unsure != Unsure::default() {
+        if unsure.near || unsure.unmapped || unsure.unread {
             self.out.warn(UNSHOWN_CMAP);
+        }
+        if unsure.no_font || unsure.no_glyph {
+            self.out.warn(UNSHOWN_GLYPHS);
         }
     }
 
-    /// Characters that `unsure` says may differ from the file's are drawn as `draw` says. Those that
-    /// are painted are in the document. The outlines of those added to the current path are there
-    /// once the path is painted or used ([`super::graphics::GState::path_unsure`]).
+    /// Characters that `unsure` says are left out are drawn, or only measured, as `draw` says.
+    fn note_left_out(&mut self, unsure: Unsure, draw: Draw) {
+        self.note_read(unsure);
+        self.note_drawn(unsure, draw);
+    }
+
+    /// Characters that `unsure` says may differ from the file's or are left out are drawn as `draw`
+    /// says. Those that are painted are in the document, or missing from it. The outlines of those
+    /// added to the current path are there once the path is painted or used ([`super::graphics::GState::path_unsure`]).
     fn note_drawn(&mut self, unsure: Unsure, draw: Draw) {
         match draw {
             Draw::Fill if self.paints() => self.out.warn_unsure(unsure),
@@ -2440,7 +2516,7 @@ impl Interp<'_> {
         let before = std::mem::replace(&mut self.kshow_font, saved.clone());
         let mut shown = vec![];
         let made = Made { draw, shown: &mut shown };
-        let r = self.show_codes(&named.codes, widths.as_deref().map(|of| Widths { of, kept: false }), spacing, named.vertical, &kern, made);
+        let r = self.show_codes(&named.codes, widths.as_deref().map(|of| Widths { of, kept: None }), spacing, named.vertical, &kern, made);
         self.kshow_font = before;
         self.g.font = saved;
         // What was made before an error stays in the document.
@@ -2606,18 +2682,12 @@ impl Interp<'_> {
                 continue;
             }
             // A CID stands for no character (its code is only the CID's low byte).
-            let by_code = || code_char(&g.font.borrow(), g.code).unwrap_or('\u{2022}');
-            let c = if g.cid.is_some() { '\u{2022}' } else { g.name.as_deref().map_or_else(by_code, glyph_char) };
-            if c != '\u{2022}' {
-                text.push(c);
+            if g.cid.is_none() {
+                text.extend(g.name.as_deref().map_or_else(|| code_char(&g.font.borrow(), g.code), any_char));
             }
         }
-        if text.trim().is_empty()
-            && let Some(name) = self.g.font.as_ref().and_then(|f| f.borrow().get(&Key::name("FontName")).and_then(font_name))
-        {
-            text = name.to_string();
-        }
-        self.group_shown(start, kerned, &text);
+        let name = self.glyph_group_name(text);
+        self.group_shown(start, kerned, &name);
         Ok(())
     }
 
@@ -2645,7 +2715,7 @@ impl Interp<'_> {
         }
         if builds {
             let Some(glyph) = self.type3_mapped_glyph(g)? else {
-                self.out.warn(NO_NOTDEF);
+                self.note_left_out(Unsure { no_glyph: true, ..Unsure::default() }, paint);
                 return Ok(Vec2::ZERO);
             };
             return self.type3_glyph_in(&g.font, glyph, at, paint == Draw::Fill, g.outer);
@@ -2661,31 +2731,60 @@ impl Interp<'_> {
             return Ok(fm * Point::new(advance, 0.0) - fm * Point::ZERO);
         }
         if g.name.as_deref() == Some(".notdef") {
-            self.out.warn(NO_NOTDEF);
+            self.note_left_out(Unsure { no_glyph: true, ..Unsure::default() }, paint);
             return Ok(Vec2::ZERO);
         }
-        // Set as type in the descendant's font, under the composite font's matrix.
-        // `show` reads the code through the descendant's encoding.
-        let c = g.name.as_deref().map_or(char::from(g.code), |n| named_char(0, n).unwrap_or('\u{2022}'));
-        let Ok(byte) = u8::try_from(u32::from(c)) else { return Ok(Vec2::ZERO) };
+        // Set as type in the descendant's font, under the composite font's matrix: the character that the
+        // glyph name says, else the one that the descendant's encoding gives the code.
+        let said = g.name.as_deref().map(|n| named_char(0, n).or_else(|| super::symbol::char_named(n)));
+        if said == Some(None) {
+            self.note_left_out(Unsure { no_glyph: true, ..Unsure::default() }, paint);
+            return Ok(Vec2::ZERO);
+        }
         let sized = self.transformed(&g.font, g.outer)?;
         let held = font_bytes(&g.font);
         let saved = self.g.font.replace(sized);
-        let r = match paint {
-            Draw::Fill => {
-                self.g.cur = Some(self.xf() * at);
-                self.show(&[byte]).and_then(|()| self.user_point()).map(|p| p - at)
-            }
-            Draw::Path => {
-                self.g.cur = Some(self.xf() * at);
-                self.char_path(&[byte]).and_then(|()| self.user_point()).map(|p| p - at)
-            }
-            Draw::No => self.set_type(&[byte], at).map(|t| t.2),
+        let r = match said.flatten() {
+            Some(c) => self.named_glyph(c, at, paint),
+            None => self.coded_glyph(g.code, at, paint),
         };
         self.g.font = saved;
         // The copy goes with the character.
         self.unalloc(held);
         r
+    }
+
+    /// Code `code` of the current font as type at user point `at` → its width (user space).
+    fn coded_glyph(&mut self, code: u8, at: Point, paint: Draw) -> Res<Vec2> {
+        match paint {
+            Draw::Fill => {
+                self.g.cur = Some(self.xf() * at);
+                self.show(&[code])?;
+            }
+            Draw::Path => {
+                self.g.cur = Some(self.xf() * at);
+                self.char_path(&[code])?;
+            }
+            Draw::No => return self.set_type(&[code], at).map(|t| t.2),
+        }
+        Ok(self.user_point()? - at)
+    }
+
+    /// [`Self::coded_glyph`] for character `c`, which the font's encoding may have no code for.
+    fn named_glyph(&mut self, c: char, at: Point, paint: Draw) -> Res<Vec2> {
+        if paint == Draw::Fill {
+            self.g.cur = Some(self.xf() * at);
+            self.show_chars(None, vec![Some(c)], &[0], &Spacing::Plain)?;
+            return Ok(self.user_point()? - at);
+        }
+        // A control character has no glyph.
+        let text = if c.is_control() { String::new() } else { c.to_string() };
+        let set = self.set_text(&text, at)?;
+        let moved = set.2;
+        if paint == Draw::Path {
+            self.outline_type(set, at)?;
+        }
+        Ok(moved)
     }
 
     /// BuildChar can draw the notdef glyph only if the font's encoding gives it a code.
@@ -2728,8 +2827,8 @@ impl Interp<'_> {
         let (outline, w) = match glyph {
             Some(g) => g,
             None => {
-                let carried = font.borrow().contains_key(&Key::name("sfnts"));
-                self.out.warn(if carried { NO_NOTDEF } else { MISSING_CID_FONT });
+                let carried = !self.missing_cid_font(font);
+                self.note_left_out(Unsure { no_glyph: carried, no_font: !carried, ..Unsure::default() }, paint);
                 (craft_geom::BezPath::new(), em)
             }
         };
@@ -2756,6 +2855,12 @@ impl Interp<'_> {
         // Reading the font's character map (once) visits each of its mappings.
         self.spend(data.take_work())?;
         self.spend(64)?;
+        // A control code without a glyph of its own only moves the point.
+        if gid == 0 && name.is_none() && char::from(code).is_control() && &*glyph_name(&font.borrow(), code) == ".notdef" {
+            let width = data.advance(gid);
+            self.spend(data.take_work())?;
+            return Ok(Some((craft_geom::BezPath::new(), width)));
+        }
         self.carried_glyph(&data, gid, draw)
     }
 
@@ -2864,18 +2969,45 @@ impl Interp<'_> {
     }
 }
 
+/// What [`Interp::keep_file_glyphs`] did with the glyphs of a string's codes.
+enum KeptGlyphs {
+    /// The font kept from the file has them: whether it has the character of each code.
+    Font(Vec<bool>),
+    /// They are drawn as outlines: a character's glyph differs from the one that font has for it, isn't
+    /// supported while another one for it is, has no
+    /// room there or can't be written there ([`super::file_fonts::FileFontGlyphs::fits`]).
+    Outlines,
+    /// None is kept: the family is available, the type draws nothing or is drawn apart, or no
+    /// visible character has a glyph that can be read and whose outline is supported.
+    No,
+}
+
 /// The widths of the codes [`Interp::show_codes`] shows (glyph space, one unit an em), `None` for
 /// a code as wide as its characters' advances. With `kept`, the type is drawn in a font kept from
-/// the file whose glyphs are that wide (see `file_fonts`), so they are its characters' advances,
-/// not the layout's.
+/// the file (see `file_fonts`): where it says that the font has a code's character, the code's width
+/// is that character's advance, and the layout's is not. The other characters show in the fallback font.
 #[derive(Clone, Copy)]
 struct Widths<'a> {
     of: &'a [Option<f64>],
-    kept: bool,
+    kept: Option<&'a [bool]>,
+}
+
+impl Widths<'_> {
+    /// Whether the font kept from the file lacks a character of codes `codes`, each with its number of characters.
+    fn falls_back(self, codes: &[(u32, usize)]) -> bool {
+        self.kept.is_some_and(|kept| kept.iter().zip(codes).any(|(has, &(_, n))| !has && n > 0))
+    }
+
+    /// Those of the codes in `codes` alone.
+    fn part(self, codes: Range<usize>) -> Self {
+        let kept = self.kept.map(|k| k.get(codes.clone()).unwrap_or_default());
+        Self { of: self.of.get(codes).unwrap_or_default(), kept }
+    }
 }
 
 /// What [`Interp::show_codes`] makes of codes: it draws them as `draw` says and adds to `shown` the
-/// codes of each text object or outline once it is made, so they are known also when it fails later.
+/// codes of each text object or outline once it is made, so they are known also when it fails later,
+/// and each code without a character that would show.
 struct Made<'a> {
     draw: Draw,
     shown: &'a mut Vec<Range<usize>>,
@@ -2929,9 +3061,9 @@ fn tracking(extra: f64, size: f64) -> f64 {
 }
 
 /// The advance of each character of `text` in its layout `layout` (text space), at size `size`;
-/// for a code of one character among `codes`, its width in `kept` when the type is drawn in a font
-/// kept from the file ([`Widths`]).
-fn advances(text: &str, layout: &TextLayout, codes: &[(u32, usize)], kept: Option<&[Option<f64>]>, size: f64) -> Vec<f64> {
+/// for a code of one character among `codes`, its width in `widths` when that character is drawn in a
+/// font kept from the file ([`Widths`]).
+fn advances(text: &str, layout: &TextLayout, codes: &[(u32, usize)], widths: Option<Widths>, size: f64) -> Vec<f64> {
     let starts: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
     let mut natural = vec![0.0; starts.len()];
     for g in &layout.glyphs {
@@ -2939,13 +3071,14 @@ fn advances(text: &str, layout: &TextLayout, codes: &[(u32, usize)], kept: Optio
             *n += g.advance;
         }
     }
-    if let Some(widths) = kept {
+    if let Some(Widths { of, kept: Some(kept) }) = widths {
         let mut k = 0;
         for (i, &(_, n)) in codes.iter().enumerate() {
             if n == 1
+                && kept.get(i) == Some(&true)
                 && let Some(slot) = natural.get_mut(k)
             {
-                *slot = widths.get(i).copied().flatten().unwrap_or(0.0) * size;
+                *slot = of.get(i).copied().flatten().unwrap_or(0.0) * size;
             }
             k += n;
         }
@@ -2995,8 +3128,9 @@ fn track(
     };
     let mut tracks = tracks_over(natural);
     // Letters the file placed as the font kerns them keep the font's kerning, as in PDF import, when
-    // that takes less tracking than their plain widths do.
-    if !untracked(&tracks) && t.runs.iter().any(|r| r.style.kerning.is_some()) {
+    // that takes less tracking than their plain widths do. `advances` measures them in the installed or
+    // fallback font alone, not in one kept from the file.
+    if t.file_fonts.is_none() && !untracked(&tracks) && t.runs.iter().any(|r| r.style.kerning.is_some()) {
         let text = t.plain_text();
         it.spend(layout_work(text.len()))?;
         set_kerning(t, None);
@@ -3048,6 +3182,28 @@ struct Plain {
     ch: Option<char>,
     gid: u32,
     width: f64,
+}
+
+impl Plain {
+    /// Whether its glyph is drawn: a control code without a glyph of its own only moves the point.
+    fn draws(&self) -> bool {
+        self.gid != 0 || !self.ch.is_some_and(char::is_control)
+    }
+}
+
+/// Layout puts a whole grapheme cluster in the fallback font if the file's font lacks part of it.
+/// When a character has both kinds of glyph, the caller already chooses outlines.
+fn mixed_file_clusters(glyphs: &[Plain], left_out: &HashSet<char>) -> bool {
+    if left_out.is_empty() {
+        return false;
+    }
+    let text: String = glyphs.iter().filter_map(|g| g.ch.filter(|c| !c.is_control())).collect();
+    let mut start = 0;
+    vectorcraft_text::edit::cluster_starts(&text).skip(1).chain([text.len()]).any(|end| {
+        let cluster = &text[start..end];
+        start = end;
+        cluster.chars().any(|c| left_out.contains(&c)) && cluster.chars().any(|c| !left_out.contains(&c))
+    })
 }
 
 /// The glyph index `CharStrings` gives glyph name `name` in Type 42 font `f`.
@@ -3171,7 +3327,7 @@ const DECODED_BYTES: usize = 64;
 
 /// Most bytes a show operator holds for each code it sets as type, in any font: the code with its
 /// number of characters (16, twice that while the list grows), its character and glyph (up to 32),
-/// its width (16) and its move (40).
+/// its width (16), its move (40) and whether the font kept from the file has its character (1).
 const SHOWN_BYTES: usize = 128;
 
 /// The warning for type in a predefined CMap whose mappings VectorCraft doesn't have.
@@ -3185,18 +3341,30 @@ pub(super) const NEAR_CMAP: &str = "type in a CMap that VectorCraft doesn't have
 /// document as the notdef glyph.
 pub(super) const UNMAPPED_CMAP: &str = "characters in a CMap that VectorCraft doesn't have are shown as missing glyphs";
 
-/// The warning in place of [`NEAR_CMAP`] and [`UNMAPPED_CMAP`] for a file whose characters read that
-/// way are not in the document: they are only measured, say, which can move what the file draws.
+/// The warning in place of [`NEAR_CMAP`], [`UNMAPPED_CMAP`] and [`UNREAD_CMAP`] for a file that doesn't
+/// show characters read that way: they are only measured, say, which can move what the file draws.
 pub(super) const UNSHOWN_CMAP: &str =
     "type that isn't shown is in a CMap that VectorCraft doesn't have: what the file places by the size of that type may lie in other places";
 
-/// Take [`UNSHOWN_CMAP`] out of the warnings of a file, those of its page and of its editing copy,
-/// when another of them says that the document has characters that may differ from the file's.
+/// The warning in place of [`MISSING_CID_FONT`] and [`NO_NOTDEF`] for a file that doesn't show the
+/// characters without a glyph.
+pub(super) const UNSHOWN_GLYPHS: &str =
+    "type that isn't shown has characters without a glyph: what the file places by the size of that type may lie in other places";
+
+/// Take [`UNSHOWN_CMAP`] and [`UNSHOWN_GLYPHS`] out of the warnings of a file, those of its page and of
+/// its editing copy, when another of them says that shown characters may differ from the file's or are
+/// left out.
 pub(super) fn drop_unshown_note(warnings: &mut Vec<String>) {
-    if warnings.iter().any(|w| w == NEAR_CMAP || w == UNMAPPED_CMAP) {
-        warnings.retain(|w| w != UNSHOWN_CMAP);
+    for (unshown, shown) in [(UNSHOWN_CMAP, &[NEAR_CMAP, UNMAPPED_CMAP, UNREAD_CMAP][..]), (UNSHOWN_GLYPHS, &[MISSING_CID_FONT, NO_NOTDEF][..])] {
+        if warnings.iter().any(|w| shown.contains(&w.as_str())) {
+            warnings.retain(|w| w != unshown);
+        }
     }
 }
+
+/// The warnings that say the document lacks characters or glyphs the file shows, or may show other
+/// ones ([`crate::is_loss`]).
+pub(super) const LOSSES: [&str; 7] = [MISSING_CID_FONT, NO_NOTDEF, UNREAD_CMAP, NEAR_CMAP, UNMAPPED_CMAP, TOO_MANY_TABLES, OTHER_OUTLINES];
 
 /// The warning for a TrueType font in the file past [`super::type42::MAX_TABLES`].
 pub(super) const TOO_MANY_TABLES: &str =
@@ -3258,13 +3426,11 @@ fn encoding_name(encoding: Option<&Obj>, code: u8) -> Rc<str> {
         .unwrap_or_else(|| Rc::from(".notdef"))
 }
 
-/// The character glyph name `name` (at code `code`) says: a single character or `uniXXXX`; a
-/// name of the standard encoding's printable ASCII range (`hyphen`, `quotedbl`: PLRM 3rd ed.,
-/// Appendix E.6); one of the Windows-1252 names; else `None`.
+/// Decode a glyph name directly or look it up in the printable ASCII range of the standard
+/// encoding (PLRM 3rd ed., Appendix E.6) or among the Windows-1252 names at code `code`.
 pub(super) fn named_char(code: u8, name: &str) -> Option<char> {
-    match glyph_char(name) {
-        '\u{2022}' if name != "bullet" => {}
-        c => return Some(c),
+    if let Some(c) = glyph_char(name) {
+        return Some(c);
     }
     use skrifa::raw::ps::encoding::PredefinedEncoding;
     if let Some(c) = (0x20u8..0x7F).find(|c| PredefinedEncoding::Standard.name(*c) == name) {
@@ -3303,22 +3469,24 @@ fn font_bytes(font: &DictRef) -> usize {
     (entries + (entries / 7).max(1)).next_power_of_two().max(4).saturating_mul(std::mem::size_of::<(Key, Obj)>())
 }
 
-/// The character a glyph name stands for (`A`, `space`, `uni20AC`), else a bullet.
-pub(super) fn glyph_char(name: &str) -> char {
+/// The character a glyph name stands for (`A`, `space`, `uni20AC`), or `None` for a name that says no
+/// character this way.
+pub(super) fn glyph_char(name: &str) -> Option<char> {
     let mut chars = name.chars();
     if let (Some(c), None) = (chars.next(), chars.next()) {
-        return c;
+        return Some(c);
     }
     if let Some(hex) = name.strip_prefix("uni").or_else(|| name.strip_prefix('u'))
         && hex.len() <= 8
         && hex.chars().all(|c| c.is_ascii_hexdigit())
         && let Some(c) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
     {
-        return c;
+        return Some(c);
     }
     match name {
-        "space" => ' ',
-        _ => '\u{2022}',
+        "space" => Some(' '),
+        "bullet" => Some('\u{2022}'),
+        _ => None,
     }
 }
 
@@ -3352,9 +3520,9 @@ mod tests {
 
     #[test]
     fn glyph_char_rejects_plus_in_hex() {
-        assert_eq!(glyph_char("uni20AC"), '€');
-        assert_eq!(glyph_char("u1F600"), '\u{1F600}');
-        assert_eq!(glyph_char("uni+041"), '\u{2022}');
-        assert_eq!(glyph_char("u+41"), '\u{2022}');
+        assert_eq!(glyph_char("uni20AC"), Some('€'));
+        assert_eq!(glyph_char("u1F600"), Some('\u{1F600}'));
+        assert_eq!(glyph_char("uni+041"), None);
+        assert_eq!(glyph_char("u+41"), None);
     }
 }

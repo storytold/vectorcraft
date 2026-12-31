@@ -49,6 +49,22 @@ fn a_dynamic_instance_paints_one_object_its_own_way_and_stays_linked() {
     assert!(svg.to_ascii_lowercase().contains("#ff0000") || svg.contains("rgb(255,0,0)"), "{svg}");
 }
 
+/// A radial gradient given without a vector to an object selected in an instance fits that object with
+/// its aspect ratio and focal point.
+#[test]
+fn a_gradient_without_a_vector_keeps_its_aspect_and_focal_point_on_a_selected_object() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
+    let gradient = json!({"kind": "radial", "aspect": 50, "focalOffset": [0.4, -0.2]});
+    s.execute("paint.setFill", &json!({ "gradient": gradient })).unwrap();
+    let fill = node(&s, inst).extras().symbol_overrides[0].fill.clone();
+    let Some(Paint::Gradient(g)) = fill else { panic!("a gradient fill: {fill:?}") };
+    let drawn = g.resolve(Rect::new(60.0, 10.0, 100.0, 50.0));
+    assert_eq!(drawn.aspect, 0.5);
+    assert!(drawn.focal.is_some_and(|f| f.distance(craft_geom::Point::new(88.0, 28.0)) < 1e-9), "{drawn:?}");
+}
+
 #[test]
 fn static_symbols_and_bad_targets_are_refused() {
     let mut s = session();
@@ -2421,6 +2437,63 @@ fn a_replacement_in_another_symbols_art_ends_with_its_symbol() {
         }
     });
     assert_eq!(nested, ["Card"]);
+}
+
+/// The symbols that the art of symbol `base` and of its variants shows, with the number of objects in that art.
+fn shown_in_family(s: &Session, base: &str) -> Vec<(Vec<String>, usize)> {
+    let d = &s.doc().unwrap().doc;
+    let family = d.symbol_family(base);
+    let art = d.symbols.iter().filter(|sym| family.contains(&sym.name)).map(|sym| &sym.art);
+    art.map(|art| {
+        let mut shown = vec![];
+        art.walk(&mut |n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                shown.push(symbol.clone());
+            }
+        });
+        (shown, art.children().unwrap().len())
+    })
+    .collect()
+}
+
+/// A symbol that only an instance of Card shows, in place of Card's nested symbol, is in use, also while Card
+/// is edited. Deleting it then leaves the instance with Card's own nested symbol.
+#[test]
+fn a_symbol_shown_only_as_a_replacement_is_in_use_while_the_symbol_is_edited() {
+    let mut s = session();
+    let (inst, _) = card(&mut s);
+    let used = |s: &Session| ["Star", "Dot"].map(|name| crate::cmd::symbol_in_use(&s.doc().unwrap().doc, name));
+    assert_eq!(used(&s), [Some(false), Some(true)]);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    assert_eq!(used(&s), [Some(true), Some(true)]);
+    s.execute("symbol.edit", &json!({"name": "Card"})).unwrap();
+    assert_eq!(used(&s), [Some(true), Some(true)]);
+    s.execute("symbol.delete", &json!({"name": "Star"})).unwrap();
+    assert!(s.doc().unwrap().doc.symbol_edit.is_some(), "Card is still edited");
+    assert_eq!(used(&s), [None, Some(true)]);
+    assert_eq!(shown_in_family(&s, "Card"), [(vec!["Dot".to_string()], 2)]);
+}
+
+/// Delete Symbol of a symbol nested in the one being edited takes it out of that symbol and of its variants,
+/// and the variants keep their replacements.
+#[test]
+fn deleting_a_nested_symbol_while_its_symbol_is_edited_keeps_the_replacements() {
+    for (expand, objects) in [(true, 2), (false, 1)] {
+        let mut s = session();
+        card(&mut s);
+        let dot = id(&s.execute("symbol.place", &json!({"name": "Dot", "x": 30, "y": 30})).unwrap());
+        let ring = square(&mut s, 60.0);
+        let ring = id(&s.execute("symbol.new", &json!({"name": "Ring", "ids": [ring.0]})).unwrap());
+        let board = id(&s.execute("symbol.new", &json!({"name": "Board", "ids": [dot.0, ring.0], "type": "dynamic"})).unwrap());
+        s.execute("symbol.replace", &json!({"name": "Star", "ids": [board.0], "path": [0]})).unwrap();
+        let shown = |names: [&str; 2]| names.map(String::from).to_vec();
+        assert_eq!(shown_in_family(&s, "Board"), [(shown(["Dot", "Ring"]), 2), (shown(["Star", "Ring"]), 2)]);
+        s.execute("symbol.edit", &json!({"name": "Board"})).unwrap();
+        s.execute("symbol.delete", &json!({"name": "Ring", "expandInstances": expand})).unwrap();
+        assert!(s.doc().unwrap().doc.symbol_edit.is_some(), "Board is still edited");
+        let left = |name: &str| (vec![name.to_string()], objects);
+        assert_eq!(shown_in_family(&s, "Board"), [left("Dot"), left("Star")], "expand {expand}");
+    }
 }
 
 /// Break Link leaves the replacement in the plain art, and the page draws as before.

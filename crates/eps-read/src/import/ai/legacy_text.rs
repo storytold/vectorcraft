@@ -15,7 +15,8 @@
 //! encoding pairs of the current font's `TZ`, then by the file's `TE` encoding unless that `TZ`'s
 //! `useDefault` is 0, else as Windows-1252; a re-encoded font `/_name` is the font its `%AI3_BeginEncoding` or `TZ` names
 //! (else `name`). Strings in a composite font named `base-CMap` (CJK type) whose `TZ` gives no
-//! encoding pairs are decoded by that predefined CMap instead, and the font is `base`. Strings in a
+//! encoding pairs are decoded by that predefined CMap instead, and the font is `base`; characters in a
+//! CMap that can't be read are left out, with a warning. Strings in a
 //! plain Chinese system font (SimSun, MingLiU and their kin, [`chinese_font_encoding`]) whose
 //! `TZ` gives no encoding pairs and has `useDefault` 0 are in that font's own encoding, GBK or Big5.
 
@@ -37,8 +38,10 @@ use super::containers::{FRAME_TRANSPARENCY, close, keep_frame_transparency, look
 use super::{BlendMode, FLIP, GState, HashSet, Kind, Node, NodeId, Reader};
 use crate::latin;
 
-/// Most characters of type read in one file.
+/// Most characters of type read in one file, its patterns and symbols included.
 const MAX_CHARS: usize = 1 << 22;
+/// The warning when [`MAX_CHARS`] leaves characters out.
+pub(crate) const TYPE_CUT: &str = "characters of type past VectorCraft's limits were left out";
 /// Largest type size and indent read (points).
 pub const MAX_SIZE: f64 = 1e4;
 /// Most re-encoded fonts read in one file, for their names and for their encodings each.
@@ -46,6 +49,8 @@ const MAX_FONTS: usize = 4096;
 /// Most bytes read of a font's name, since each run of type in the font holds a copy of it. A
 /// PostScript name has up to 127. Longer names of re-encoded fonts stay apart ([`font_alias`]).
 const MAX_FONT_NAME: usize = 256;
+/// The warning when type is set in a font whose name is longer ([`MAX_FONT_NAME`]).
+pub(crate) const FONT_NAMES_CUT: &str = "font names longer than 256 bytes were cut short";
 /// Most tab stops read in one tab definition.
 pub const MAX_TABS: usize = 1024;
 /// Largest tab stop position read (points), as `text.tabs.set` takes it.
@@ -83,7 +88,11 @@ const LINKED_AREAS_LEFT_OUT: &str = "linked type areas past VectorCraft's limits
 /// some areas out, the art is an opacity mask's, a symbol's or a pattern's (the story flows from area
 /// to area only in the document's layers), or the group of the frames would be deeper than a document
 /// can hold.
-pub(super) const MASK_NOT_CLIPPED: &str = "some type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
+pub(super) const MASK_NOT_CLIPPED: &str =
+    "some type used as a mask in linked areas, wraparound text or a compound path, or outside the groups of a symbol or a pattern, doesn't clip";
+/// The warning when type used as a mask doesn't clip because characters of it are in a CMap that can't be read: the art
+/// shows whole rather than cut to the letters that are left.
+pub(crate) const UNREAD_MASK_NOT_CLIPPED: &str = "type used as a mask doesn't clip where its characters couldn't be read";
 /// The warning when paths in a compound path lose the opacity mask of a group they were in: they become one compound path,
 /// which has no mask for some of its paths.
 pub(crate) const PATHS_MASK_LEFT_OUT: &str = "some opacity masks of grouped paths in compound paths were left out";
@@ -112,6 +121,9 @@ const STYLES_LEFT_OUT: &str = "fonts, kerning, dashes, patterns and swatch links
 /// The warning when `Tv` changes inside a text object and a horizontal block of it doesn't open as
 /// Tate-chu-yoko: the object keeps the direction of its first character.
 const DIRECTION_CHANGE_LEFT_OUT: &str = "type that changes writing direction inside a text object opens in the direction of its first character";
+
+/// The notes for text that a definition keeps with reduced attributes or without its last characters.
+pub(super) const DEFINITION_TEXT_NOTES: [&str; 4] = [FONT_NAMES_CUT, TABS_LEFT_OUT, STYLES_LEFT_OUT, TYPE_CUT];
 /// The warning when visible East Asian type is read while a line breaking value (`TG`) is set.
 const LINE_BREAKING_LEFT_OUT: &str = "the Line Breaking setting of legacy type was left out";
 /// The warning when a visible text object has characters set with Japanese layout rules (`Xu`, `Tu`) on.
@@ -186,6 +198,8 @@ pub(super) struct LegacyText {
     past_limit: bool,
     /// The story: the characters after every text path, in file order.
     runs: Vec<TextRun>,
+    /// The story uses a font whose name is cut short.
+    uses_cut_font_name: bool,
     /// Characters of the story other than white space were painted with a pattern that isn't read.
     unread_paint: bool,
     /// The paragraphs' attributes, as they were at the first character of each, by runs of
@@ -208,6 +222,13 @@ pub(super) struct LegacyText {
     rotation_set: bool,
     /// Characters were read by a stand-in for their CMap ([`TypeState::near_cmap`]).
     near_cmap: bool,
+    /// Characters were left out, as their CMap can't be read ([`TypeState::unread_cmap`]).
+    unread_cmap: bool,
+    /// Characters were left out so, or past [`MAX_CHARS`], in any rendering mode: the letters that stay aren't the whole
+    /// mask ([`Self::unread_mask`]).
+    left_out: bool,
+    /// [`MAX_CHARS`] left characters out.
+    cut: bool,
     /// `Tv` (true: vertical) at each character of `runs`, by how many in a row have the same.
     directions: Vec<(bool, usize)>,
     /// A manual kerning value (`Tk`, `TK`) read at the start of a line, in 1/1000 em: the space
@@ -287,6 +308,35 @@ impl LegacyText {
         self.gs.set_in = set_in;
     }
 
+    /// The most text paths that become a frame or path of it: point type has none, and type on a path has one.
+    fn most_frames(&self) -> usize {
+        match self.kind {
+            0 => 0,
+            1 => usize::MAX,
+            _ => 1,
+        }
+    }
+
+    /// Does it come in as area type? Area type without a frame is point type ([`placed`]).
+    fn is_area(&self) -> bool {
+        self.kind == 1 && self.paths.iter().any(|p| p.path.is_some())
+    }
+
+    /// How many paragraph breaks go in the story before the next character.
+    fn waiting_breaks(&self) -> usize {
+        usize::from(self.pending_break.is_some())
+    }
+
+    /// Is it a mask that some of its characters were left out of? They are part of the mask in any rendering mode (§5.7).
+    fn unread_mask(&self) -> bool {
+        self.clips && self.left_out
+    }
+
+    /// Was one of its frames, or its path, painted, with a pattern that isn't read too?
+    fn paints_frame(&self) -> bool {
+        self.paths.iter().filter(|p| p.path.is_some()).take(self.most_frames()).any(|p| p.paint.is_some() || p.unread_paint)
+    }
+
     /// Put the transparency that its frames, or its path, were painted with on their fill and stroke where it isn't
     /// the text object's → whether one shows differently for it ([`FRAME_TRANSPARENCY`]). Point type has no type
     /// path to paint, and type on a path has the first one. Where no characters are painted, the text object has the
@@ -295,11 +345,7 @@ impl LegacyText {
     /// lose their fill and stroke, as they would show with the frame's transparency. With no such frame, characters at 0%
     /// keep their fill and stroke, and the text object keeps their transparency.
     fn keep_frame_transparency(&mut self) -> bool {
-        let most = match self.kind {
-            0 => 0,
-            1 => usize::MAX,
-            _ => 1,
-        };
+        let most = self.most_frames();
         let painted = || self.paths.iter().filter(|p| p.path.is_some()).take(most).filter(|p| p.paint.is_some());
         let shown = painted().find(|p| p.transparency.0 > 0.0);
         let unseen = self.painted && self.gs.opacity <= 0.0;
@@ -800,6 +846,8 @@ pub(super) struct TypeState {
     /// How many tab definitions set `para`'s tab stops: paragraphs that start at the same count
     /// start with the same stops.
     tabs_version: u64,
+    /// The active font's name is cut short.
+    font_name_cut: bool,
     /// `Tr`.
     render: i64,
     /// `Tv`: vertical writing.
@@ -833,6 +881,8 @@ pub(super) struct TypeState {
     /// That font's CMap is read by a stand-in that may give other characters
     /// ([`predefined_cmap::read_by_near`]).
     near_cmap: bool,
+    /// That font's CMap, when it is one that can't be read ([`predefined_cmap::unread_text`]).
+    unread_cmap: Option<String>,
     /// The encoding strings in that font are in, when it is a plain Chinese font
     /// ([`chinese_font_encoding`]) whose `TZ` leaves it in its own encoding.
     multibyte: Option<&'static encoding_rs::Encoding>,
@@ -864,8 +914,10 @@ impl Default for TypeState {
             font_encodings: vec![],
             paired_fonts: vec![],
             font: None,
+            font_name_cut: false,
             cmap: None,
             near_cmap: false,
+            unread_cmap: None,
             multibyte: None,
             cmaps: vec![],
             tabs: None,
@@ -876,6 +928,35 @@ impl Default for TypeState {
 }
 
 impl TypeState {
+    /// The state that the reader of a definition in this file starts with: the file's encodings, font
+    /// names and CMaps and what is counted toward its limits, lent until [`Self::take_back`], and the
+    /// default type attributes. The attributes of this state stay as they are.
+    pub(super) fn lend(&mut self) -> Self {
+        let mut lent = Self { own_file: self.own_file, ..Self::default() };
+        lent.swap_file_tables(self);
+        lent.totals = self.totals;
+        lent
+    }
+
+    /// Take back from `lent` what [`Self::lend`] lent it, with the fonts and encodings it added and
+    /// the characters it read.
+    pub(super) fn take_back(&mut self, lent: &mut Self) {
+        self.swap_file_tables(lent);
+        self.totals = lent.totals;
+    }
+
+    /// Swap what holds for all the type of a file with `other`: the encodings, the font names, the CMaps
+    /// and the count of characters.
+    fn swap_file_tables(&mut self, other: &mut Self) {
+        use std::mem::swap;
+        swap(&mut self.encoding, &mut other.encoding);
+        swap(&mut self.fonts, &mut other.fonts);
+        swap(&mut self.font_encodings, &mut other.font_encodings);
+        swap(&mut self.paired_fonts, &mut other.paired_fonts);
+        swap(&mut self.cmaps, &mut other.cmaps);
+        swap(&mut self.chars, &mut other.chars);
+    }
+
     /// Older files VectorCraft wrote hold no vertical type. In those files, `Tv` marks whether
     /// Roman characters stand upright.
     fn set_direction(&mut self, on: bool) {
@@ -953,26 +1034,38 @@ impl TypeState {
 struct FontName {
     /// The whole name, as [`font_name`] reads it.
     name: String,
-    /// A composite font's base name, as [`font_name`] reads it, and its CMap's name
-    /// ([`composite_font`]). They come from the whole name, since the CMap is at its end.
-    composite: Option<(String, String)>,
+    /// A composite font's base name, its CMap's name, and whether the base name is cut.
+    /// They come from the whole name, since the CMap is at its end ([`composite_font`]).
+    composite: Option<(String, String, bool)>,
     /// A plain Chinese system font's encoding ([`chinese_font_encoding`]), from the whole name too,
     /// since its end says which fonts have none.
     chinese: Option<&'static encoding_rs::Encoding>,
+    /// Is the whole name longer than is read?
+    full_cut: bool,
 }
 
 impl FontName {
     fn new(name: &str) -> Self {
         Self {
             name: font_name(name).to_string(),
-            composite: composite_font(name).map(|(base, cmap)| (font_name(base).to_string(), cmap.to_string())),
+            composite: composite_font(name).map(|(base, cmap)| (font_name(base).to_string(), cmap.to_string(), base.len() > MAX_FONT_NAME)),
             chinese: chinese_font_encoding(name),
+            full_cut: name.len() > MAX_FONT_NAME,
         }
+    }
+
+    /// The font of `name` in a `Tf`, a name that no `TZ` or encoding comment gives a font: the name
+    /// without the `_` a re-encoded font's name starts with, which counts toward the bytes read.
+    fn unlisted(name: &str) -> Self {
+        let whole = name.trim_start_matches('_');
+        let read = font_name(name).trim_start_matches('_');
+        let font = Self::new(whole);
+        Self { name: read.to_string(), full_cut: read.len() < whole.len(), ..font }
     }
 }
 
 /// The font name `name` as it is read: its first [`MAX_FONT_NAME`] bytes, to the end of a character.
-fn font_name(name: &str) -> &str {
+pub(crate) fn font_name(name: &str) -> &str {
     name.get(..name.floor_char_boundary(MAX_FONT_NAME)).unwrap_or(name)
 }
 
@@ -1161,11 +1254,16 @@ impl Reader<'_> {
         self.text.as_ref().is_some_and(|t| t.in_path)
     }
 
-    /// `type To`: a text object begins.
+    /// `type To`: a text object begins. Art with type isn't read as a brush's. One before it that has no `TO` is left
+    /// out, so a pattern or a symbol with it isn't whole.
     pub(super) fn begin_text(&mut self, vals: &[V], hidden: bool) {
         self.end_path_quietly();
-        if self.pattern.is_some() {
+        let unended = self.text.is_some();
+        if self.in_brush_art || (unended && self.pattern.is_some()) {
             self.unreadable("type in a pattern", false);
+        }
+        if unended {
+            self.left_out_of_symbol();
         }
         let kind = nums::<1>(vals).map_or(0, |[k]| k as i64);
         // A tab definition left open by an earlier text object (an `Xb` with no `XB`) ends here.
@@ -1214,7 +1312,7 @@ impl Reader<'_> {
         if let Some(i) = self.instance.take() {
             self.set_instance(&i);
         }
-        let (fill_paint, stroke_paint) = (self.pending_fill.take(), self.pending_stroke.take());
+        let (fill_paint, stroke_paint) = (self.pending_fill.take().and_then(Result::ok), self.pending_stroke.take().and_then(Result::ok));
         let missing = self.symbol.as_mut().map_or((false, false), |h| (std::mem::take(&mut h.missing_fill), std::mem::take(&mut h.missing_stroke)));
         self.end_path_quietly();
         if path.elements().is_empty() {
@@ -1302,21 +1400,21 @@ impl Reader<'_> {
                 if let Some(V::Name(name)) = vals.get(at) {
                     let alias = font_alias(name);
                     st.font = Some(alias.to_string());
-                    let full = st.fonts.iter().find(|(new, _)| *new == alias).map_or_else(
-                        || FontName { name: font_name(name).trim_start_matches('_').to_string(), ..FontName::new(name.trim_start_matches('_')) },
-                        |(_, old)| old.clone(),
-                    );
+                    let full = st.fonts.iter().find(|(new, _)| *new == alias).map_or_else(|| FontName::unlisted(name), |(_, old)| old.clone());
                     // A font whose `TZ` gives encoding pairs is re-encoded, which a composite font
                     // can't be; a `TZ` without pairs only names the font.
                     let reencoded = st.paired_fonts.iter().any(|new| *new == alias);
                     // Only a `TZ` with `useDefault` 0 leaves the strings in the font's own encoding:
                     // with 1, as this crate's writer gives fonts that aren't TrueType, they are in `TE`'s.
                     let own_encoding = !reencoded && st.font_encodings.iter().any(|(n, _, te)| *n == alias && !te);
-                    let (name, cmap, multibyte) = match full.composite.as_ref().filter(|_| !reencoded) {
-                        Some((base, cmap)) => (base.as_str(), st.cmap_codes(cmap), None),
-                        None => (full.name.as_str(), None, full.chinese.filter(|_| own_encoding)),
+                    let composite = full.composite.as_ref().filter(|_| !reencoded);
+                    let (name, cut, cmap, multibyte) = match composite {
+                        Some((base, cmap, cut)) => (base.as_str(), *cut, st.cmap_codes(cmap), None),
+                        None => (full.name.as_str(), full.full_cut, None, full.chinese.filter(|_| own_encoding)),
                     };
-                    st.near_cmap = !reencoded && full.composite.as_ref().is_some_and(|(_, cmap)| predefined_cmap::read_by_near(cmap));
+                    st.near_cmap = composite.is_some_and(|(_, cmap, _)| predefined_cmap::read_by_near(cmap));
+                    st.unread_cmap = composite.filter(|_| cmap.is_none()).map(|(_, cmap, _)| cmap.clone());
+                    st.font_name_cut = cut;
                     st.cmap = cmap;
                     st.multibyte = multibyte;
                     // The installed face of that PostScript name, as type from a text document
@@ -1521,7 +1619,17 @@ impl Reader<'_> {
         let Some(t) = self.text.as_mut() else { return };
         // Control codes are the same characters in the stand-in.
         t.near_cmap |= self.type_state.near_cmap && bytes.iter().any(|b| !b.is_ascii_control());
-        let decoded = self.type_state.decode(&bytes);
+        let decoded = match &self.type_state.unread_cmap {
+            Some(cmap) => {
+                let (text, left_out) = predefined_cmap::unread_text(cmap, &bytes);
+                // Render mode 3 paints nothing and doesn't make the text object a mask.
+                t.unread_cmap |= left_out && self.type_state.render != 3;
+                t.left_out |= left_out;
+                t.clips |= left_out && (4..=7).contains(&self.type_state.render);
+                text
+            }
+            None => self.type_state.decode(&bytes),
+        };
         self.add_chars(w == "TX", decoded);
     }
 
@@ -1570,6 +1678,7 @@ impl Reader<'_> {
 
     /// Characters in the current style and paint (`overflow`: read by `TX`).
     fn add_chars(&mut self, overflow: bool, decoded: String) {
+        self.note_cut_type(overflow, &decoded);
         let st = &mut self.type_state;
         let Some(t) = self.text.as_mut() else { return };
         if decoded.is_empty() {
@@ -1583,13 +1692,15 @@ impl Reader<'_> {
             }
             return;
         }
-        // As many characters as the file's allowance has left.
-        let room = MAX_CHARS.saturating_sub(st.chars);
+        // As many characters as the file's allowance has left, after the break read before them.
+        let breaks = t.waiting_breaks();
+        let room = MAX_CHARS.saturating_sub(st.chars + breaks);
         if room == 0 {
             return;
         }
         let decoded: String = decoded.chars().take(room).collect();
-        st.chars += decoded.chars().count();
+        st.chars += breaks + decoded.chars().count();
+        t.uses_cut_font_name |= st.font_name_cut;
         // A break read before these characters keeps the direction, layout rules and paragraph
         // attributes it was read with, and is the story's first character when nothing came before it.
         let brk = t.pending_break.take();
@@ -1694,6 +1805,36 @@ impl Reader<'_> {
         }
     }
 
+    /// Does the text object `t` come in? One without characters does only when its frame or path is painted, and
+    /// gets an empty run in the current style. One left out whose characters were a mask clips nothing, with a
+    /// warning.
+    fn keeps_text(&mut self, t: &mut LegacyText) -> bool {
+        if !t.runs.is_empty() {
+            return true;
+        }
+        if !t.paints_frame() {
+            if t.unread_mask() {
+                self.note_unclipped(true, t.is_area());
+            }
+            return false;
+        }
+        let style = self.type_state.style.clone();
+        t.runs.push(TextRun::new("", self.type_state.totals.kept(style, None, &mut t.styles_left_out)));
+        true
+    }
+
+    /// Type used as a mask doesn't clip, as some of its characters were left out (`unread`) or for one of the
+    /// reasons of [`Self::type_unclipped`]. As a multi-layer mask it masks nothing. `area`: it is area type.
+    fn note_unclipped(&mut self, unread: bool, area: bool) {
+        self.note_unclipped_multi_mask(area);
+        if unread {
+            self.skipped += 1;
+            self.warn_once_shown(UNREAD_MASK_NOT_CLIPPED);
+        } else {
+            self.type_unclipped();
+        }
+    }
+
     /// `TO`: the text object ends. Area type with several linked areas becomes one frame for each
     /// area, threaded in file order: the first frame holds the story, and the flow from area to
     /// area (final-form, §15.1) is laid out again. The frames are added last to first, so the
@@ -1706,7 +1847,16 @@ impl Reader<'_> {
     /// ([`LegacyText::keep_frame_transparency`]).
     pub(super) fn end_text(&mut self, hidden: bool) -> Result<(), String> {
         let Some(mut t) = self.text.take() else { return Ok(()) };
-        if t.runs.is_empty() {
+        // A copy on `%_` lines is not the type the document shows, but the art of an enabled opacity mask on them shapes
+        // what shows, and a pattern's art is written on them.
+        let shows = !(t.hidden || hidden) || self.in_mask() || self.pattern.is_some();
+        if t.unread_cmap && shows {
+            self.warn_once_shown(super::super::super::text::UNREAD_CMAP);
+        }
+        if t.cut && shows {
+            self.warn_once_shown(TYPE_CUT);
+        }
+        if !self.keeps_text(&mut t) {
             return Ok(());
         }
         let frame_differs = t.keep_frame_transparency();
@@ -1742,9 +1892,7 @@ impl Reader<'_> {
         if direction_left_out {
             self.warn(DIRECTION_CHANGE_LEFT_OUT);
         }
-        // A copy on `%_` lines is not the type the document shows, but the art of an enabled opacity mask on them shapes
-        // what shows.
-        if !(t.hidden || hidden) || self.in_mask() {
+        if shows {
             let line_breaking = self.type_state.line_breaking
                 && t.runs.iter().any(|run| (t.clips || run_paints(run)) && run.text.chars().any(vectorcraft_text::is_east_asian_character));
             let notes = [
@@ -1757,7 +1905,7 @@ impl Reader<'_> {
                 self.warn_once_shown(note);
             }
             if t.near_cmap {
-                self.warn(super::super::super::text::NEAR_CMAP);
+                self.warn_once_shown(super::super::super::text::NEAR_CMAP);
             }
         }
         // A story that ends with a paragraph break has an empty last paragraph, which no character
@@ -1811,13 +1959,12 @@ impl Reader<'_> {
             node.knockout_shape = t.gs.knockout_shape;
             nodes.push((node, unread));
         }
-        if t.tabs_left_out {
-            self.warn(TABS_LEFT_OUT);
-        }
-        if t.styles_left_out {
-            self.warn(STYLES_LEFT_OUT);
+        let notes = [(t.tabs_left_out, TABS_LEFT_OUT), (t.styles_left_out, STYLES_LEFT_OUT), (t.uses_cut_font_name, FONT_NAMES_CUT)];
+        for (_, note) in notes.into_iter().filter(|(applies, _)| *applies) {
+            self.warn(note);
         }
         let frames: Vec<NodeId> = nodes.iter().map(|(n, _)| n.id).collect();
+        self.no_linked_type_in_tile(frames.len() > 1 || areas_left_out);
         // Type used as a mask clips the objects of its clipping group, as a `W` path does. The frames
         // of linked areas are one mask: they become one clipping path when the container around them
         // closes ([`Reader::group_linked_type`]). The art of opacity masks, symbols and patterns is
@@ -1829,9 +1976,12 @@ impl Reader<'_> {
         let mut around = self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Clip | Kind::Mask | Kind::Layer(_)));
         let in_compound = around.any(|f| matches!(f.kind, Kind::Compound));
         let one_clip = frames.len() == 1 || !(self.in_mask() || self.symbol.is_some() || self.pattern.is_some());
-        let clips = t.clips && one_clip && !areas_left_out && (!in_compound || self.in_plain_compound());
+        // Right in the art of a symbol or a pattern, outside its groups, type clips only as a mask over several layers.
+        let has_place = self.defines_multi_mask() || !self.right_in_definition();
+        let can_clip = one_clip && !areas_left_out && has_place && (!in_compound || self.in_plain_compound());
+        let clips = t.clips && !t.unread_mask() && can_clip;
         if t.clips && !clips {
-            self.type_unclipped();
+            self.note_unclipped(t.unread_mask(), t.is_area());
         }
         if clips && let [first, _, ..] = frames.as_slice() {
             self.linked_clips.extend(frames.iter().map(|id| (*id, *first)));
@@ -1863,6 +2013,33 @@ impl Reader<'_> {
             self.doc.text_threads.push(frames);
         }
         Ok(())
+    }
+
+    /// Mark a pattern's tile as not read when a text object just read in it has `linked` areas: their
+    /// frames would be threaded, and type in a tile has no threads.
+    fn no_linked_type_in_tile(&mut self, linked: bool) {
+        if linked && self.pattern.is_some() {
+            self.unreadable("type in a pattern", false);
+        }
+    }
+
+    /// Note that the characters `decoded` of the text object being read are more than the file may still have
+    /// ([`MAX_CHARS`]), after the break that waits for them. A pattern's tile is then not read, as it would repeat a part of
+    /// its type. A paragraph break alone in `overflow` text ends the story and isn't one of its characters.
+    fn note_cut_type(&mut self, overflow: bool, decoded: &str) {
+        let Some(t) = self.text.as_mut() else { return };
+        let room = MAX_CHARS.saturating_sub(self.type_state.chars + t.waiting_breaks());
+        let ends_story = overflow && decoded == "\n";
+        if ends_story || decoded.chars().count() <= room {
+            return;
+        }
+        if self.pattern.is_some() {
+            self.unreadable("type in a pattern", false);
+        } else {
+            t.cut = true;
+            t.left_out = true;
+            t.clips |= (4..=7).contains(&self.type_state.render);
+        }
     }
 
     /// The frames after the first of the threaded text object just read, whose first frame is the last
@@ -1959,6 +2136,73 @@ mod tests {
     /// The runs of [`MIXED`] with its block marked, and without.
     fn mixed_runs() -> (Marks, Marks) {
         (vec![("A".into(), false), ("1".into(), true), ("B".into(), false)], vec![("A1B".into(), false)])
+    }
+
+    /// The reader of a definition has the file's font names and goes on from its count of characters,
+    /// with the default attributes. Both come back with what it added, and the file's attributes stay.
+    #[test]
+    fn a_definition_borrows_the_fonts_and_the_count_of_characters() {
+        let mut file = TypeState { chars: 5, render: 1, ..TypeState::default() };
+        file.font_names("_A", "Arial");
+        let mut lent = file.lend();
+        assert_eq!((lent.chars, lent.fonts.len(), lent.render), (5, 1, 0));
+        lent.chars = 9;
+        lent.font_names("_B", "Courier");
+        file.take_back(&mut lent);
+        assert_eq!((file.chars, file.fonts.len(), file.render), (9, 2, 1));
+    }
+
+    /// A tile whose type has more characters than the file may still have isn't read. The paragraph break that
+    /// ends a story as overflow text takes no room.
+    #[test]
+    fn a_tile_whose_type_would_be_cut_is_not_read() {
+        for (left, overflow, text, unread) in [(2, false, "Hi", 0), (1, false, "Hi", 1), (0, true, "\n", 0), (0, true, "H", 1)] {
+            let mut reader = Reader::new(b"");
+            reader.pattern = Some(super::super::types::PatternHead::default());
+            reader.type_state.chars = MAX_CHARS - left;
+            reader.begin_text(&[V::Num(0.0)], false);
+            reader.add_chars(overflow, text.to_string());
+            assert_eq!(reader.unsupported.len(), unread, "{text:?} in room for {left}");
+        }
+    }
+
+    /// A paragraph break read as overflow text takes room once characters follow it in the story, and those that
+    /// have no room after it are left out, with a warning.
+    #[test]
+    fn a_break_between_characters_counts_toward_the_allowance() {
+        for (left, story, warnings) in [(3, "A\nB", vec![]), (2, "A", vec![TYPE_CUT])] {
+            let mut reader = Reader::new(b"");
+            reader.open(Kind::Group, false).expect("open");
+            reader.type_state.chars = MAX_CHARS - left;
+            reader.begin_text(&[V::Num(0.0)], false);
+            for (overflow, text) in [(false, "A"), (true, "\n"), (false, "B")] {
+                reader.add_chars(overflow, text.to_string());
+            }
+            reader.end_text(false).expect("within the limits");
+            let NodeKind::Text(text) = &reader.frames[0].children[0].kind else { panic!("type") };
+            assert_eq!(text.plain_text(), story, "{left}");
+            assert_eq!(reader.type_state.chars, MAX_CHARS - left + story.len(), "{left}");
+            assert_eq!(reader.warnings, warnings, "{left}");
+        }
+    }
+
+    /// Type used as a mask that is cut at the allowance clips nothing, with a warning, also when none of its
+    /// characters have room. The letters that stay aren't the whole mask.
+    #[test]
+    fn a_mask_cut_at_the_allowance_does_not_clip() {
+        let cut = vec![TYPE_CUT, UNREAD_MASK_NOT_CLIPPED];
+        for (left, texts, clips, warnings) in [(3, 1, 1, vec![]), (2, 1, 0, cut.clone()), (0, 0, 0, cut)] {
+            let mut reader = Reader::new(b"");
+            reader.open(Kind::Group, false).expect("open");
+            reader.type_state.chars = MAX_CHARS - left;
+            reader.type_state.render = 7;
+            reader.begin_text(&[V::Num(0.0)], false);
+            reader.add_chars(false, "ABC".to_string());
+            reader.end_text(false).expect("within the limits");
+            let group = &reader.frames[0];
+            assert_eq!((group.children.len(), group.clips.len()), (texts, clips), "{left}");
+            assert_eq!(reader.warnings, warnings, "{left}");
+        }
     }
 
     /// The most horizontal blocks marked in a file counts those of all its text objects.

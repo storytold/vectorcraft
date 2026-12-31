@@ -1039,7 +1039,7 @@ impl FillDraft {
         match self {
             Self::Solid(ramp) => *ramp,
             // Applying the last gradient fits it to each object, discarding its old placement.
-            Self::Mixed => GradientPaint { geom: None, freeform: None, ..app.session.last_gradient.clone() },
+            Self::Mixed => GradientPaint { geom: None, shape: None, freeform: None, ..app.session.last_gradient.clone() },
         }
     }
 }
@@ -1224,7 +1224,7 @@ pub(crate) fn reset_to_linear_white_black(app: &mut VectorcraftApp) {
 
 /// Save the gradient as a swatch; its stops keep their color models.
 fn save_to_swatches(app: &mut VectorcraftApp, g: &GradientPaint) -> Result<(), String> {
-    app.run("swatch.new", super::swatch_paint_params(&Paint::Gradient(Box::new(g.clone())))).map(drop)
+    app.run("swatch.new", super::stored_paint_params(&Paint::Gradient(Box::new(g.clone())))).map(drop)
 }
 
 /// The document's gradient swatches (groups included): name and gradient.
@@ -1493,7 +1493,7 @@ fn number_presets(values: &[f64], unit: &str) -> Vec<Entry<NumberPick>> {
 
 /// The Angle field with its icon, dimmed for freeform gradients or while the gradient follows a stroke.
 fn angle_field(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, placed: bool, draft: Option<&GradientPaint>) {
-    Icon::new(IconSpec::svg(IconId::new("rotate-ccw"))).tooltip(tl!("Angle")).enabled(placed).show(ui);
+    Icon::new(IconSpec::svg(IconId::new("dc-angle"))).tooltip(tl!("Angle")).enabled(placed).show(ui);
     let angle = g.geom.map_or(g.angle, |x| x.angle_deg());
     let presets = number_presets(&ANGLE_PRESETS, "°");
     let field = NumberField::new(tl!("Angle"), Bind::given(Some((angle * 10.0).round() / 10.0)))
@@ -1516,8 +1516,9 @@ fn aspect_field(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, placed
     Row::new().show(ui, |ui, _| {
         Icon::new(IconSpec::svg(IconId::new("scaling"))).tooltip(tl!("Aspect Ratio")).enabled(radial).show(ui);
         // A mirrored conic's negative aspect shows as its size; an edit keeps the mirror.
-        let mirror = g.geom.map_or(1.0, |x| if x.is_mirrored() && kind == GradientKind::Conic { -1.0 } else { 1.0 });
-        let asp = g.geom.map_or(100.0, |x| (x.aspect.abs() * 1000.0).round() / 10.0);
+        let shape = g.geom.or(g.shape);
+        let mirror = shape.map_or(1.0, |x| if x.is_mirrored() && kind == GradientKind::Conic { -1.0 } else { 1.0 });
+        let asp = shape.map_or(100.0, |x| (x.aspect.abs() * 1000.0).round() / 10.0);
         let presets = number_presets(&ASPECT_PRESETS, "%");
         let field = NumberField::new(tl!("Aspect Ratio"), Bind::given(Some(asp)))
             .unit("%")

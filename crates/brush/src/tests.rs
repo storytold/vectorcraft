@@ -4072,13 +4072,13 @@ fn materialized_brush_stamp_keeps_symbols_beyond_structural_depth() {
     let mut used = 0;
     let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
     budget.depth_limit = 1;
-    materialize_brush_symbols(&mut limited, &doc, &plate, &mut budget, 0);
+    materialize_brush_symbols(&mut limited, &doc, &plate, &mut budget, true, 0);
     assert!(limited.visible && !limited.children().unwrap()[0].visible);
     assert!(budget.left_out);
 
     let mut used = 0;
     let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
-    materialize_brush_symbols(&mut stamp, &doc, &plate, &mut budget, 0);
+    materialize_brush_symbols(&mut stamp, &doc, &plate, &mut budget, true, 0);
     assert!(!budget.left_out);
 
     let mut art = &stamp;
@@ -4103,7 +4103,7 @@ fn materialized_brush_symbols_leave_out_an_instances_pathfinder_effect() {
     }
     let mut used = 0;
     let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
-    materialize_brush_symbols(&mut stamp, &doc, &plate, &mut budget, 0);
+    materialize_brush_symbols(&mut stamp, &doc, &plate, &mut budget, true, 0);
     assert!(matches!(stamp.kind, NodeKind::Group { .. }));
     assert_eq!(stamp.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
 }
@@ -4881,6 +4881,31 @@ fn a_drawn_tile_has_no_instance_that_draws_with_a_brush() {
     assert!(drawn_tile(&doc, &tile).is_none(), "a tile at no opacity");
 }
 
+/// [`TileColors`] gives brush art the colors its pieces have: those of the stroke's own colorization, and
+/// with brightness jitter the darkest that a copy can have.
+#[test]
+fn tile_colors_follow_the_stroke_and_its_brush_settings() {
+    let brush = |colorization, brightness_jitter| {
+        let scatter = Scatter { art: rect_art(4.0, 4.0), colorization, brightness_jitter, ..Default::default() };
+        Brush { name: "s".into(), kind: BrushKind::Scatter(scatter) }
+    };
+    let white = StrokeLayer::new(Paint::solid(Color::gray(0.0)), 1.0);
+    let fill = |brush: &Brush, stroke: &StrokeLayer| {
+        TileColors::of(brush, stroke).map(|colors| {
+            let mut tile = rect_art(4.0, 4.0);
+            colors.apply(&mut tile);
+            tile.appearance.fill_paint()
+        })
+    };
+    let (keeps, tints) = (brush(Colorization::None, 0.0), brush(Colorization::Tints, 0.0));
+    assert_eq!(fill(&keeps, &white), None, "the art keeps its black");
+    assert_eq!(fill(&tints, &white), Some(Paint::solid(Color::gray(0.0))));
+    let mut own = white.clone();
+    own.brush_options = json!({"colorization": {"method": "tints"}}).as_object().unwrap().clone();
+    assert_eq!(fill(&keeps, &own), Some(Paint::solid(Color::gray(0.0))), "the stroke's own setting");
+    assert_eq!(fill(&brush(Colorization::Tints, 25.0), &white), Some(Paint::solid(Color::gray(0.25))), "the darkest copy");
+}
+
 #[test]
 fn clipped_text_frame_paints_participate_in_brush_overprint() {
     use vectorcraft_doc::{BrushPlate, TextKind, TextObject, overprint::DiscardWhite};
@@ -5442,6 +5467,63 @@ fn rebased_scatter_uses_the_source_path_at_a_seed_rounding_boundary() {
         let expected = original.geometric_bounds().unwrap().center() - origin;
         assert!(rebased.geometric_bounds().unwrap().center().distance(expected) < 1e-7, "each stamp keeps its random offset");
     }
+}
+
+/// Random values and a proportional brush's length come from the path in its placed file: a file that
+/// was moved, turned and enlarged shows the art it has in the file, transformed.
+#[test]
+fn the_art_of_a_placed_files_brush_is_made_in_the_file_and_then_placed() {
+    let doc = Document::new(100.0, 100.0);
+    let mut scatter = scatter_brush(150.0);
+    let BrushKind::Scatter(s) = &mut scatter.kind else { panic!("scatter brush") };
+    s.scatter = (-100.0, 100.0);
+    // The random values start from the coordinates in steps of 1/64 pt, and this one is between two.
+    let source = line(1.0 / 128.0, 5.0, 203.0, 5.0);
+    let placed = Affine::translate((40.0, 1.0 / 97.0)) * craft_geom::rotate_deg(90.0) * Affine::scale(2.0);
+    // The placement scales the stroke's weight with the art.
+    let moved = StrokeLayer { brush_placement: Some("a file".into()), brush_space: Some(Box::new(placed)), ..stroke(2.0) };
+    for (brush, copies) in [(scatter, 14), (art_brush(rect_art(100.0, 4.0), ArtScale::Proportional), 1)] {
+        let own = stroke_pieces(&doc, &brush, &source, &stroke(1.0));
+        let shown = stroke_pieces(&doc, &brush, &(placed * &source), &moved);
+        assert!(own.len().abs_diff(copies) <= 1, "{}: {} pieces", brush.name, own.len());
+        assert_eq!(shown.len(), own.len(), "{}", brush.name);
+        for (own, shown) in own.iter().zip(&shown) {
+            let want = placed.transform_rect_bbox(own.geometric_bounds().unwrap());
+            let got = shown.geometric_bounds().unwrap();
+            assert!(near(got.x0, want.x0, 1e-6) && near(got.y0, want.y0, 1e-6), "{}: {got:?}, not {want:?}", brush.name);
+            assert!(near(got.x1, want.x1, 1e-6) && near(got.y1, want.y1, 1e-6), "{}: {got:?}, not {want:?}", brush.name);
+        }
+    }
+}
+
+/// Whether a Scatter brush places a copy, and how far random values reach, are those of the path in its
+/// placed file: a stretch along the path does not make room for a copy, and it takes the art farther.
+#[test]
+fn a_placed_files_scatter_copies_and_random_reach_are_those_of_its_file() {
+    let moved = |placed: Affine| {
+        let weight = placed.determinant().abs().sqrt();
+        StrokeLayer { brush_placement: Some("a file".into()), brush_space: Some(Box::new(placed)), ..stroke(weight) }
+    };
+    let [longer, shorter] = [4.0, 0.25].map(|along| Affine::scale_non_uniform(along, 1.0));
+
+    let mut sparse = scatter_brush(10_000.0);
+    let BrushKind::Scatter(s) = &mut sparse.kind else { panic!("scatter brush") };
+    s.modes = Some([Variation::Fixed; 4]);
+    let width = scatter_art_width(s).unwrap();
+    let first_copy = 50.0 * width;
+    for (length, placed, fits) in [(0.9 * first_copy, longer, false), (1.1 * first_copy, shorter, true)] {
+        let path = line(0.0, 0.0, length, 0.0);
+        assert_eq!(scatter_places_copy(&sparse, width, &path, &stroke(1.0)), fits, "in the file");
+        assert_eq!(scatter_places_copy(&sparse, width, &(placed * &path), &moved(placed)), fits, "placed");
+    }
+
+    // Half of the largest nib, 14 pt across, four times as far.
+    let varied = Calligraphic { size: 10.0, variation: [0.0, 0.0, 4.0], ..Default::default() };
+    let varied = Brush { name: "Varied".into(), kind: BrushKind::Calligraphic(varied) };
+    let reach = |path: &BezPath, stroke: &StrokeLayer| random_reach(&varied, path, stroke, Node::visual_bounds).unwrap();
+    let path = line(0.0, 0.0, 100.0, 0.0);
+    assert!(near(reach(&path, &stroke(1.0)), 7.0, 1e-9));
+    assert!(near(reach(&(longer * &path), &moved(longer)), 28.0, 1e-6));
 }
 
 /// [`draw_count`] never counts fewer anchors than a Calligraphic brush draws, and says so before
@@ -6893,6 +6975,27 @@ fn contours_drawn_one_by_one_have_the_random_values_of_the_whole_path() {
     }
 }
 
+/// A nib of random size on a stroke with a width profile stays within `random_reach`, also when the profile
+/// is wider on one side, and a profile that the brush does not use changes nothing.
+#[test]
+fn random_reach_holds_a_nib_that_a_width_profile_widens() {
+    let doc = Document::new(300.0, 100.0);
+    let mut nib = calli(0.0, 100.0, 40.0);
+    let BrushKind::Calligraphic(c) = &mut nib.kind else { panic!("calligraphic brush") };
+    c.variation = [0.0, 0.0, 1.0];
+    let path = line(0.0, 0.0, 100.0, 0.0);
+    let reach = |stroke: &StrokeLayer| random_reach(&nib, &path, stroke, Node::visual_bounds).unwrap();
+    for ((left, right), used, want) in [((2.0, 2.0), true, 41.0), ((3.0, 0.0), true, 61.5), ((0.0, 3.0), true, 61.5), ((2.0, 2.0), false, 20.5)] {
+        let mut s = stroke(1.0);
+        s.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, left, right), (1.0, left, right)] });
+        s.brush_uses_width_profile = used;
+        assert!((reach(&s) - want).abs() < 1e-9, "{left} {right} {used}: {}", reach(&s));
+        let b = bounds(&stroke_pieces(&doc, &nib, &path, &s));
+        let past = b.y1.max(-b.y0);
+        assert!(past <= reach(&s) + 1e-6 && past > want * 0.9, "{left} {right} {used}: {past}");
+    }
+}
+
 /// Wherever a path lies, and so whatever random values its stroke draws, the brush art stays within
 /// `random_reach` of the path. Brushes without random values have none.
 #[test]
@@ -7183,6 +7286,11 @@ fn drawn_art_is_the_tiles_that_the_path_takes() {
             let pieces = art_colors(&stroke_pieces(&doc, &brush, path, &stroke(1.0)));
             let seen: Vec<usize> = (0..5).filter(|i| pieces.iter().any(|c| c.to_hex() == colors[*i].to_hex())).collect();
             assert_eq!(drawn, seen, "{what}");
+            // The path as a placed file that is reflected shows it, where its turns go the other way.
+            let flip = Affine::scale_non_uniform(-1.0, 1.0);
+            let placed = StrokeLayer { brush_placement: Some("a file".into()), brush_space: Some(Box::new(flip)), ..stroke(1.0) };
+            let shown: Vec<usize> = brush.drawn_art(&n, &placed, || Some(flip * path)).into_iter().map(|(i, _)| i).collect();
+            assert_eq!(shown, seen, "{what}, reflected with its file");
             assert_eq!(brush.drawn_art(&n, &stroke(1.0), || None), brush.numbered_art(), "{what}, without a path");
             n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.zigZag".into(), params: json!({}), visible: true });
             assert_eq!(numbers(&n).len(), brush.numbered_art().len(), "{what}, with an effect");

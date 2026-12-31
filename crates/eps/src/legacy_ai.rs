@@ -141,6 +141,7 @@ pub const TITLE_AND_COLOR_NAMES: &str =
     "characters outside Windows Latin-1 in the title and in spot color and gradient names are written as ? (legacy .ai files can't hold them)";
 pub const NAMES: &str = "object names are left out (legacy .ai files name only layers)";
 const PATTERNS: &str = "pattern fills are written as their tiles, clipped to the shape";
+const TILES_KNOCK_OUT: &str = "some objects in overprinting pattern tiles knock out, including objects over another color, images, live art and art that can blend with what is below the fill. Overprint settings are kept for the art of tiles of more than 512 fills, strokes and runs of type";
 const FREEFORM: &str = "freeform gradients are written as their average colour";
 const CONIC: &str = "conic gradients are written as solid wedges clipped to the shape (legacy .ai files have no conic gradient)";
 const DIAMOND: &str = "diamond gradients are written as four linear gradients clipped to the shape (legacy .ai files have no diamond gradient)";
@@ -209,6 +210,8 @@ pub struct LegacyAiOutput {
     pub warnings: Vec<String>,
     /// Notes on what the options asked for: hidden objects left out or written visible.
     pub setting_notes: Vec<String>,
+    /// How the type was written.
+    pub written_type: vectorcraft_text::WrittenType,
 }
 
 /// Whether image node `n` of `doc` is written as a 1-bit image mask in its colorize color
@@ -375,6 +378,9 @@ fn bake_written(doc: &Document, hidden: HiddenObjects) -> Prepared {
     let mut prepared = doc.clone();
     // The symbols whose hidden objects are written, and the symbol that each copy among them is of.
     let (in_hidden, copies) = if hidden == HiddenObjects::Omit { split_symbols(doc, &mut prepared) } else { Default::default() };
+    // The type is laid out by all of the art of the symbols in it.
+    let whole = prepared.clone();
+    prepared.keep_inline_sizes_of(&whole);
     let sampled = symbols_sampled(&prepared);
     let unsampled = prepared.symbols.iter_mut().filter(|s| !sampled.contains(&s.name));
     prepared.layers.iter_mut().chain(unsampled.map(|s| &mut s.art)).for_each(empty_masks);
@@ -1045,7 +1051,7 @@ fn add_runs(n: &Node, sketched: &Sketched, left_out: LeftOut, runs: &mut Vec<boo
             }
             let paints = |items: &[AppearanceItem]| items.iter().any(|i| i.visible() && !i.paint().is_none());
             let (below, above) = n.appearance.split_contents();
-            let clip_paint = clip.map(|clip| clip.clip_paint());
+            let clip_paint = clip.map(|clip| vectorcraft_effects::shown_clip_paint(clip));
             if paints(below) || clip_paint.as_ref().is_some_and(|p| p.background.is_some() || p.fill.is_some()) {
                 add(runs, &[false]);
             }
@@ -1069,7 +1075,7 @@ fn without_paint(clip: &Node) -> Option<Node> {
     if bare.appearance.effects.is_empty() && bare.appearance.items.iter().all(|i| i.effects().is_empty()) {
         bare.appearance.items.clear();
     }
-    let paint = bare.clip_paint();
+    let paint = vectorcraft_effects::shown_clip_paint(&bare);
     (paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none()).then_some(bare)
 }
 
@@ -1276,7 +1282,7 @@ fn loses_appearance(n: &Node, sketched: &Sketched, whole: bool, omit: bool, clip
             // The fills and strokes of a clipping group draw in the region it clips to, whatever it holds.
             let region_paints = clip.is_some() && paints();
             let clip_paints = || {
-                let paint = clip.filter(|clip| clip.opacity > 0.0).map(|clip| clip.clip_paint());
+                let paint = clip.filter(|clip| clip.opacity > 0.0).map(|clip| vectorcraft_effects::shown_clip_paint(clip));
                 paint.is_some_and(|p| p.background.is_some() || p.fill.is_some() || p.stroke.is_some())
             };
             (effects || paints() || n.is_compound_shape())
@@ -1366,7 +1372,7 @@ fn loses_hidden_symbol_art<'a>(doc: &'a Document, source: &Document, roots: Vec<
     }
     let (mut cut, mut reshaped) = (vec![], vec![]);
     for root in roots {
-        expanding_instances(root, omit, false, &mut cut, &mut reshaped);
+        expanding_instances(root, omit, (false, false), &mut cut, &mut reshaped);
     }
     let cut = symbols_shown(doc, cut, Some(true));
     let reshaped = if own_geometry { symbols_shown(doc, reshaped, Some(omit)) } else { HashSet::new() };
@@ -1401,18 +1407,27 @@ fn instance_expands_as_art(n: &Node) -> bool {
                 .all(|fx| fx.is_below()))
 }
 
-/// Collect instances replaced by Pathfinder and instances expanded by their own appearance.
-fn expanding_instances<'a>(n: &'a Arc<Node>, omit: bool, replacing: bool, cut: &mut Vec<&'a Arc<Node>>, reshaped: &mut Vec<&'a Arc<Node>>) {
+/// Collect instances replaced by Pathfinder and instances expanded by their own appearance or by the
+/// effects of a layer or group around them (`reached`).
+fn expanding_instances<'a>(
+    n: &'a Arc<Node>,
+    omit: bool,
+    (replacing, reached): (bool, bool),
+    cut: &mut Vec<&'a Arc<Node>>,
+    reshaped: &mut Vec<&'a Arc<Node>>,
+) {
     if !is_written(n, omit) {
         return;
     }
     match &n.kind {
         NodeKind::SymbolInstance { .. } if replacing && n.visible => cut.push(n),
-        NodeKind::SymbolInstance { .. } if instance_expands_as_art(n) => reshaped.push(n),
+        NodeKind::SymbolInstance { .. } if reached || instance_expands_as_art(n) => reshaped.push(n),
         NodeKind::Layer { .. } | NodeKind::Group { .. } => {
             let replacing = (replacing && n.visible) || vectorcraft_effects::cuts_members(n);
+            let effects = &n.appearance.effects;
+            let reached = reached || vectorcraft_effects::reaches_instances(effects) || vectorcraft_effects::color_map(effects).is_some();
             for child in art_children(n) {
-                expanding_instances(child, omit, replacing, cut, reshaped);
+                expanding_instances(child, omit, (replacing, reached), cut, reshaped);
             }
         }
         _ => {}
@@ -1578,7 +1593,7 @@ fn split_hidden(
         return false;
     }
     let mut lost = false;
-    let clip = n.clipping_path().filter(|c| c.opacity > 0.0).map(|c| c.clip_paint());
+    let clip = n.clipping_path().filter(|c| c.opacity > 0.0).map(|c| vectorcraft_effects::shown_clip_paint(c));
     *shown |= clip.as_ref().is_some_and(|p| p.background.is_some() || p.fill.is_some());
     let source = source_child(n);
     for (_, c) in children.iter().enumerate().filter(|(i, _)| Some(*i) != source) {
@@ -1898,7 +1913,8 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions, designs_live: boo
         0 => 0,
         definitions => w.body.lines().filter(|l| !l.starts_with('%')).count().saturating_mul(2).saturating_add(definitions),
     };
-    Ok((LegacyAiOutput { bytes: s.into_bytes(), warnings: w.warnings, setting_notes: w.setting_notes }, most))
+    let out = LegacyAiOutput { bytes: s.into_bytes(), warnings: w.warnings, setting_notes: w.setting_notes, written_type: w.written_type };
+    Ok((out, most))
 }
 
 #[cfg(test)]

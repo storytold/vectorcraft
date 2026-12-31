@@ -23,7 +23,7 @@ use vectorcraft_doc::color_mask::ColorMask;
 use vectorcraft_doc::live::lerp_color;
 use vectorcraft_doc::pattern::PatternDef;
 pub(crate) use vectorcraft_doc::recolor::map_paint;
-use vectorcraft_doc::recolor::{ColorVisitor, Reach, map_links, recolor_node};
+use vectorcraft_doc::recolor::{ColorVisitor, Reach, map_links, recolor_node, replace_links};
 use vectorcraft_doc::{Appearance, Document, ImageBlob, MAX_RASTER_ALLOC, Node, NodeId, NodeKind, NotCmyk, source_icc};
 use vectorcraft_render::effects;
 use vectorcraft_render::encode::png::{PngOptions, encode_indexed};
@@ -549,7 +549,7 @@ impl<'a> Recolor<'a> {
             d.images.entry(k).or_insert(b);
         }
         for mut def in self.new_patterns {
-            def.art = def.art.iter().map(|n| Arc::new(d.reid(n))).collect();
+            def.art = d.reid_connector_parts(&def.art).into_iter().map(Arc::new).collect();
             super::patterncmds::add_pattern(d, def);
         }
         Ok(self.changed)
@@ -595,11 +595,8 @@ impl<'a> Recolor<'a> {
             Paint::Pattern { pattern, .. } if self.scope.patterns => self.pattern(d, pattern).map(|new| *pattern = new).is_some(),
             _ => match self.links {
                 Some(f) => {
-                    if self.source_stops {
-                        shift_tints(d, p, f)
-                    } else {
-                        map_links(p, f)
-                    }
+                    // A new tint of a stop's own ink leaves its process plates, and another color takes them off.
+                    if self.source_stops { shift_tints(d, p, f) } else { replace_links(p, f) }
                 }
                 None => map_paint(p, self.f),
             },
@@ -1467,8 +1464,8 @@ pub struct Backdrop {
     written: [u8; 3],
     /// The paper under sampled art; a given background instead uses each cell’s background.
     paper: Option<Planes>,
-    /// The color and amount a fill stains the picked object of a dynamic symbol instance with.
-    stain: Option<(Color, f32)>,
+    /// The solid paint and amount a fill stains the picked object of a dynamic symbol instance with.
+    stain: Option<(Paint, f32)>,
     /// The live color adjustments the measured color is drawn through, one per level, innermost
     /// first.
     adjust: Vec<effects::ColorMap>,
@@ -1640,12 +1637,13 @@ impl Backdrop {
     /// [`Backdrop::drawn_color`] for `c` linked to swatch `link` at a tint, as the paint holds it:
     /// each level's adjustments recolor it with its link ([`effects::ColorMap::apply_link`]).
     fn drawn_linked(&self, c: &Color, link: Option<&(String, f32)>) -> Color {
-        let mut c = match self.stain {
-            Some((stain, amount)) => c.lerp(&stain, amount),
-            None => *c,
-        };
-        let link = link.filter(|_| self.stain.is_none());
-        let (mut name, mut tint) = link.map_or((None, 1.0), |(n, t)| (Some(n.clone()), *t));
+        let (mut c, (mut name, mut tint)) = (*c, link.map_or((None, 1.0), |(n, t)| (Some(n.clone()), *t)));
+        if let Some((stain, amount)) = &self.stain {
+            let paint = Paint::Solid { color: c, swatch: name.clone(), tint };
+            if let Paint::Solid { color, swatch, tint: shown } = vectorcraft_doc::symbol_overrides::stained_paint(&paint, stain, *amount) {
+                (c, name, tint) = (color, swatch, shown);
+            }
+        }
         for map in &self.adjust {
             map.apply_link(&mut c, &mut name, &mut tint, &|n| self.spots.get(n).copied());
         }
@@ -2540,11 +2538,11 @@ fn colorize_coverage(s: &Session, n: &Node) -> std::result::Result<f32, String> 
     Ok((sum / (px.len() as f64 * 255.0)) as f32)
 }
 
-/// The color and amount a fill stains the picked object of a dynamic symbol instance with
-/// (`symbol_overrides::instance_art` mixes the art's solid paints towards the instance's fill), when
+/// The solid paint and amount a fill stains the picked object of a dynamic symbol instance with
+/// (`symbol_overrides::stained_paint` mixes the art's solid paints towards the instance's fill), when
 /// such an object is picked and its proxy shows a solid color. For a pick (`pick`), a proxy of None
 /// or a pattern counts too, as the pick puts a solid color in its place.
-fn stain_of(s: &Session, pick: bool) -> Option<(Color, f32)> {
+fn stain_of(s: &Session, pick: bool) -> Option<(Paint, f32)> {
     let (fill, stroke) = s.proxy_paints();
     match if s.fill_active { fill } else { stroke } {
         Paint::Solid { .. } => {}
@@ -2554,7 +2552,9 @@ fn stain_of(s: &Session, pick: bool) -> Option<(Color, f32)> {
     let st = s.active()?;
     let sp = st.selection.symbol_part.as_ref()?;
     st.selected_symbol_part()?;
-    vectorcraft_doc::symbol_overrides::stain(st.doc.node(sp.instance)?).map(|(c, amount)| (c, amount.clamp(0.0, 1.0)))
+    let instance = st.doc.node(sp.instance)?;
+    let (_, amount) = vectorcraft_doc::symbol_overrides::stain(instance)?;
+    Some((instance.appearance.fill_paint(), amount.clamp(0.0, 1.0)))
 }
 
 /// The objects that draw the proxy's object `id` ([`Level`]), outermost first: its groups and
@@ -3240,6 +3240,7 @@ fn exclude_hidden_effect_sources(original: &Document, copy: &mut Option<Document
             doc.layers[i] = n;
         }
         for (i, n) in symbols {
+            // test-lint: allow lost-symbol-size an object that is excluded or at 0% opacity keeps its box
             doc.symbols[i].art = n;
         }
     }

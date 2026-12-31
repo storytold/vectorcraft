@@ -1,6 +1,7 @@
 //! How much the tiles of pattern fills take to write, for the exporters that write them one by one.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -24,6 +25,39 @@ use crate::stroke::{self, without_lobe_fallback};
 pub const TILES_TOO_DETAILED: &str = "pattern fills whose tiles would take the page past 10,000,000 objects and points are written as one color";
 /// The warning for those on a separation's plate, where gray is the plate's own ink.
 pub const TILES_TOO_DETAILED_OFF_PLATE: &str = "pattern fills whose tiles would take the page past 10,000,000 objects and points are left out of plates when their art is an image, a symbol, type, a brush or another pattern";
+
+/// The most copies of its art that one period of a pattern on the page holds without counting toward
+/// [`TileWork`]. Art that reaches into the tiles around its own takes 9 in a grid, and a few times that
+/// where the tiles are shifted or it reaches a tile farther.
+pub const FREE_PERIOD_COPIES: usize = 36;
+
+/// How many copies of its art one period of each pattern holds, for the formats that repeat one whole period
+/// ([`PatternDef::period`]). Each pattern is counted once: as for [`TileWork`], the documents that hold the
+/// patterns are kept, unmoved and unchanged, for as long as this is used.
+#[derive(Debug, Default)]
+pub struct PeriodCopies(RefCell<HashMap<usize, Option<usize>>>);
+
+impl PeriodCopies {
+    fn copies(&self, def: &PatternDef) -> Option<usize> {
+        *self.0.borrow_mut().entry(std::ptr::from_ref(def).addr()).or_insert_with(|| {
+            let period = Rect::from_origin_size((0.0, 0.0), def.period());
+            let copies = def.offsets_covering(period).len();
+            (copies != 0 || !def.exceeds_tile_limit(Affine::IDENTITY, period)).then_some(copies)
+        })
+    }
+
+    /// Whether the copies in the period aren't looked for: that takes more tile positions than a fill
+    /// places, or the art is too far away to number them ([`PatternDef::exceeds_tile_limit`]).
+    pub fn refused(&self, def: &PatternDef) -> bool {
+        self.copies(def).is_none()
+    }
+
+    /// How many tiles of `def` its period takes from [`TileWork`]: the copies of the art that reach into
+    /// the period. `None` for a refused walk or a top-level pattern with at most [`FREE_PERIOD_COPIES`].
+    pub fn counted(&self, def: &PatternDef, depth: u32) -> Option<usize> {
+        self.copies(def).filter(|&copies| depth > 0 || copies > FREE_PERIOD_COPIES)
+    }
+}
 
 /// What a writer writes of a tile's art besides its shown objects.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -541,15 +575,15 @@ impl Measure<'_> {
     }
 
     /// Take the fills and strokes that group or layer `n` has of its own, each on the shapes of its
-    /// members ([`crate::group::member_shapes`]).
+    /// members ([`crate::group::own_paint_shapes`]).
     fn group_paint(&mut self, n: &Node) -> bool {
         let rows: Vec<&AppearanceItem> = n.appearance.items.iter().filter(|i| self.writes(i)).collect();
         if rows.is_empty() {
             return true;
         }
-        let shapes = crate::group::member_shapes(Some(self.doc), n);
+        let shapes = crate::group::own_paint_shapes(Some(self.doc), n, |i| self.writes(i));
         let bounds = crate::reshape::clip_bounds(Some(self.doc), n);
-        rows.into_iter().all(|row| crate::group::item_art(n.id, row, &shapes, bounds).is_none_or(|art| self.node(&art, true)))
+        rows.into_iter().all(|row| crate::group::item_art(n.id, row, shapes.of(row), bounds).is_none_or(|art| self.node(&art, true)))
     }
 
     /// Take the art of the inline graphics in `t` that the writer draws, placed as the type places it. A

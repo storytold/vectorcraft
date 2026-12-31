@@ -741,6 +741,28 @@ fn a_linked_paint_dropped_from_another_document_keeps_its_colors() {
     assert_eq!(doc(&app).swatch("Ink").and_then(|w| w.paint.color()).map(|c| c.to_hex()), Some("#0000ff".to_string()));
 }
 
+/// A radial gradient dragged from an object onto the panel makes a swatch with its aspect ratio and with its focal point
+/// at the same place in the ellipse.
+#[test]
+fn a_gradient_dropped_on_the_panel_keeps_its_aspect_ratio_and_focal_point() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+    let gradient = json!({"kind": "radial", "start": [25, 25], "end": [50, 25], "aspect": 50, "focal": [30, 27]});
+    app.run("paint.setFill", json!({"gradient": gradient})).unwrap();
+    let dragged = crate::panels::current_paints(&app).0;
+    let source = app.session.active().map(|st| (st.uid, st.reverts));
+    dropped_below(&mut app, PanelDrag::paint_from(dragged, source), none());
+    let Paint::Gradient(made) = newest_swatch(&app).paint else { panic!("a gradient swatch: {}", app.ui.status) };
+    let on = made.resolve(craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0));
+    let focal = on.focal.expect("the focal point") - on.start;
+    // The radius along the vector, and the one across it, 90 degrees clockwise.
+    let radius = on.end - on.start;
+    let side = craft_geom::Vec2::new(-radius.y, radius.x) * on.aspect;
+    let [along, across] = [radius, side].map(|radius| focal.dot(radius) / radius.hypot2());
+    assert!((on.aspect - 0.5).abs() < 1e-9, "{on:?}");
+    assert!((along - 0.2).abs() < 1e-9 && (across - 0.16).abs() < 1e-9, "{along} along and {across} across: {on:?}");
+}
+
 /// A pattern dragged from the Fill/Stroke proxy of another document onto the panel, or a pattern swatch row held from
 /// its panel, adds that document's pattern with its swatch, not a swatch of this document's pattern of the same name;
 /// dropped again, it adds nothing; Alt-dropped on this document's pattern swatch, that swatch takes it.
@@ -1239,6 +1261,24 @@ fn a_color_alt_dropped_on_registration_becomes_a_new_swatch() {
     assert_eq!(d.swatches_iter().count(), count + 1, "{}", app.ui.status);
     assert_eq!(d.swatches.last().map(|w| w.paint.clone()), Some(Paint::solid(cmyk)));
     assert_eq!(d.swatch(REGISTRATION).map(|w| w.paint.clone()), registration, "Registration is unchanged");
+}
+
+/// Rows of one kind share one slot for their secondary press: a new press replaces the press of a row that is gone, and
+/// a row forgets only its own.
+#[test]
+fn chip_rows_share_one_slot_for_a_secondary_press() {
+    use super::super::{keep_secondary_press, secondary_press};
+
+    let ctx = egui::Context::default();
+    let (gone, row) = (egui::Id::unique("gone"), egui::Id::unique("row"));
+    keep_secondary_press(&ctx, gone, Some(1_usize));
+    keep_secondary_press::<usize>(&ctx, row, None);
+    assert_eq!((secondary_press(&ctx, gone), secondary_press::<usize>(&ctx, row)), (Some(1_usize), None));
+    keep_secondary_press(&ctx, row, Some(2_usize));
+    assert_eq!((secondary_press::<usize>(&ctx, gone), secondary_press(&ctx, row)), (None, Some(2_usize)));
+    assert_eq!(ctx.data(|data| data.count::<(egui::Id, usize)>()), 1);
+    keep_secondary_press::<usize>(&ctx, row, None);
+    assert_eq!(ctx.data(|data| data.count::<(egui::Id, usize)>()), 0);
 }
 
 /// A measuring pass shares the row's ID and input, but must leave its press for the drawing pass.

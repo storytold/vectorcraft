@@ -11,12 +11,12 @@ use std::sync::Arc;
 use craft_geom::{Affine, Vec2};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, NineSliceMap, Node, NodeId, NodeKind, Symbol, charge_symbol_art};
-use vectorcraft_effects::{BakedCopies, with_copied_anchor_limit};
+use vectorcraft_effects::{BakedCopies, noting_incomplete_effects_as_drawn, with_copied_anchor_limit};
 
 use super::blends::symbols_shown;
 use super::copies::copied_anchor_limit;
 use super::styles::{StyledMap, bakes_members, candidate, change_id, inline_type, is_type, members, styled_in, with_live_type, with_objects};
-use super::{MAX_NEST, OBJECT_LIMIT, SYMBOL_LIMIT, SYMBOL_SIZE_EFFECTS, SYMBOL_SLICE_EFFECTS, Writer, symbols};
+use super::{INCOMPLETE_EFFECTS, MAX_NEST, SYMBOL_LIMIT, SYMBOL_SIZE_EFFECTS, SYMBOL_SLICE_EFFECTS, Writer, symbols};
 use crate::ai_editing::bake_art_keeping_hidden;
 
 /// The type that [`type_back`] put back that may be written with an art style, as it is before baking:
@@ -28,16 +28,17 @@ pub(in crate::ai_editing) type ExpandedType = HashMap<NodeId, StyledMap>;
 /// as the instance places it, in its adjusted colors, and as baking leaves it there. It gets an id
 /// of its own. Threaded type, type in perspective, type with inline graphics and clipping paths stay
 /// outlines, and so does type whose Transforms' copies don't fit in the room that `copies`, those of
-/// `baked`, leave.
-pub(in crate::ai_editing) fn type_back(doc: &Document, baked: &mut Document, copies: BakedCopies) -> ExpandedType {
+/// `baked`, leave. Returns the type that may be written with an art style and whether baking the
+/// type put back left an effect incomplete.
+pub(in crate::ai_editing) fn type_back(doc: &Document, baked: &mut Document, copies: BakedCopies) -> (ExpandedType, bool) {
     let mut out = ExpandedType::new();
     let mut found = HashMap::new();
     doc.layers.iter().for_each(|l| find_moved(l, &mut found));
     if found.values().all(Option::is_none) {
-        return out;
+        return (out, false);
     }
     let threaded = doc.text_threads.iter().flatten().copied().collect();
-    let mut placing = Placing { doc, threaded, room: copied_anchor_limit().saturating_sub(copies.anchors) };
+    let mut placing = Placing { doc, threaded, room: copied_anchor_limit().saturating_sub(copies.anchors), incomplete: false };
     let mut layers = std::mem::take(&mut baked.layers);
     for layer in &mut layers {
         let changed = with_objects(layer, &mut |n| {
@@ -51,22 +52,34 @@ pub(in crate::ai_editing) fn type_back(doc: &Document, baked: &mut Document, cop
         }
     }
     baked.layers = layers;
-    out
+    (out, placing.incomplete)
 }
 
 /// Does baking `doc` make outlines of type in the art of a symbol instance that it expands for the
-/// instance's own effects or perspective? `baked` includes the type that [`type_back`] restores,
-/// and `put_back` tracks that type.
+/// instance's own effects or perspective, or for the effects of an object around it? `baked` includes the
+/// type that [`type_back`] restores, and `put_back` tracks that type.
 pub(in crate::ai_editing) fn outlines_instance_type(doc: &Document, baked: &Document, put_back: &ExpandedType) -> bool {
     let mut types = ShownType::new(doc);
     let mut loses_type = |before: &[Arc<Node>], after: &[Arc<Node>], put_back: Option<&ExpandedType>| {
         // Instances with one id in this tree show at least the least of their counts.
         let mut shown: HashMap<NodeId, usize> = HashMap::new();
+        // The instances inside an object with a color adjustment, which each of them takes.
+        let mut adjusted: HashSet<NodeId> = HashSet::new();
+        // The shown instances inside a group or layer whose geometry effects reshape their art.
+        let mut reshaped: HashSet<NodeId> = HashSet::new();
         for root in before {
+            if root.visible {
+                note_reshaped_instances(root, false, &mut reshaped);
+            }
             vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+                if n.children().is_some() && !adjusted.contains(&n.id) && vectorcraft_effects::has_adjustment(n) {
+                    n.walk(&mut |c| {
+                        adjusted.insert(c.id);
+                    });
+                }
                 if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
                     && n.id != NodeId(0)
-                    && vectorcraft_effects::needs_bake(n)
+                    && (adjusted.contains(&n.id) || reshaped.contains(&n.id) || vectorcraft_effects::needs_bake(n))
                 {
                     let count = types.in_symbol(symbol, 0);
                     shown.entry(n.id).and_modify(|c| *c = count.min(*c)).or_insert(count);
@@ -78,13 +91,17 @@ pub(in crate::ai_editing) fn outlines_instance_type(doc: &Document, baked: &Docu
         let mut retained: HashMap<NodeId, usize> = HashMap::new();
         for root in after.iter().take_while(|_| !shown.is_empty()) {
             vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
-                if !matches!(n.kind, NodeKind::SymbolInstance { .. }) && shown.contains_key(&n.id) {
+                if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+                    reshaped.remove(&n.id);
+                } else if shown.contains_key(&n.id) {
                     let count = types.of(n, put_back.and_then(|types| types.get(&n.id)), 0, false);
                     retained.entry(n.id).and_modify(|c| *c = count.max(*c)).or_insert(count);
                 }
             });
         }
-        shown.into_iter().any(|(id, count)| retained.get(&id).is_some_and(|&kept| kept < count))
+        // The art of a reshaped instance can have ids of its own: without its id in the baked art, its type
+        // is outlines.
+        shown.into_iter().any(|(id, count)| retained.get(&id).map_or(reshaped.contains(&id), |&kept| kept < count))
     };
     loses_type(&doc.layers, &baked.layers, Some(put_back))
         || doc
@@ -93,6 +110,17 @@ pub(in crate::ai_editing) fn outlines_instance_type(doc: &Document, baked: &Docu
             .zip(&baked.symbols)
             .any(|(before, after)| before.name == after.name && loses_type(std::slice::from_ref(&before.art), std::slice::from_ref(&after.art), None))
         || doc.patterns.iter().zip(&baked.patterns).any(|(before, after)| before.name == after.name && loses_type(&before.art, &after.art, None))
+}
+
+/// Add to `out` the symbol instances that `n`, a shown object, shows inside a group or layer whose geometry
+/// effects reshape their art ([`vectorcraft_effects::reaches_instances`]). `inside`: `n` is in such a one.
+fn note_reshaped_instances(n: &Node, inside: bool, out: &mut HashSet<NodeId>) {
+    if inside && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        out.insert(n.id);
+    }
+    let inside = inside || vectorcraft_effects::reaches_instances(&n.appearance.effects);
+    let members = n.children_over_clipping_path().skip(usize::from(n.clips())).filter(|c| c.visible);
+    members.for_each(|c| note_reshaped_instances(c, inside, out));
 }
 
 /// Counts the objects of type with visible characters that art shows.
@@ -638,20 +666,25 @@ impl<'a> Writer<'a> {
     /// `art` baked with live and mounted symbols, keeping hidden members.
     /// Returns `None` when baking doesn't change the art. If baking leaves out copies at the anchor
     /// limit, the whole room counts as made and the writer warns. Blend steps that were made and then
-    /// dropped for the copies in their keys count as made too ([`BakedCopies::steps_refused`]).
+    /// dropped for the copies in their keys count as made too ([`BakedCopies::steps_refused`]). It warns too
+    /// when an effect could not be applied in full.
     fn baked_with_symbols(&mut self, art: &Arc<Node>) -> Option<Arc<Node>> {
         let room = self.copied_anchor_room().min(self.made_room());
         let mut live_symbols = self.live_symbols.take().unwrap_or_else(|| self.symbols_for_baking());
         let doc = self.scratch_doc();
         let group = Arc::new(Node::group(NodeId(0), vec![art.clone()]));
         std::mem::swap(&mut doc.symbols, &mut live_symbols);
-        let (baked, copies) = with_copied_anchor_limit(room, || bake_art_keeping_hidden(doc, &group, MAX_NEST));
+        let bake = || with_copied_anchor_limit(room, || bake_art_keeping_hidden(doc, &group, MAX_NEST));
+        let ((baked, copies), incomplete) = noting_incomplete_effects_as_drawn(bake);
         std::mem::swap(&mut doc.symbols, &mut live_symbols);
         self.live_symbols = Some(live_symbols);
+        if incomplete {
+            self.warn(INCOMPLETE_EFFECTS);
+        }
         let made = if copies.left_out { room.max(copies.anchors) } else { copies.anchors };
         self.made_anchors = self.made_anchors.saturating_add(made).saturating_add(copies.steps_refused);
         if copies.left_out {
-            self.warn(OBJECT_LIMIT);
+            self.warn_of_limit();
         }
         baked?.children()?.first().cloned()
     }
@@ -665,6 +698,8 @@ struct Placing<'a> {
     threaded: HashSet<NodeId>,
     /// How many anchors the copies that the type's Transforms make may still hold.
     room: usize,
+    /// Whether baking the type put back left an effect incomplete.
+    incomplete: bool,
 }
 
 impl Placing<'_> {
@@ -708,10 +743,16 @@ impl Placing<'_> {
         let own = Arc::new(own);
         let as_baked = if vectorcraft_effects::needs_bake(&own) {
             // Random effects draw by the id that the type has in the symbol.
-            let (made, copies) = with_copied_anchor_limit(self.room, || vectorcraft_effects::bake_art(baked, &own));
+            let first_id = baked.peek_next_id();
+            let ((made, copies), incomplete) = noting_incomplete_effects_as_drawn(|| {
+                baked.take_back_ids(first_id);
+                with_copied_anchor_limit(self.room, || vectorcraft_effects::bake_art(baked, &own))
+            });
             let used = if copies.left_out { self.room.max(copies.anchors) } else { copies.anchors };
             self.room = self.room.saturating_sub(used);
-            made.filter(|_| !copies.left_out)?
+            let made = made.filter(|_| !copies.left_out)?;
+            self.incomplete |= incomplete;
+            made
         } else {
             (*own).clone()
         };
@@ -789,6 +830,37 @@ mod tests {
         assert!(Arc::ptr_eq(&w.scratch.as_ref().unwrap().symbols[0].art, source));
         assert!(w.scratch.as_ref().unwrap().layers.is_empty());
         assert_eq!(w.live_symbols.as_ref().unwrap().as_ptr(), buffer);
+    }
+
+    /// Art and type that are baked where an instance places them give one warning when an effect in them
+    /// could not be applied in full, and none when it could.
+    #[test]
+    fn placed_art_warns_of_an_effect_left_incomplete() {
+        use vectorcraft_doc::{CharStyle, TextObject};
+
+        let absent = || Effect { id: "plugin.test.eps.absent".into(), params: serde_json::json!({}), visible: true };
+        let offset = || fx("path.offsetPath", serde_json::json!({"offset": 1.0}));
+        for (effect, count) in [(absent(), 1), (offset(), 0)] {
+            let mut doc = Document::new(300.0, 300.0);
+            let mut path = square(&mut doc, Rect::new(0.0, 0.0, 60.0, 60.0));
+            path.appearance.effects = vec![effect.clone()];
+            let style = CharStyle { size: 8.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+            let text = TextObject::point(craft_geom::Point::new(4.0, 15.0), "Il", style);
+            let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+            text.appearance.effects = vec![effect];
+            let warned = |w: &Writer| w.warnings.iter().filter(|w| *w == INCOMPLETE_EFFECTS).count();
+
+            let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+            for _ in 0..2 {
+                w.baked_where_placed(path.clone(), false);
+            }
+            assert_eq!(warned(&w), count, "a path: {:?}", w.warnings);
+            let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+            for _ in 0..2 {
+                w.baked_type(&text);
+            }
+            assert_eq!(warned(&w), count, "type: {:?}", w.warnings);
+        }
     }
 
     /// Each instance whose art a Pathfinder effect joins into fewer objects counts as all the objects that

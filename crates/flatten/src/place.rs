@@ -14,13 +14,42 @@ use vectorcraft_doc::SymbolBoxes;
 use super::analysis::{finite, has_effects, masked};
 use super::apply::{LayerBounds, LayerState, bounds_in_clip, clips_count, reads_backdrop, state_in};
 use super::options::FlattenOptions;
-use super::{BlendMode, Document, FillRule, Knockout, Node, NodeId, NodeKind, PathData, Rect, Result, node_path, po, shapes};
+use super::{Arc, BlendMode, Document, FillRule, Knockout, Node, NodeId, NodeKind, PathData, Rect, Result, node_path, po, shapes};
 
 const ANYWHERE: Rect = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
 
 /// How many times one plan compares an object with the outline of a clipping path's fill. Later
 /// comparisons use the box of the fill.
 const MAX_OUTLINE_CHECKS: usize = 4096;
+
+/// A shared prefix of the objects from a split, after any earlier prefixes.
+pub(super) struct Carried {
+    pub(super) objects: Arc<Vec<usize>>,
+    pub(super) end: usize,
+    pub(super) earlier: Option<Arc<Self>>,
+}
+
+/// The selected objects beneath a part, in individually sorted slices.
+#[derive(Clone, Copy)]
+pub(super) struct Below<'a> {
+    pub(super) under: &'a [usize],
+    pub(super) carried: Option<&'a Carried>,
+}
+
+impl<'a> Below<'a> {
+    /// Slices from top to bottom.
+    fn slices(self) -> impl Iterator<Item = &'a [usize]> {
+        std::iter::once(self.under).chain(std::iter::successors(self.carried, |&part| part.earlier.as_deref()).map(|part| &part.objects[..part.end]))
+    }
+
+    pub(super) fn is_empty(self) -> bool {
+        self.under.is_empty() && self.carried.is_none()
+    }
+
+    fn holds(self, item: &Item) -> bool {
+        self.slices().any(|slice| Places::holds(item, slice))
+    }
+}
 
 /// What stays in the document between the objects of a plan.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,6 +90,9 @@ struct Frame {
     undrawn: Vec<NodeId>,
     /// Whether the art in the innermost one, or on the page, knocks out the art below it.
     knockout: bool,
+    /// How many items and objects are below the art of the innermost one that is an element of its own in
+    /// a knockout group, or of the page. Art in it knocks out nothing else.
+    element: (usize, usize),
     state: LayerState,
 }
 
@@ -76,6 +108,8 @@ struct Object {
 pub(super) enum Fit {
     /// All in the place of this object.
     At(usize),
+    /// The objects from this position up apart from those below it.
+    From(usize),
     /// These objects apart from the others.
     Apart(Vec<usize>, Vec<usize>),
 }
@@ -195,6 +229,9 @@ impl Walk<'_, '_> {
         }
         let around = inner.knockout;
         inner.knockout = n.knocks_out(around);
+        if !n.passes_knockout_through() {
+            inner.element = (self.items.len(), self.seen);
+        }
         if !joins && (changes_look(n) || inner.knockout != around) {
             inner.look = Some(n.id);
         }
@@ -250,28 +287,40 @@ impl Walk<'_, '_> {
 
 impl<'a> Places<'a> {
     /// `roots` of `src` in paint order, with where each can paint and whether it blends with the art
-    /// below it.
-    pub(super) fn new(src: &Document, roots: &'a [NodeId], reaches: &'a [Option<Rect>], reads: &'a [bool], o: &FlattenOptions) -> Result<Self> {
+    /// below it. Those of `staying` count as art that is not flattened.
+    pub(super) fn new(
+        src: &Document,
+        roots: &'a [NodeId],
+        reaches: &'a [Option<Rect>],
+        reads: &'a [bool],
+        staying: &[usize],
+        o: &FlattenOptions,
+    ) -> Result<Self> {
         let symbols = src.symbol_boxes();
         let paths = src.index_paths(roots.iter().copied());
         let around = |path: &Vec<usize>| src.ancestry_at(path.split_last()?.1);
         let state = (true, true, false);
         let mut walk = Walk {
             symbols: &symbols,
-            selected: roots.iter().enumerate().map(|(i, id)| (*id, i)).collect(),
+            selected: roots.iter().enumerate().filter(|(i, _)| staying.binary_search(i).is_err()).map(|(i, id)| (*id, i)).collect(),
             holders: paths.values().filter_map(around).flatten().collect(),
             target_clip_layers: o.target_clip_layers.iter().copied().collect(),
             art: o.in_layers,
             objects: vec![Object { frame: 0, before: 0, state }; roots.len()],
-            frames: vec![Frame { clips: vec![], look: None, isolates: vec![], undrawn: vec![], knockout: src.page_knockout, state }],
+            frames: vec![Frame { clips: vec![], look: None, isolates: vec![], undrawn: vec![], knockout: src.page_knockout, element: (0, 0), state }],
             items: vec![],
             blends: vec![],
             isolated: HashMap::new(),
             fills: HashMap::new(),
             seen: 0,
         };
+        // The frame of the layers that are not in the knockout page.
+        let apart = Frame { knockout: false, ..walk.frames[0].clone() };
+        walk.frames.push(apart);
+        let on_page = src.layers_in_knockout_page();
         for layer in &src.layers {
-            walk.visit(layer, 0, Some(ANYWHERE))?;
+            let frame = usize::from(src.page_knockout && !on_page(layer.id));
+            walk.visit(layer, frame, Some(ANYWHERE))?;
         }
         let Walk { objects, frames, items, fills, isolated, mut blends, .. } = walk;
         let mut entries: Vec<(usize, Rect)> = items.iter().map(|item| item.bounds).enumerate().collect();
@@ -411,7 +460,7 @@ impl<'a> Places<'a> {
     /// Whether an object of `g` overlaps one of another group between it and `place`, below it.
     fn passes_others(&self, g: &[usize], place: usize) -> Result<bool> {
         let Some(index) = &self.reach_index else { return Ok(false) };
-        for &i in g.iter().filter(|&&i| i > place) {
+        for &i in &g[g.partition_point(|&i| i <= place)..] {
             if let Some(reach) = self.reaches[i]
                 && index.first_between(place + 1, i, reach, &|k| g.binary_search(&k).is_err())? < i
             {
@@ -434,8 +483,7 @@ impl<'a> Places<'a> {
         {
             return Ok(Some(Fit::Apart(over, apart)));
         }
-        let (under, inside) = g.split_at(start);
-        Ok(Some(Fit::Apart(inside.to_vec(), under.to_vec())))
+        Ok(Some(Fit::From(start)))
     }
 
     /// The objects of `g` in clip groups and clipping layers that have a fill and don't hold every
@@ -503,15 +551,16 @@ impl<'a> Places<'a> {
 
     /// Whether opaque flat art of `g` would hide something over objects `under` that it does not have
     /// in it: the paint of a clipping path, or an effect, opacity mask, knockout, fill or stroke of a
-    /// group or layer around one of `under`. Both are in paint order.
-    pub(super) fn hides_look_of(&self, g: &[usize], under: &[usize]) -> Result<bool> {
-        let (Some(&lowest), Some(&top)) = (under.first(), g.last()) else { return Ok(false) };
+    /// group or layer around one of `under`. The objects of `g` and `near` are in paint order. Objects
+    /// in `near` can paint where `g` can.
+    pub(super) fn hides_look_of(&self, g: &[usize], under: Below<'_>, near: &[usize]) -> Result<bool> {
+        let (Some(&lowest), Some(&top)) = (under.slices().filter_map(|slice| slice.first()).min(), g.last()) else { return Ok(false) };
         let from = self.objects[lowest].before;
         let undrawn = |k: usize, reach: Rect| {
             let item = &self.items[k];
             let drawn = match item.paints {
                 Paints::Art | Paints::Blend => true,
-                Paints::Fill => Self::holds(item, g) || Self::holds(item, under),
+                Paints::Fill => Self::holds(item, g) || under.holds(item),
                 Paints::Background | Paints::Stroke => false,
             };
             !drawn && !item.joins && self.meets(item, reach)
@@ -530,6 +579,97 @@ impl<'a> Places<'a> {
         let around = &self.frames[self.objects[top].frame].undrawn;
         let changed = |i: usize| self.frames[self.objects[i].frame].undrawn.iter().any(|c| !around.contains(c));
         let meets = |i: usize| covered.zip(self.reaches[i]).is_some_and(|(a, b)| a.intersect(b).area() > 0.0);
-        Ok(under.iter().any(|&i| changed(i) && meets(i)))
+        Ok(near.iter().any(|&i| changed(i) && meets(i)))
+    }
+
+    /// The objects of `below` that can paint in `area`, in paint order.
+    pub(super) fn near(&self, below: Below<'_>, area: Rect) -> Result<Vec<usize>> {
+        let mut found = self.near_slice(below.under, area)?;
+        for slice in below.slices().skip(1) {
+            found.extend(self.near_slice(slice, area)?);
+        }
+        if below.carried.is_some() {
+            found.sort_unstable();
+        }
+        Ok(found)
+    }
+
+    /// Those of one sorted slice that can paint in `area`.
+    fn near_slice(&self, among: &[usize], area: Rect) -> Result<Vec<usize>> {
+        let mut found = vec![];
+        let (Some(index), Some(&first), Some(&last)) = (&self.reach_index, among.first(), among.last()) else { return Ok(found) };
+        let (mut next, end) = (first, last + 1);
+        while next < end {
+            let at = index.first_between(next, end, area, &|k| among.binary_search(&k).is_ok())?;
+            if at < end {
+                found.push(at);
+            }
+            next = at + 1;
+        }
+        Ok(found)
+    }
+
+    /// The objects to composite under flat art that covers `area` and whose topmost object is `top`:
+    /// `near`, the objects of `staying` that can paint there below `place`, and one object that `draws`
+    /// accepts from `under` for each clipping fill below `top`. All are in paint order.
+    pub(super) fn backdrop(
+        &self,
+        (under, near): (Below<'_>, &[usize]),
+        staying: &[usize],
+        (top, place, area): (usize, usize, Rect),
+        draws: Option<&dyn Fn(usize) -> bool>,
+    ) -> Result<Vec<usize>> {
+        let mut found = near.to_vec();
+        found.extend(self.near_slice(&staying[..staying.partition_point(|&i| i < place)], area)?);
+        if let Some((index, draws)) = self.index.as_ref().zip(draws).filter(|_| !self.fills.is_empty() && !under.is_empty()) {
+            let (mut next, end) = (0, self.objects[top].before);
+            let slices: Vec<_> = under.slices().collect();
+            let holds = |k: usize| self.items[k].paints == Paints::Fill && under.holds(&self.items[k]);
+            while next < end {
+                let at = index.first_between(next, end, area, &holds)?;
+                if at < end {
+                    let held = &self.items[at].holds;
+                    let first = |slice: &[usize]| {
+                        slice[slice.partition_point(|&i| i < held.start)..].iter().copied().take_while(|i| held.contains(i)).find(|&i| draws(i))
+                    };
+                    found.extend(slices.iter().rev().copied().find_map(first));
+                }
+                next = at + 1;
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        Ok(found)
+    }
+
+    /// Whether object `i`, in a knockout group or on a knockout page, removes something in `area` that
+    /// flattening leaves below it there: art that is not flattened, or the paint of a clipping path.
+    pub(super) fn knocks_out_kept(&self, i: usize, area: Rect) -> Result<bool> {
+        let object = self.objects[i];
+        let frame = &self.frames[object.frame];
+        let (item, _) = frame.element;
+        let Some(index) = self.index.as_ref().filter(|_| frame.knockout && item < object.before) else { return Ok(false) };
+        let paints = |k: usize| self.items[k].paints != Paints::Blend && self.meets(&self.items[k], area);
+        Ok(index.first_between(item, object.before, area, &paints)? < object.before)
+    }
+
+    /// Whether object `i` removes art accepted by `counts` in `area` below both `i` and `end`.
+    pub(super) fn knocks_out_one_of(&self, i: usize, area: Rect, end: usize, counts: &dyn Fn(usize) -> bool) -> Result<bool> {
+        self.knocks_out_indexed(i, area, self.reach_index.as_ref(), end, counts)
+    }
+
+    /// Checks the indexed bounds within the knockout element's paint-order range.
+    pub(super) fn knocks_out_indexed(
+        &self,
+        i: usize,
+        area: Rect,
+        index: Option<&LayerBounds>,
+        end: usize,
+        counts: &dyn Fn(usize) -> bool,
+    ) -> Result<bool> {
+        let frame = &self.frames[self.objects[i].frame];
+        let (from, to) = (frame.element.1, end.min(i));
+        let Some(index) = index.filter(|_| frame.knockout && from < to) else { return Ok(false) };
+        Ok(index.first_between(from, to, area, counts)? < to)
     }
 }

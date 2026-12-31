@@ -749,6 +749,25 @@ fn what_a_path_without_an_outline_clips_is_left_out() {
     }
 }
 
+/// The strokes of two rectangles that clip by their overlap draw when they overlap. Apart they clip to
+/// nothing, and their strokes are left out, with clips and without.
+#[test]
+fn strokes_of_clipping_pieces_apart_are_left_out() {
+    for (second, overlap) in [(20.0, true), (50.0, false)] {
+        let part = |x: f64| Arc::new(path(shapes::rectangle(Rect::new(x, 40.0, x + 20.0, 60.0)), Paint::None, blue(), 2.0));
+        let mut clip = Node::group(NodeId(0), vec![part(10.0), part(second)]);
+        clip.extras_mut().clip_pieces = true;
+        clip.extras_mut().clip_intersect = true;
+        let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip)], clip: true });
+        let d = doc_with(200.0, 100.0, vec![group]);
+        for clipping in [true, false] {
+            let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+            let strokes = ops.iter().filter(|op| matches!(op, crate::scene::Op::Stroke { .. })).count();
+            assert_eq!(strokes, if overlap { 2 } else { 0 }, "second from {second}, clipping={clipping}: {ops:?}");
+        }
+    }
+}
+
 /// An open clipping path of three points on the region clips a rectangle. With the points on one
 /// line the path encloses no area, and the rectangle is left out, with clips and without, as is the
 /// note about clipping masks. With a bend it is written.
@@ -1741,22 +1760,29 @@ fn linear_gray_profile() -> Vec<u8> {
     icc
 }
 
-/// The dark tones of a 16-bit image are converted from its profile before they become 8-bit: a
-/// linear gray too dark for the first 8-bit step is a visible step from black in sRGB.
+/// The dark tones of a 16-bit image, and of a floating-point gray one, are converted from its profile
+/// before they become 8-bit: a linear gray too dark for the first 8-bit step is a visible step from
+/// black in sRGB.
 #[test]
-fn a_16_bit_image_with_a_profile_and_a_fill_keeps_its_dark_steps() {
+fn a_deep_image_with_a_profile_and_a_fill_keeps_its_dark_steps() {
     use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
-    let img = Image::from_u16(2, 1, ChannelLayout::Gray, &[0, 126]).unwrap().with_icc(Some(linear_gray_profile()));
-    let bytes = craft_image_codecs::encode(&img, Format::Png, &EncodeOptions { embed_icc: true, ..Default::default() }).unwrap();
-    let mut d = doc_with(100.0, 100.0, vec![]);
-    let image = image_node(&mut d, bytes, 2, 1, Affine::translate((20.0, 20.0)));
-    add(&mut d, colored(image, red(), false));
-    let pixels = image_pixels(&d, Kind::Emf);
-    // 126 / 65,535 of the light is 6.3 / 255 in sRGB, and 0 when it is rounded to 8 bits first.
-    let [black, dark] = [pixels[0][0], pixels[0][1]];
-    assert_eq!(black, [255, 0, 0, 255]);
-    assert_eq!(dark[..3], [255, 0, 0]);
-    assert!(dark[3].abs_diff(249) <= 1, "{}", dark[3]);
+    let integer = Image::from_u16(2, 1, ChannelLayout::Gray, &[0, 126]).unwrap();
+    let float = Image::from_f32(2, 1, ChannelLayout::Gray, &[0.0, 126.0 / 65_535.0]).unwrap();
+    for (img, format, mime) in [(integer, Format::Png, "image/png"), (float, Format::Tiff, "image/tiff")] {
+        let img = img.with_icc(Some(linear_gray_profile()));
+        let bytes = craft_image_codecs::encode(&img, format, &EncodeOptions { embed_icc: true, ..Default::default() }).unwrap();
+        let mut d = doc_with(100.0, 100.0, vec![]);
+        let image = image_node(&mut d, bytes.clone(), 2, 1, Affine::translate((20.0, 20.0)));
+        let NodeKind::Image(im) = &image.kind else { panic!("an image") };
+        d.images.insert(im.key.clone(), ImageBlob::new(mime, bytes));
+        add(&mut d, colored(image, red(), false));
+        let pixels = image_pixels(&d, Kind::Emf);
+        // 126 / 65,535 of the light is 6.3 / 255 in sRGB, and 0 when it is rounded to 8 bits first.
+        let [black, dark] = [pixels[0][0], pixels[0][1]];
+        assert_eq!(black, [255, 0, 0, 255], "{mime}");
+        assert_eq!(dark[..3], [255, 0, 0], "{mime}");
+        assert!(dark[3].abs_diff(249) <= 1, "{mime}: {}", dark[3]);
+    }
 }
 
 /// An image colored with a fill that can't be decoded is left out with the warning a plain one

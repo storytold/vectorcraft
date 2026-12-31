@@ -23,6 +23,9 @@ pub use vectorcraft_doc::appearance::RASTERIZE;
 /// The largest Gaussian Blur radius drawn, in points; a larger stored radius is drawn as this one.
 pub const GAUSSIAN_BLUR_MAX_RADIUS: f64 = 1000.0;
 
+/// The farthest a Drop Shadow is moved along each axis, in points; a larger stored offset is drawn as this one.
+pub const SHADOW_MAX_OFFSET: f64 = 1e4;
+
 /// The pixels effects run on, in document units (a point each by default).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PixelGrid {
@@ -273,6 +276,15 @@ impl Rasterize {
     /// document's raster effects resolution) when it takes the document's.
     pub fn cell(&self, line: f64) -> f64 {
         self.ppi.map_or(line, |ppi| 72.0 / ppi)
+    }
+
+    /// Whether [`Self::apply`] gives the raster pixels along the image's edges the share of them that it
+    /// covers when the art was drawn with hard edges. In a turned view, and where the image's pixels are
+    /// left as drawn, such a pixel is painted in full or not at all.
+    pub fn softens_edges(&self, space: &PixelSpace) -> bool {
+        let straight = matches!(space.to_doc.as_coeffs(), [_, b, c, _, _, _] if b == 0.0 && c == 0.0);
+        let wide = self.cell(space.line) / space.px;
+        straight && (self.white || wide > 1.0 || (wide == 1.0 && self.color_model == RasterColorModel::Bitmap))
     }
 
     /// These options at `ppi` when they take the document's resolution.
@@ -656,8 +668,8 @@ fn read_raster(effects: &[Effect]) -> Vec<RasterFx> {
                 "stylize.dropShadow" => RasterFx::DropShadow {
                     mode: blend_mode(text(&p, "mode", "multiply")),
                     opacity: opacity(&p),
-                    dx: num(&p, "x", 7.0).clamp(-1e4, 1e4),
-                    dy: num(&p, "y", 7.0).clamp(-1e4, 1e4),
+                    dx: num(&p, "x", 7.0).clamp(-SHADOW_MAX_OFFSET, SHADOW_MAX_OFFSET),
+                    dy: num(&p, "y", 7.0).clamp(-SHADOW_MAX_OFFSET, SHADOW_MAX_OFFSET),
                     blur,
                     color: color_param(&p, Color::BLACK),
                     darkness: text(&p, "shade", "color")
@@ -1429,11 +1441,24 @@ pub fn white_image_outline(effects: &[Effect], bounds: Option<Rect>, ppi: f64, s
 /// `outline`. Places that overlap cover, under the nonzero rule, all that any of them covers: each
 /// is the area of `outline` with its contours one way round ([`one_way_outline`]), so that they do
 /// not cancel out. The path holds the places that [`outline_in_places`] does.
-pub fn placed_outline((outline, rule): &(BezPath, FillRule), maps: &[Affine]) -> (BezPath, FillRule) {
-    let held = held_places(outline, maps);
-    match boxes_overlap(outline.bounding_box(), &held).then(|| one_way_outline(outline, *rule, held.len())).flatten() {
-        Some(area) => (in_places(&area, &held), FillRule::NonZero),
-        None => (in_places(outline, &held), *rule),
+pub fn placed_outline(outline: &(BezPath, FillRule), maps: &[Affine]) -> (BezPath, FillRule) {
+    OutlinePlacements::default().place(outline, maps)
+}
+
+/// The placement budget shared by the parts of one outline.
+#[derive(Default)]
+pub struct OutlinePlacements {
+    spent: Option<Budget>,
+}
+
+impl OutlinePlacements {
+    /// Places this part's outlines within the remaining budget.
+    pub fn place(&mut self, (outline, rule): &(BezPath, FillRule), maps: &[Affine]) -> (BezPath, FillRule) {
+        let held = held_places(outline, maps, &mut self.spent);
+        match boxes_overlap(outline.bounding_box(), &held).then(|| one_way_outline(outline, *rule, held.len())).flatten() {
+            Some(area) => (in_places(&area, &held), FillRule::NonZero),
+            None => (in_places(outline, &held), *rule),
+        }
     }
 }
 
@@ -1456,21 +1481,20 @@ pub fn members_outline(group: &Node, outline: &dyn Fn(&Node) -> Option<(BezPath,
 /// that do not flatten it, until `outline` in all of them would pass the anchors or the lines that
 /// geometry effects may make of a path ([`Budget::EFFECTS`]). A place left out fails an evaluation
 /// that requires whole effects ([`crate::try_whole_effects`]).
-fn held_places(outline: &BezPath, maps: &[Affine]) -> Vec<Affine> {
+fn held_places(outline: &BezPath, maps: &[Affine], spent: &mut Option<Budget>) -> Vec<Affine> {
     let mut held = vec![];
-    let mut spent: Option<Budget> = None;
     for map in maps.iter().rev() {
         let det = map.determinant();
         if !det.is_finite() || det.abs() <= 1e-12 {
             continue;
         }
         let cost = Budget::of(&PathData::from_bezpath(&(*map * outline.clone())));
-        let total = spent.map_or(cost, |s| s.plus(cost));
+        let total = spent.map_or(cost, |used| used.plus(cost));
         if spent.is_some() && !Budget::EFFECTS.fits(total) {
             crate::note_incomplete_effect();
             break;
         }
-        spent = Some(total);
+        *spent = Some(total);
         held.push(*map);
     }
     held
@@ -1503,7 +1527,19 @@ pub fn nested_places(maps: &[Affine], inner: &[Affine]) -> Vec<Affine> {
 /// The contours of `outline` itself in the places that [`placed_outline`] holds, as one path: what a
 /// highlight draws and what bounds are measured on. Places that overlap can cancel out in it.
 pub fn outline_in_places(outline: &BezPath, maps: &[Affine]) -> BezPath {
-    in_places(outline, &held_places(outline, maps))
+    in_places(outline, &held_places(outline, maps, &mut None))
+}
+
+/// Placement parts spend from the same remaining budget.
+#[cfg(test)]
+#[test]
+fn placement_parts_share_the_outline_budget() {
+    let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0));
+    let outline = (square.to_bezpath(), FillRule::NonZero);
+    let mut placements = OutlinePlacements { spent: Some(Budget::EFFECTS.minus(Budget::of(&square))) };
+    let maps = [Affine::IDENTITY];
+    assert_eq!(placements.place(&outline, &maps), outline);
+    assert!(placements.place(&outline, &maps).0.elements().is_empty());
 }
 
 /// The precision of the area [`one_way_outline`] resolves, in points: contours thinner than it are
@@ -1638,9 +1674,8 @@ pub(crate) fn stage_maps_with(n: &Node, at: &[usize], geometry: &dyn Fn(&[Effect
     lowest_first(maps)
 }
 
-/// `maps` of [`placed_art`] in the order the images paint, or `None` when one is not a number.
-fn lowest_first(mut maps: Vec<Affine>) -> Option<Vec<Affine>> {
-    maps.reverse();
+/// `maps` of [`placed_art`] in paint order (lowest first), or `None` when one is not a number.
+fn lowest_first(maps: Vec<Affine>) -> Option<Vec<Affine>> {
     maps.iter().all(|m| m.is_finite()).then_some(maps)
 }
 
@@ -1728,7 +1763,7 @@ impl StagedArt {
     }
 }
 
-/// The maps of [`stage_maps`], the original's first and then each copy's, and the art with those
+/// The maps of [`stage_maps`] in paint order (lowest first, topmost last), and the art with those
 /// Transform effects applied. The Transform effects of `effects` at `moves_art` move the art
 /// ([`within_image_limits`]). `None` past `most` maps ([`stage_maps_within`]). `each` is called for
 /// each of the Transform effects at `at`. `omitted` reports copies left out of these maps.
@@ -1776,13 +1811,30 @@ fn placed_art(
             if made < copies && !vectorcraft_doc::live::copies_left_out() {
                 omitted();
             }
+            let copies_above = crate::distort::TransformOptions::of(&p).copies_above;
             let placed = maps.clone();
             let mut xf = Affine::IDENTITY;
-            for _ in 0..made {
-                xf = m * xf;
-                maps.extend(placed.iter().map(|x| xf * *x));
-                #[cfg(test)]
-                COPY_MAPS_MADE.set(COPY_MAPS_MADE.get() + placed.len());
+            if copies_above {
+                for _ in 0..made {
+                    xf = m * xf;
+                    maps.extend(placed.iter().map(|x| xf * *x));
+                    #[cfg(test)]
+                    COPY_MAPS_MADE.set(COPY_MAPS_MADE.get() + placed.len());
+                }
+            } else {
+                let mut below = Vec::with_capacity(made);
+                for _ in 0..made {
+                    xf = m * xf;
+                    below.push(xf);
+                    #[cfg(test)]
+                    COPY_MAPS_MADE.set(COPY_MAPS_MADE.get() + placed.len());
+                }
+                let mut ordered = Vec::with_capacity((made + 1) * placed.len());
+                for xf in below.into_iter().rev() {
+                    ordered.extend(placed.iter().map(|x| xf * *x));
+                }
+                ordered.extend(placed);
+                maps = ordered;
             }
         }
         b = art.bounds().unwrap_or(b);

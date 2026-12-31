@@ -54,8 +54,9 @@ fn shared_points_are_searched_for_on_the_press_and_as_the_drag_begins() {
         };
         [count(PointerKind::Down, 100.0), count(PointerKind::Drag, 120.0), count(PointerKind::Drag, 130.0), count(PointerKind::Drag, 140.0)]
     };
-    // The pressed anchor is selected already, so the press has nothing to pick.
-    assert_eq!(searches(DirectSelectionTool::shared_points()), [0, 1, 0, 0]);
+    // The pressed anchor is selected already, so the press has nothing to pick. The drag looks for the anchors at its
+    // place, the edges it lies on and the anchors on the edges beside it.
+    assert_eq!(searches(DirectSelectionTool::shared_points()), [0, 3, 0, 0]);
     assert_eq!(searches(DirectSelectionTool::new(false)), [0; 4]);
     let none = Selection::default();
     let c = cx(&d, &none, &p);
@@ -68,8 +69,86 @@ fn shared_points_are_searched_for_on_the_press_and_as_the_drag_begins() {
     assert_eq!(shared::SEARCHES.get(), before + 1, "a press that deletes anchors");
 }
 
+/// The pointer moving along one edge searches for the shapes that share it once, and again after an edit.
+#[test]
+fn an_edge_under_the_pointer_is_searched_for_once() {
+    let (d, arch) = arch_doc();
+    let path = d.node(arch).unwrap().path_data().unwrap().clone();
+    let (none, p) = (Selection::default(), paint());
+    let c = cx(&d, &none, &p);
+    let mut t = DirectSelectionTool::shared_points();
+    let before = shared::SEARCHES.get();
+    let mut hover = |c: &ToolContext, along: f64| {
+        let at = craft_geom::ParamCurve::eval(&path.subpaths[0].segment(0), along);
+        t.pointer(c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+        (t.overlays(c).iter().filter(|o| matches!(o, Overlay::Path { .. })).count(), shared::SEARCHES.get() - before)
+    };
+    assert_eq!([0.4, 0.5, 0.6].map(|along| hover(&c, along)), [(1, 1); 3]);
+    let edited = ToolContext { revision: (1, 0), ..c };
+    assert_eq!(hover(&edited, 0.6), (1, 2));
+}
+
+/// After the view pans, the edge that was under the pointer is not marked until the pointer finds it again.
+#[test]
+fn a_pan_ends_the_mark_of_the_edge_under_the_pointer() {
+    let (d, arch) = arch_doc();
+    let at = craft_geom::ParamCurve::eval(&d.node(arch).unwrap().path_data().unwrap().subpaths[0].segment(0), 0.5);
+    let (none, p) = (Selection::default(), paint());
+    let view = |x: f64| {
+        let (right, down) = (Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0));
+        let screen = crate::ScreenFrame { origin: Point::new(x, 0.0), right, down, size: (400.0, 400.0), bars: (0.0, 0.0) };
+        ToolContext { screen: Some(screen), ..cx(&d, &none, &p) }
+    };
+    let (before, after) = (view(0.0), view(50.0));
+    let mut t = DirectSelectionTool::shared_points();
+    let marks = |t: &DirectSelectionTool, c: &ToolContext| t.overlays(c).iter().filter(|o| matches!(o, Overlay::Path { .. })).count();
+    t.pointer(&before, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+    assert_eq!((marks(&t, &before), marks(&t, &after)), (1, 0));
+    t.pointer(&after, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+    assert_eq!(marks(&t, &after), 1);
+}
+
+/// The pointer over a corner on another shape's edge marks that edge, which a drag from there adds an anchor to, and
+/// searches for it once. A modifier, hidden edges, a shape selected whole and Direct Selection mark nothing there.
+#[test]
+fn a_corner_on_an_edge_marks_that_edge() {
+    let (mut d, _) = doc_with_rect();
+    let layer = d.layers[0].id;
+    let id = d.alloc_id();
+    let line = PathData::single(craft_geom::SubPath::polyline(&[Point::new(200.0, 150.0), Point::new(300.0, 160.0)], false));
+    d.insert(Some(layer), 1, Node::path(id, line, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (none, p) = (Selection::default(), paint());
+    let edges = |t: &mut DirectSelectionTool, c: &ToolContext, x: f64, mods: Mods| {
+        t.pointer(c, &PointerEvent::new(PointerKind::Move, x, 150.0).with_mods(mods));
+        let marked = |o: &Overlay| if let Overlay::Path { path, .. } = o { Some(craft_geom::Shape::bounding_box(path)) } else { None };
+        t.overlays(c).iter().filter_map(marked).collect::<Vec<_>>()
+    };
+    let c = ToolContext { highlight_anchors: false, ..cx(&d, &none, &p) };
+    let mut t = DirectSelectionTool::shared_points();
+    let before = shared::SEARCHES.get();
+    for x in [200.0, 201.0, 200.5] {
+        assert_eq!(edges(&mut t, &c, x, Mods::default()), [Rect::new(200.0, 100.0, 200.0, 200.0)], "{x}");
+    }
+    let once = shared::SEARCHES.get() - before;
+    assert_eq!(once, 2, "one for the anchors at the corner's place and one for the edges there");
+    let mut whole = Selection::default();
+    whole.set([id]);
+    let hidden = ToolContext { edges: false, ..c };
+    let selected = ToolContext { selection: &whole, ..c };
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    for (mut tool, c, mods) in [
+        (DirectSelectionTool::shared_points(), &hidden, Mods::default()),
+        (DirectSelectionTool::shared_points(), &selected, Mods::default()),
+        (DirectSelectionTool::shared_points(), &c, cmd),
+        (DirectSelectionTool::new(false), &c, Mods::default()),
+    ] {
+        edges(&mut tool, c, 200.0, mods);
+        assert!(tool.edge_hover.is_none(), "{mods:?}");
+    }
+}
+
 /// The search for a handle's twins compares only what is near it: with many shapes, one walk of the document finds
-/// them, and a drag that goes on searches no more.
+/// them and one the anchors on the edge that changes, and a drag that goes on searches no more.
 #[test]
 fn a_handle_drag_searches_for_its_twins_once() {
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
@@ -93,7 +172,7 @@ fn a_handle_drag_searches_for_its_twins_once() {
     t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0));
     let first = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 170.0, 160.0));
     t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 180.0, 170.0));
-    assert_eq!(shared::SEARCHES.get(), before + 1);
+    assert_eq!(shared::SEARCHES.get(), before + 2);
     let [Action::Preview(command, params)] = first.as_slice() else { panic!("{first:?}") };
     assert_eq!(command, "path.setHandle");
     assert_eq!(params["with"], json!([{"id": ids[0].0, "subpath": 0, "anchor": 0, "which": "out"}]));
@@ -1123,7 +1202,7 @@ fn objects_behind_one_mask_share_it_prepared() {
     let (s, p) = (Selection::default(), paint());
     let c = cx(&d, &s, &p);
     let masks = Masks::new(&c);
-    assert!(Rc::ptr_eq(&masks.around(art).unwrap(), &masks.around(other).unwrap()));
+    assert!(Arc::ptr_eq(&masks.around(art).unwrap(), &masks.around(other).unwrap()));
     assert!(!masks.show(other)(Point::new(350.0, 350.0)));
     assert!(masks.show(clip)(Point::new(350.0, 350.0)));
 }
@@ -1718,6 +1797,26 @@ fn spine_marquee(t: &mut DirectSelectionTool, cx: &ToolContext, from: (f64, f64)
     t.pointer(cx, &PointerEvent::new(PointerKind::Drag, to.0, to.1).with_mods(mods));
     assert!(t.overlays(cx).iter().any(|o| matches!(o, Overlay::Marquee(_))), "a marquee");
     t.pointer(cx, &PointerEvent::new(PointerKind::Up, to.0, to.1).with_mods(mods))
+}
+
+/// Dragging another object's fill moves the picked spine points of the only selected blend.
+#[test]
+fn a_shared_points_fill_drag_moves_the_picked_spine_points() {
+    let (d, blend) = blend_doc_with_three_spine_points();
+    let (mut selection, paint) = (Selection::default(), paint());
+    selection.set([blend]);
+    let c = cx(&d, &selection, &paint);
+    let mut t = DirectSelectionTool::shared_points();
+    spine_marquee(&mut t, &c, (230.0, 330.0), (160.0, 290.0), Mods::default());
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0)).is_empty());
+    let out = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 170.0, 165.0));
+    assert_eq!(
+        out,
+        vec![
+            Action::Begin("Reshape Spine".into()),
+            Action::Preview("object.blend.spine.moveAnchor".into(), json!({"id": blend.0, "anchor": 2, "x": 230.0, "y": 325.0, "with": [1]})),
+        ]
+    );
 }
 
 /// A Direct Selection marquee picks the points of a selected blend's spine inside it, which then
@@ -2475,6 +2574,47 @@ fn frame_squares(t: &DirectSelectionTool, c: &ToolContext) -> (Vec<Point>, Vec<P
         }
     }
     out
+}
+
+/// With a ruler guide selected too, a fill drag moves the whole blend and the guide, not the picked spine points.
+#[test]
+fn a_shared_points_fill_drag_with_a_ruler_guide_moves_the_blend() {
+    let (mut d, blend) = blend_doc_with_three_spine_points();
+    let layer = d.layers[0].id;
+    let guide = d.alloc_id();
+    let kind = NodeKind::RulerGuide { vertical: true, pos: 500.0, angle: 0.0, artboard: None };
+    d.insert(Some(layer), usize::MAX, Node::new(guide, kind)).unwrap();
+    let (mut selection, paint) = (Selection::default(), paint());
+    selection.set([blend]);
+    let mut t = DirectSelectionTool::shared_points();
+    spine_marquee(&mut t, &cx(&d, &selection, &paint), (230.0, 330.0), (160.0, 290.0), Mods::default());
+    selection.guides.push(guide);
+    let c = cx(&d, &selection, &paint);
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0)).is_empty());
+    let out = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 170.0, 165.0));
+    let [Action::Begin(label), Action::Preview(command, _)] = out.as_slice() else { panic!("{out:?}") };
+    assert_eq!((label.as_str(), command.as_str()), ("Move", "object.transform"));
+}
+
+/// Dragging another object's fill moves the picked anchors of the only selected type frame.
+#[test]
+fn a_shared_points_fill_drag_moves_the_picked_frame_anchors() {
+    let (d, text) = doc_with_area_type();
+    let (mut selection, paint) = (Selection::default(), paint());
+    let mut t = DirectSelectionTool::shared_points();
+    spine_marquee(&mut t, &cx(&d, &selection, &paint), (400.0, 280.0), (440.0, 360.0), Mods::default());
+    selection.set([text]);
+    let c = cx(&d, &selection, &paint);
+    t.notify(&c, FRAME_PICKED);
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0)).is_empty());
+    let out = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 170.0, 165.0));
+    assert_eq!(
+        out,
+        vec![
+            Action::Begin("Reshape Type Area".into()),
+            Action::Preview("text.reshapeArea".into(), json!({"id": text.0, "anchors": [[0, 1], [0, 2]], "dx": 20.0, "dy": 15.0})),
+        ]
+    );
 }
 
 /// A Direct Selection marquee selects the frame anchors of area type inside it, which show
@@ -3930,6 +4070,14 @@ fn segment_preview_yields_to_corner_widgets_and_ruler_guides() {
         let mut t = DirectSelectionTool::new(false);
         let no_widgets = ToolContext { corner_widgets: false, ..c };
         assert!(t.segment_edit_at(&no_widgets, at, mods).is_some(), "the curve is editable without the widget");
+        let mut shared = DirectSelectionTool::shared_points();
+        let hidden = ToolContext { edges: false, ..no_widgets };
+        let hover = PointerEvent::new(PointerKind::Move, at.x, at.y).with_mods(mods);
+        shared.pointer(&ToolContext { edges: true, ..no_widgets }, &hover);
+        assert!(shared.edge_hover.is_some());
+        shared.pointer(&hidden, &hover);
+        assert!(shared.edge_hover.is_none());
+        assert!(shared.segment_hover.is_some());
         assert!(t.segment_edit_at(&c, at, mods).is_none(), "the widget takes priority over the curve");
         assert!(!t.keeps_cmd_press(&c, at, mods), "the segment must not retain the command press");
         t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y).with_mods(mods));
@@ -5097,6 +5245,40 @@ fn alt_during_a_drag_by_an_anchor_toggles_the_copy() {
     t.pointer(&c, &PointerEvent::new(PointerKind::Down, 300.0, 300.0));
     let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 250.0, 260.0).with_mods(alt));
     assert!(matches!(a.last(), Some(Action::Preview(c, _)) if c == "path.moveAnchors"), "{a:?}");
+}
+
+/// A press on an image outline can drag the selection with or without Alt.
+#[test]
+fn a_shared_points_alt_drag_from_an_image_outline_moves_the_selection() {
+    let (mut d, picked, image) = two_squares();
+    let im = vectorcraft_doc::ImageObject {
+        key: "k".into(),
+        width: 100,
+        height: 100,
+        xf: craft_geom::Affine::translate((300.0, 300.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    d.node_mut(image).unwrap().kind = NodeKind::Image(Box::new(im));
+    let (mut selection, paint) = (Selection::default(), paint());
+    selection.set([picked]);
+    let c = ToolContext { outline: true, ..cx(&d, &selection, &paint) };
+    let alt = Mods { alt: true, ..Mods::default() };
+    for mods in [Mods::default(), alt] {
+        let mut t = DirectSelectionTool::shared_points();
+        assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 350.0, 300.0).with_mods(mods)).is_empty());
+        let out = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 370.0, 315.0).with_mods(mods));
+        assert!(
+            matches!(out.as_slice(), [Action::Begin(label), Action::Preview(cmd, params)]
+            if label == "Move" && cmd == "object.transform" && params["copy"] == false),
+            "{out:?}"
+        );
+    }
+    // A path corner with no anchor to insert leaves the Alt press idle.
+    let mut t = DirectSelectionTool::shared_points();
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 100.0, 100.0).with_mods(alt)).is_empty());
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 120.0, 115.0).with_mods(alt)).is_empty());
 }
 
 /// A drag from the fill of a path selected whole, while another path has some anchors selected,

@@ -14,6 +14,7 @@ use vectorcraft_text::{FontDb, FontFace, edit};
 use super::fonts::font_unavailable;
 use super::menucmds::whole_or;
 use super::stroke::StrokeChange;
+use super::textwrap_results::{warn_dropped, with_dropped};
 use super::typecmd::{BASELINE_SHIFTS, CHAR_SCALES, CHAR_SPACINGS, area_text, refresh_bounds};
 use super::typemenu::has_selected_text;
 use super::{
@@ -55,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Character",
             [],
             None,
-            "{id? (default: the one selected type object), start?: byte, end?: byte (default: all text), story?: bool = false (all the text of every frame of the threaded story `id` is a frame of, in one undo step; no `start` or `end`), font?, style?, size?: pt 0.1..1296 (outside it: an error), leading?: pt 0.1..5000|\"auto\" (on area type with Dynamic Text (Block) on, a leading change sets the frame's line gap to the new leading less the size of the first character changed, within -1296..1296 pt, as text.setStyle), keepLineGap?: bool = false (as text.setStyle), tracking?: 1/1000 em -1000..10000, kerning?: 1/1000 em -1000..10000|\"auto\"|\"optical\" (the space after each character), kerningBefore?: 1/1000 em -1000..10000 (the space before a character that starts a line by itself: the first character of the text, of a paragraph or after a forced line break; no effect elsewhere; 0 by default), baselineShift?: pt -1296..1296, hScale?, vScale?: % 1..10000 (a number outside its range is an error), rotation?: deg counter-clockwise (0: upright), fill?: colour|\"none\", stroke?: colour|\"none\" (#rrggbbaa and #rgba are refused in both; each also takes one of {swatch: name, tint?: %}, {gradient: {…}} and {pattern: name, patternMatrix?: [a, b, c, d, e, f]}, which paint the characters as paint.setFill and paint.setStroke do: a color keeps its link to a global or spot swatch, a gradient vector and patternMatrix are in document coordinates, and characters without a stroke weight get 1 pt unless the command gives a weight; any other key next to them is an error), keepSame?: bool = false (characters that already have the paint object given as fill or stroke keep it, with the angle and place of their gradient, and a stroke weight of 0), keepModel?: bool (fill and stroke, as paint.setFill), strokeWidth?: pt 0..1000, strokeOptions?: {weight? (0..1000), cap?, join?, miterLimit? (1..500), align?, dash?, dashOffset?, alignDashes?} (as stroke.set: the character stroke), underline?, strikethrough?, allCaps?: bool, smallCaps?: bool, position?: \"normal\"|\"superscript\"|\"subscript\" (sizes from Document Setup), features?: [\"dlig\", \"-liga\", \"salt=2\", …] (swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom and aalt take the font's alternate number as `tag=N`, N 0–65535: \"salt=2\" draws the second alternate of each glyph that has one, \"salt\" is \"salt=1\", \"-salt\" and \"salt=0\" are off; \"hkna\" is H or V Style, kana in the font's forms for the writing direction, shaped as `vkna` in vertical type, and \"ital\" is Roman Italics, half-width alphanumerics in the font's italic forms, both on or off only; the range is shaped with its word, so a letter's alternate keeps it joined to its neighbours), featureChanges?: [\"tnum\", \"-onum\", \"salt=2\", …] (OpenType features turned on, or with - off, on top of each character's own, a value replacing the feature's last one; its other features are kept), charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\", proportionalMetrics?: bool (full-width glyphs on the font's proportional widths: `palt` in horizontal type, `vpal` in vertical type), tateChuYoko?: bool (Character panel menu › Tate-chu-yoko, with Show East Asian Options: in vertical type those characters stand side by side across one em of the column; kept on the characters and ignored in horizontal type), tcyUpDown?, tcyLeftRight?: pt -1296..1296 (Character panel menu › Tate-chu-yoko Settings: in vertical type a block of tate-chu-yoko characters moves up by a positive Up/Down and down by a negative one, right by a positive Left/Right and left by a negative one, as one piece with the values of its first character; on a vertical path a positive Up/Down moves it toward the path's start and a positive Left/Right to the path's left; 0 by default; automatic digit blocks and horizontal type do not move; neither turns tateChuYoko on), warichu?: bool (Character panel menu › Warichu, with Show East Asian Options: the characters are set at warichuScale percent of their size and stacked on warichuLines lines inside their line, one above the other in horizontal type and side by side in vertical type, the first line above or to the right; a stretch of them is one block with the settings of its first character that stays whole on one line and may run past its end; type on a path sets them at their own size), warichuLines?: 1..6 (default 2), warichuGap?: pt 0..100 (the space between the lines, default 0), warichuScale?: % 10..100 (default 50), warichuAlign?: \"auto\"|\"left\"|\"center\"|\"right\"|\"justifyLeft\"|\"justifyCenter\"|\"justifyRight\"|\"justifyAll\" (Warichu Settings: how the lines line up along the block, which is as long as its longest line; the justify values spread every line but the last, which is set left, centered or right, or spread with justifyAll; auto, the default, sets them as justifyLeft; left and right are top and bottom in vertical type; none of them turns warichu on), warichuCharsBefore?, warichuCharsAfter?: 1..10 (default 1; Warichu Settings › Line Breaking Options: the fewest characters a line of the block holds before a break to its next line and after one; a block too short for its warichuLines with them is set on fewer lines), akiLeft?, akiRight?: 1/1000 em 0..1000 (Character panel › Insert Aki Left and Right, with Show East Asian Options: space before and after each character in reading order, on its left and right in left-to-right type, on its right and left in right-to-left type, above and below it in vertical type; a ligature or a letter with its marks takes the values of its first character; line wrapping counts it, alignment keeps it at a line's ends and justification does not stretch or narrow it; 0 by default; a value that is not a number or is outside the range is refused, naming the key), tsume?: % 0..100 (Character panel › Tsume, with Show East Asian Options: the share of the blank space on each side of each character's ink, inside its own width, that is taken away, the glyph keeping its shape; 100 sets the ink edge to edge; a color glyph's ink is its color art or bitmap; a character without ink, such as a space, keeps its width; a ligature or a letter with its marks takes the value of its first character; tracking, kerning and Insert Aki are added after it, and justification keeps it; in vertical type an upright character is measured above and below its ink inside its cell down the column, a character lying on its side along its own width, and a tate-chu-yoko block's characters across the column, the block keeping its one em; 0 by default; a value that is not a number or is outside the range is refused), diacriticHorizontal?, diacriticVertical?: 1/1000 em -1000..1000 (Character panel › Adjust Horizontal and Vertical Diacritic Position, with Show Indic Options: the font's mark glyphs among the characters, those its GDEF table classes as marks such as Arabic harakat and Hebrew points, move right by a positive horizontal value and up by a positive vertical one, relative to their letters, in thousandths of the size; a harakat or Hebrew point styled apart from its letter takes its own values and stays attached to it, and another mark takes its letter's; letters and fonts without mark classes do not move; 0 by default; a value that is not a number or is outside the range is refused, naming the key), standardVerticalRoman?: bool (Character panel menu › Standard Vertical Roman Alignment, with Show East Asian Options: in vertical type those half-width characters, such as Latin letters and digits, stand upright one below the other instead of being rotated; spaces and tate-chu-yoko blocks are not changed; kept on the characters and ignored in horizontal type; off by default), noBreak?: bool (Character panel menu › No Break: these characters stay on one line, including across a space inside the run), kashidas?: bool (Character panel menu › Kashidas: selected characters allow insertion only when both joined neighbors have it on; on by default), charDirection?: \"default\"|\"leftToRight\"|\"rightToLeft\" (Character panel menu › Character Direction: the characters are set left to right or right to left inside their paragraph, as a Unicode bidi embedding; default: as the bidi algorithm sets them), digits?: \"default\"|\"arabic\"|\"hindi\"|\"farsi\"|\"devanagari\"|\"bengali\"|\"gurmukhi\"|\"gujarati\"|\"odia\"|\"tamil\"|\"telugu\"|\"kannada\"|\"malayalam\" (Character panel menu › Digits: the numeral system every digit is drawn in, whatever was typed: Western, Arabic-Indic (hindi), Eastern Arabic-Indic (farsi) or an Indic script's own digits), glyphForm?: \"traditional\"|\"expert\"|\"jis04\"|\"jis90\"|\"jis78\"|\"jis83\"|\"fullWidth\"|\"halfWidth\"|\"thirdWidth\"|\"quarterWidth\"|\"default\" (Glyphs panel menu, with Show East Asian Options: the characters are drawn in that form of the font, the OpenType feature trad, expt, jp04, jp90, jp78, jp83, fwid, hwid, twid or qwid, one form at a time; a character the font has no such glyph for keeps its own; \"default\", Revert To Default Forms, draws the font's default glyphs; a form other than \"default\" takes away the characters' glyph choice (text.setGlyphAlternate); with fullWidth, halfWidth, thirdWidth or quarterWidth, proportionalMetrics is kept but `palt` is not applied, and the font's pair kerning is turned off; another value is refused), fontHeightReference?: \"emBox\"|\"capHeight\"|\"xHeight\"|\"icfBox\" (Character panel › Set Font Height Reference: the height of the font that size measures, the em box by default; with a font that has no such height, or one outside 0.1 to 2 em, the em box), language?: name|tag (Character panel › Language: one of Document Setup's languages by name or BCP 47 tag, case-insensitive, such as \"Turkish\" or \"tr\"; the characters are shaped in it, so the font uses that language's forms (OpenType `locl`); saved as the tag, English: USA, the default, as none; new type takes the document's language), fontAxes?: {\"wght\": 650, …} (Character panel › Variable Font: the setting of each variation axis named, in the axis's units and clamped to its range; null: back to the style's own setting; other axes keep theirs; tags the font has no axis for are left out; a font or style change clears them; text.fontList {family, style} lists the axes), glyphAlternate?: null (takes away the glyph choice text.setGlyphAlternate made on the characters, in the same undo step as the other attributes; any other value is refused)} style a character range (size/leading/baselineShift are document points and hScale includes the object transform; runs are split at the range ends) → {id, runs, fontChanged?: bool (with font, as text.setStyle), warning?: text (the font or style set isn't available: its type is drawn in the fallback font or the family's closest style)}",
+            "{id? (default: the text the Type tool edits, its selected characters when it has any, else the one selected type object), start?: byte, end?: byte (default: all text), typeSelection?: bool = false (true: the text named is what the Type tool has selected; an action leaves out `id`, `start`, `end` and `story` and styles the text selected when it plays, all the selected type objects when none is being edited), selectedText?: {ids} (the journal records those type objects here, for a replay), story?: bool = false (all the text of every frame of the threaded story `id` is a frame of, in one undo step; no `start` or `end`), font?, style?, size?: pt 0.1..1296 (outside it: an error), leading?: pt 0.1..5000|\"auto\" (on area type with Dynamic Text (Block) on, a leading change sets the frame's line gap to the new leading less the size of the first character changed, within -1296..1296 pt, as text.setStyle), keepLineGap?: bool = false (as text.setStyle), tracking?: 1/1000 em -1000..10000, kerning?: 1/1000 em -1000..10000|\"auto\"|\"optical\" (the space after each character), kerningBefore?: 1/1000 em -1000..10000 (the space before a character that starts a line by itself: the first character of the text, of a paragraph or after a forced line break; no effect elsewhere; 0 by default), caretKerning?: \"auto\"|\"optical\" (the kerning chosen at the start of a line, where it sets kerningBefore 0; an action sets it as kerning when it plays), baselineShift?: pt -1296..1296, hScale?, vScale?: % 1..10000 (a number outside its range is an error), rotation?: deg counter-clockwise (0: upright), fill?: colour|\"none\", stroke?: colour|\"none\" (#rrggbbaa and #rgba are refused in both; each also takes one of {swatch: name, tint?: %}, {gradient: {…}} and {pattern: name, patternMatrix?: [a, b, c, d, e, f]}, which paint the characters as paint.setFill and paint.setStroke do: a color keeps its link to a global or spot swatch, a gradient vector and patternMatrix are in document coordinates, and characters without a stroke weight get 1 pt unless the command gives a weight; any other key next to them is an error), keepSame?: bool = false (characters that already have the paint object given as fill or stroke keep it, with the angle and place of their gradient, and a stroke weight of 0), keepModel?: bool (fill and stroke, as paint.setFill), strokeWidth?: pt 0..1000, strokeOptions?: {weight? (0..1000), cap?, join?, miterLimit? (1..500), align?, dash?, dashOffset?, alignDashes?} (as stroke.set: the character stroke), underline?, strikethrough?, allCaps?: bool, smallCaps?: bool, position?: \"normal\"|\"superscript\"|\"subscript\" (sizes from Document Setup), features?: [\"dlig\", \"-liga\", \"salt=2\", …] (swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom and aalt take the font's alternate number as `tag=N`, N 0–65535: \"salt=2\" draws the second alternate of each glyph that has one, \"salt\" is \"salt=1\", \"-salt\" and \"salt=0\" are off; \"hkna\" is H or V Style, kana in the font's forms for the writing direction, shaped as `vkna` in vertical type, and \"ital\" is Roman Italics, half-width alphanumerics in the font's italic forms, both on or off only; the range is shaped with its word, so a letter's alternate keeps it joined to its neighbours), featureChanges?: [\"tnum\", \"-onum\", \"salt=2\", …] (OpenType features turned on, or with - off, on top of each character's own, a value replacing the feature's last one; its other features are kept), charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\", proportionalMetrics?: bool (full-width glyphs on the font's proportional widths: `palt` in horizontal type, `vpal` in vertical type), tateChuYoko?: bool (Character panel menu › Tate-chu-yoko, with Show East Asian Options: in vertical type those characters stand side by side across one em of the column; kept on the characters and ignored in horizontal type), tcyUpDown?, tcyLeftRight?: pt -1296..1296 (Character panel menu › Tate-chu-yoko Settings: in vertical type a block of tate-chu-yoko characters moves up by a positive Up/Down and down by a negative one, right by a positive Left/Right and left by a negative one, as one piece with the values of its first character; on a vertical path a positive Up/Down moves it toward the path's start and a positive Left/Right to the path's left; 0 by default; automatic digit blocks and horizontal type do not move; neither turns tateChuYoko on), warichu?: bool (Character panel menu › Warichu, with Show East Asian Options: the characters are set at warichuScale percent of their size and stacked on warichuLines lines inside their line, one above the other in horizontal type and side by side in vertical type, the first line above or to the right; a stretch of them is one block with the settings of its first character that stays whole on one line and may run past its end; type on a path sets them at their own size), warichuLines?: 1..6 (default 2), warichuGap?: pt 0..100 (the space between the lines, default 0), warichuScale?: % 10..100 (default 50), warichuAlign?: \"auto\"|\"left\"|\"center\"|\"right\"|\"justifyLeft\"|\"justifyCenter\"|\"justifyRight\"|\"justifyAll\" (Warichu Settings: how the lines line up along the block, which is as long as its longest line; the justify values spread every line but the last, which is set left, centered or right, or spread with justifyAll; auto, the default, sets them as justifyLeft; left and right are top and bottom in vertical type; none of them turns warichu on), warichuCharsBefore?, warichuCharsAfter?: 1..10 (default 1; Warichu Settings › Line Breaking Options: the fewest characters a line of the block holds before a break to its next line and after one; a block too short for its warichuLines with them is set on fewer lines), akiLeft?, akiRight?: 1/1000 em 0..1000 (Character panel › Insert Aki Left and Right, with Show East Asian Options: space before and after each character in reading order, on its left and right in left-to-right type, on its right and left in right-to-left type, above and below it in vertical type; a ligature or a letter with its marks takes the values of its first character; line wrapping counts it, alignment keeps it at a line's ends and justification does not stretch or narrow it; 0 by default; a value that is not a number or is outside the range is refused, naming the key), tsume?: % 0..100 (Character panel › Tsume, with Show East Asian Options: the share of the blank space on each side of each character's ink, inside its own width, that is taken away, the glyph keeping its shape; 100 sets the ink edge to edge; a color glyph's ink is its color art or bitmap; a character without ink, such as a space, keeps its width; a ligature or a letter with its marks takes the value of its first character; tracking, kerning and Insert Aki are added after it, and justification keeps it; in vertical type an upright character is measured above and below its ink inside its cell down the column, a character lying on its side along its own width, and a tate-chu-yoko block's characters across the column, the block keeping its one em; 0 by default; a value that is not a number or is outside the range is refused), diacriticHorizontal?, diacriticVertical?: 1/1000 em -1000..1000 (Character panel › Adjust Horizontal and Vertical Diacritic Position, with Show Indic Options: the font's mark glyphs among the characters, those its GDEF table classes as marks such as Arabic harakat and Hebrew points, move right by a positive horizontal value and up by a positive vertical one, relative to their letters, in thousandths of the size; a harakat or Hebrew point styled apart from its letter takes its own values and stays attached to it, and another mark takes its letter's; letters and fonts without mark classes do not move; 0 by default; a value that is not a number or is outside the range is refused, naming the key), standardVerticalRoman?: bool (Character panel menu › Standard Vertical Roman Alignment, with Show East Asian Options: in vertical type those half-width characters, such as Latin letters and digits, stand upright one below the other instead of being rotated; spaces and tate-chu-yoko blocks are not changed; kept on the characters and ignored in horizontal type; off by default), noBreak?: bool (Character panel menu › No Break: these characters stay on one line, including across a space inside the run), kashidas?: bool (Character panel menu › Kashidas: selected characters allow insertion only when both joined neighbors have it on; on by default), charDirection?: \"default\"|\"leftToRight\"|\"rightToLeft\" (Character panel menu › Character Direction: the characters are set left to right or right to left inside their paragraph, as a Unicode bidi embedding; default: as the bidi algorithm sets them), digits?: \"default\"|\"arabic\"|\"hindi\"|\"farsi\"|\"devanagari\"|\"bengali\"|\"gurmukhi\"|\"gujarati\"|\"odia\"|\"tamil\"|\"telugu\"|\"kannada\"|\"malayalam\" (Character panel menu › Digits: the numeral system every digit is drawn in, whatever was typed: Western, Arabic-Indic (hindi), Eastern Arabic-Indic (farsi) or an Indic script's own digits), glyphForm?: \"traditional\"|\"expert\"|\"jis04\"|\"jis90\"|\"jis78\"|\"jis83\"|\"fullWidth\"|\"halfWidth\"|\"thirdWidth\"|\"quarterWidth\"|\"default\" (Glyphs panel menu, with Show East Asian Options: the characters are drawn in that form of the font, the OpenType feature trad, expt, jp04, jp90, jp78, jp83, fwid, hwid, twid or qwid, one form at a time; a character the font has no such glyph for keeps its own; \"default\", Revert To Default Forms, draws the font's default glyphs; a form other than \"default\" takes away the characters' glyph choice (text.setGlyphAlternate); with fullWidth, halfWidth, thirdWidth or quarterWidth, proportionalMetrics is kept but `palt` is not applied, and the font's pair kerning is turned off; another value is refused), fontHeightReference?: \"emBox\"|\"capHeight\"|\"xHeight\"|\"icfBox\" (Character panel › Set Font Height Reference: the height of the font that size measures, the em box by default; with a font that has no such height, or one outside 0.1 to 2 em, the em box), language?: name|tag (Character panel › Language: one of Document Setup's languages by name or BCP 47 tag, case-insensitive, such as \"Turkish\" or \"tr\"; the characters are shaped in it, so the font uses that language's forms (OpenType `locl`); saved as the tag, English: USA, the default, as none; new type takes the document's language), fontAxes?: {\"wght\": 650, …} (Character panel › Variable Font: the setting of each variation axis named, in the axis's units and clamped to its range; null: back to the style's own setting; other axes keep theirs; tags the font has no axis for are left out; a font or style change clears them; text.fontList {family, style} lists the axes), glyphAlternate?: null (takes away the glyph choice text.setGlyphAlternate made on the characters, in the same undo step as the other attributes; any other value is refused), glyphSpan?: [before, after] (non-negative counts of Unicode scalar values to include before and after the picked character when a glyph action plays. Stops at the text ends. Explicit start and end take precedence)} style a character range (size/leading/baselineShift are document points and hScale includes the object transform; runs are split at the range ends) → {id, runs, fontChanged?: bool (with font, as text.setStyle), warning?: text (the font or style set isn't available: its type is drawn in the fallback font or the family's closest style), warningDetails?: [each warning by itself]}",
             has_doc,
             set_range_style
         ),
@@ -73,7 +74,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Glyphs",
             [],
             None,
-            "{id, start: byte (a character of it), gid: glyph id|null} draw that one character with another glyph of its font as one undo step, what a double-click in the Glyphs panel's Show › Alternates for Current Selection does: gid is one of the glyphs text.glyphAlternates lists for it (a ligature, or the separate glyph of a character in one, is drawn by its inContext entry instead: here the first is an error and the second leaves the ligature), a glyph no character maps and no feature reaches whose name is not another letter's (`a.salt` for a), its own default glyph, or null, puts the default glyph back. The text keeps the character, and its other attributes do not change. The choice is saved with the character's style and names the face it was made in (PostScript name and version): set in another font or version, or after the font goes missing, the character takes its default glyph; typed characters take their default glyphs. Choosing the glyph the character already draws is not an edit. An error when the character's font is not available (including any font folder problems), the glyph is not one of those, or the character's style does not draw it (All Caps, Small Caps, another numeral system) → {id, start, end (the character's bytes), gid (the glyph drawn)}",
+            "{id, start: byte (a character of it), gid: glyph id|null, typeSelection?: bool = false (true: the character is the one the Type tool has selected; an action leaves out `id` and `start` and takes the one selected when it plays)} draw that one character with another glyph of its font as one undo step, what a double-click in the Glyphs panel's Show › Alternates for Current Selection does: gid is one of the glyphs text.glyphAlternates lists for it (a ligature, or the separate glyph of a character in one, is drawn by its inContext entry instead: here the first is an error and the second leaves the ligature), a glyph no character maps and no feature reaches whose name is not another letter's (`a.salt` for a), its own default glyph, or null, puts the default glyph back. The text keeps the character, and its other attributes do not change. The choice is saved with the character's style and names the face it was made in (PostScript name and version): set in another font or version, or after the font goes missing, the character takes its default glyph; typed characters take their default glyphs. Choosing the glyph the character already draws is not an edit. An error when the character's font is not available (including any font folder problems), the glyph is not one of those, or the character's style does not draw it (All Caps, Small Caps, another numeral system) → {id, start, end (the character's bytes), gid (the glyph drawn)}",
             has_doc,
             set_glyph_alternate
         ),
@@ -100,7 +101,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Area / Path Type",
             [],
             None,
-            "{path: id, mode: \"area\"|\"onPath\", parent?: id (a shown, unlocked layer or group: the type goes on top of its contents; default: in the path's place; refused: the groups text.create's parent refuses, a hidden or locked path and a clip group's clipping path), text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), flip?: bool = false (onPath: the type goes on the other side of the path, which runs the other way, and still starts at `at`; true with area: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, attrs?: {name: value}, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign?, charAlignFromInterface? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
+            "{path: id, mode?: \"area\"|\"onPath\" = \"area\", parent?: id (a shown, unlocked layer or group: the type goes on top of its contents; default: in the path's place; refused: the groups text.create's parent refuses, a hidden or locked path and a clip group's clipping path), text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), flip?: bool = false (onPath: the type goes on the other side of the path, which runs the other way, and still starts at `at`; true with area: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, attrs?: {name: value}, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign?, charAlignFromInterface? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits), warning?, warningDetails? (as text.create)}",
             has_doc,
             create_in_path
         ),
@@ -118,7 +119,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Step Type",
             [],
             None,
-            "{attribute: \"size\"|\"leading\"|\"tracking\"|\"kerning\"|\"baselineShift\", by?: steps (1; negative steps down), id?, start?: byte, end?: byte, ids?: [id…] (instead of id)} step type by the Preferences › Type increments (size and leading: typeSizeIncrement, pt; tracking and kerning: trackingIncrement, 1/1000 em; baseline shift: baselineShiftIncrement, pt), what the Type tool's Alt+arrows do (Cmd/Ctrl too: five steps; horizontal: ←/→ kerning at the caret or tracking of the selection, ↑/↓ leading, Shift+↑/↓ baseline shift; vertical: ↓/↑ with or without Shift kerning or tracking, ←/→ leading, Shift+→/← baseline shift; mixed selected text objects use the horizontal mapping). The range of `id`, else the type objects in `ids`, else the text the Type tool has selected (at a caret: kerning steps the space after the character before it, or at the start of a line (of the text, a paragraph, or after a forced line break) the space before the character after it (kerningBefore, as text.setRangeStyle), and nothing at an empty line's start; leading its paragraph), else every selected type object. On area type with Dynamic Text (Block) on, a leading change sets the frame's line gap to the new leading less the size of the first character changed, within -1296..1296 pt, as text.setStyle → {ids}",
+            "{attribute: \"size\"|\"leading\"|\"tracking\"|\"kerning\"|\"baselineShift\", by?: steps (1; negative steps down), id?, start?: byte, end?: byte, ids?: [id…] (instead of id), typeSelection?: bool = false (as text.setFormat)} step type by the Preferences › Type increments (size and leading: typeSizeIncrement, pt; tracking and kerning: trackingIncrement, 1/1000 em; baseline shift: baselineShiftIncrement, pt), what the Type tool's Alt+arrows do (Cmd/Ctrl too: five steps; horizontal: ←/→ kerning at the caret or tracking of the selection, ↑/↓ leading, Shift+↑/↓ baseline shift; vertical: ↓/↑ with or without Shift kerning or tracking, ←/→ leading, Shift+→/← baseline shift; mixed selected text objects use the horizontal mapping). The range of `id`, else the type objects in `ids`, else the text the Type tool has selected (at a caret: kerning steps the space after the character before it, or at the start of a line (of the text, a paragraph, or after a forced line break) the space before the character after it (kerningBefore, as text.setRangeStyle), and nothing at an empty line's start; leading its paragraph), else every selected type object. On area type with Dynamic Text (Block) on, a leading change sets the frame's line gap to the new leading less the size of the first character changed, within -1296..1296 pt, as text.setStyle → {ids}",
             has_doc,
             type_step
         ),
@@ -247,7 +248,7 @@ pub(crate) fn set_story_text(d: &mut vectorcraft_doc::Document, id: NodeId, text
     if let Some(fonts) = same_story_fonts(&frames, text) {
         t.file_fonts = Some(fonts);
     }
-    t.runs = vectorcraft_text::thread::story(&refs);
+    t.runs = vectorcraft_text::thread::story_placed(&refs, t.xf);
     t.set_paragraph_styles(vectorcraft_text::thread::story_paras(&refs, &[]));
     set_plain_text(d, first, text)?;
     // An emptied frame's paragraph takes the new text's last paragraph style, so it does not
@@ -635,7 +636,7 @@ pub(crate) fn fit_font_style(st: &mut CharStyle) {
 }
 
 /// Character attribute changes parsed from params (shared by range and whole-object styling).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct CharChange {
     font: Option<String>,
     style: Option<String>,
@@ -1199,6 +1200,13 @@ impl CharChange {
         Ok(())
     }
 
+    /// What a graph keeps of this change to a label: all but the font when some of the label's
+    /// characters kept theirs (`font_kept`).
+    fn for_kept(&self, font_kept: bool) -> Self {
+        let change = self.clone();
+        if font_kept { Self { font: None, style: None, font_axes: None, ..change } } else { change }
+    }
+
     /// The font family, style and Variable Font settings of [`Self::apply`].
     fn apply_font(&self, st: &mut CharStyle) {
         if let Some(f) = &self.font {
@@ -1611,7 +1619,9 @@ impl RunPaint {
             (Paint::Gradient(given), Paint::Gradient(stored)) => {
                 let placed = super::gradient::place_run_paint(&self.paint, &self.given, xf, bounds);
                 let inline = self.given.get("gradient").filter(|_| !super::paint::names_swatch(&self.given));
-                if inline.is_some_and(|g| ["angle", "aspect", "start", "end", "focal", "freeform"].into_iter().any(|k| g.get(k).is_some())) {
+                if inline
+                    .is_some_and(|g| ["angle", "aspect", "start", "end", "focal", "focalOffset", "freeform"].into_iter().any(|k| g.get(k).is_some()))
+                {
                     return placed == *now;
                 }
                 let Paint::Gradient(placed) = placed else { return false };
@@ -1707,6 +1717,55 @@ impl RunPaints {
         });
         refresh_bounds(t);
     }
+
+    /// Whether [`Self::apply`] leaves the fill and the stroke of every character of `t` as they are,
+    /// because `keep_same` is set and they have these paints already.
+    fn held_by(&self, t: &TextObject) -> [bool; 2] {
+        if !self.keep_same || self.is_empty() {
+            return [false; 2];
+        }
+        let (xf, bounds) = (t.xf, t.local_bounds());
+        let around = |st: &CharStyle| vectorcraft_doc::appearance::stroke_paint_bounds(bounds, st.stroke_width);
+        let all = |has: &dyn Fn(&CharStyle) -> bool| t.runs.iter().filter(|r| !r.text.is_empty()).all(|r| has(&r.style));
+        [
+            all(&|st| self.fill.as_ref().is_some_and(|f| f.matches(&st.fill, xf, bounds))),
+            all(&|st| self.stroke.as_ref().is_some_and(|f| f.matches(&st.stroke, xf, around(st)))),
+        ]
+    }
+
+    /// Keep `change` and these paints, which graph label `id` took on all of its text, for its kind of
+    /// label. A graph keeps a paint without its place, and a paint the label held
+    /// ([`Self::held_by`]) is left out. Returns whether what the graph keeps changed.
+    fn keep_for_label(&self, d: &mut Document, id: NodeId, change: CharChange, [fill_held, stroke_held]: [bool; 2]) -> bool {
+        let fill = self.fill.as_ref().filter(|_| !fill_held);
+        let stroke = self.stroke.as_ref().filter(|_| !stroke_held);
+        if (change.is_empty() && fill.is_none() && stroke.is_none()) || super::graph::graph_labels_among(d, &[id]).is_empty() {
+            return false;
+        }
+        // A kind that keeps no stroke weight takes the label's with a new stroke, as the label shows it:
+        // the graph draws its labels again without the label's own scale.
+        let strokes = [stroke.map(|f| &f.paint), change.stroke.as_ref()].into_iter().flatten().any(|p| !p.is_none());
+        let weight = if strokes && change.stroke_opts.weight.is_none() { shown_stroke_weight(d, id) } else { None };
+        super::graph::capture_label_styles_given(d, &[id], &|st| {
+            if let Some(weight) = weight.filter(|_| st.stroke_width == 0.0) {
+                st.stroke_width = weight;
+            }
+            change.apply(st);
+            if let Some(f) = fill {
+                st.fill = super::paint::label_paint(&f.paint, &f.given);
+            }
+            if let Some(f) = stroke {
+                st.stroke = super::paint::label_paint(&f.paint, &f.given);
+            }
+        })
+    }
+}
+
+/// The stroke weight of the first character of type object `id` as the page shows it.
+pub(super) fn shown_stroke_weight(d: &Document, id: NodeId) -> Option<f64> {
+    let NodeKind::Text(t) = &d.node(id)?.kind else { return None };
+    let first = t.runs.iter().find(|r| !r.text.is_empty())?;
+    Some(first.style.stroke_width * crate::inspect::char_stroke_scale(t))
 }
 
 /// Whether two styles are set in one family, which either can give by any of its names.
@@ -1824,10 +1883,14 @@ impl FamilyTaken {
 
 fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.setRangeStyle";
+    // With no text named and none being edited, `typeSelection` takes the frames of all the selected stories.
+    let named = ["id", "start", "end", "story"].iter().any(|key| super::type_selection::names_target(p, key));
+    let selected = if named { Vec::new() } else { super::type_selection::recorded_frames(s, p, C)? };
     // The type object given, else the one selected (#785).
-    let id = match crate::cmd::given(p, "id") {
-        Some(v) => v.as_u64().map(NodeId).ok_or_else(|| bad(C, format!("`id` must be an object id, not {v}")))?,
-        None => match super::typecmd::text_targets(s, &json!({}), C)?.as_slice() {
+    let id = match (crate::cmd::given(p, "id"), selected.first()) {
+        (Some(v), _) => v.as_u64().map(NodeId).ok_or_else(|| bad(C, format!("`id` must be an object id, not {v}")))?,
+        (None, Some(first)) => *first,
+        (None, None) => match super::typecmd::text_targets(s, &json!({}), C)?.as_slice() {
             [one] => *one,
             _ => return Err(bad(C, "missing `id`: give one, or select one type object")),
         },
@@ -1840,6 +1903,7 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let frames = match super::threads::story_of(&s.doc()?.doc, id) {
         all if story && !all.is_empty() => all,
+        _ if !selected.is_empty() => selected,
         _ => vec![id],
     };
     super::paint::check_keep_model(p, C)?;
@@ -1847,6 +1911,8 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
     let plain = paints.left_out_of(p);
     // Each frame's change (sizes are in its own text space) and range.
     let mut parts = Vec::with_capacity(frames.len());
+    // The change with its sizes as the page shows them, for the styles that graphs keep.
+    let mut shown = CharChange::default();
     for f in frames {
         let mut change = CharChange::parse(&plain, C, &s.doc()?.doc.setup)?;
         change.store_colors(s, p);
@@ -1854,11 +1920,20 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, "nothing to change"));
         }
         let t = text_ref(s, f)?;
+        shown.clone_from(&change);
         change.localize(&t, C)?;
         paints.check_place(&t, C)?;
         let (a, b) = if story { (0, edit::runs_len(&t.runs)) } else { range_of(p, edit::runs_len(&t.runs), C)? };
         parts.push((f, change, a, b));
     }
+    // Type with no transform: the sizes are limited and stay in points.
+    shown.localize(&TextObject::point(Point::ZERO, "", CharStyle::default()), C)?;
+    // Whether it styles the whole text of one type object, for which a graph keeps the change when that
+    // is a label. Labels are point type, so no frame of a longer story is one.
+    let whole = match parts.as_slice() {
+        [(f, _, a, b)] => a < b && !super::gradient::wholly_selected(&s.doc()?.doc, &[(*f, *a, *b)]).is_empty(),
+        _ => false,
+    };
     let sets_font = parts.first().is_some_and(|(_, change, _, _)| change.font.is_some() || change.style.is_some());
     let protect = s.prefs.missing_glyph_protection && sets_font;
     // The fonts the styled characters are set in, for the warning.
@@ -1868,6 +1943,7 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
     // Attributes the characters already have are no undo step.
     let n = super::typecmd::edit_if_nodes_changed(s, "Character", &styled, |d| {
         let mut n = 0;
+        let mut labels = false;
         for (f, change, a, b) in &parts {
             let (a, b) = (*a, *b);
             let t = text_mut(d, *f).ok_or(EngineError::NoNode(*f))?;
@@ -1877,13 +1953,16 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             let before = sets_font.then(|| t.clone());
+            let mut font_kept = false;
             edit::restyle_range(&mut t.runs, a, b, |st| change.apply(st));
             if let Some(before) = before {
                 let kept = if protect { protect_missing_glyphs(&before, t) } else { Vec::new() };
                 taken.add(&before.runs, t, &kept);
+                font_kept = !kept.is_empty();
                 // Empty text has one run, which the empty range styles. Characters that kept their font aren't the command's.
                 let styled = if a == b { t.runs.clone() } else { unprotected_runs(&t.runs, a, b, &kept) };
                 set.extend(styled.iter().flat_map(super::fonts::run_fonts));
+                set.extend(super::fonts::changed_ruby_fonts(t, &before.runs));
             }
             // With Block on, the leading goes to the frame's line gap.
             match change.leading.filter(|_| !keep_line_gap).and_then(|l| super::typecmd::styled_start(t, a, b).map(|at| (at, l))) {
@@ -1892,18 +1971,20 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
                 None => {}
             }
             // Place gradients with an aspect and no vector using the current layout bounds.
+            let held = paints.held_by(t);
             paints.apply(t, a, b, change.stroke_opts.weight.is_some());
             n = if *f == id { t.runs.len() } else { n };
+            if whole {
+                labels = paints.keep_for_label(d, *f, shown.for_kept(font_kept), held);
+            }
         }
-        Ok((n, false))
+        Ok((n, labels))
     })?;
     let mut out = json!({"id": id.0, "runs": n});
     if parts.first().is_some_and(|(_, change, _, _)| change.font.is_some()) {
         out["fontChanged"] = json!(taken.any());
     }
-    if let Some(w) = super::fonts::set_font_warning(set) {
-        out["warning"] = json!(w);
-    }
+    super::fonts::warn_set_fonts(&mut out, set);
     if let Some(kerning) = super::typecmd::kerning_result(p) {
         out["kerning"] = kerning;
     }
@@ -2501,9 +2582,9 @@ fn type_out_of_path(d: &mut Document, sel: &mut Selection, pid: NodeId, parent: 
     if is_tracing(d) && !was_tracing {
         return Err(bad(C, "Only Image Trace can make a tracing: rename the group the path is in first"));
     }
-    super::intertwine::settle_members(d, &[], &left, before.as_ref())?;
+    let wraps = super::intertwine::settle_members(d, &[], &left)?;
     live_paint.finish(d, sel, &[id])?;
-    Ok(())
+    wraps.fit(before.as_ref(), d)
 }
 
 fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2600,7 +2681,7 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         refresh_bounds(&mut t);
     }
-    let id = s.edit(if on_path { "Type on a Path" } else { "Area Type" }, |d, sel| {
+    let replace_path = |d: &mut Document, sel: &mut Selection| {
         let id = d.alloc_id();
         let mut n = Node::new(id, NodeKind::Text(Box::new(t)));
         n.appearance = Appearance::default().into();
@@ -2617,9 +2698,13 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         }
         sel.set([id]);
         Ok(id)
-    })?;
-    let made = super::typecmd::with_bounds(s, Some(id), json!({"id": id.0}));
-    Ok(super::typecmd::with_overflow(s, &[id], made))
+    };
+    let label = if on_path { "Type on a Path" } else { "Area Type" };
+    let (id, wrap_dropped) = with_dropped(|| s.edit(label, replace_path))?;
+    let mut made = super::typecmd::with_bounds(s, Some(id), json!({"id": id.0}));
+    warn_dropped(&mut made, wrap_dropped);
+    let made = super::typecmd::with_overflow(s, &[id], made);
+    super::create::with_new_type_font_warnings(s, p, C, Some(id), made)
 }
 
 /// What `type.step` changes.

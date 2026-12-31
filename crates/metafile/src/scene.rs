@@ -621,7 +621,12 @@ impl<'a> Scene<'a> {
         }
         // The stroke lobes baked into the outline are reported once art is written inside it.
         let region = (!self.whole_tiles).then_some(self.region);
-        let (outline, lobes) = shown_clip(region, || vectorcraft_effects::clip_outline_for_output(clip_path));
+        let mut has_region = false;
+        let (outline, lobes) = shown_clip(region, || {
+            let outline = vectorcraft_effects::clip_outline_for_output(clip_path);
+            has_region = outline.is_some();
+            outline
+        });
         if let Some((path, rule)) = outline {
             let start = self.painted;
             let outer_crop = self.crop;
@@ -649,8 +654,8 @@ impl<'a> Scene<'a> {
                 self.ops.push(Op::Unclip);
             }
         }
-        if let Some(s) = &paint.stroke {
-            self.node(s, false);
+        if let Some(s) = clip_path.strokes_over_clip(paint.stroke, || has_region) {
+            self.node(&s, false);
         }
     }
 
@@ -1150,25 +1155,10 @@ impl ImageColor {
     /// darkness is that of the pixels in sRGB, converted from the gray or RGB ICC profile the image
     /// embeds. `None` when the image can't be decoded.
     fn pixels(self, doc: &Document, blob: &ImageBlob) -> Option<image::RgbaImage> {
-        use vectorcraft_doc::source_icc::{Scratch, rgba_in_srgb, rgba16_in_srgb, source_profile};
         let img = vectorcraft_doc::decode::decode_stored(&blob.bytes, &Default::default()).ok()?;
-        let (w, h, gray) = (img.width(), img.height(), img.layout().is_gray());
-        // Pixels that can't be converted stay as they are, as on the canvas.
-        let mut rgba = match source_profile(img.icc.as_deref(), !gray) {
-            // 16-bit samples are converted before they lose their low byte, which keeps the steps of
-            // dark tones that a profile spreads apart.
-            Some(profile) if img.sample_type() == craft_image_codecs::SampleType::U16 => {
-                let mut deep = img.to_rgba16();
-                let _converted = rgba16_in_srgb(deep.as_chunks_mut::<4>().0, &profile, gray, &mut Scratch::default());
-                deep.into_iter().map(|v| (v >> 8) as u8).collect()
-            }
-            Some(profile) => {
-                let mut rgba = img.to_rgba8();
-                let _converted = rgba_in_srgb(rgba.as_chunks_mut::<4>().0, &profile, gray, &mut Scratch::default());
-                rgba
-            }
-            None => img.to_rgba8(),
-        };
+        let (w, h) = (img.width(), img.height());
+        // Converted and rounded as the canvas does it. Pixels that can't be converted stay as they are.
+        let mut rgba = vectorcraft_doc::source_icc::shown_rgba8(&img);
         let pixels = rgba.as_chunks_mut::<4>().0;
         let full = shown_rgb8(doc, &self.color);
         // The color is tinted in its own model, then converted, once for each darkness.

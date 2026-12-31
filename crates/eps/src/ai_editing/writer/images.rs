@@ -740,8 +740,10 @@ impl Writer<'_> {
         if let (Form::Mask, Some(paint)) = (&samples.form, n.extras().colorize.as_deref()) {
             self.color(paint, false);
         }
-        if !matches!(samples.form, Form::Plain) {
-            self.line(if n.colorize_overprints() { "1 O" } else { "0 O" });
+        if matches!(samples.form, Form::Plain) {
+            self.warn_unmarked_art();
+        } else {
+            self.line(if self.image_overprints(n) { "1 O" } else { "0 O" });
         }
         match &im.link {
             Some(link) if placed => {
@@ -910,7 +912,7 @@ impl Writer<'_> {
         };
         if matches!(colorized.0.form, Form::Plain) {
             self.warn(COLORIZED);
-            if n.colorize_overprints() {
+            if self.image_overprints(n) {
                 self.warn(COLORIZED_OVERPRINT);
             }
         }

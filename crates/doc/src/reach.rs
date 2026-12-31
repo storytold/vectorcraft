@@ -4,6 +4,7 @@
 //! and a bevel ends at the corners of the two segments it joins. Only clicks at the corners and the caps
 //! of a path, on a stroke with a width profile, are tested against the stroke's outline.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use craft_geom::bez::{CORNER_COS, has_length, kink, segments, subpaths, tangent, unit};
@@ -14,7 +15,7 @@ use vectorcraft_color::ContourGradient;
 
 use crate::contour_corners::{painted_box, region_box};
 use crate::segment_length::{segment_length, segment_param};
-use crate::stroke_geometry::contour_region;
+use crate::stroke_geometry::{DashCap, contour_region};
 use crate::{Appearance, ArrowAlign, Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
 
 /// Arc-length accuracy for placing a point along a profile (document points).
@@ -573,7 +574,7 @@ impl StrokeLayer {
         if !in_box && !self.draws_dots() {
             return false;
         }
-        let near_head = in_box && head_ends(self, bp).into_iter().any(|(at, out, end)| self.head_contains(at, out, end, p, tol));
+        let near_head = in_box && self.in_head_space(bp, p, tol);
         let (els, parts) = (bp.elements(), subpaths(bp));
         let pieces = std::cell::Cell::new(MOST_PIECES);
         // Open subpaths kept on one side of the path are tested at `p` on that side only, and so are the
@@ -584,14 +585,20 @@ impl StrokeLayer {
             return true;
         }
         let beside = side.map(|inside| SideNear::new(bp, rule, (p, tol), inside));
+        if near_head && self.heads_hit_on_side(bp, rule, (p, tol), &self.head_outlines(bp), beside.as_ref()) {
+            return true;
+        }
+        if let Some((line, headless)) = self.on_shortened_line(bp) {
+            return headless.hits(&line, rule, p, tol);
+        }
+        if self.caps_each_dash() {
+            return self.butt_dashes().hits(bp, rule, p, tol) || self.dash_cap_hit(bp, rule, p, tol);
+        }
         let open = match &beside {
             None => vec![(p, tol)],
             Some(side) if side.in_fill == side.inside => vec![(p, if side.edges.is_empty() { tol } else { 0.0 })],
             Some(_) => Vec::new(),
         };
-        if near_head && self.heads_hit_on_side(bp, rule, (p, tol), &self.head_outlines(bp), beside.as_ref()) {
-            return true;
-        }
         let mut places = each_at(parts, (p, tol), open);
         let painted = if in_box {
             self.hits_at(bp, rule, places, &pieces)
@@ -599,6 +606,11 @@ impl StrokeLayer {
             places.any(|(r, closed, (p, tol))| self.dot_contains(bp, rule, (&els[r], closed), p, tol))
         };
         painted || beside.is_some_and(|side| self.hits_beside_edges(bp, rule, (p, tol), &side, &pieces))
+    }
+
+    /// Is `p` within `tol` of the space of an arrowhead on an end of `bp` ([`Self::head_contains`])?
+    fn in_head_space(&self, bp: &BezPath, p: Point, tol: f64) -> bool {
+        head_ends(self, bp).into_iter().any(|(at, out, end)| self.head_contains(at, out, end, p, tol))
     }
 
     /// The outlines of the arrowheads this stroke draws along `bp`, before an inside or outside stroke is
@@ -900,7 +912,8 @@ impl StrokeLayer {
                 .any(|(r, closed, line)| self.dot_hits_segment(bp, rule, (&els[r], closed), line.p0, line.p1, &line))
                 || self.touched(bp, rule, &touches);
         }
-        if self.hits(bp, rule, a, 0.0) || self.hits(bp, rule, b, 0.0) {
+        let (shortened, capped) = (self.on_shortened_line(bp), self.caps_each_dash());
+        if shortened.is_none() && !capped && (self.hits(bp, rule, a, 0.0) || self.hits(bp, rule, b, 0.0)) {
             return true;
         }
         let (open, touches) = self.open_parts(bp, rule, probe);
@@ -908,6 +921,14 @@ impl StrokeLayer {
             && self.heads_meet_on_side(bp, rule, probe, (&open, &touches))
         {
             return true;
+        }
+        if let Some((line, headless)) = shortened {
+            let kept = |p: Point| self.open_side(bp).is_none() || self.heads_hit_on_side(bp, rule, (p, 0.0), &self.head_outlines(bp), None);
+            let on_head = |p: Point| self.in_head_space(bp, p, 0.0) && kept(p);
+            return on_head(a) || on_head(b) || headless.hits_segment(&line, rule, a, b);
+        }
+        if capped {
+            return self.butt_dashes().hits_segment(bp, rule, a, b) || self.dash_cap_hits_segment(bp, rule, probe);
         }
         self.probes_hit(bp, rule, each_at(subpaths(bp), probe, open), Some(probe)) || self.touched(bp, rule, &touches)
     }
@@ -1378,10 +1399,115 @@ impl StrokeLayer {
         self.arrow_align == ArrowAlign::Tip && (self.start_arrow.is_some() || self.end_arrow.is_some())
     }
 
+    /// The line this stroke draws along `bp` where an arrowhead with its tip on an open end can shorten it
+    /// ([`Self::shortens_ends`]), and this stroke without its heads. The width profile, the dashes and the
+    /// caps run along that line. `None` when clicks are tested along `bp` itself: without such a head, with a
+    /// brush, and for an inside or outside stroke of a path with a closed subpath, whose side is that of the
+    /// fill of all of `bp`.
+    fn on_shortened_line<'a>(&self, bp: &'a BezPath) -> Option<(Cow<'a, BezPath>, Self)> {
+        if !self.shortens_ends() || self.brush.is_some() {
+            return None;
+        }
+        let line = crate::arrow::stroke_pieces(bp, self).line;
+        let shortened = matches!(line, Cow::Owned(_));
+        if shortened && self.align != StrokeAlign::Center && subpaths(bp).iter().any(|(_, closed)| *closed) {
+            return None;
+        }
+        Some((line, self.headless()))
+    }
+
+    fn headless(&self) -> Self {
+        Self { start_arrow: None, end_arrow: None, ..self.clone() }
+    }
+
+    /// Are the caps of this stroke's dashes tested one by one, each as wide as the stroke is where its dash
+    /// ends? Those of a stroke with a width profile are, and projecting ones, whose corners reach farther from
+    /// the line's end than the stroke does beside the line. A brush paints its own art.
+    fn caps_each_dash(&self) -> bool {
+        self.cap != LineCap::Butt
+            && self.is_dashed()
+            && (self.profile.is_some() || self.cap == LineCap::Square)
+            && self.brush.is_none()
+            && !self.shortens_ends()
+            && self.reach().is_finite()
+    }
+
+    /// This stroke without its heads and without the caps of its dashes.
+    fn butt_dashes(&self) -> Self {
+        Self { cap: LineCap::Butt, ..self.headless() }
+    }
+
+    /// How far the caps of the dashes along `bp` can reach from it.
+    fn dash_cap_reach(&self, bp: &BezPath) -> f64 {
+        self.body(crate::stroke_geometry::is_closed(bp)).0 * self.profile_max() * std::f64::consts::SQRT_2
+    }
+
+    /// Does the cap of a dash of this stroke along `bp` (filled with `rule`) paint within `tol` of `p`, on the
+    /// side of `bp` the stroke is kept on? A line with too many dashes is drawn solid, with caps on its ends.
+    fn dash_cap_hit(&self, bp: &BezPath, rule: FillRule, p: Point, tol: f64) -> bool {
+        const SIDES: u32 = 16;
+        let reach = self.dash_cap_reach(bp) + tol;
+        let near = |seg: &PathSeg| Shape::bounding_box(seg).inflate(reach, reach).contains(p) && nearest_on(seg, p).distance_sq.sqrt() <= reach;
+        if !segments(bp.elements()).iter().any(near) {
+            return false;
+        }
+        let painted = |tol: f64| {
+            crate::stroke_geometry::any_dash_cap(self, bp, |cap| {
+                cap.may_hold(p, tol) && cap.outline(self.cap).is_some_and(|cap| crate::stroke_geometry::paints_near(&cap, p, tol))
+            })
+        };
+        match painted(tol) {
+            None => return self.undashed().hits(bp, rule, p, tol),
+            Some(false) => return false,
+            Some(true) => {}
+        }
+        let Some(inside) = self.open_side(bp) else { return true };
+        // The edges of the fill near `p` cut off what the caps paint past them.
+        let side = SideNear::new(bp, rule, (p, tol), inside);
+        let on_side = side.in_fill == inside;
+        if side.edges.is_empty() {
+            return on_side;
+        }
+        if side.edges.len() > MOST_EDGES_BESIDE || tol <= crate::stroke_geometry::PROBE_TOL {
+            return side.near_side(bp, rule, tol);
+        }
+        if on_side && painted(0.0) == Some(true) {
+            return true;
+        }
+        let corner = |k: u32| p + Vec2::from_angle(std::f64::consts::TAU * f64::from(k) / f64::from(SIDES)) * tol;
+        let mut around =
+            (0..SIDES).map(|k| Line::new(corner(k), corner(k + 1))).chain(side.edges.iter().filter_map(|(edge, t)| line_beside(edge, *t, p, tol)));
+        around.any(|line| self.dash_cap_hits_segment(bp, rule, line))
+    }
+
+    /// [`Self::dash_cap_hit`] anywhere along `probe`.
+    fn dash_cap_hits_segment(&self, bp: &BezPath, rule: FillRule, probe: Line) -> bool {
+        let (a, b, reach) = (probe.p0, probe.p1, self.dash_cap_reach(bp));
+        if !segments(bp.elements()).iter().any(|seg| segment_meets_rect(a, b, Shape::bounding_box(seg).inflate(reach, reach))) {
+            return false;
+        }
+        let (parts, touches) = match self.open_side(bp) {
+            Some(inside) => crate::stroke_geometry::probe_on_side(probe, bp, rule, inside),
+            None => (vec![probe], Vec::new()),
+        };
+        let meets = |cap: &DashCap| {
+            segment_meets_rect(a, b, cap.bounds())
+                && cap.outline(self.cap).is_some_and(|cap| {
+                    parts.iter().any(|part| crate::stroke_geometry::segment_meets_outline(&cap, *part))
+                        || touches.iter().any(|at| crate::stroke_geometry::paints_near(&cap, *at, crate::stroke_geometry::PROBE_TOL))
+                })
+        };
+        crate::stroke_geometry::any_dash_cap(self, bp, meets).unwrap_or_else(|| self.undashed().hits_segment(bp, rule, a, b))
+    }
+
+    fn undashed(&self) -> Self {
+        Self { dash: None, ..self.headless() }
+    }
+
     /// Does a click on this stroke along a subpath that is `closed` or open count every point of a curve
     /// that it is straight across from, and not only the nearest ([`gap_across`]): does the stroke have a
-    /// width profile whose width at such a point is known? Dashes with caps count as wide as the widest
-    /// point everywhere.
+    /// width profile whose width at such a point is known? Dashes whose caps are not tested one by one
+    /// ([`Self::caps_each_dash`]) count as wide as the widest point everywhere.
     fn measures_across(&self, closed: bool) -> bool {
         let capped_dashes = self.cap != LineCap::Butt && self.is_dashed();
         self.profile.is_some() && !capped_dashes && (closed || !self.shortens_ends())
@@ -1734,7 +1860,8 @@ fn contour_stroke_box(contour: ContourGradient, s: &StrokeLayer, painted: Rect, 
 
 impl Appearance {
     /// The visual bounds of a path with geometric bounds `bounds` painted with this appearance:
-    /// the bounds with outward contour fills and what each visible stroke paints around it
+    /// the bounds with outward contour fills and what each visible stroke, and each hidden one that Crop
+    /// Marks go around ([`StrokeLayer::measure_for_marks`]), paints around it
     /// ([`StrokeLayer::bounds_on`]). `bp` is only built when a stroke or a contour fill needs its shape.
     pub fn stroked_bounds(&self, bounds: Rect, bp: impl FnOnce() -> BezPath) -> Rect {
         let path = std::cell::LazyCell::new(bp);
@@ -1746,7 +1873,7 @@ impl Appearance {
     /// `path` gives the path itself, which contour gradients with sharp corners need.
     pub fn stroked_bounds_by(&self, bounds: Rect, path: impl Fn() -> BezPath, mut shaped: impl FnMut(&StrokeLayer) -> Rect) -> Rect {
         let filled = self.contour_fills().fold(bounds, |acc, contour| acc.union(painted_box(contour, bounds, &path)));
-        self.painted_strokes().fold(filled, |acc, s| {
+        self.measured_strokes().fold(filled, |acc, s| {
             let painted = if !s.needs_shape() {
                 let o = s.side_reach(false);
                 bounds.inflate(o, o)
@@ -3602,6 +3729,152 @@ mod tests {
         let p = Point::new(212.5, -12.5);
         assert!(st.hits(&bp, FillRule::NonZero, p, 0.1));
         assert!(st.hits_segment(&bp, FillRule::NonZero, p, p + Vec2::new(0.01, 0.0)));
+    }
+
+    /// An arrowhead with its tip on an end shortens the line, and the width profile runs along what is
+    /// left: clicks beside the line follow the width drawn there, not the one the whole path would have.
+    #[test]
+    fn clicks_follow_the_width_profile_of_a_line_an_arrowhead_shortens() {
+        let headed = |start: bool| {
+            stroke(40.0, |s| {
+                let head = Some(Arrowhead::Triangle);
+                if start {
+                    s.start_arrow = head
+                } else {
+                    s.end_arrow = head
+                }
+                s.arrow_align = ArrowAlign::Tip;
+                s.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.1, 0.1)] });
+            })
+        };
+        // 80 pt shorter at the start: 7.6 pt a side at (200, 100), and 6.5 along the whole path.
+        let corner = polyline(&[(0.0, 0.0), (200.0, 0.0), (200.0, 200.0)]);
+        check_click(&corner, &headed(true), (207.0, 100.0), true, "wider past a shortened start");
+        check_click(&corner, &headed(true), (208.5, 100.0), false, "beside the line past a shortened start");
+        // 80 pt shorter at the end: 11 pt a side at (160, 0), and 12.8 along the whole path.
+        let straight = polyline(&[(0.0, 0.0), (400.0, 0.0)]);
+        check_click(&straight, &headed(false), (160.0, 10.5), true, "on the line before a shortened end");
+        check_click(&straight, &headed(false), (160.0, 12.0), false, "narrower before a shortened end");
+        for x in [250.0, 399.0] {
+            check_click(&straight, &headed(false), (x, 0.0), true, "on the head");
+        }
+        check_click(&straight, &headed(false), (250.0, 30.0), true, "on the wide part of the head");
+    }
+
+    /// The cap of each dash is as wide as the stroke is where the dash ends: a click beside the narrow part of
+    /// a tapering line, as far away as the wide part reaches, misses.
+    #[test]
+    fn clicks_on_dashes_with_caps_follow_the_width_profile() {
+        for cap in [LineCap::Round, LineCap::Square] {
+            let dashed = |points: Vec<(f64, f64, f64)>, pattern: [f64; 2]| {
+                stroke(20.0, |s| {
+                    s.cap = cap;
+                    s.dash = Some(Dash { pattern: pattern.to_vec(), offset: 0.0, align_corners: false });
+                    s.profile = Some(WidthProfile { points });
+                })
+            };
+            let taper = dashed(vec![(0.0, 1.0, 1.0), (1.0, 0.0, 0.0)], [10.0, 10.0]);
+            for (p, painted) in [
+                ((85.0, 1.0), true),
+                ((85.0, 5.0), false),
+                ((-5.0, 3.0), true),
+                ((-8.0, 8.0), cap == LineCap::Square),
+                ((-12.0, 0.0), false),
+                ((105.0, 0.0), false),
+            ] {
+                check_click(&line(), &taper, p, painted, &format!("{cap:?} caps on a taper"));
+            }
+            // The dash from 30 to 50 ends where the stroke gets ten times as wide, and its cap is narrow.
+            let step = dashed(vec![(0.0, 0.1, 0.1), (0.5, 0.1, 0.1), (0.5, 1.0, 1.0), (1.0, 1.0, 1.0)], [20.0, 10.0]);
+            for (p, painted) in [((48.0, 5.0), false), ((48.0, 0.5), true), ((70.0, 9.0), true), ((108.0, 3.0), true)] {
+                check_click(&line(), &step, p, painted, &format!("{cap:?} caps at a step"));
+            }
+            // A dash that ends or starts at the step, on its wide side: the cap is wide too, over the narrow side.
+            let mut ending = dashed(vec![(0.0, 1.0, 1.0), (0.5, 1.0, 1.0), (0.5, 0.1, 0.1), (1.0, 0.1, 0.1)], [50.0, 30.0]);
+            for (p, painted) in [((55.0, 5.0), true), ((65.0, 5.0), false)] {
+                check_click(&line(), &ending, p, painted, &format!("{cap:?} caps past the end of a wide dash"));
+            }
+            ending.profile = step.profile.clone();
+            ending.dash = Some(Dash { pattern: vec![50.0, 50.0], offset: 50.0, align_corners: false });
+            for (p, painted) in [((45.0, 5.0), true), ((35.0, 5.0), false)] {
+                check_click(&line(), &ending, p, painted, &format!("{cap:?} caps before the start of a wide dash"));
+            }
+        }
+    }
+
+    /// Projecting caps on dashes reach a corner's diagonal from the ends of the dashes, and no farther beside
+    /// the line than the stroke. A line whose dashes are too short to draw is solid, with caps on its ends.
+    #[test]
+    fn projecting_caps_on_dashes_do_not_widen_the_line() {
+        let dashed = |pattern: Vec<f64>, align: StrokeAlign| {
+            stroke(20.0, |s| {
+                (s.cap, s.align) = (LineCap::Square, align);
+                s.dash = Some(Dash { pattern, offset: 0.0, align_corners: false });
+            })
+        };
+        for pattern in [vec![10.0, 10.0], vec![1e-9, 1e-9]] {
+            let st = dashed(pattern, StrokeAlign::Center);
+            for (p, painted) in [((50.0, 9.0), true), ((50.0, 13.0), false), ((-9.0, 9.0), true), ((-13.0, 0.0), false)] {
+                check_click(&line(), &st, p, painted, "projecting caps");
+            }
+        }
+        let outside = dashed(vec![10.0, 10.0], StrokeAlign::Outside);
+        for (p, painted) in [((50.0, -19.0), true), ((50.0, -25.0), false), ((50.0, 5.0), false)] {
+            check_click(&square(), &outside, p, painted, "outside a square");
+        }
+    }
+
+    /// An inside stroke of a path that ends closed shows the caps of an open subpath's dashes inside the fill
+    /// alone. A click beside the line that closes that subpath for the fill hits a cap as close as it is shown.
+    #[test]
+    fn clicks_find_the_caps_of_dashes_up_to_the_side_they_show_on() {
+        // The open subpath ends at (0, 50), and its last cap reaches from there to (10, 40) inside the fill.
+        let mut bp = polyline(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (0.0, 50.0)]);
+        bp.extend(closed_polyline(&[(200.0, 0.0), (300.0, 0.0), (300.0, 100.0)]).iter());
+        let st = stroke(10.0, |s| {
+            (s.cap, s.align) = (LineCap::Square, StrokeAlign::Inside);
+            s.dash = Some(Dash { pattern: vec![10.0, 10.0], offset: 0.0, align_corners: false });
+        });
+        for (x, painted) in [(8.0, true), (5.0, true), (-0.5, true), (-2.0, false), (-8.0, false)] {
+            assert_eq!(st.hits(&bp, FillRule::NonZero, Point::new(x, 44.0), 1.0), painted, "at {x}");
+        }
+    }
+
+    /// Past the limit on edges tested one by one, the cap of a dash needs a nearby side of the fill that the
+    /// stroke is kept on: open lines without an area have none for an inside stroke, and are all outside for
+    /// an outside one.
+    #[test]
+    fn dash_caps_near_many_edges_show_on_the_painted_side_only() {
+        let mut bp = BezPath::new();
+        for k in 0..9 {
+            let y = f64::from(k) / 10.0;
+            bp.extend(polyline(&[(0.0, y), (100.0, y)]).elements().iter().copied());
+        }
+        bp.extend(closed_polyline(&[(200.0, 200.0)]).elements().iter().copied());
+        let (p, tol) = (Point::new(-5.0, 1.0), 6.0);
+        assert!(edges_near(&bp, p, tol).len() > MOST_EDGES_BESIDE);
+        for (align, painted) in [(StrokeAlign::Inside, false), (StrokeAlign::Outside, true)] {
+            let st = stroke(10.0, |s| {
+                (s.cap, s.align) = (LineCap::Square, align);
+                s.dash = Some(Dash { pattern: vec![10.0, 10.0], offset: 0.0, align_corners: false });
+            });
+            assert_eq!(st.hits(&bp, FillRule::NonZero, p, tol), painted, "{align:?}");
+        }
+    }
+
+    /// The caps of a stroke's dashes are made once for the pointer moves beside it.
+    #[test]
+    fn dash_caps_are_kept_between_clicks() {
+        let st = stroke(20.0, |s| {
+            s.cap = LineCap::Square;
+            s.dash = Some(Dash { pattern: vec![10.0, 10.0], offset: 0.0, align_corners: false });
+        });
+        let builds = || crate::stroke_geometry::DASH_CAP_BUILDS.with(std::cell::Cell::get);
+        let before = builds();
+        for (x, y) in [(-9.0, 9.0), (-8.0, 8.0), (-7.0, -9.0)] {
+            assert!(st.hits(&line(), FillRule::NonZero, Point::new(x, y), 0.1), "({x}, {y})");
+        }
+        assert_eq!(builds() - before, 1);
     }
 
     /// The round cap of a wide end that folds back beside a narrow line hits all round, also where the

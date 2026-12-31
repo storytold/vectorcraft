@@ -8,7 +8,7 @@ use craft::pdf::syntax::Pdf;
 use craft::pdf::syntax::object::{Array, Name, Object, Stream};
 use craft::pdf::write::backend as krilla;
 use craft_geom::Affine;
-use vectorcraft_color::{Color, Paint, Swatch};
+use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
 use vectorcraft_doc::source::Chunks;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, ImageObject, Node, NodeKind};
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
@@ -177,6 +177,33 @@ fn an_overprinting_colorized_image_sets_overprint() {
     assert!(!text(&d).contains("/OP true"), "white knocks out");
     d.setup.discard_white_overprint = false;
     assert!(images(&pdf(&d)).is_empty(), "{:?}", images(&pdf(&d)));
+}
+
+/// The canvas draws a colorized image that overprints in its blend mode only, white included. Difference
+/// is Normal on spot inks, so an image in it still overprints them.
+#[test]
+fn a_colorized_image_with_a_blend_mode_overprints_only_where_spot_inks_take_the_mode_as_normal() {
+    let written = |color: Color, (blend, opacity): (BlendMode, f32), overprint: bool| {
+        let mut d = doc(ColorMode::Cmyk, Some(Paint::solid(color)));
+        d.setup.discard_white_overprint = false;
+        let id = d.layers[0].children().unwrap()[0].id;
+        let n = d.node_mut(id).unwrap();
+        (n.blend, n.opacity) = (blend, opacity);
+        n.extras_mut().colorize_overprint = overprint;
+        pdf(&d)
+    };
+    let [black, white] = [1.0, 0.0].map(|k| Color::cmyk(0.0, 0.0, 0.0, k));
+    for look in [(BlendMode::Multiply, 1.0), (BlendMode::Screen, 1.0), (BlendMode::Multiply, 0.5)] {
+        for color in [black, white] {
+            let overprinting = written(color, look, true);
+            assert_eq!(images(&overprinting).len(), 2, "{color:?} in {look:?}: the image and its soft mask");
+            assert!(overprinting == written(color, look, false), "{color:?} in {look:?} is written as one that knocks out");
+        }
+    }
+    for blend in [BlendMode::Normal, BlendMode::Difference] {
+        let pdf = written(black, (blend, 1.0), true);
+        assert!(String::from_utf8_lossy(&pdf).contains("/OP true/op true"), "{blend:?}");
+    }
 }
 
 /// Registration prints on every plate: the process inks and the document's spot inks.

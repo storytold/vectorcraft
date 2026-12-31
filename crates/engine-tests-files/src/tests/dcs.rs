@@ -91,6 +91,31 @@ fn a_dcs_relink_read_ahead_covers_the_plate_names_it_prepared() {
 }
 
 #[test]
+fn an_eps_placed_document_updates_to_a_dcs_image_and_back() {
+    let dir = temp_dir("eps-to-dcs");
+    let eps = plate_eps([0, 0, 255, 255]);
+    let path = write(&dir, "pic.eps", eps.as_bytes());
+    let mut s = session();
+    let placed = s.execute("file.place", &json!({"path": path})).unwrap();
+    let id = NodeId(placed["ids"][0].as_u64().unwrap());
+    assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
+
+    std::fs::write(&path, two_plates()).unwrap();
+    let r = s.execute("links.update", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["updated"], json!([id.0]), "{r}");
+    let doc = &s.doc().unwrap().doc;
+    let NodeKind::Image(im) = &doc.node(id).unwrap().kind else { not_an_image() };
+    let link = im.link.as_ref().unwrap();
+    assert_eq!((&link.path, link.page), (&path, None));
+    assert!(doc.images[&im.key].is_separated());
+
+    std::fs::write(&path, eps.as_bytes()).unwrap();
+    let r = s.execute("links.update", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["updated"], json!([id.0]), "{r}");
+    assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
+}
+
+#[test]
 fn a_dcs_file_is_never_opened_or_embedded() {
     let dir = temp_dir("refused");
     let bytes = two_plates();
@@ -672,6 +697,27 @@ fn the_link_watch_reads_the_link_again_when_only_a_plate_file_changes() {
     assert_eq!(s.doc().unwrap().doc.images[&im.key].separated().unwrap().plates[0].data, [0, 0, 0, 255]);
 }
 
+/// A changed plate file that `links.update` read is no change for the next look. A later change of the plate file
+/// still counts.
+#[test]
+fn the_link_watch_leaves_out_a_plate_file_that_a_command_read() {
+    let dir = temp_dir("plate-watch-read");
+    write(&dir, "pic.C", plate_eps([0, 255, 255, 255]).as_bytes());
+    let main = "%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let path = write(&dir, "pic.eps", main.as_bytes());
+    let mut s = session();
+    let r = s.execute("file.place", &json!({ "path": path })).unwrap();
+    let id = image_of(&s, &r["ids"][0]).id;
+    assert_eq!(s.execute("links.updateChanged", &json!({})).unwrap()["updated"], json!([]));
+    write(&dir, "pic.C", format!("{}% more\n", plate_eps([255, 255, 255, 0])).as_bytes());
+    assert_eq!(s.execute("links.update", &json!({"ids": [id.0]})).unwrap()["updated"], json!([id.0]));
+    let steps = s.doc().unwrap().history.undo.len();
+    assert_eq!(s.execute("links.updateChanged", &json!({})).unwrap()["updated"], json!([]));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    write(&dir, "pic.C", format!("{}% even more\n", plate_eps([0, 0, 255, 255])).as_bytes());
+    assert_eq!(s.execute("links.updateChanged", &json!({})).unwrap()["updated"], json!([id.0]));
+}
+
 /// The plates of a DCS file found by its name beside the document are watched where they are now. A
 /// second DCS file of that folder that names the same plate file, and is away when the plate
 /// changes, is read again once it is back.
@@ -798,6 +844,37 @@ fn a_file_that_lost_its_clipping_path_unclips_the_image() {
         !matches!(doc.node(doc.parent_of(id).unwrap()).unwrap().kind, NodeKind::Group { clip: true, .. }),
         "a plain image isn't clipped by the DCS file's path"
     );
+}
+
+/// A DCS file replaced by an ordinary EPS file shows that file's art: Update Links makes its images,
+/// one of them in a symbol, placed documents, which the DCS file's clipping path doesn't clip.
+#[test]
+fn an_ordinary_eps_in_place_of_a_dcs_file_is_a_placed_document_without_the_clip() {
+    let dir = temp_dir("update-ordinary-eps");
+    let path = write(&dir, "pic.eps", &two_plates());
+    let mut s = session();
+    let r = s.execute("file.place", &json!({ "path": path, "at": [100, 100] })).unwrap();
+    let id = image_of(&s, &r["ids"][0]).id;
+    let other = s.execute("file.place", &json!({ "path": path, "at": [200, 100] })).unwrap();
+    s.execute("symbol.new", &json!({ "name": "Pic", "ids": [other["ids"][0]] })).unwrap();
+    assert!(symbol_clip_width(&s, "Pic").is_some(), "clipped by the DCS file's path");
+    let before = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+    let eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 20\n%%EndComments\n0 0 40 20 rectfill\n%%EOF\n";
+    std::fs::write(&path, eps).unwrap();
+    s.execute("links.update", &json!({ "ids": [id.0] })).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let node = doc.node(id).unwrap();
+    assert!(matches!(node.kind, NodeKind::PlacedDocument(_)), "{:?}", node.kind);
+    let after = node.geometric_bounds().unwrap();
+    assert!((after.origin() - before.origin()).hypot() < 1e-6 && (after.size() - before.size()).to_vec2().hypot() < 1e-6, "{before:?} → {after:?}");
+    let parent = doc.parent_of(id).and_then(|p| doc.node(p)).expect("the group stays");
+    assert!(matches!(parent.kind, NodeKind::Group { clip: false, .. }), "{:?}", parent.kind);
+    let (mut placed, mut clipped) = (0, 0);
+    doc.symbols.iter().find(|w| w.name == "Pic").unwrap().art.walk(&mut |n| {
+        placed += usize::from(matches!(n.kind, NodeKind::PlacedDocument(_)));
+        clipped += usize::from(matches!(n.kind, NodeKind::Group { clip: true, .. }));
+    });
+    assert_eq!((placed, clipped), (1, 0), "the symbol's image follows");
 }
 
 /// [`single_file`] of a Cyan and a spot plate wider than a preview, so a document saved without

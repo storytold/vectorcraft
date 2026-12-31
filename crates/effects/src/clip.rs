@@ -7,11 +7,20 @@ use std::collections::HashMap;
 use craft_geom::{BezPath, FillRule, PathData};
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::live::MAX_CORNER_REACH;
-use vectorcraft_doc::node::ClipHooks;
+use vectorcraft_doc::node::{ClipHooks, ClipPaint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, InlineBounds, Node, NodeKind, StrokeLayer};
 use vectorcraft_three_d::{spend_boolean_work, spend_union_work};
 
 use crate::warp_pieces::mask_dims;
+
+/// The most combinations that the path operations refuse for one clipping path before the members
+/// not combined yet are left out ([`overlap_of`]).
+const MAX_REFUSED_OVERLAPS: usize = 12;
+
+thread_local! {
+    /// Whether [`overlap_of`] left out a member since [`clips_partly`] cleared this.
+    static PARTIAL_OVERLAP: Cell<bool> = const { Cell::new(false) };
+}
 
 /// The clipping path `clip` of a clip group as one path and fill rule: compound paths keep their
 /// holes, even-odd paths their rule, text clips by its glyph outlines and a group by the union of
@@ -23,16 +32,63 @@ use crate::warp_pieces::mask_dims;
 /// or a group or layer with a Pathfinder effect, clips by the shapes the operation leaves. The
 /// effects that draw other art in place of an object or beside it (Crop Marks, Vector Halftone, the
 /// 3D effects and Trap) leave the region as it is ([`clip_draws_art`]). A group made a clipping path
-/// by Make Clipping Mask clips by where its visible members overlap ([`Node::clip_parts`]). `None`
+/// by Make Clipping Mask clips by where its visible members overlap ([`Node::clip_area`]). `None`
 /// when there is nothing to clip by (the clipped art is then hidden).
 pub fn clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
     clip_outline_reserving(clip, None)
+}
+
+/// Whether an overlap clip, `clip` itself or one in it, leaves out members that are too complex to combine.
+pub fn clips_partly(clip: &Node) -> bool {
+    if !clip.holds_clip_overlap() && !vectorcraft_doc::live::subtree_has_live(clip) {
+        return false;
+    }
+
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PARTIAL_OVERLAP.set(self.0);
+        }
+    }
+
+    let _restore = Restore(PARTIAL_OVERLAP.replace(false));
+    let _ = crate::stroke::without_lobe_fallback(|| crate::measuring_effects(|| clip_outline(clip)));
+    PARTIAL_OVERLAP.get()
+}
+
+/// [`clip_outline`] as a stroke of a group or layer goes along it: around the outside of the letters of
+/// clipping type whose contours overlap ([`crate::type_outline`]). Under an effect or a projection it
+/// goes along the region, which has those letters where they cover the same area.
+pub(crate) fn clip_stroke_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
+    let _stroked = crate::TypeOnOnePath::stroked();
+    let plain = !crate::has_geometry(&clip.appearance.effects) && !clip.combines_letters() && clip.projection().is_none();
+    let NodeKind::Text(t) = &clip.kind else { return clip_outline(clip) };
+    if !plain {
+        return clip_outline(clip);
+    }
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let mut letters = crate::reshape::outline_of_all(&layout, &[], true).into_stroke();
+    letters.apply_affine(t.xf);
+    (!letters.elements().is_empty()).then_some((letters, FillRule::NonZero))
 }
 
 /// [`clip_outline`] with the live art it generates charged to `reserve`: `None` after a refusal.
 pub(crate) fn clip_outline_reserving(clip: &Node, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<(BezPath, FillRule)> {
     reshaped_clip_outline_reserving(clip, reserve)
         .unwrap_or_else(|| clip.clip_outline_with(ClipHooks { text: Some(&outline_text), reserve, ..Default::default() }, &unite, &intersect))
+}
+
+/// What clipping path `clip` paints ([`Node::clip_paint`]) as far as it shows: a group of a clipping
+/// path's pieces without a region to clip to shows no fill, and over the clipped art its Crop Marks alone
+/// ([`Node::strokes_over_clip`]).
+pub fn shown_clip_paint(clip: &Node) -> ClipPaint {
+    let mut paint = clip.clip_paint();
+    let pieces = matches!(clip.kind, NodeKind::Group { .. });
+    if pieces && (paint.fill.is_some() || paint.stroke.is_some()) && clip_outline(clip).is_none() {
+        paint.fill = None;
+        paint.stroke = clip.strokes_over_clip(paint.stroke.take(), || false);
+    }
+    paint
 }
 
 /// The clipping region before live geometry effects are applied.
@@ -70,13 +126,27 @@ pub fn clip_outline_for_output(clip: &Node) -> Option<(BezPath, FillRule)> {
 }
 
 /// [`clip_outline`] of a clipping path that a live geometry effect or a Pathfinder operation
-/// reshapes, or that clips by its members' overlap ([`Node::clips_by_overlap`]), which needs
+/// reshapes, or that clips by an overlap of members ([`Node::holds_clip_overlap`]), which needs
 /// booleans to measure; `None` when neither: nothing `clip` clips by has a geometry effect of its
 /// own or on a fill or stroke, a Pathfinder effect or a compound shape's area, no live object it
 /// clips by can hold one ([`Node::live_clip_has_effects`]), and it does not clip by an overlap. A
 /// hidden member of a group or layer does not clip, so its effects are not counted.
 pub fn reshaped_clip_outline(clip: &Node) -> Option<Option<(BezPath, FillRule)>> {
     reshaped_clip_outline_reserving(clip, None)
+}
+
+/// [`clip_outline`] of a clipping path that holds a geometry effect or a Pathfinder operation, which can
+/// move the region away from the path's own shape. `None` for any other clipping path, and when it has no
+/// region.
+pub fn moved_clip_region(clip: &Node) -> Option<(BezPath, FillRule)> {
+    fn moves(n: &Node) -> bool {
+        has_clip_geometry(n)
+            || if vectorcraft_doc::live::is_live(n) { n.live_clip_has_effects(&has_clip_geometry) } else { clip_members(n).any(|(_, c)| moves(c)) }
+    }
+    if !moves(clip) {
+        return None;
+    }
+    clip_outline(clip).filter(|(path, _)| !path.elements().is_empty())
 }
 
 /// [`reshaped_clip_outline`] with the live art it generates charged to `reserve`: no region after a
@@ -86,7 +156,7 @@ fn reshaped_clip_outline_reserving(clip: &Node, reserve: Option<&dyn Fn(usize) -
     if reserve.is_some_and(|charge| !charge(0)) {
         return Some(None);
     }
-    if applied.is_none() && !clip.clips_by_overlap() && !live_member_has(clip, &|n| n.live_clip_has_effects(&has_clip_geometry)) {
+    if applied.is_none() && !clip.holds_clip_overlap() && !live_member_has(clip, &|n| n.live_clip_has_effects(&has_clip_geometry)) {
         return None;
     }
     let live_effects = |n: &Node| live_effects_applied(n, reserve);
@@ -300,14 +370,24 @@ pub fn expanded_clip(clip: &Node) -> Option<Node> {
 
 /// Does clipping path `clip` paint anything ([`Node::clip_paint`])?
 pub fn clip_paints(clip: &Node) -> bool {
-    let paint = clip.clip_paint();
+    holds_paint(&clip.clip_paint())
+}
+
+/// Does clipping path `clip` paint anything in output that keeps hidden objects
+/// ([`Node::clip_paint_kept`])?
+pub fn clip_paints_kept(clip: &Node) -> bool {
+    holds_paint(&clip.clip_paint_kept(true))
+}
+
+fn holds_paint(paint: &vectorcraft_doc::node::ClipPaint) -> bool {
     paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()
 }
 
 /// What the clipping path of clip group or clipping layer `n` paints outside the clip with visible
 /// effects on it ([`Node::clip_paint`]): the type path behind clipping type, and the clipping path's
 /// strokes. Empty for any other object, when the clipping path is hidden, and for a clipping layer with
-/// a Pathfinder effect, which draws the effect's result without its clip.
+/// a Pathfinder effect that replaces its members ([`crate::group::cuts_members`]), which draws the
+/// effect's result without its clip.
 pub fn clip_paint_effects(n: &Node) -> Vec<Node> {
     fn effected(n: &Node) -> bool {
         let visible = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible);
@@ -319,7 +399,7 @@ pub fn clip_paint_effects(n: &Node) -> Vec<Node> {
         n.type_path_shape().is_some_and(|p| effected(&p))
             || matches!(&n.kind, NodeKind::Group { children, .. } if children.iter().any(|c| c.visible && effected_frame(c)))
     }
-    let clip = n.clipping_path().filter(|c| c.visible && !crate::has_pathfinder(n));
+    let clip = n.clipping_path().filter(|c| c.visible && !crate::group::cuts_members(n));
     let Some(clip) = clip.filter(|c| effected(c) || effected_frame(c)) else { return Vec::new() };
     let paint = clip.clip_paint();
     [paint.background, paint.stroke].into_iter().flatten().filter(effected).collect()
@@ -366,7 +446,8 @@ pub fn expand_clipping(n: &Node) -> Option<Node> {
         *m.children_mut()?.get_mut(at)? = std::sync::Arc::new(clip);
         Some(m)
     };
-    if !clip_paints(first) {
+    // The frame of hidden type becomes hidden art, as the fills and strokes of a hidden clipping path do.
+    if !clip_paints_kept(first) {
         return clipped_to(expanded_clip(first)?);
     }
     let mut m = crate::reshape::separate_clip(n)?;
@@ -379,7 +460,7 @@ pub fn expand_clipping(n: &Node) -> Option<Node> {
     (empty.name, empty.visible) = (first.name.clone(), first.visible);
     // An empty path is within the outline limit.
     let _ = empty.take_text_wrap(first);
-    let background = usize::from(first.clip_paint().background.is_some());
+    let background = usize::from(first.clip_paint_kept(true).background.is_some());
     let guides = Node::guide_run_start(&rest);
     let pieces = m.children_mut()?;
     if matches!(first.kind, NodeKind::Text(_)) {
@@ -475,6 +556,7 @@ fn members_cut(n: &Node) -> Option<Node> {
     }
     // With underlined type a shape can be past the budget that is within it by its glyphs.
     let refused = crate::group::RefusedScope::with_own_hook();
+    let _pending = crate::PendingRowEffects::leave();
     let on_shapes = crate::group::OnShapesOnly::enter();
     let mut shapes = crate::pathfinder_children(None, &m, Some(&glyph_runs))?;
     drop(on_shapes);
@@ -726,7 +808,7 @@ pub(crate) fn live_clip_shape(n: &Node, reserve: Option<&dyn Fn(usize) -> bool>)
 
 /// Is `e` a visible effect whose result depends on the strokes of the object it is on: Outline Stroke, a
 /// Warp or Twist measured with them, or a live-effect plug-in?
-fn reads_strokes(e: &vectorcraft_doc::Effect) -> bool {
+pub fn reads_strokes(e: &vectorcraft_doc::Effect) -> bool {
     e.visible
         && (e.id == "path.outlineStroke"
             || crate::geometry::measures_strokes(&e.id, &e.params)
@@ -737,8 +819,8 @@ fn reads_strokes(e: &vectorcraft_doc::Effect) -> bool {
 /// its geometry as it was. A Transform effect that makes copies leaves those of the original as they
 /// are.
 fn restyle(shape: &mut Node, mut effects: Vec<vectorcraft_doc::Effect>) {
-    let copies = |e: &vectorcraft_doc::Effect| e.params.get("copies").and_then(serde_json::Value::as_f64).is_some_and(|c| c > 0.0);
-    effects.retain(|e| e.visible && crate::is_geometry(&e.id) && !(e.id == "distort.transform" && copies(e)));
+    let copies = |e: &vectorcraft_doc::Effect| e.id == "distort.transform" && vectorcraft_doc::random_transform::copies(&e.params) > 0;
+    effects.retain(|e| e.visible && crate::is_geometry(&e.id) && !copies(e));
     let mut around = Node::group(shape.id, vec![std::sync::Arc::new(shape.clone())]);
     around.appearance.effects = effects;
     let art = crate::group::evaluate_container(None, &around);
@@ -1009,6 +1091,13 @@ fn charge_expansion(n: &Node, reserve: &dyn Fn(usize) -> bool) -> bool {
     charge_levels(n, false, reserve)
 }
 
+/// Charge to `reserve` the art of the pieces that is made once more to measure the groups of clipping
+/// pieces in `n` ([`vectorcraft_doc::NodeExtras::measured_as`]). `false` after a refusal.
+fn charge_whole_pieces(n: &Node, reserve: &dyn Fn(usize) -> bool) -> bool {
+    n.extras().measured_as.as_ref().is_none_or(|whole| charge_expansion(whole, reserve))
+        && n.children().into_iter().flatten().all(|c| charge_whole_pieces(c, reserve))
+}
+
 /// [`charge_expansion`], in which a placed document counts as its frame with `frames`.
 fn charge_levels(n: &Node, frames: bool, reserve: &dyn Fn(usize) -> bool) -> bool {
     if frames && matches!(n.kind, NodeKind::PlacedDocument(_)) {
@@ -1078,9 +1167,17 @@ fn expand_clip_members(n: &Node, reserve: &dyn Fn(usize) -> bool) -> Option<Node
 
 /// [`effects_applied`], where what takes the place of `n`, a clipping path, stays its clip's
 /// clipping path ([`Node::is_clipping_path`]): the group of the pieces its fills and strokes draw,
-/// or the path its effects make of it, clips as `n` did wherever it lies among the clip's members.
+/// or the path its effects make of it, clips as `n` did wherever it lies among the clip's members. The
+/// effects of a group of such pieces have the reference box that they have for its fills and strokes
+/// ([`Node::with_whole_pieces`]).
 fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<Node> {
-    let mut m = effects_applied(n, items, take, reshaped, reserve)?;
+    let whole = if n.extras().clip_pieces { n.with_whole_pieces() } else { None };
+    if let (Some(whole), Some(charge)) = (&whole, reserve)
+        && !charge_whole_pieces(whole, charge)
+    {
+        return None;
+    }
+    let mut m = effects_applied(whole.as_ref().unwrap_or(n), items, take, reshaped, reserve)?;
     if n.is_clipping_path() && !m.is_clipping_path() {
         m.set_clipping_path(true);
     }
@@ -1151,7 +1248,7 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
         }
     }
     let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-    let reshaped = reshaped || (container && !n.clips_by_overlap() && crate::has_geometry(&n.appearance.effects));
+    let reshaped = reshaped || (container && !crate::reshape::reshapes_overlap(n) && crate::has_geometry(&n.appearance.effects));
     if let Some(charge) = reserve
         && reshaped
         && crate::has_pathfinder(n)
@@ -1252,13 +1349,13 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
     // Strokes do not clip: an envelope in it clips by its paths.
     let _paths = crate::reshape::PathShapes::enter();
     // A group's or layer's effects reshape each of its members (a clip group's its clipping
-    // path), as an export evaluates them; otherwise they reshape its region, below. A group that
-    // clips by its members' overlap has its effects reshape that overlap, below, so copies an
+    // path), as an export evaluates them; otherwise they reshape its region, below. A plain group
+    // that clips by its members' overlap has its effects reshape that overlap, below, so copies an
     // effect makes of its members are not intersected with each other. The evaluation gives a
     // placed document as its art, so those among the members are given as their frames first, and
     // type without the bars that it does not clip by. What the clipping type of a clip group in it
     // paints would become art beside that clip group, so it is left out.
-    if matches!(cur.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !cur.clips_by_overlap() {
+    if matches!(cur.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !crate::reshape::reshapes_overlap(cur) {
         let letters = crate::without_bars(cur);
         let regions = crate::reshape::clipping_by_type_regions(&letters);
         let framed = regions.with_placed_frames(Some(&crate::reshape::clipping_glyph_region));
@@ -1288,11 +1385,14 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
     let bent_effects = |n: &Node| crate::live::bake_clip_appearance_reserving(n, reserve);
     let hooks = ClipHooks { text: Some(&outline), live_effects: Some(&live_effects), bent_effects: Some(&bent_effects), reserve };
     let (bp, rule) = cur.clip_outline_with(hooks, &unite, &intersect)?;
-    let (g, _) = crate::bake::apply(&n.appearance.effects, &PathData::from_bezpath(&bp), &crate::GeomContext::of(n));
-    let mut p = Node::path(n.id, g, Appearance::default());
-    if let NodeKind::Path { rule: r, .. } = &mut p.kind {
-        *r = rule;
-    }
+    let g = PathData::from_bezpath(&bp);
+    let mut p = if let Some(whole) = n.extras().measured_as.as_deref().filter(|_| crate::reshape::reshapes_overlap(cur)) {
+        let mut p = region_path(n.id, g, rule);
+        reshape_overlap(&mut p, n, whole);
+        p
+    } else {
+        region_path(n.id, crate::bake::apply(&n.appearance.effects, &g, &crate::GeomContext::of(n)).0, rule)
+    };
     p.visible = n.visible;
     p.set_clipping_path(n.is_clipping_path());
     if let Some(h) = cur.projection() {
@@ -1300,6 +1400,35 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
     }
     let _ = p.take_text_wrap(n);
     Some(p)
+}
+
+/// `path` as an object with the id `id` that fills by `rule` and paints nothing.
+fn region_path(id: vectorcraft_doc::NodeId, path: PathData, rule: FillRule) -> Node {
+    let mut p = Node::path(id, path, Appearance::default());
+    if let NodeKind::Path { rule: r, .. } = &mut p.kind {
+        *r = rule;
+    }
+    p
+}
+
+/// Apply the geometry effects of `n`, a group that clips by the overlap of its pieces, to `p`, that
+/// overlap, with the reference boxes that they have for `whole`, the group with all its pieces. The group
+/// of copies that a Transform effect makes of `p` clips by their union.
+fn reshape_overlap(p: &mut Node, n: &Node, whole: &Node) {
+    p.extras_mut().measured_as = Some(crate::group::measured_members_as_drawn(None, whole));
+    // Geometry effects read the group's stroke settings from a temporary hidden stroke.
+    if crate::reshape::keeps_strokes(&n.appearance.effects)
+        && let Some(stroke) = crate::GeomContext::of(n).stroke
+    {
+        p.appearance.items.push(crate::reshape::hidden_stroke(stroke));
+    }
+    crate::reshape::reshape_leaves(p, &crate::reshape::geometry_effects(n), &n.appearance.effects, crate::reshape::ArtOf::MEMBERS, None);
+    // It is still there when no effect ran.
+    crate::reshape::MeasuredArt::take(p);
+    crate::reshape::for_each_leaf(p, &mut |piece| {
+        piece.appearance.items.clear();
+        piece.appearance.contents_index = None;
+    });
 }
 
 /// Clipping type `cur`, `n` with the effects of its members applied, as the glyphs it clips by after the
@@ -1360,9 +1489,11 @@ fn transform_art_pieces(n: &Node) -> Option<Node> {
         let art = if crate::has_transform_art(&p) { crate::reshape(None, &p, None)? } else { p };
         // The art keeps the other geometry effects of the fills and strokes live.
         let mut art = clip_effects_applied(&art, true, || true, false, None).unwrap_or(art);
-        // The effects have taken the settings of the hidden strokes, which are no part of the region.
+        // The effects have taken what they read of the hidden rows, which are no part of the region.
         if fill {
             keep_fill_pieces(&mut art);
+        } else {
+            drop_hidden_fills(&mut art);
         }
         children.push(std::sync::Arc::new(art));
     }
@@ -1392,6 +1523,27 @@ fn keep_fill_pieces(n: &mut Node) -> bool {
                 n.appearance.items.retain(vectorcraft_doc::AppearanceItem::is_fill);
             }
             filled
+        }
+        _ => true,
+    }
+}
+
+/// Take the hidden fills that a live-effect plug-in is given ([`Node::only_strokes`]) out of the paths
+/// and compound paths in `n`, and out of its groups the paths that had no other row. Returns whether `n`
+/// holds anything else.
+fn drop_hidden_fills(n: &mut Node) -> bool {
+    match &mut n.kind {
+        NodeKind::Group { children, clip: false } => {
+            children.retain_mut(|c| drop_hidden_fills(std::sync::Arc::make_mut(c)));
+            !children.is_empty()
+        }
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            let hidden = |i: &vectorcraft_doc::AppearanceItem| i.is_fill() && !i.visible();
+            if !n.appearance.items.iter().any(hidden) {
+                return true;
+            }
+            n.appearance.items.retain(|i| !hidden(i));
+            !n.appearance.items.is_empty()
         }
         _ => true,
     }
@@ -1750,8 +1902,14 @@ fn shows_image_plainly(piece: &Node) -> bool {
     }
 }
 
-/// Whether the mask art is one straight-sided shape filled with opaque white: a triangle, or the wider
-/// shape that [`crate::page_warp_piece`] gives it.
+/// Is `paint` one color that shows as white in 8 bits per channel, in any color model, with or without a
+/// swatch? The color of a linked swatch is the one at its tint.
+pub fn shows_white(paint: &Paint) -> bool {
+    matches!(paint, Paint::Solid { color, .. } if *color == Color::WHITE || color.to_rgb().iter().all(|v| *v >= 254.5 / 255.0))
+}
+
+/// Whether the mask art is one straight-sided shape filled with opaque white ([`shows_white`]): a
+/// triangle, or the wider shape that [`crate::page_warp_piece`] gives it.
 fn opaque_warp_mask_art(art: &Node) -> bool {
     let NodeKind::Path { path, live: None, clipping: false, guide: false, .. } = &art.kind else { return false };
     let [shape] = path.subpaths.as_slice() else { return false };
@@ -1762,9 +1920,10 @@ fn opaque_warp_mask_art(art: &Node) -> bool {
         && art.visible
         && art.opacity == 1.0
         && art.blend == BlendMode::Normal
-        && art.extras == Default::default()
+        && art.extras().only_ports()
         && art.appearance.effects.is_empty()
-        && *fill == FillLayer::new(Paint::solid(Color::WHITE))
+        && shows_white(&fill.paint)
+        && *fill == FillLayer::new(fill.paint.clone())
         && *stroke == StrokeLayer::new(Paint::None, 0.0)
 }
 
@@ -2290,7 +2449,12 @@ pub fn outline_clip_glyphs(n: &Node, inline_bounds: Option<&InlineBounds>) -> Op
 fn flat_clip_glyphs(n: &Node, inline_bounds: Option<&InlineBounds>) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
     let t = inline_bounds.map_or(std::borrow::Cow::Borrowed(t.as_ref()), |bounds| bounds.resolve(t));
-    let mut bp = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).to_bezpath();
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let mut bp = if crate::TypeOnOnePath::is_stroked() {
+        crate::reshape::outline_of_all(&layout, &[], true).into_region().into_stroke()
+    } else {
+        layout.to_bezpath()
+    };
     bp.apply_affine(t.xf);
     Some(Node::path(n.id, PathData::from_bezpath(&bp), Appearance::default()))
 }
@@ -2311,15 +2475,113 @@ fn unite(shapes: &[(BezPath, FillRule)]) -> BezPath {
     }
 }
 
-/// What every one of `regions` covers, each under its own fill rule, as one path filled non-zero.
-/// Empty when the intersection exceeds the available boolean work budget.
-pub fn intersect(regions: &[(BezPath, FillRule)]) -> BezPath {
+/// What every one of `regions` covers, each under its own fill rule, as a path and the rule it is
+/// filled by. Empty when finding it takes more steps than are left for 3D geometry. Where the path
+/// operations refuse to combine all of `regions`, those that they refuse are left out ([`overlap_of`]).
+/// The path is filled non-zero, unless they refuse every one: it is then the first region under its
+/// own rule.
+pub fn intersect(regions: &[(BezPath, FillRule)]) -> (BezPath, FillRule) {
     let paths: Vec<(PathData, FillRule)> = regions.iter().map(|(bp, r)| (PathData::from_bezpath(bp), *r)).collect();
-    if !spend_boolean_work(paths.iter().map(|(p, _)| p)) {
-        return BezPath::new();
-    }
     let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
-    craft_pathops::boolean_n(&refs, |inside| inside.len() == refs.len()).to_bezpath()
+    let mut refusals = MAX_REFUSED_OVERLAPS;
+    match overlap_of(&refs, &mut refusals) {
+        Some(overlap) => (overlap.to_bezpath(), FillRule::NonZero),
+        None => regions.first().cloned().unwrap_or_default(),
+    }
+}
+
+/// The overlap of `regions`, filled non-zero. Regions that the path operations refuse to combine are
+/// combined by halves. Where they refuse the two halves too, the overlap is that of the first half, and
+/// an evaluation that requires whole effects fails ([`crate::try_whole_effects`]). `None` when they
+/// refuse each region on its own, and empty once no steps are left for 3D geometry. Each refusal takes
+/// one from `refusals`, and regions still to combine once none are left are left out.
+fn overlap_of(regions: &[(&PathData, FillRule)], refusals: &mut usize) -> Option<PathData> {
+    if *refusals > 0 {
+        if !spend_boolean_work(regions.iter().map(|(p, _)| *p)) {
+            return Some(PathData::default());
+        }
+        if let Ok(overlap) = craft_pathops::try_boolean_n(regions, |inside| inside.len() == regions.len()) {
+            return Some(overlap);
+        }
+        *refusals -= 1;
+    }
+    if regions.len() < 2 || *refusals == 0 {
+        PARTIAL_OVERLAP.set(true);
+        crate::note_incomplete_effect();
+        return None;
+    }
+    let (first, second) = regions.split_at(regions.len() / 2);
+    let (first, second) = match (overlap_of(first, refusals), overlap_of(second, refusals)) {
+        (Some(first), Some(second)) => (first, second),
+        (first, second) => return first.or(second),
+    };
+    if *refusals > 0 {
+        if !spend_boolean_work([&first, &second]) {
+            return Some(PathData::default());
+        }
+        let both = [(&first, FillRule::NonZero), (&second, FillRule::NonZero)];
+        if let Ok(overlap) = craft_pathops::try_boolean_n(&both, |inside| inside.len() == 2) {
+            return Some(overlap);
+        }
+        *refusals -= 1;
+    }
+    PARTIAL_OVERLAP.set(true);
+    crate::note_incomplete_effect();
+    Some(first)
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::{Rect, shapes};
+
+    use super::*;
+
+    /// The refusal of the two halves counts like that of all the regions, and once none are left the
+    /// halves are not tried.
+    #[test]
+    fn each_refused_overlap_takes_one_from_the_limit() {
+        // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges cross.
+        let bars = |across: bool| {
+            let bar = |i: u32| {
+                let at = f64::from(i) * 0.5;
+                shapes::rectangle(if across { Rect::new(0.0, at, 550.0, at + 0.25) } else { Rect::new(at, 0.0, at + 0.25, 550.0) }).subpaths
+            };
+            PathData::new((0..1100).flat_map(bar).collect())
+        };
+        let (across, down) = (bars(true), bars(false));
+        let regions = [(&across, FillRule::NonZero), (&down, FillRule::NonZero)];
+        for (limit, left, found) in [(3, 1, true), (2, 0, true), (1, 0, false)] {
+            let mut refusals = limit;
+            let overlap = overlap_of(&regions, &mut refusals);
+            assert_eq!((refusals, overlap.is_some()), (left, found), "a limit of {limit}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod restyle_tests {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Effect, NodeId};
+
+    use super::*;
+
+    /// A shape keeps the stroke of the original when a Transform effect with Scale Strokes & Effects on makes
+    /// copies, whether the effect holds their number as a number or as text. Without copies, or with only a
+    /// part of one, the stroke is scaled.
+    #[test]
+    fn a_transform_scales_the_stroke_unless_it_makes_copies() {
+        let width = |copies: serde_json::Value| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 2.0);
+            let mut shape = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), look);
+            let params = serde_json::json!({"scaleH": 200, "scaleV": 200, "strokes": true, "copies": copies});
+            restyle(&mut shape, vec![Effect { id: "distort.transform".into(), params, visible: true }]);
+            shape.appearance.stroke().unwrap().width
+        };
+        for (copies, want) in [(serde_json::json!(1), 2.0), ("1".into(), 2.0), (serde_json::json!(0), 4.0), (serde_json::json!(0.5), 4.0)] {
+            let found = width(copies.clone());
+            assert!((found - want).abs() < 1e-6, "{copies}: {found}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2328,6 +2590,40 @@ mod warp_tests {
     use vectorcraft_doc::{ImageObject, NodeId, live};
 
     use super::*;
+
+    /// The opacity mask of a piece is white in the color model of its document, with or without a swatch.
+    /// Any such mask becomes the clipping path of the piece, and a mask with gray or ink stays a mask.
+    #[test]
+    fn a_piece_is_clipped_by_a_mask_that_is_white_in_any_color_model() {
+        let paper = Paint::Solid { color: Color::cmyk(0.0, 0.0, 0.0, 0.0), swatch: Some("Paper".into()), tint: 0.5 };
+        let cases = [
+            ("RGB white", Paint::solid(Color::WHITE), true),
+            ("CMYK without ink", Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), true),
+            ("gray without ink", Paint::solid(Color::gray(0.0)), true),
+            ("Lab white", Paint::solid(Color::lab(100.0, 0.0, 0.0)), true),
+            ("a white swatch at half its tint", paper, true),
+            ("light gray", Paint::solid(Color::gray(0.1)), false),
+            ("CMYK yellow", Paint::solid(Color::cmyk(0.0, 0.0, 0.5, 0.0)), false),
+        ];
+        let triangle = PathData::single(SubPath::polyline(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)].map(Point::from), true));
+        for (what, paint, clips) in cases {
+            let im = ImageObject {
+                key: "pic".into(),
+                width: 10,
+                height: 10,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let art = Node::path(NodeId(2), triangle.clone(), Appearance::basic(paint, Paint::None, 0.0));
+            let mask = Box::new(vectorcraft_doc::OpacityMask::new(art, true));
+            let mut piece = Node::new(NodeId(1), NodeKind::Image(Box::new(im))).with_mask(Some(mask));
+            piece.extras_mut().warp_piece = true;
+            let outline = clipped_warp_piece(&piece).and_then(|group| group.clipping_path()?.path_data().cloned());
+            assert_eq!(outline, clips.then(|| triangle.clone()), "{what}");
+        }
+    }
 
     /// The half-point allowance covers a small triangle's larger relative overlap, while a shrunken
     /// image leaves more than half a point of the outline uncovered.
@@ -2543,6 +2839,22 @@ mod warp_tests {
             let mut shrunk = (**piece).clone();
             shrink_image(&mut shrunk, 0.98);
             assert_eq!(images_reach_outlines(&[&shrunk]), [false], "piece {at}, shrunk");
+        }
+    }
+
+    /// The opaque triangle that masks a piece still counts as opaque after the piece was scaled.
+    #[test]
+    fn the_mask_of_a_scaled_warp_piece_is_opaque() {
+        let im =
+            ImageObject { key: "pic".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let n = Node::new(NodeId(1), NodeKind::Image(Box::new(im.clone())));
+        let mut mesh = live::mesh_warp_image(&n, &im, &|p| p, 1, false, true);
+        mesh.transform(Affine::scale(2.0), false);
+        for piece in mesh.children().unwrap() {
+            let mask = piece.extras().mask.as_deref().unwrap();
+            assert!(mask.art.extras().port_frame.is_some());
+            assert!(opaque_warp_mask_art(&mask.art));
+            assert!(shows_image_plainly(piece));
         }
     }
 

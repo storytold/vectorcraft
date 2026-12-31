@@ -67,6 +67,8 @@ pub(super) struct Snapping<'a, 'd> {
     /// Whether all that the art paints counts ([`Renderer::painted_object`]). In a clipping path, only
     /// what it clips by does.
     pub(super) painted: bool,
+    /// What the outlines of the painted members count of their fills and strokes.
+    pub(super) rows: fx::Rows,
     /// Whether a compound shape or a Pathfinder effect takes the art as shapes, without the images of its
     /// Rasterize effects.
     pub(super) cut: bool,
@@ -78,7 +80,18 @@ pub(super) struct Snapping<'a, 'd> {
 impl<'a, 'd> Snapping<'a, 'd> {
     pub(super) fn new(symbols: &'a SymbolBoxes<'d>, grids: Option<&'a MemberGrids>) -> Self {
         let left = Some(vectorcraft_doc::live::MAX_GENERATED);
-        Self { symbols, grids, frame: None, placed: None, slice_boxes: None, slice_cells: None, painted: false, cut: false, left }
+        Self {
+            symbols,
+            grids,
+            frame: None,
+            placed: None,
+            slice_boxes: None,
+            slice_cells: None,
+            painted: false,
+            rows: fx::Rows::drawn(false),
+            cut: false,
+            left,
+        }
     }
 }
 
@@ -194,9 +207,9 @@ const _: () = assert!(std::mem::align_of::<Node>() >= 8, "geom_key keeps three b
 fn needs_three_d_bounds(symbols: &SymbolBoxes, node: &Node) -> bool {
     measures_three_d(node)
         || matches!(node.kind, NodeKind::Text(_)) && holds_type_path_three_d(node)
-        || matches!(&node.kind, NodeKind::SymbolInstance { symbol, .. } if symbols.symbol(symbol).is_some_and(
-            |s| holds_measured_three_d(&s.art) || holds_type_path_three_d(&s.art) || holds_instance(&s.art) && symbols.has_effects(symbol)
-        ))
+        || matches!(&node.kind, NodeKind::SymbolInstance { symbol, .. } if fx::symbol_art_is(symbols, "3D cull bounds", symbol, |art| {
+            holds_measured_three_d(art) || holds_type_path_three_d(art) || holds_instance(art) && symbols.has_effects(symbol)
+        }))
 }
 
 fn subtree_needs_three_d_bounds(symbols: &SymbolBoxes, node: &Node) -> bool {
@@ -794,8 +807,11 @@ impl Renderer {
         }
         let paint = self.clip_letters_paint(f, a)?;
         let (stage, maps) = self.placed_type(f, &paint)?;
-        let grid = self.placed_type_grid(f, &stage, &maps).filter(|grid| grid.1 == AntiAlias::Type)?;
-        let grids = MemberGrids::from([(art_in_type_grid(&stage, grid.0), grid)]);
+        let placed = self.placed_type_grids(f, &stage, &maps)?;
+        if placed.iter().all(|(grid, _)| grid.1 != AntiAlias::Type) {
+            return None;
+        }
+        let grids: MemberGrids = placed.iter().map(|(grid, _)| (art_in_type_grid(&stage, grid.0), *grid)).collect();
         let key = art_in_view(a, f.view);
         if let Some((node, region, fallback, inlines, _, drawn)) = self.snapped_clips.get(&key, self.stamp)
             && std::ptr::eq(node.as_ptr(), Arc::as_ptr(a))
@@ -809,13 +825,18 @@ impl Renderer {
         }
         let inlines = InlineSizes::of(f.doc, a);
         let (region, fallback) = effects::stroke::with_lobe_fallback(|| {
-            let letters = self.clip_on_grid(f.doc, &stage, Some(grid))?;
-            Some(Arc::new(effects::placed_outline(&letters, &maps)))
+            let mut placements = effects::OutlinePlacements::default();
+            let mut outlines = Vec::with_capacity(placed.len());
+            for (grid, maps) in &placed {
+                let letters = self.clip_on_grid(f.doc, &stage, Some(*grid))?;
+                outlines.push(placements.place(&letters, maps));
+            }
+            fx::united(&stage, &outlines).map(Arc::new)
         });
         let path = region.as_ref().map_or(0, |r| lru::path_bytes(&r.0));
         let members = grids.capacity() * size_of::<(ArtInTypeGrid, (Affine, AntiAlias))>();
         let bytes = size_of_val(&key) + size_of::<(SnappedClipEntry, Node)>() + path + inlines.bytes() + members;
-        self.snapped_clips.insert(key, (Arc::downgrade(a), region.clone(), fallback, inlines, grid.1, grids), bytes, self.stamp);
+        self.snapped_clips.insert(key, (Arc::downgrade(a), region.clone(), fallback, inlines, AntiAlias::Type, grids), bytes, self.stamp);
         region
     }
 
@@ -1470,10 +1491,11 @@ impl Renderer {
         // applies to colorized images, ordinary images and generated art inside the mask.
         let symbols = f.mask_source;
         let original = symbols.map(crate::SymbolBoxes::document);
-        // Linked art draws without Darken in masks, even when the preview flag stays on.
-        let (darkens_files, brush_plate) = f.symbols.darkened_overprints();
-        let mask_symbols = (symbols.is_none() && darkens_files)
-            .then(|| f.symbols.unmeasured().quick().with_brush_plate(brush_plate).with_brush_check(vectorcraft_brush::is_brush));
+        // Linked art draws without Darken in masks, even when the preview flag stays on, and no brush or
+        // character overprints on the plate there.
+        let [darkens_files, _, brush_plate] = f.symbols.darkened_overprints();
+        let mask_symbols = (symbols.is_none() && (darkens_files || brush_plate))
+            .then(|| f.symbols.unmeasured().quick().with_brush_plate(false).with_brush_check(vectorcraft_brush::is_brush));
         let opts = RenderOptions {
             proof: if original.is_some() { None } else { f.opts.proof.clone().filter(|p| p.separations.is_none()) },
             overprint_preview: original.is_none() && f.opts.overprint_preview,
@@ -2002,15 +2024,15 @@ impl Renderer {
         }
     }
 
-    /// Whether frame `f` of Separations Preview draws 3D art of the symbol named `symbol` that the
-    /// paints of its instance `n` change. The instance keeps its own colors then
-    /// ([`Self::separates_art`]): they reach the art before its 3D effects, and the placed art is
-    /// separated.
+    /// Whether frame `f` of Separations Preview draws art of the symbol named `symbol` that the paints of
+    /// its instance `n` change before it is separated: 3D art, whose effects shade those paints, or art
+    /// that the instance mixes its paints with. The instance keeps its own colors then
+    /// ([`Self::separates_art`]), and the placed art is separated.
     fn repaints_three_d(&mut self, f: &Frame, n: &Node, symbol: &str) -> bool {
         !f.opts.outline
             && f.opts.proof.as_ref().is_some_and(|p| p.separations.is_some())
             && crate::node_checks::repaints_symbol(n)
-            && self.doc_inputs(f.doc).three_d(f.doc).symbol(symbol)
+            && (vectorcraft_doc::symbol_overrides::mixes_paints(n) || self.doc_inputs(f.doc).three_d(f.doc).symbol(symbol))
     }
 
     fn flat_layer_boxes(&self, f: &Frame, n: &Node) -> Option<Arc<[(Rect, f64)]>> {

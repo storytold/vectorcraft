@@ -745,7 +745,8 @@ events of a gesture ([limits](#tools)). A failure, including an `error`, clears 
 failures in a row after which the tool stops. The failure that stops the tool also discards `state` and shows its
 message in the status bar. Other failures keep `state` and show no message. If a `hoverEnd` stops the tool, the message
 shows at the next move or press. Over MCP, a `move` event of [`pointer_gesture`](mcp.md) outside a gesture is a hover,
-also in Presentation Mode or with a popup open. It has no event for the pointer leaving, so it sends no `hoverEnd`.
+even in Presentation Mode or with a popup open. A `leave` event after the `move` sends the `hoverEnd`. In the desktop
+app's Presentation Mode, the next frame clears the guides without a `hoverEnd`.
 
 ## The sandbox
 
@@ -1612,7 +1613,7 @@ or the document's contents.
   `plugin.run` may be a color object as paints hold one or a hex string, and the plug-in always gets a color object, its
   components clamped, such as `{"model": "rgb", "r": 0.23, "g": 0.48, "b": 0.84}`; a hex string and the picker's choice
   are display colors, given as the working RGB color that shows as them, so in a working RGB space other than sRGB the
-  numbers differ from the hex) and, at `api` 8, `file` ([chosen files](#chosen-files-api-level-8)). Hosts from before
+  numbers differ from the hex, and the alpha part of `#rrggbbaa` is left out) and, at `api` 8, `file` ([chosen files](#chosen-files-api-level-8)). Hosts from before
   `color` refuse a manifest that uses it. A plug-in declares up to 256
   parameters in total per parameter list. At most 64 ungrouped parameters may appear in any tab, counting shared
   ungrouped parameters toward each tab's limit. Without tabs the limit is 64 ungrouped parameters in the dialog.
@@ -1759,7 +1760,9 @@ An importer that sets `readsParts` gets no bytes and [reads the file in parts](#
   `{"type": "gradient", "gradient": {"kind": "Linear"|"Radial"|"Conic"|"Diamond"|"Freeform"|"Contour", "stops": [{offset,
   color, opacity, midpoint, swatch?, tint?, plates?}], "dither"?, "method"?: "Perceptual"|"HueClockwise"|"HueCounterclockwise",
   "spread"?: "Repeat"|"Reflect", "repeats"?: 1–100, "midpoints"?: "Smooth"}, "geom"?, "angle", "freeform"?, "contour"?: {"distance", "direction":
-  "inward"|"outward", "corners"?: "sharp"}}`, `{"type": "pattern", "pattern", "xf"?}`. Without `spread` the end colors
+  "inward"|"outward", "corners"?: "sharp"}, "shape"?}`, `{"type": "pattern", "pattern", "xf"?}`. `shape` has the form of
+  `geom` and gives a radial, conic or diamond gradient without a `geom` its aspect ratio and focal point on each object
+  it fits; its vector is not used. Without `spread` the end colors
   carry on past the ends (`"Pad"`), without `repeats` the stops run once, and without `corners` an outward contour
   gradient goes round the corners of its shape. Colours are `{"model": "rgb", r, g, b}`,
   `{"model": "cmyk", c, m, y, k}`, `{"model": "gray", k}` (ink: 0 white, 1 black) or `{"model": "lab", l, a, b}`; components 0–1 except Lab's.

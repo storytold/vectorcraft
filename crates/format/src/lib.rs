@@ -251,6 +251,9 @@ pub struct SaveOptions {
     /// Decimal places to round path anchors and handles to ([`Document::round_geometry`]), at
     /// most [`MAX_PRECISION`] (a larger value rounds to that many); `None` writes them exactly.
     pub precision: Option<u8>,
+    /// Settles the groups that placed documents become in a version older than [`PLACED_SINCE`]
+    /// ([`placed_as_groups_settled`]). `None` leaves out the Pathfinder effects of those with a 3D effect.
+    pub settle_groups: Option<fn(&mut Document)>,
 }
 
 /// The most decimal places [`SaveOptions::precision`] rounds path geometry to.
@@ -268,6 +271,7 @@ impl Default for SaveOptions {
             pdf: None,
             pdf_compatible: None,
             precision: None,
+            settle_groups: None,
         }
     }
 }
@@ -367,7 +371,7 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     // documents in the stored brushes' art, and the designs its graphs name, count as those in the
     // layers do.
     if version < PLACED_SINCE {
-        placed_as_groups(&mut d);
+        groups_for_placed(&mut d, o.settle_groups);
     }
     let linked = with_brush_art(&mut d, |d| {
         if version >= PLACED_SINCE {
@@ -467,12 +471,31 @@ fn put_clipping_paths_with(d: &mut Document, art: StoredArt, at: vectorcraft_doc
 /// sublayers that drawing leaves out ([`Document::with_editable_placed_art`]). The brushes their
 /// strokes draw with join the document's ([`vectorcraft_brush::carry_placed_brushes`]). Without a
 /// placed document, the resources only exporting adds are dropped
-/// ([`Document::drop_placed_resources`]).
+/// ([`Document::drop_placed_resources`]). The groups have no visible Pathfinder effects
+/// ([`Document::placed_as_groups`]).
 pub fn placed_as_groups(d: &mut Document) {
-    fn as_groups(d: &mut Document) {
+    groups_for_placed(d, None);
+}
+
+/// [`placed_as_groups`], where the group for a placed document with a visible 3D effect of its own keeps
+/// the Pathfinder effects that combine the faces of that effect. `settle` settles those groups in the
+/// document it is given, whose mounted art holds that of the stored brushes
+/// ([`Document::placed_as_groups_awaiting_faces`]).
+pub fn placed_as_groups_settled(d: &mut Document, settle: fn(&mut Document)) {
+    groups_for_placed(d, Some(settle));
+}
+
+/// [`placed_as_groups_settled`] with `settle`, or [`placed_as_groups`] without one.
+fn groups_for_placed(d: &mut Document, settle: Option<fn(&mut Document)>) {
+    let as_groups = |d: &mut Document| {
         *d = d.with_editable_placed_art().into_owned();
-        d.placed_as_groups();
-    }
+        if let Some(settle) = settle {
+            d.placed_as_groups_awaiting_faces();
+            settle(d);
+        } else {
+            d.placed_as_groups();
+        }
+    };
     let joined = with_brush_art(d, |d| {
         if !d.has_placed() {
             d.drop_placed_resources();
@@ -2945,12 +2968,15 @@ mod tests {
             assert_eq!(load_info(bytes).unwrap().1.version, 5);
         }
         assert_eq!(load_info(&save_with(&d, &SaveOptions { version: 6, ..SaveOptions::default() }).unwrap()).unwrap().1.version, 6);
-        assert!(matches!(save_with(&d, &SaveOptions { version: 7, ..SaveOptions::default() }), Err(FormatError::BadVersion(7))));
+        let next = VERSION + 1;
+        let too_new = |found: Option<FormatError>| matches!(found, Some(FormatError::TooNew(version)) if version == next);
+        let refused = save_with(&d, &SaveOptions { version: next, ..SaveOptions::default() });
+        assert!(matches!(refused, Err(FormatError::BadVersion(version)) if version == next));
 
         let mut v: serde_json::Value = serde_json::from_slice(&compact).unwrap();
         let array = |version: u32| serde_json::to_vec(&serde_json::json!(["vectorcraft", version, v["document"]])).unwrap();
         assert!(load(&array(5)).is_ok());
-        assert!(matches!(load(&array(7)), Err(FormatError::TooNew(7))));
+        assert!(too_new(load(&array(next)).err()));
         let infinite_array = array(6);
         v["version"] = 6.into();
         let infinite = serde_json::to_vec(&v).unwrap();
@@ -2961,10 +2987,10 @@ mod tests {
             assert_eq!(load_info(bytes).unwrap().1.version, 6);
             assert!(preview_checked(bytes).is_ok());
         }
-        v["version"] = 7.into();
+        v["version"] = next.into();
         let newer = serde_json::to_vec(&v).unwrap();
-        assert!(matches!(load(&newer), Err(FormatError::TooNew(7))));
-        assert!(matches!(preview_checked(&newer), Err(FormatError::TooNew(7))));
+        assert!(too_new(load(&newer).err()));
+        assert!(too_new(preview_checked(&newer).err()));
     }
 
     #[test]

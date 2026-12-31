@@ -38,6 +38,7 @@ mod import_overprint;
 mod import_turns;
 mod import_xobject_groups;
 pub(crate) mod jpegimages;
+mod knockout_layers;
 mod lab_spot;
 mod layers;
 mod links;

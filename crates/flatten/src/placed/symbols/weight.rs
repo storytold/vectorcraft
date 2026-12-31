@@ -66,6 +66,7 @@ fn kind(kind: &NodeKind) -> usize {
 /// The weight of the rarely set parts of `n` without its opacity mask.
 fn extras(n: &Node) -> usize {
     let e = n.extras();
+    // test-lint: allow default-extras the axes of the ports have a weight too
     if *e == NodeExtras::default() {
         return 0;
     }

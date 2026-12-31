@@ -269,7 +269,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Text",
             [],
             None,
-            "{x, y, text, parent?: id (a shown, unlocked layer or group: the type goes on top of its contents, whatever the drawing mode; default: where the Type tools put new type; refused: a Shaper or Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on Path group and a plug-in's generated art, and a group inside one or inside a graph), rotation?: deg clockwise about x, y (0: level), vertical?: bool = false, size?: pt 0.1..1296 (outside it: an error, and no type is made), font?: family, style? (default Regular, or the family's closest style when it has no Regular), color? (#rrggbbaa and #rgba are refused; size, font, style and color left out come from `attrs`, else from [Normal Character Style] with the charAttrs of [Normal Paragraph Style] over it, the defaults unless the document redefined them), attrs?: {name: value} (character attributes the new type starts with, as charStyle.new takes them; the Type tools give the settings chosen with no type selected, text.newTypeStyle; default none), keepModel?: bool (as paint.setFill), area?: {width, height, fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (as text.areaOptions)}, placeholder?: bool (fill it with placeholder text instead, as the Type tools do with prefs placeholderText), justify?: \"auto\" (default: the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyAll\" (point type: aligned on x, so \"center\" centres each line on the point and \"right\" ends it there; text.setStyle changes it later), leadingModel?: \"romanBaseline\"|\"emBoxTop\", charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (default: emBoxTop and emBoxCenter while the interface is in Japanese, else romanBaseline), charAlignFromInterface?: bool (the charAlign is the interface's default, not a choice: the charAlign of a style applied or changed later replaces it, as it replaces romanBaseline, the default, where the type's styles set no charAlign; default: false with a charAlign given, else true)} → {id, bounds: {x, y, width, height} (the new type's box as document.inspect reports it, after justify), overflow?: [id] (area type whose text doesn't fit its frame: the lines past it aren't drawn; left out when it fits), warning?: text (the font or style given isn't available: the type is drawn in the fallback font or the family's closest style)}; new area type gets Auto Size (fit autoHeight) when the autoSizeAreaType preference is on. When new art's template is more than one plain fill and stroke (New Art Has Basic Appearance off) or comes from a graphic style picked with nothing selected, the type takes its fills, strokes and effects, and with Override Character Color on its characters lose the fill and stroke those paint (a `color` given keeps the fill); type with a style's look also takes the style's opacity and blend mode and is linked to it (in the document the style was picked in; elsewhere it is not linked), and its placed gradients fit the frame text wrap gives it",
+            "{x, y, text, parent?: id (a shown, unlocked layer or group: the type goes on top of its contents, whatever the drawing mode; default: where the Type tools put new type; refused: a Shaper or Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on Path group and a plug-in's generated art, and a group inside one or inside a graph), rotation?: deg clockwise about x, y (0: level), vertical?: bool = false, size?: pt 0.1..1296 (outside it: an error, and no type is made), font?: family, style? (default Regular, or the family's closest style when it has no Regular), color? (#rrggbbaa and #rgba are refused; size, font, style and color left out come from `attrs`, else from [Normal Character Style] with the charAttrs of [Normal Paragraph Style] over it, the defaults unless the document redefined them), attrs?: {name: value} (character attributes the new type starts with, as charStyle.new takes them; the Type tools give the settings chosen with no type selected, text.newTypeStyle; default none), keepModel?: bool (as paint.setFill), area?: {width, height, fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (as text.areaOptions)}, placeholder?: bool (fill it with placeholder text instead, as the Type tools do with prefs placeholderText), justify?: \"auto\" (default: the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyAll\" (point type: aligned on x, so \"center\" centres each line on the point and \"right\" ends it there; text.setStyle changes it later), leadingModel?: \"romanBaseline\"|\"emBoxTop\", charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (default: emBoxTop and emBoxCenter while the interface is in Japanese, else romanBaseline), charAlignFromInterface?: bool (the charAlign is the interface's default, not a choice: the charAlign of a style applied or changed later replaces it, as it replaces romanBaseline, the default, where the type's styles set no charAlign; default: false with a charAlign given, else true)} → {id, bounds: {x, y, width, height} (the new type's box as document.inspect reports it, after justify), overflow?: [id] (area type whose text doesn't fit its frame: the lines past it aren't drawn; left out when it fits), warning?: text (the font or style given isn't available: the type is drawn in the fallback font or the family's closest style), warningDetails?: [each warning by itself]}; new area type gets Auto Size (fit autoHeight) when the autoSizeAreaType preference is on. When new art's template is more than one plain fill and stroke (New Art Has Basic Appearance off) or comes from a graphic style picked with nothing selected, the type takes its fills, strokes and effects, and with Override Character Color on its characters lose the fill and stroke those paint (a `color` given keeps the fill); type with a style's look also takes the style's opacity and blend mode and is linked to it (in the document the style was picked in; elsewhere it is not linked), and its placed gradients fit the frame text wrap gives it",
             has_doc,
             text_create
         ),
@@ -506,9 +506,12 @@ pub(crate) fn isolate_draw_inside_group(s: &mut Session, target: NodeId, group: 
     Ok(())
 }
 
+/// Why Draw Inside can't start: [`draw_inside_target`] finds no object to draw into.
+pub const DRAW_INSIDE_NEEDS_TARGET: &str = "Draw Inside needs exactly one selected path, compound path or text";
+
 /// The object Draw Inside would draw into: the one selected object, when it is a path, a compound
 /// path or type.
-fn inside_target(st: &crate::DocState) -> Option<NodeId> {
+pub fn draw_inside_target(st: &crate::DocState) -> Option<NodeId> {
     let first = st.selection.objects.first().copied()?;
     let fits = matches!(st.doc.node(first).map(|n| &n.kind), Some(NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)));
     (fits && st.selection.len() == 1).then_some(first)
@@ -524,15 +527,15 @@ fn draw_mode(s: &mut Session, p: &Value) -> Result<Value> {
         // Behind).
         None => match s.draw_mode {
             crate::DrawMode::Normal => crate::DrawMode::Behind,
-            crate::DrawMode::Behind if inside_target(s.doc()?).is_some() => crate::DrawMode::Inside,
+            crate::DrawMode::Behind if draw_inside_target(s.doc()?).is_some() => crate::DrawMode::Inside,
             _ => crate::DrawMode::Normal,
         },
         Some(o) => return Err(bad("view.drawMode", format!("unknown mode `{o}`"))),
     };
     if mode == crate::DrawMode::Inside {
-        match inside_target(s.doc()?) {
+        match draw_inside_target(s.doc()?) {
             Some(t) => s.draw_inside = Some(t),
-            None => return Err(bad("view.drawMode", "Draw Inside needs exactly one selected path, compound path or text")),
+            None => return Err(bad("view.drawMode", DRAW_INSIDE_NEEDS_TARGET)),
         }
     } else {
         s.draw_inside = None;
@@ -1594,19 +1597,23 @@ fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let id = made.get("id").and_then(Value::as_u64).map(NodeId);
     let made = super::typecmd::with_bounds(s, id, made);
-    let mut made = super::typecmd::with_overflow(s, id.as_slice(), made);
-    // A face from `attrs` or a redefined Normal style is checked too, as one given here is.
+    let made = super::typecmd::with_overflow(s, id.as_slice(), made);
+    with_new_type_font_warnings(s, p, "text.create", id, made)
+}
+
+/// The reply `made` of `cmd`, which made type `id` with the params `p`, with the warnings when the
+/// type's font or style isn't available. A face from `attrs` or a redefined Normal style is checked
+/// too, as one given in `p` is; other type is not checked.
+pub(super) fn with_new_type_font_warnings(s: &Session, p: &Value, cmd: &str, id: Option<NodeId>, mut made: Value) -> Result<Value> {
     let face = ["font_family", "font_style"];
     let normal_face = s.doc().is_ok_and(|d| super::textstyles::normal_type_sets(&d.doc, &face));
-    let attrs_face = new_type_attrs(p, "text.create")?.is_some_and(|m| face.iter().any(|k| m.contains_key(*k)));
+    let attrs_face = new_type_attrs(p, cmd)?.is_some_and(|m| face.iter().any(|k| m.contains_key(*k)));
     if p.get("font").is_some() || p.get("style").is_some() || normal_face || attrs_face {
         let runs = match id.and_then(|i| s.doc().ok()?.doc.node(i)).map(|n| &n.kind) {
             Some(NodeKind::Text(t)) => t.runs.iter().flat_map(super::fonts::run_fonts).collect(),
             _ => Default::default(),
         };
-        if let Some(w) = super::fonts::set_font_warning(runs) {
-            made["warning"] = json!(w);
-        }
+        super::fonts::warn_set_fonts(&mut made, runs);
     }
     Ok(made)
 }

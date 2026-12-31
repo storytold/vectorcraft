@@ -462,9 +462,12 @@ fn edit(s: &mut Session, _: &Value) -> Result<Value> {
     let path = s.arrowheads.path.clone().ok_or_else(|| bad(C, "no arrowheads file here"))?;
     // Checked before anything is made, brought to the front or opened.
     may_reach(&path)?;
-    if let Some(dir) = std::path::Path::new(&path).parent() {
+    if let Some(dir) = std::path::Path::new(&path).parent()
+        && !dir.is_dir()
+    {
         let dir = dir.to_string_lossy();
-        std::fs::create_dir_all(&*dir).map_err(|e| super::fileio::naming_in_error(bad(C, format!("{dir}: {e}")), &dir))?;
+        crate::file_access::unconfined(|| super::fileio::create_dir(&dir))
+            .map_err(|e| super::fileio::naming_in_error(bad(C, e.to_string()), &dir))?;
     }
     // Made only when no file is there, also when another run makes one at the same moment.
     let doc = starter();

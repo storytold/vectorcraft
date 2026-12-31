@@ -1834,6 +1834,29 @@ fn gray_stops_are_black_ink_beside_device_cmyk_colors() {
     assert_eq!(icc_profiles(&r.bytes).iter().map(|p| p.0).collect::<Vec<_>>(), [3], "an RGB shading");
 }
 
+#[test]
+fn a_dithered_gray_contour_stays_gray_with_a_cmyk_destination() {
+    dithered_gray_image_in_cmyk_output(ColorMode::Cmyk, GradientKind::Contour);
+}
+
+#[test]
+fn a_dithered_gray_ramp_in_an_rgb_document_stays_gray_with_a_cmyk_destination() {
+    dithered_gray_image_in_cmyk_output(ColorMode::Rgb, GradientKind::Linear);
+}
+
+fn dithered_gray_image_in_cmyk_output(mode: ColorMode, kind: GradientKind) {
+    let mut d = ramp(mode, Color::gray(0.9), Color::gray(0.25));
+    d.color_profiles.cmyk = Some(cms::FOGRA52_CMYK.into());
+    let id = d.layers[0].children().unwrap()[0].id;
+    let Paint::Gradient(g) = d.node_mut(id).unwrap().appearance.items[0].paint_mut() else { panic!("a gradient") };
+    (g.gradient.kind, g.gradient.dither) = (kind, true);
+    let r = standard_pdf(&d, json!({"output": {"conversion": "destination", "destination": cms::FOGRA51_CMYK}}));
+    let t = String::from_utf8_lossy(&r.bytes);
+    let mut images = t.split("/Subtype/Image").skip(1).peekable();
+    assert!(images.peek().is_some(), "{t}");
+    assert!(images.all(|i| i.split("stream").next().unwrap().contains("/ColorSpace/DeviceGray")), "{t}");
+}
+
 /// A gray image without a profile is DeviceGray beside DeviceCMYK colors, which prints with black
 /// alone. One that carries a gray profile keeps it, and files that tag CMYK colors tag both.
 #[test]
@@ -2311,6 +2334,73 @@ fn a_cmyk_destination_tags_converted_images_and_colors_as_profiles_says() {
             assert_eq!(fills, ["k"], "{profiles}");
         }
         assert!(!r.warnings.iter().any(|w| w.contains("written in RGB")), "{profiles}: {:?}", r.warnings);
+    }
+}
+
+/// Only a DeviceCMYK color or a spot ink leaves the inks below an overprinting solid paint. The export
+/// warns once about paints in other colors.
+#[test]
+fn overprinting_colors_that_are_no_ink_values_knock_out_with_a_warning() {
+    use crate::export::{PDFA_KNOCKS_OUT, SOLIDS_KNOCK_OUT};
+    let (cyan, red, gray) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::rgb(1.0, 0.0, 0.0), Color::gray(0.5));
+    let written = |mode: ColorMode, paint: Paint, overprint: bool, set: Value| {
+        let mut d = Document::new(200.0, 100.0);
+        d.color_mode = mode;
+        d.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(red), global: true, spot: true });
+        let l = d.layers[0].id;
+        for x in [10.0, 50.0] {
+            let look = Appearance::basic(paint.clone(), Paint::None, 0.0);
+            let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)), look);
+            n.appearance.fill_mut().unwrap().overprint = overprint;
+            d.insert(Some(l), 0, n).unwrap();
+        }
+        let r = standard_pdf(&d, set);
+        [SOLIDS_KNOCK_OUT, PDFA_KNOCKS_OUT].map(|warning| r.warnings.iter().filter(|w| *w == warning).count())
+    };
+    let (rgb, cmyk) = (ColorMode::Rgb, ColorMode::Cmyk);
+    let ink = Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 };
+    let (plain, tagged) = (json!({}), json!({"output": {"profiles": "all"}}));
+    for (case, mode, paint, overprint, set, warnings) in [
+        ("RGB in an RGB document", rgb, Paint::solid(red), true, plain.clone(), [1, 0]),
+        ("RGB that knocks out", rgb, Paint::solid(red), false, plain.clone(), [0, 0]),
+        ("a gray in an RGB document", rgb, Paint::solid(gray), true, plain.clone(), [1, 0]),
+        ("CMYK in an RGB document", rgb, Paint::solid(cyan), true, plain.clone(), [0, 0]),
+        ("a spot ink in an RGB document", rgb, ink, true, plain.clone(), [0, 0]),
+        ("RGB separated in a CMYK document", cmyk, Paint::solid(red), true, plain.clone(), [0, 0]),
+        ("a gray in a CMYK document", cmyk, Paint::solid(gray), true, plain, [0, 0]),
+        ("CMYK with a profile", cmyk, Paint::solid(cyan), true, tagged.clone(), [1, 0]),
+        ("all four inks with a profile", cmyk, Paint::solid(Color::cmyk(0.5, 0.5, 0.5, 0.5)), true, tagged, [0, 0]),
+        ("RGB in PDF/A", rgb, Paint::solid(red), true, json!({"standard": "pdfA2b"}), [0, 1]),
+    ] {
+        assert_eq!(written(mode, paint, overprint, set), warnings, "{case}");
+    }
+}
+
+/// Overprinting paint at 0%, its own or that of its object, shows nothing, so the export does not warn that
+/// it knocks out.
+#[test]
+fn clear_overprinting_paint_gives_no_warning() {
+    use crate::export::{PDFA_KNOCKS_OUT, SOLIDS_KNOCK_OUT};
+    let written = |paint_opacity: f32, object_opacity: f32, set: Value| {
+        let red = || Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let mut d = Document::new(200.0, 100.0);
+        d.color_mode = ColorMode::Rgb;
+        let mut look = Appearance::basic(red(), red(), 4.0);
+        let fill = look.fill_mut().unwrap();
+        (fill.overprint, fill.opacity) = (true, paint_opacity);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.overprint, stroke.opacity) = (true, paint_opacity);
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), look);
+        n.opacity = object_opacity;
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, n).unwrap();
+        let r = standard_pdf(&d, set);
+        [SOLIDS_KNOCK_OUT, PDFA_KNOCKS_OUT].map(|warning| r.warnings.iter().filter(|w| *w == warning).count())
+    };
+    for (paint, object, plain, pdfa) in [(1.0, 1.0, [1, 0], [0, 1]), (0.0, 1.0, [0, 0], [0, 0]), (1.0, 0.0, [0, 0], [0, 0])] {
+        let case = format!("paint at {paint}, object at {object}");
+        assert_eq!(written(paint, object, json!({})), plain, "{case}");
+        assert_eq!(written(paint, object, json!({"standard": "pdfA2b"})), pdfa, "{case}, PDF/A");
     }
 }
 

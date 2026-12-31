@@ -41,7 +41,8 @@ impl PlacedImage {
         let mut art = crate::staged(image, &at);
         // An image of the copies of several objects is not made of one path.
         let copies = reshape::copies_in_image_end(&art).is_some();
-        if copies || !raster::moves_art(&art).is_empty() || (crate::has_transform_art(&art) && crate::placed_image_group(&art).is_none()) {
+        let whole = !crate::has_transform_art(&art) || crate::images_transform_art(&art) || crate::placed_image_group(&art).is_some();
+        if copies || !raster::moves_art(&art).is_empty() || !whole {
             return None;
         }
         let effects = &image.appearance.effects;
@@ -112,12 +113,13 @@ impl PlacedImage {
         let ppi = d.raster_effects_ppi;
         let mut places = Vec::with_capacity(maps.len());
         for map in maps {
-            let mut place = d.reid(&art);
+            let mut place = d.reid_drawn(art.clone());
             if scale_pixels(&mut place, map.determinant().abs().sqrt(), ppi).is_none() {
                 crate::note_incomplete_effect();
                 return None;
             }
             crate::placed::place_drawn(&mut place, *map);
+            d.release_moved_connector_ends(&mut place);
             places.push(Arc::new(place));
         }
         let mut placed = if places.len() == 1 {

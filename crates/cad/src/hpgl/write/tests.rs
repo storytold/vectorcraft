@@ -1782,6 +1782,31 @@ fn a_fill_only_path_in_a_type_clip_plots_below_the_clipped_art() {
     assert_eq!(plot(&d, &opts(&d)).pens, [[0, 0, 255], [0, 0, 0], [255, 0, 0]]);
 }
 
+/// Two squares that clip by their overlap are plotted with their fill or stroke when they overlap. Apart
+/// they clip to nothing, and neither they nor the clipped line are plotted.
+#[test]
+fn clipping_pieces_apart_are_not_plotted() {
+    let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+    for (fill, stroke, painted) in [(blue.clone(), Paint::None, vec![[0u8, 0, 255], [0, 255, 0]]), (blue, red, vec![[0, 255, 0], [255, 0, 0]])] {
+        for (second, overlap) in [(20.0, true), (60.0, false)] {
+            let d = doc_with(|d| {
+                let look = Appearance::basic(fill.clone(), stroke.clone(), 1.0);
+                let parts = [10.0, second].map(|x| Arc::new(Node::path(d.alloc_id(), rect(x, 10.0, x + 30.0, 40.0), look.clone())));
+                let mut clip = Node::group(d.alloc_id(), parts.to_vec());
+                clip.extras_mut().clip_pieces = true;
+                clip.extras_mut().clip_intersect = true;
+                let clipped = stroked(d, line((0.0, 25.0), (200.0, 25.0)), Color::rgb8(0, 255, 0));
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(clipped)]);
+                group.set_clips(true);
+                vec![group, stroked(d, line((0.0, 90.0), (200.0, 90.0)), Color::BLACK)]
+            });
+            let mut want = if overlap { painted.clone() } else { vec![] };
+            want.push([0, 0, 0]);
+            assert_eq!(plot(&d, &opts(&d)).pens, want, "second from {second}, stroked: {}", !stroke.is_none());
+        }
+    }
+}
+
 /// An object or group at 0% opacity shows nothing, and a fill or stroke at 0% opacity gives a
 /// path no color: here only the blue fill's outline is drawn.
 #[test]
@@ -2962,6 +2987,33 @@ fn a_distorted_repeater_in_a_clipping_mask_warns_only_when_copies_are_plotted() 
         assert_eq!(!walk.runs.is_empty(), plotted, "clipped from {left}");
         let expected: &[&str] = if plotted { &[vectorcraft_effects::REPEATER_UNDISTORTED] } else { &[] };
         assert_eq!(walk.warnings, expected, "clipped from {left}");
+    }
+}
+
+/// A Pathfinder group whose effect would take in more copies of a distorted Repeater, in the art of an
+/// instance, than one export may make is plotted without its effect, with a warning.
+#[test]
+fn a_pathfinder_group_over_an_instance_whose_repeater_does_not_fit_warns() {
+    let mut d = doc_with(|d| {
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Copies".into(), xf: Affine::IDENTITY });
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+        vec![group]
+    });
+    let tile = Arc::new(filled(&mut d, rect(0.0, 0.0, 10.0, 10.0), Color::BLACK));
+    let boundary = Arc::new(filled(&mut d, rect(0.0, 0.0, 60.0, 60.0), Color::BLACK));
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![tile], boundary);
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    let effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({ "moveH": 5 }), visible: true }];
+    grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
+    let art = Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(spec)));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Copies".into(), art });
+    for (limit, warned) in [(0, true), (vectorcraft_doc::live::MAX_GENERATED, false)] {
+        let out = vectorcraft_effects::with_repeater_allowance(limit, || plot(&d, &opts(&d)));
+        assert!(text(&out).contains("PD"), "room for {limit}: {}", text(&out));
+        let left_out = out.warnings.iter().any(|w| w == vectorcraft_effects::GROUP_EFFECTS_LEFT_OUT);
+        assert_eq!(left_out, warned, "room for {limit}: {:?}", out.warnings);
     }
 }
 

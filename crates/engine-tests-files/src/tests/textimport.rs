@@ -8,6 +8,7 @@ use vectorcraft_doc::{NodeKind, TextKind};
 
 use crate::*;
 
+mod doc_lists;
 mod doc_merged_cells;
 pub(crate) mod doc_pictures;
 
@@ -1562,6 +1563,36 @@ fn doc_pieces_add_to_the_indents_of_their_paragraphs() {
     let (t, _) = doc_pictures::place(&mut session(), &doc);
     let indents: Vec<_> = t.paragraph_styles().iter().map(|p| (p.left_indent, p.right_indent)).collect();
     assert_eq!(indents, [(46.0, 0.0), (54.0, 0.0), (0.0, 0.0), (0.0, 54.0), (10.0, 36.0), (46.0, 0.0)]);
+}
+
+/// The properties of a list are applied in order: an indent set after an addition replaces it, also one that
+/// the style made, and each `sprmPNest80` stops at 0. Additions to a side stay when the other one is set.
+#[test]
+fn doc_indents_and_additions_to_them_hold_in_their_order() {
+    let of = |props: &[(u16, i16)]| props.iter().flat_map(|(sprm, twips)| prls(&[(*sprm, &twips.to_le_bytes())])).collect::<Vec<u8>>();
+    let (nest80, nest, left, right, start) = (0x4610, 0x465F, 0x840F, 0x840E, 0x845E);
+    let paras = [
+        of(&[(nest80, 200), (left, 400)]),
+        of(&[(nest80, 200), (start, 400)]),
+        of(&[(nest, 200), (start, 400)]),
+        of(&[(start, 400), (nest80, 200)]),
+        of(&[(nest80, -900), (nest80, 200)]),
+        of(&[(nest80, 200), (right, 400)]),
+        vec![],
+    ];
+    let texts = ["a\r", "b\r", "c\r", "d\r", "e\r", "f\r", "g\r"];
+    // The style sets a start indent of 36 pt and adds 5 pt to it.
+    let style = [prls(&[(0x845E, &720i16.to_le_bytes())]), prls(&[(0x4610, &100i16.to_le_bytes())])].concat();
+    let doc = Word97 {
+        pieces: texts.map(|text| (text, true)).to_vec(),
+        papx: (0..).step_by(2).zip(&paras).map(|(at, grpprl)| (at + 1, 0, grpprl.clone())).collect(),
+        styles: vec![Some((1, 0x0FFF, style, vec![]))],
+        fonts: vec!["Arial"],
+        ..Word97::default()
+    };
+    let (t, _) = doc_pictures::place(&mut session(), &doc);
+    let indents: Vec<_> = t.paragraph_styles().iter().map(|p| (p.left_indent, p.right_indent)).collect();
+    assert_eq!(indents, [(20.0, 0.0), (20.0, 0.0), (20.0, 0.0), (30.0, 0.0), (10.0, 0.0), (51.0, 20.0), (41.0, 0.0)]);
 }
 
 #[test]

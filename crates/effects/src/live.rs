@@ -250,7 +250,15 @@ fn with_hooks_for<R>(doc: Option<&Document>, origin: Vec2, visible_only: bool, f
     // Is the art of a pattern's tile being evaluated? The fill that places the tile is rebased already.
     let in_tile = Cell::new(false);
     let here = || if in_tile.get() { Vec2::ZERO } else { origin };
-    let outline = |n: &Node| outline_rebased(doc, n, here());
+    let outline = |n: &Node| {
+        let mut art = outline_rebased(doc, n, here())?;
+        // The effects of what an instance in perspective shows run on the flat art, before its plane.
+        if n.projection().is_some() && matches!(n.kind, NodeKind::SymbolInstance { .. }) && crate::group::holds_undrawn(&art) {
+            crate::group::instance_members_as_drawn(doc, n, &mut art);
+        }
+        crate::marks::mark_bent_instance(n, &mut art);
+        Some(art)
+    };
     let tiles = |name: &str, xf: Affine, region: Rect, art: TileArt| {
         let art = |n: &Node| {
             let outer = in_tile.replace(true);
@@ -413,9 +421,13 @@ pub fn files_shown_unbaked() -> u64 {
     UNBAKED.get()
 }
 
+pub(crate) fn set_files_shown_unbaked(count: u64) {
+    UNBAKED.set(count);
+}
+
 /// The result of `attempt`. When it fails, what it spent of the limits around it, and the warnings it
 /// gave, are taken back.
-fn undoing<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+pub(crate) fn undoing<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     let before = UNBAKED.get();
     let spent = crate::bake::Spent::now();
     let inlines = crate::reshape::inline_counts();
@@ -539,7 +551,7 @@ pub(crate) fn expand_live_taking(n: &Node, take: &dyn Fn(&Node, bool) -> bool) -
                 NodeKind::Path { clipping: false, guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::Mesh(_)
             ) || crate::has_solid(n)
                 || crate::has_revolve(n)
-                || crate::bake::bakes_container(n)
+                || crate::bake::bakes_container(None, n)
         };
         let clips = |n: &Node| match n.kind {
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => true,
@@ -1186,7 +1198,7 @@ mod tests {
 
     /// A gradient that the art of an instance in perspective fits to its box fits the box of what the
     /// envelope makes of it, at the angle of the plane, also in an envelope in the envelope and after a
-    /// geometry effect that the envelope bends. One placed in the art stays where the plane draws it.
+    /// geometry effect, which runs before the plane. One placed in the art stays where the plane draws it.
     #[test]
     fn envelopes_move_the_fitted_gradients_of_an_instance_in_perspective_with_its_art() {
         use vectorcraft_doc::color::{Gradient, GradientGeom, GradientKind, GradientPaint};
@@ -1229,7 +1241,9 @@ mod tests {
                     marked.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
                 }
                 let doc = doc_with_symbols(vec![("Shaded", Node::group(NodeId(30), vec![Arc::new(marked)]))]);
-                let mut art = projected(outline_object(Some(&doc), &instance(10, "Shaded")).unwrap());
+                let mut flat = outline_object(Some(&doc), &instance(10, "Shaded")).unwrap();
+                crate::group::members_as_drawn(Some(&doc), &mut flat);
+                let mut art = projected(flat);
                 if !placed {
                     fit(&mut art);
                 }
@@ -1431,9 +1445,9 @@ mod tests {
         };
         let ids = |n: &Node| n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
         let offset = "path.offsetPath";
-        // Revolve builds the solid of an object that also has Extrude & Bevel.
+        // Revolve builds the solid of an object that also has Extrude & Bevel, which then draws nothing.
         let group = with(&[(crate::EXTRUDE, true), (offset, true), ("pathfinder.add", true), (crate::REVOLVE, true), ("distort.zigZag", true)]);
-        assert_eq!(ids(&group), [crate::EXTRUDE, crate::REVOLVE, "distort.zigZag"]);
+        assert_eq!(ids(&group), [crate::REVOLVE, "distort.zigZag"]);
         let [flat] = group.children().expect("a group").as_slice() else { panic!("one instance") };
         assert_eq!(ids(flat), [offset]);
 
@@ -1490,6 +1504,158 @@ mod tests {
             let right = mask_of(&group).geometric_bounds().unwrap().x1;
             assert!((right - 30.0 / 1.3).abs() < 0.05, "{what}: {right}");
         }
+    }
+
+    /// The live objects in the symbol of an instance in perspective are drawn on its plane, also in a group
+    /// with a 3D effect, which stays on the group. An envelope there bends the art of the instances in it,
+    /// and the geometry effects of a live object run before the plane takes it.
+    #[test]
+    fn a_plane_takes_the_live_objects_in_the_symbol_of_an_instance() {
+        let look = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let held = |n: Node| Node::group(NodeId(40), vec![Arc::new(n)]);
+        let with = |mut n: Node, id: &str, params| {
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+            n
+        };
+        let doc = doc_with_symbols(vec![("Mark", held(square(31, look())))]);
+        let blend = || {
+            let mut far = square(33, look());
+            far.transform(Affine::translate((60.0, 0.0)), false);
+            let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+            Node::new(NodeId(32), NodeKind::Blend { children: vec![Arc::new(square(31, look())), Arc::new(far)], spec: Box::new(spec) })
+        };
+        let extruded = |n: Node| with(held(n), crate::EXTRUDE, serde_json::json!({"depth": 10}));
+        let offset = |n: Node| with(n, "path.offsetPath", serde_json::json!({"offset": 4}));
+        let options = EnvelopeOptions { distort_appearance: false, distort_pattern_fills: false, ..Default::default() };
+        let evaluated = |n: &Node| expand_live_deep(Some(&doc), n);
+        let grown = crate::group::evaluate_container(None, &offset(held(square(31, look())))).unwrap();
+        for (what, art, flat) in [
+            ("a repeat", held(one_cell(square(31, look()))), None),
+            ("a blend", held(blend()), None),
+            ("in a group with a 3D effect", held(extruded(blend())), None),
+            ("an envelope of an instance", held(enveloped(instance(42, "Mark"), options)), None),
+            ("a repeat with an effect", held(offset(one_cell(square(31, look())))), Some(grown)),
+        ] {
+            let got = crate::reshape(Some(&doc), &on_plane(instance(10, "Art")), Some(&art)).unwrap();
+            assert!(!live::subtree_has_live(&got), "{what}: a live object is left");
+            let flat = flat.unwrap_or_else(|| evaluated(&art));
+            let want = projected(flat.clone());
+            assert_drawn_alike(&got, &want, what);
+            assert!(far_side(&flat) - far_side(&want) > 0.2, "{what}: the plane moves the art");
+            assert_eq!(solids(&got).len(), solids(&art).len(), "{what}: the 3D effects");
+        }
+    }
+
+    /// Each copy of a projected symbol draws the repeat and carries its own shadow.
+    #[test]
+    fn a_plane_takes_repeats_in_symbol_copies_with_shadows() {
+        let mark = square(31, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let art = Node::group(NodeId(40), vec![Arc::new(one_cell(mark))]);
+        let doc = doc_with_symbols(vec![("Art", art.clone())]);
+        let mut placed = instance(10, "Art");
+        placed.appearance.effects.extend([
+            vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true },
+            vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 35, "copies": 1}), visible: true },
+        ]);
+        let draw = |n: &Node| crate::reshape(Some(&doc), n, Some(&art)).unwrap();
+        let flat = draw(&placed);
+        let drawn = draw(&on_plane(placed));
+        assert!(!live::subtree_has_live(&drawn), "every copy draws its repeat");
+        let copies = drawn.children().unwrap();
+        let flat_copies = flat.children().unwrap();
+        assert!(copies.len() > 1);
+        assert_eq!(copies.len(), flat_copies.len());
+        for (copy, sibling) in copies.iter().zip(flat_copies) {
+            assert!(copy.appearance.effects.iter().any(|e| e.visible && e.id == "stylize.dropShadow"));
+            assert!(far_side(copy) < far_side(sibling), "the plane moves each copy");
+        }
+        assert_drawn_alike(&drawn, &projected(flat), "copies on the plane");
+    }
+
+    /// A live object that clips in the symbol of an instance in perspective clips on the plane. A hidden one,
+    /// and one that the budget for live art refuses, stay live.
+    #[test]
+    fn a_plane_takes_live_clipping_paths_and_leaves_hidden_and_refused_live_objects() {
+        let cell = || one_cell(square(31, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        let draw = |art: &Node| crate::reshape(None, &on_plane(instance(10, "Art")), Some(art)).unwrap();
+
+        let clip = draw(&Node::group(NodeId(40), vec![Arc::new(clipping(cell()))]));
+        assert!(!live::subtree_has_live(&clip));
+        let mut region = None;
+        clip.walk(&mut |n| region = region.or_else(|| n.clipping_path().and_then(|path| path.geometric_bounds())));
+        // The right side of the square is at 30, and the plane takes it to 30 / 1.3.
+        let region = region.expect("a clipping path");
+        assert!((region.x1 - 30.0 / 1.3).abs() < 0.05, "{region:?}");
+
+        let mut hidden = cell();
+        hidden.visible = false;
+        assert!(live::subtree_has_live(&draw(&Node::group(NodeId(40), vec![Arc::new(hidden.clone())]))));
+
+        let shown_path = square(32, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let clip_group = Node::group(NodeId(41), vec![Arc::new(hidden), Arc::new(shown_path)]);
+        let art = Node::group(NodeId(40), vec![Arc::new(clipping(clip_group))]);
+        live::with_generation_budget(0, || {
+            let refusals = live::generation_refusals();
+            let drawn = draw(&art);
+            assert!(live::subtree_has_live(&drawn), "the hidden repeat stays live inside the clipping path");
+            assert_eq!(live::generation_refusals(), refusals, "the hidden repeat uses no generation budget");
+        });
+
+        let shown = Node::group(NodeId(40), vec![Arc::new(cell())]);
+        assert!(!live::subtree_has_live(&draw(&shown)));
+        assert!(live::subtree_has_live(&live::with_generation_budget(0, || draw(&shown))));
+    }
+
+    /// The plane takes the shown art that a nested clip group clips, also when that group is a clipping path,
+    /// as a geometry effect of the instance does, so that it is on the plane once the clip is released. A
+    /// hidden repeat there stays live and takes no budget.
+    #[test]
+    fn a_plane_takes_the_shown_repeats_that_a_nested_clip_group_clips() {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let draw = |member| {
+            let art = Node::group(NodeId(40), vec![Arc::new(member)]);
+            crate::reshape(None, &on_plane(instance(10, "Art")), Some(&art)).unwrap()
+        };
+        let repeat = one_cell(square(31, look.clone()));
+        let make_clip = |repeat| {
+            let children = vec![Arc::new(square(32, look.clone())), Arc::new(repeat)];
+            Node::new(NodeId(41), NodeKind::Group { children, clip: true })
+        };
+        assert!(!live::subtree_has_live(&draw(make_clip(repeat.clone()))), "the visible repeat draws outside a clipping path");
+        for visible in [true, false] {
+            let mut repeat = repeat.clone();
+            repeat.visible = visible;
+            let art = clipping(make_clip(repeat));
+            assert_eq!(live::subtree_has_live(&draw(art.clone())), !visible, "the clipped repeat, visible: {visible}");
+            live::with_generation_budget(0, || {
+                let refusals = live::generation_refusals();
+                draw(art);
+                assert_eq!(live::generation_refusals() == refusals, !visible, "the budget of the clipped repeat, visible: {visible}");
+            });
+        }
+    }
+
+    /// An incomplete flat effect stays for the flattener to handle.
+    #[test]
+    fn flat_art_keeps_effects_that_exceed_the_geometry_limit() {
+        let doc = Document::new(100.0, 100.0);
+        let mut placed = on_plane(instance(10, "Art"));
+        placed.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "path.offsetPath".into(),
+            params: serde_json::json!({"offset": 5}),
+            visible: true,
+        });
+        let mark = square(31, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let original = Node::group(NodeId(40), vec![Arc::new(mark)]);
+        let mut full = original.clone();
+        let left = crate::reshape::run_effects_on_flat_art(&doc, &placed, &mut full, &|_| true, false).unwrap();
+        assert!(left.is_empty() && far_side(&full) > far_side(&original));
+
+        let mut limited = original.clone();
+        let run = || crate::reshape::run_effects_on_flat_art(&doc, &placed, &mut limited, &|_| true, false);
+        let left = vectorcraft_three_d::within_geometry_work(0, run);
+        assert_eq!(left.as_deref(), Some(placed.appearance.effects.as_slice()));
+        assert!(limited == original);
     }
 
     /// Type and a symbol instance in perspective with a 3D effect of their own draw the solid of their flat
@@ -1638,8 +1804,8 @@ mod tests {
     }
 
     /// The pieces of [`envelopes_keep_the_fills_of_a_path_apart_that_its_pathfinder_effect_leaves_alone`]
-    /// stay apart in flat art drawn on a plane for a 3D effect, and the Pathfinder effect of a path
-    /// with a 3D effect on a fill goes on the piece with it, whose faces it combines.
+    /// stay apart in flat art drawn on a plane, and the Pathfinder effect of a path with a 3D effect on
+    /// a fill goes on the piece with it, whose faces it combines.
     #[test]
     fn the_pieces_of_a_path_on_a_plane_keep_its_pathfinder_effect_for_faces_only() {
         let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
@@ -1653,7 +1819,7 @@ mod tests {
         let combines = |n: &Node| n.appearance.effects.iter().any(|e| crate::is_pathfinder(&e.id));
 
         let mut flat = Node::group(NodeId(30), vec![Arc::new(united.clone())]);
-        assert!(crate::reshape::draw_instance_on_plane(None, &mut flat, PLANE, &crate::reshape::SymbolNodes::default()));
+        assert!(crate::reshape::draw_instance_on_plane(None, &mut flat, PLANE, &crate::reshape::SymbolNodes::default(), false));
         assert!(boxes(&flat).len() > 1, "the fills are objects of their own");
         flat.walk(&mut |n| assert!(!crate::group::has_pathfinder(n), "{n:?}"));
 
@@ -1695,8 +1861,26 @@ mod tests {
         }
     }
 
+    /// The Offset Path of a group in the symbol of an instance in perspective runs before the plane draws the
+    /// group in an envelope: the 25 pt square grows to 35 pt first.
+    #[test]
+    fn envelopes_bend_the_effect_of_a_group_as_the_plane_draws_it() {
+        let look = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut grown = Node::group(NodeId(30), vec![Arc::new(square(31, look()))]);
+        let params = serde_json::json!({"offset": 5});
+        grown.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+        let doc = doc_with_symbols(vec![("Grown", Node::group(NodeId(29), vec![Arc::new(grown)]))]);
+        let whole = Node::path(NodeId(31), shapes::rectangle(Rect::new(0.0, 0.0, 35.0, 35.0)), look());
+        for distort_appearance in [false, true] {
+            let options = EnvelopeOptions { distort_appearance, ..Default::default() };
+            let want = bent(&doc, projected(Node::group(NodeId(30), vec![Arc::new(whole.clone())])), options);
+            let got = bent(&doc, on_plane(instance(10, "Grown")), options);
+            assert_drawn_alike(&got, &want, &format!("distort appearance: {distort_appearance}"));
+        }
+    }
+
     /// The geometry effect of a painted clipping path in the symbol of an instance in perspective
-    /// reshapes its region and its stroke alike, both after the plane draws the path.
+    /// reshapes its region and its stroke alike, both before the plane draws the path.
     #[test]
     fn envelopes_clip_on_the_plane_where_the_stroke_of_the_clipping_path_is() {
         let mut clip = square(31, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0));
@@ -1704,8 +1888,9 @@ mod tests {
         clip.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
         let doc = doc_with_symbols(vec![("Clipped", clipping(clip))]);
         let options = EnvelopeOptions { distort_appearance: true, ..Default::default() };
-        let drawn = projected(outline_object(Some(&doc), &instance(10, "Clipped")).unwrap());
-        let want = bent(&doc, drawn, options);
+        let mut flat = outline_object(Some(&doc), &instance(10, "Clipped")).unwrap();
+        crate::group::members_as_drawn(Some(&doc), &mut flat);
+        let want = bent(&doc, projected(flat), options);
         let mut regions = 0;
         want.walk(&mut |n| regions += usize::from(n.clips()));
         assert_eq!(regions, 1, "the stroke is apart from the clip group: {want:?}");

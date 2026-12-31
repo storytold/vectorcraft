@@ -1,4 +1,4 @@
-use super::bounds::{apply_carrying, item_effects, item_raster};
+use super::bounds::{apply_carrying, item_effects, item_raster, painted_item_box};
 use super::entries::{
     Content, DocInputs, Drawn, Inputs, ItemGeom, KeptImage, KeptMode, Made, Reads, ShadowEntry, StackPart, feather_outline, fx_raster_budget,
     raster_bytes,
@@ -7,7 +7,7 @@ use super::raster::{
     BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, ViewCrop,
     add_rasterize_band_fallbacks, band_work_fallbacks, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands,
     filter_region, filter_region_within, filter_spread, grid_start, hard_edged, image_bands, image_grid, image_size, kept_image_owner, linear_key,
-    margin_view, note_band_work_fallback, paint_scaled, pan_margin, rasterize_band_fallbacks, rasterize_budget, reads_whole_color,
+    margin_view, note_band_work_fallback, paint_scaled, pan_margin, rasterize_band_fallbacks, rasterize_budget, reads_bounds, reads_whole_color,
     restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_pixels, separated_plane, tile_raster_side, tile_scale,
     transparent_bitmap, view_margin,
 };
@@ -1241,7 +1241,8 @@ impl Renderer {
             || (library.is_some() && self.brushes.has_placed_documents())
         {
             // The same linked art can be drawn inside a mask with its original blends.
-            f.symbols.darkened_overprints().0.hash(&mut h);
+            let [darkens_files, discards_white, _] = f.symbols.darkened_overprints();
+            (darkens_files, discards_white).hash(&mut h);
             effects::plugin_revision().hash(&mut h);
             // A pattern tile that showed a placed file's saved preview is drawn again once the file is
             // read. Each draw of a tile makes its own rasters, so that it finds the files they show.
@@ -1263,6 +1264,8 @@ impl Renderer {
             let overprints = crate::proof::overprints(f.opts);
             (vectorcraft_text::layout_inputs(), overprints, highlights, o.image_smoothing()).hash(&mut h);
             if overprints {
+                // Whether overprinting characters reach the art below a group: not in a mask.
+                f.symbols.darkened_overprints()[0].hash(&mut h);
                 f.doc.setup.discard_white_overprint.then_some(doc.names).hash(&mut h);
             }
         }
@@ -1757,7 +1760,12 @@ impl Renderer {
                         self.feather_pixels(pm, frame, (&g, rule), art, (radius / space.px, *wide));
                     }
                 }
-                RasterFx::Pixel(p) => p.apply(pm.data_as_u8_slice_mut(), wz, hz, space),
+                RasterFx::Pixel(p) => {
+                    // An image on its own grid is drawn with soft edges whatever the edges of its source.
+                    let softened = |fx: &&RasterFx| matches!(fx, RasterFx::Rasterize(r) if r.softens_edges(space));
+                    let soft = source_anti_alias || own_pixels || chain.iter().take(i).any(softened);
+                    p.apply_to(pm.data_as_u8_slice_mut(), (wz, hz), space, Some(effects::ArtBounds { rect: before, soft }));
+                }
                 RasterFx::Rasterize(r) => {
                     let bitmap = transparent_bitmap(r);
                     let native = matches!((i, &grid), (0, SourceGrid::Image(..) | SourceGrid::Composed));
@@ -2268,12 +2276,18 @@ impl Renderer {
             // Rasterize measures the painted area. Explicit clips keep the original silhouette, which
             // for a brushed stroke is that of its brush art.
             let bounds = outline.as_ref().zip(rasterize).map(|(outline, r)| {
-                let plain = || rasterize_item_bounds(item, ig, rule, outline, f, r);
+                let shown = item_as_dashed(f, item);
+                let plain = || rasterize_item_bounds(&shown, ig, rule, outline, doc_raster_ppi(f.doc), r);
                 match &art {
                     Some(art) if outline.elements().is_empty() => art.bounds,
                     Some(art) => art.bounds.union(plain()),
                     None => plain(),
                 }
+            });
+            // Without a Rasterize, De-Interlace takes the box of the item at any scale of the frame.
+            let bounds = bounds.or_else(|| {
+                let read = reads_bounds(&rfx);
+                read.then(|| art.as_ref().map(|art| art.bounds).or_else(|| painted_item_box(ig, item))).flatten()
             });
             let reach = bounds.into_iter().chain(art.as_ref().map(|a| a.bounds)).fold(ib.inflate(outset, outset), |acc, b| acc.union(b));
             let brushed = art.as_ref().and_then(|a| a.outline.as_ref());
@@ -2418,43 +2432,64 @@ pub(super) fn cuts_to_outline(fx: &[RasterFx]) -> bool {
     })
 }
 
+/// `item` as frame `f` draws its dashes ([`Frame::stroke`]).
+fn item_as_dashed<'a>(f: &Frame, item: &'a AppearanceItem) -> Cow<'a, AppearanceItem> {
+    match item {
+        AppearanceItem::Stroke(st) => match f.stroke(st) {
+            Cow::Borrowed(_) => Cow::Borrowed(item),
+            Cow::Owned(st) => Cow::Owned(AppearanceItem::Stroke(st)),
+        },
+        AppearanceItem::Fill(_) => Cow::Borrowed(item),
+    }
+}
+
 /// The outline of the line that plain stroke `st` paints along `path`, to fill non-zero, with its
 /// arrowheads and on its side of the path (filled with `rule`) when `painted` asks for that.
 fn stroke_silhouette(f: &Frame, st: &vectorcraft_doc::StrokeLayer, path: &BezPath, rule: FillRule, painted: bool) -> BezPath {
     #[cfg(test)]
     STROKE_ROW_OUTLINES.set(STROKE_ROW_OUTLINES.get() + 1);
-    let st = &*f.stroke(st);
+    row_silhouette(&f.stroke(st), path, rule, painted, f.px * 0.25)
+}
+
+/// [`stroke_silhouette`] of `st` with its dashes, to the tolerance `tol`.
+pub(super) fn row_silhouette(st: &vectorcraft_doc::StrokeLayer, path: &BezPath, rule: FillRule, painted: bool, tol: f64) -> BezPath {
     let w = effects::stroke::aligned_width(st, effects::stroke::is_closed(path));
     if painted {
-        return crate::stroke::painted_outline(path, rule, st, w, f.px * 0.25);
+        return crate::stroke::painted_outline(path, rule, st, w, tol);
     }
-    crate::stroke::outline(&effects::stroke::stroke_pieces(path, st).line, st, w, f.px * 0.25)
+    crate::stroke::outline(&effects::stroke::stroke_pieces(path, st).line, st, w, tol)
 }
 
 /// The box the image of the Rasterize effect `r` of `item`, a fill or stroke drawn along `path`, is made
-/// over: that of its `outline`, a stroke's arrowheads included. A stroke whose outline is empty, such as
-/// one of no weight, has the box of `path`.
-fn rasterize_item_bounds(item: &AppearanceItem, path: &BezPath, rule: FillRule, outline: &BezPath, f: &Frame, r: &effects::Rasterize) -> Rect {
+/// over in a document with the raster effects resolution `ppi`: that of its `outline`, a stroke's
+/// arrowheads included. A stroke whose outline is empty, such as one of no weight, has the box of `path`.
+pub(super) fn rasterize_item_bounds(
+    item: &AppearanceItem,
+    path: &BezPath,
+    rule: FillRule,
+    outline: &BezPath,
+    ppi: f64,
+    r: &effects::Rasterize,
+) -> Rect {
     let bounds = if outline.elements().is_empty() { path.bounding_box() } else { outline.bounding_box() };
     if let AppearanceItem::Stroke(st) = item {
         if st.width <= 0.0 {
             return bounds;
         }
-        let st = f.stroke(st);
-        let px = r.cell(72.0 / doc_raster_ppi(f.doc));
-        let min_width = crate::renderer::min_display_width(&st, px, Affine::IDENTITY);
+        let px = r.cell(72.0 / ppi);
+        let min_width = crate::renderer::min_display_width(st, px, Affine::IDENTITY);
         if let Some(contour) = st.paint.contour() {
-            if let Ok(region) = effects::stroke::contour_region(&craft_geom::PathData::from_bezpath(path), rule, &st, min_width) {
+            if let Ok(region) = effects::stroke::contour_region(&craft_geom::PathData::from_bezpath(path), rule, st, min_width) {
                 return region.bounds().map_or(bounds, |shape| region_box(contour, shape, &region));
             }
         } else if st.start_arrow.is_none() && st.end_arrow.is_none() {
             return bounds;
         }
         // A normal stroke includes its heads. Measure its line at the raster's own scale.
-        let width = effects::stroke::aligned_width(&st, effects::stroke::is_closed(path)).max(min_width);
-        let pieces = effects::stroke::stroke_pieces(path, &st);
+        let width = effects::stroke::aligned_width(st, effects::stroke::is_closed(path)).max(min_width);
+        let pieces = effects::stroke::stroke_pieces(path, st);
         let fine = st.profile.is_none() && crate::stroke::fine(Affine::scale(1.0 / px), px);
-        let line = crate::renderer::uncached_outline(&pieces.line, &st, width, px * 0.25, fine);
+        let line = crate::renderer::uncached_outline(&pieces.line, st, width, px * 0.25, fine);
         return std::iter::once(&line)
             .chain(pieces.heads.iter().map(|head| &head.outline))
             .filter(|part| !part.elements().is_empty())

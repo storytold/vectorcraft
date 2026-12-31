@@ -6,15 +6,16 @@ use vectorcraft_doc::handles::{handle_factor, scale_handles, scaled_by};
 use vectorcraft_doc::live::{BlendPairMatches, BlendSpineMode};
 use vectorcraft_doc::open_fills::{joins_members, settle_blend_art};
 use vectorcraft_doc::{Effect, Knockout};
-use vectorcraft_render::effects::{builds_solid, settle_object_pieces, take_group_effects};
+use vectorcraft_render::effects::{draws_without_knockout, settle_object_pieces, take_group_effects};
 
 use super::super::expand::{
     LEFT_AS_THEY_ARE, PaintScope, before_expanding, before_steps, discard_own_paint, drop_unused_paint, paints_around_effects, paints_effects_under,
     refuse_painted, report_left_because,
 };
 use super::super::flatten::in_clipping_path;
-use super::super::intertwine::marks_around;
+use super::super::intertwine::{fit_expanded_wraps, fit_freed_wraps, marks_around};
 use super::super::path::SegmentBend;
+use super::super::textwrap_results::{warn_dropped, with_dropped};
 use super::common::{
     DEFAULT_DISTANCE, DEFAULT_STEPS, ease_param, fix_ids, ids_json, is_blend, orientation_param, percent_param, selected_of, spacing_param,
     starts_param, whole_roots_param, wrap,
@@ -22,7 +23,7 @@ use super::common::{
 use super::mesh::index_param;
 use super::{
     Affine, Anchor, Appearance, Arc, Beside, BlendDefaults, BlendOrientation, BlendSpacing, BlendSpec, Document, EngineError, Node, NodeId, NodeKind,
-    Paint, PathData, Point, Result, Session, Spine, Value, Vec2, bad, f64_req, json, live, number_or, ok, str_param, switch_or,
+    Paint, PathData, Point, Result, Selection, Session, Spine, Value, Vec2, bad, f64_req, json, live, number_or, ok, str_param, switch_or,
 };
 
 /// The first blend among `roots`.
@@ -168,7 +169,8 @@ pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn blend_release(s: &mut Session, _: &Value) -> Result<Value> {
     let blends = selected_of(s, is_blend);
-    let (ids, spines, groups) = s.edit("Release Blend", |d, sel| {
+    let release = |d: &mut Document, sel: &mut Selection| {
+        let before = d.clone();
         let (mut keys, mut spines, mut groups) = (vec![], vec![], vec![]);
         let mut released = Beside::replacing(d, &blends);
         for b in &blends {
@@ -198,28 +200,31 @@ pub(super) fn blend_release(s: &mut Session, _: &Value) -> Result<Value> {
                 || !n.effects_as_group().is_empty()
             {
                 let mut g = n.clone();
-                if builds_solid(&n) {
-                    g.knockout = Knockout::Off;
-                }
                 g.kind = NodeKind::Group { children: nodes.into_iter().map(Arc::new).collect(), clip: false };
                 g.extras_mut().wrap = None;
                 take_group_effects(d, &mut g, &n, || in_clipping_path(d, *b));
+                if draws_without_knockout(d, &n, &g) {
+                    g.knockout = Knockout::Off;
+                }
                 groups.push(g.id);
                 nodes = vec![g];
             }
             released.put(d, *b, nodes)?;
         }
         released.finish(d)?;
+        fit_freed_wraps(&before, d, keys.iter().copied())?;
         if groups.is_empty() {
             sel.set(spines.iter().chain(&keys).copied());
         } else {
             sel.set(groups.iter().copied());
         }
         Ok((keys, spines, groups))
-    })?;
+    };
+    let ((ids, spines, groups), wrap_dropped) = with_dropped(|| s.edit("Release Blend", release))?;
     let mut r = ids_json(&ids);
     r["spines"] = json!(spines.iter().map(|i| i.0).collect::<Vec<_>>());
     r["groups"] = json!(groups.iter().map(|i| i.0).collect::<Vec<_>>());
+    warn_dropped(&mut r, wrap_dropped);
     Ok(r)
 }
 
@@ -920,16 +925,18 @@ pub(super) fn blend_create_spine(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
     let blends = selected_of(s, is_blend);
-    let (ids, left) = s.edit("Expand Blend", |d, sel| {
+    let expand = |d: &mut Document, sel: &mut Selection| -> Result<(Vec<NodeId>, Vec<NodeId>)> {
+        let before = d.clone();
         let (ids, left) = before_expanding(d, &blends)?;
-        for b in &ids {
-            expand_blend(d, *b)?;
-        }
+        d.keep_envelope_sources_each(&ids, expand_blend)?;
+        fit_expanded_wraps(&before, d, &ids)?;
         sel.set(ids.iter().copied());
         Ok((ids, left))
-    })?;
+    };
+    let ((ids, left), wrap_dropped) = with_dropped(|| s.edit("Expand Blend", expand))?;
     let mut reply = ids_json(&ids);
     report_left_because(&mut reply, &left, LEFT_AS_THEY_ARE);
+    warn_dropped(&mut reply, wrap_dropped);
     Ok(reply)
 }
 
@@ -944,12 +951,14 @@ fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
     }
     let (n, kept) = drawn_blend(d, id).ok_or(EngineError::NoNode(id))?;
     let _marks = marks_around(d, id);
-    let mut g = blend_group(d, &n);
+    let mut g = blend_group(d, &n, true);
     if let Some(kept) = &kept {
-        settle_blend_art(&mut g, Some(&blend_group(d, kept)));
+        // Fill restoration uses the stored copy's zero IDs to recognize steps.
+        settle_blend_art(&mut g, Some(&blend_group(d, kept, false)));
     }
     fix_ids(d, &mut g);
     settle_object_pieces(d, &mut g, in_clipping_path(d, id));
+    d.release_moved_connector_ends(&mut g);
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
     Ok(())
 }
@@ -970,12 +979,24 @@ fn drawn_blend(d: &Document, id: NodeId) -> Option<(Node, Option<Node>)> {
 
 /// Blend `n` as a group of its keys and steps with its effects, for the caller to settle
 /// ([`Node::take_effects_as_group`]), and without the fills and strokes of its own that it does not draw
-/// and a group would ([`drop_unused_paint`]). With a visible 3D effect the group's Knockout Group is Off,
-/// so its solids draw as the blend's do ([`builds_solid`]). The steps are new objects, so each clip in them
-/// has its clipping path on top; the keys keep theirs where it is.
-fn blend_group(d: &Document, n: &Node) -> Node {
+/// and a group would ([`drop_unused_paint`]). Where a 3D effect builds solids from the group, its
+/// Knockout Group is Off, so they draw as the blend's do ([`draws_without_knockout`]). The steps are new
+/// objects, so each clip in them has its clipping path on top; the keys keep theirs where it is. When
+/// `restore_links` is set for a blend with connectors, its steps get fresh IDs and their connectors
+/// follow those IDs.
+fn blend_group(d: &mut Document, n: &Node, restore_links: bool) -> Node {
     let mut art = vectorcraft_render::expand_live(n);
-    for step in art.iter_mut().filter(|object| object.id == NodeId(0)) {
+    let sources = if restore_links { blend_step_sources(n, &art) } else { None };
+    let mut sources = sources.into_iter().flatten();
+    for step in &mut art {
+        let source = sources.next();
+        if step.id != NodeId(0) {
+            continue;
+        }
+        if let Some(source) = source {
+            fix_ids(d, step);
+            d.restore_drawn_connectors(source, step);
+        }
         step.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     }
     let children = art.into_iter().map(Arc::new).collect();
@@ -983,10 +1004,44 @@ fn blend_group(d: &Document, n: &Node) -> Node {
     drop_unused_paint(d, &mut g);
     g.kind = NodeKind::Group { children, clip: false };
     g.take_effects_as_group(n);
-    if builds_solid(n) {
+    if draws_without_knockout(d, n, &g) {
         g.knockout = Knockout::Off;
     }
     g
+}
+
+/// Lays out the same steps with the IDs of the objects their connectors refer to.
+fn blend_step_sources(n: &Node, art: &[Node]) -> Option<Vec<Node>> {
+    let NodeKind::Blend { children, spec } = &n.kind else { return None };
+    let holds_connector = n.try_walk(&mut |node| {
+        if node.extras().connector.is_some() { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+    });
+    if holds_connector.is_continue() {
+        return None;
+    }
+    let mut budget = live::max_generated();
+    let (sources, counts) = live::without_copy_room(|| vectorcraft_doc::blend::blend_expand_within(children, spec, &mut budget, true))?;
+    if sources.len() != art.len() || !blend_steps_line_up(children, &counts, art, &sources) {
+        return None;
+    }
+    Some(sources)
+}
+
+/// Checks that both layouts have each key in the same place, with the expected steps after it.
+fn blend_steps_line_up(keys: &[Arc<Node>], counts: &[usize], art: &[Node], sources: &[Node]) -> bool {
+    let mut at = 0;
+    for (i, key) in keys.iter().enumerate() {
+        if key.id == NodeId(0) || art.get(at).map(|node| node.id) != Some(key.id) || sources.get(at).map(|node| node.id) != Some(key.id) {
+            return false;
+        }
+        at += 1;
+        let end = at + counts.get(i).copied().unwrap_or_default();
+        if !art.get(at..end).is_some_and(|steps| steps.iter().all(|step| step.id == NodeId(0))) {
+            return false;
+        }
+        at = end;
+    }
+    at == art.len()
 }
 
 /// Object › Expand's error when the art of the blends would be more than [`live::MAX_GENERATED`] objects.
@@ -1025,21 +1080,27 @@ pub(crate) fn expand_blends(
     }
     blends.retain(|id| !kept.is_some_and(|kept| kept.contains(id)) && d.node(*id).is_some_and(&pick));
     refuse_painted(kept.is_none() && !blends.is_empty() && paints_effects_under(d, roots))?;
-    live::with_generation_budget(*left, || {
-        for &id in &blends {
-            let (mut n, mut stored) = drawn_blend(d, id).ok_or(EngineError::NoNode(id))?;
-            let _marks = marks_around(d, id);
-            let scope = PaintScope::of(d, id);
-            expand_blend_tree(d, &mut n, left, (kept, stored.as_mut()), scope)?;
-            if let Some(stored) = &stored {
-                settle_blend_art(&mut n, Some(stored));
+    let expand = |d: &mut Document| -> Result<()> {
+        live::with_generation_budget(*left, || {
+            for &id in &blends {
+                let (mut n, mut stored) = drawn_blend(d, id).ok_or(EngineError::NoNode(id))?;
+                let _marks = marks_around(d, id);
+                let scope = PaintScope::of(d, id);
+                expand_blend_tree(d, &mut n, left, (kept, stored.as_mut()), scope)?;
+                if let Some(stored) = &stored {
+                    settle_blend_art(&mut n, Some(stored));
+                }
+                fix_ids(d, &mut n);
+                settle_object_pieces(d, &mut n, in_clipping_path(d, id));
+                d.release_moved_connector_ends(&mut n);
+                *d.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
             }
-            fix_ids(d, &mut n);
-            settle_object_pieces(d, &mut n, in_clipping_path(d, id));
-            *d.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
-        }
-        Ok(blends)
-    })
+            Ok(())
+        })
+    };
+    // The box of a blend holds its spine, which its steps need not reach.
+    d.keep_envelope_sources(&blends, expand)?;
+    Ok(blends)
 }
 
 /// `n`, an object of `d` or art of one of its symbols, with each blend that Expand Appearance bakes an
@@ -1063,7 +1124,7 @@ fn bake_blends(
     left: &HashSet<NodeId>,
     room: &mut usize,
 ) -> Option<Node> {
-    if joins_members(n) || (!around && left.contains(&n.id)) {
+    if joins_members(Some(&*d), n) || (!around && left.contains(&n.id)) {
         return None;
     }
     let baked = around || n.appearance.effects.iter().any(bakes);
@@ -1110,7 +1171,7 @@ fn expand_blend_tree(
         if kept.is_none() {
             discard_own_paint(n, scope)?;
         }
-        *n = blend_group(d, n);
+        *n = blend_group(d, n, true);
         // The live objects in the steps become groups too, some before a group around them can paint.
         refuse_painted(kept.is_none() && scope.shows(n) && paints_around_effects(n, false))?;
         if kept.is_some() {
@@ -1123,12 +1184,13 @@ fn expand_blend_tree(
         }
         *left = left.saturating_sub(made);
         if let Some(stored) = stored.as_deref_mut() {
-            *stored = blend_group(d, stored);
+            *stored = blend_group(d, stored, false);
         }
     }
     let _marks = vectorcraft_render::effects::holds_pathfinder(n).then(vectorcraft_doc::intertwine::MarkRaised::enter);
     let clip_at = n.clipping_path_index();
     let (clip, rest) = (scope.member(n, true), scope.member(n, false));
+    let source = live::envelope_source(n);
     let Some(children) = n.children_mut() else { return Ok(()) };
     let mut stored = stored.and_then(Node::children_mut).filter(|s| s.len() == children.len());
     for (i, child) in children.iter_mut().enumerate() {
@@ -1137,6 +1199,7 @@ fn expand_blend_tree(
             expand_blend_tree(d, Arc::make_mut(child), left, (kept, stored), if clip_at == Some(i) { clip } else { rest })?;
         }
     }
+    live::keep_envelope_source(n, source);
     Ok(())
 }
 

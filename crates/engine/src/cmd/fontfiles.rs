@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Missing Fonts",
             [],
             None,
-            "{} → {fonts: [{family, style, status: missing|substitute, resolved: {family, style}}] (sorted by name; at most 1000), count, fontsNextToDocument?} the fonts the active document's type uses, in its layers, its symbols, its patterns and its graph designs, opacity masks included (for type in a composite font, the fonts of the parts its characters are drawn in), that aren't available as named: missing (the family is unknown and the fallback family stands in) or substitute (the family is there but not the style; resolved names the stand-in), as text.fonts says. CSS generic families such as sans-serif and names longer than 256 bytes are left out. fontsNextToDocument: the Fonts folder next to the saved document (File › Package writes it), when there is one and a search may start there (not in another app's folders, such as a mail app's attachments)",
+            "{} → {fonts: [{family, style, status: missing|substitute, resolved: {family, style}, type1?: the PostScript name of the font when it is installed only as a Type 1 file (.pfb, .pfa, .t1), which can't be read}] (sorted by name; at most 1000), count, fontsNextToDocument?} the fonts the active document's type uses, in its layers, its symbols, its patterns and its graph designs, opacity masks included (for type in a composite font, the fonts of the parts its characters are drawn in), that aren't available as named: missing (the family is unknown and the fallback family stands in) or substitute (the family is there but not the style; resolved names the stand-in), as text.fonts says. CSS generic families such as sans-serif and names longer than 256 bytes are left out. fontsNextToDocument: the Fonts folder next to the saved document (File › Package writes it), when there is one and a search may start there (not in another app's folders, such as a mail app's attachments)",
             has_doc,
             missing
         ),
@@ -68,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Font Files",
             [],
             None,
-            "{files: [paths the last text.findFontFiles search found] (1 to 1000)} copy the font files into VectorCraft's own Fonts folder (next to the preferences; the desktop app and vectorcraft-cli read it), never replacing a file there: the names Name.otf, Name 2.otf … Name 99.otf are tried in turn until one is free, which gets the copy, or is a file with the same contents, which is kept; then scan the fonts again, as text.rescanFonts does, and type set in them redraws. Only regular .ttf, .otf, .ttc, .otc, .woff and .woff2 files and suitcase fonts (with their resource fork) are copied, at most 256 MB a file and 1 GB in all; any other file is skipped. Add only fonts you own or are licensed to install. With automation read roots, folder is null when the Fonts folder is outside them, and a to or file path outside them is given as its file name; none on the web → {folder, copied: [{from, to}], kept: [{from, to}], skipped: [{file, reason}], families?, faces?, warning? (as text.rescanFonts reports)}",
+            "{files: [paths the last text.findFontFiles search found] (1 to 1000)} copy the font files into VectorCraft's own Fonts folder (next to the preferences; the desktop app and vectorcraft-cli read it), never replacing a file there: the names Name.otf, Name 2.otf … Name 99.otf are tried in turn until one is free, which gets the copy, or is a file with the same contents, which is kept; then scan the fonts again, as text.rescanFonts does, and type set in them redraws. Only regular .ttf, .otf, .ttc, .otc, .woff and .woff2 files and suitcase fonts (with their resource fork) are copied, at most 256 MB a file and 1 GB in all; any other file is skipped. Add only fonts you own or are licensed to install. With automation read roots, folder is null when the Fonts folder is outside them, and a to or file path outside them is given as its file name; none on the web → {folder, copied: [{from, to}], kept: [{from, to}], skipped: [{file, reason}], families?, faces?, warning?, warningDetails? (as text.rescanFonts reports)}",
             always,
             add
         ),
@@ -157,7 +157,10 @@ pub fn uses_font(d: &Document, family: &str, styles: &[impl AsRef<str>]) -> bool
 /// `text.missingFonts`'s answer for the open document `st`, where searches go by `rules` (this
 /// computer's when `None`).
 pub fn missing_fonts_of(st: &DocState, rules: Option<&findfiles::Rules>) -> Value {
-    let fonts = missing_font_rows(&st.doc);
+    let missing = missing_fonts(&st.doc);
+    let named: Vec<(&str, &str)> = missing.iter().map(|m| (m.family.as_str(), m.style.as_str())).collect();
+    let type1 = FontDb::global().type1_names(&st.doc, &named);
+    let fonts: Vec<Value> = missing.iter().zip(&type1).map(|(m, type1)| missing_font_row(m, type1.as_deref())).collect();
     let mut out = json!({ "count": fonts.len(), "fonts": fonts });
     if let Some(dir) = fonts_next_to_document(st, rules) {
         out["fontsNextToDocument"] = json!(dir);
@@ -165,17 +168,23 @@ pub fn missing_fonts_of(st: &DocState, rules: Option<&findfiles::Rules>) -> Valu
     out
 }
 
-/// `text.missingFonts`'s `fonts` rows for `d` ([`missing_fonts`]).
+/// `text.missingFonts`'s `fonts` rows for `d` ([`missing_fonts`]), without `type1`, which takes a
+/// read of the font folders.
 pub fn missing_font_rows(d: &Document) -> Vec<Value> {
-    missing_fonts(d)
-        .into_iter()
-        .map(|m| {
-            json!({
-                "family": m.family, "style": m.style, "status": m.status.as_str(),
-                "resolved": m.resolved.map(|(family, style)| json!({ "family": family, "style": style })),
-            })
-        })
-        .collect()
+    missing_fonts(d).iter().map(|m| missing_font_row(m, None)).collect()
+}
+
+/// The row of `m` in `text.missingFonts`'s `fonts`, with the PostScript name of the Type 1 font
+/// installed for it (`type1`) when there is one.
+fn missing_font_row(m: &MissingFont, type1: Option<&str>) -> Value {
+    let mut row = json!({
+        "family": m.family, "style": m.style, "status": m.status.as_str(),
+        "resolved": m.resolved.as_ref().map(|(family, style)| json!({ "family": family, "style": style })),
+    });
+    if let Some(name) = type1 {
+        row["type1"] = json!(name);
+    }
+    row
 }
 
 /// `text.missingFonts`'s `fontsNextToDocument` for the open document `st`, where searches go by
@@ -432,12 +441,15 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// Include the font scan's counts and any selection warning in the report of a command that added or removed fonts.
+/// Include the font scan's counts and reflow warnings in the report of a command that adds or removes fonts.
 pub(crate) fn include_rescan_result(out: &mut Value, r: &Value) {
     out["families"] = r["families"].clone();
     out["faces"] = r["faces"].clone();
     if let Some(warning) = r["warning"].as_str().filter(|w| !w.is_empty()) {
         out["warning"] = json!(warning);
+    }
+    if let Some(details) = r.get("warningDetails") {
+        out["warningDetails"] = details.clone();
     }
 }
 
@@ -457,6 +469,13 @@ fn add_font_files_includes_the_rescan_warning_in_the_copy_report() {
     for key in ["folder", "copied", "kept", "skipped"] {
         assert_eq!(out[key], report[key]);
     }
+    let details = [warning, crate::cmd::textwrap::KEPT_SHAPES];
+    let mut scan = json!({"families": 5, "faces": 8});
+    super::fonts::include_reflow_warnings(&mut scan, &details);
+    include_rescan_result(&mut out, &scan);
+    assert_eq!(out["warning"], details.join("; "));
+    assert_eq!(out["warningDetails"], json!(details));
+
     for scan in [json!({"families": 5, "faces": 8}), json!({"families": 5, "faces": 8, "warning": ""})] {
         let mut out = report.clone();
         include_rescan_result(&mut out, &scan);

@@ -1,5 +1,18 @@
 use super::*;
 
+/// Only art with the id 0 is told by a flag, so an object that gets an id of its own loses the flags.
+#[test]
+fn an_object_with_a_fresh_id_has_no_flag_of_art_with_the_id_0() {
+    let mut n = Node::group(NodeId(0), vec![]);
+    {
+        let mut extras = n.extras_mut();
+        (extras.clip_apart, extras.solid_art) = (true, true);
+    }
+    crate::Document::new(100.0, 100.0).set_fresh_id(&mut n);
+    assert_ne!(n.id, NodeId(0));
+    assert_eq!((n.extras().clip_apart, n.extras().solid_art), (false, false));
+}
+
 /// A node writes its rarely set parts among the others, in the file's field order, and reads
 /// them back into its extras; a node without any keeps none.
 #[test]
@@ -108,6 +121,22 @@ fn extras_are_written_flat_in_order() {
     assert_eq!(n.extras(), &NodeExtras::default());
 }
 
+/// Scaling a path sets the axes of its ports, which no other part of the extras goes with.
+#[test]
+fn a_scaled_path_has_only_ports() {
+    let line = craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(4.0, 2.0)], false);
+    let mut n = Node::path(NodeId(7), PathData::single(line), Appearance::default_art());
+    assert!(n.extras().only_ports(), "a node without extras");
+    n.transform(Affine::scale(2.0), false);
+    assert_ne!(n.extras(), &NodeExtras::default());
+    assert!(n.extras().only_ports(), "scaled");
+    n.transform(Affine::scale_non_uniform(1.0, 0.0), false);
+    assert!(n.extras().port_segment_delta.is_some());
+    assert!(n.extras().only_ports(), "flattened");
+    n.extras_mut().pixel_aligned = true;
+    assert!(!n.extras().only_ports(), "a setting beside the ports");
+}
+
 /// A copy of a node has the node's own value of every field, with each switch on by itself, and
 /// shares the appearance and the children.
 #[test]
@@ -126,6 +155,32 @@ fn a_copied_node_keeps_every_field() {
         assert!(crate::Shared::ptr_eq(&copy.appearance, &n.appearance));
         assert!(Arc::ptr_eq(&copy.children().unwrap()[0], &n.children().unwrap()[0]));
     }
+}
+
+/// What the Transform effects around a placed document do to its art is saved with it, and not with
+/// other objects.
+#[test]
+fn what_is_done_around_a_placed_document_is_saved_and_read_back() {
+    let placed = crate::PlacedDocument {
+        link: crate::LinkInfo::new("/art/badge.vectorcraft"),
+        key: "badge".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 10.0,
+        height: 10.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let mut n = Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(placed)));
+    assert!(serde_json::to_value(&n).unwrap().get("placed_around").is_none(), "not written unset");
+    let around = [Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]), Affine::scale_non_uniform(4.0, 1.0), Affine::scale_non_uniform(1.0, 4.0)];
+    n.extras_mut().placed_around = Some(Box::new(around));
+    let saved = serde_json::to_value(&n).unwrap();
+    let back: Node = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(back.extras().placed_around.as_deref(), Some(&around));
+    let mut group = serde_json::to_value(Node::group(NodeId(2), vec![])).unwrap();
+    group["placed_around"] = saved["placed_around"].clone();
+    assert!(serde_json::from_value::<Node>(group).unwrap().extras().placed_around.is_none(), "a group has no such field");
 }
 
 /// An image that shows its inks through the profile its file embeds is saved and read back that
@@ -525,6 +580,7 @@ const KEEP_CORNERS: Scaling = Scaling {
     keep_type_strokes: false,
     symbol_art_strokes: false,
     keep_corners: true,
+    stretch_corners: false,
     patterns: false,
     pattern_frame: None,
     keep_fit_when_flat: false,
@@ -533,7 +589,36 @@ const KEEP_CORNERS: Scaling = Scaling {
     stroke_scale: None,
     keep_box_angle: false,
     start_corner_axes: false,
+    keep_brush_spaces: false,
 };
+
+/// Transforms go together only when every choice is the same. The pattern frame and the stroke scale are told
+/// apart by the caller.
+#[test]
+fn transforms_with_another_choice_do_not_go_together() {
+    fn scale(_: &mut crate::Effect, _: f64) {}
+    let plain = Scaling::default();
+    let others: &[(&str, Scaling)] = &[
+        ("strokes", Scaling { strokes: true, ..plain }),
+        ("effects", Scaling { effects: Some(scale), ..plain }),
+        ("keep_type_strokes", Scaling { keep_type_strokes: true, ..plain }),
+        ("symbol_art_strokes", Scaling { symbol_art_strokes: true, ..plain }),
+        ("keep_corners", Scaling { keep_corners: true, ..plain }),
+        ("stretch_corners", Scaling { stretch_corners: true, ..plain }),
+        ("patterns", Scaling { patterns: true, ..plain }),
+        ("keep_fit_when_flat", Scaling { keep_fit_when_flat: true, ..plain }),
+        ("repeater_extent", Scaling { repeater_extent: RepeaterExtent::All, ..plain }),
+        ("repeater_choice", Scaling { repeater_choice: Some(true), ..plain }),
+        ("keep_box_angle", Scaling { keep_box_angle: true, ..plain }),
+        ("start_corner_axes", Scaling { start_corner_axes: true, ..plain }),
+        ("keep_brush_spaces", Scaling { keep_brush_spaces: true, ..plain }),
+    ];
+    for (name, other) in others {
+        assert_eq!([other.same_choices(other), other.same_choices(&plain), plain.same_choices(other)], [true, false, false], "{name}");
+    }
+    let placed = Scaling { pattern_frame: Some(Affine::scale(2.0)), stroke_scale: Some(3.0), ..plain };
+    assert!(plain.same_choices(&placed));
+}
 
 #[test]
 fn a_stroke_scale_replaces_the_mean_scale_for_weights_and_dashes() {
@@ -657,6 +742,37 @@ fn shears_cut_corners_in_the_document_and_moves_keep_the_transform() {
     assert_live(&n, 400.0, 200.0, 20.0 * 2f64.sqrt() * 2.0);
     assert!(near(live_of(&n).3.determinant(), 1.0));
     assert_round_corners(&n, Affine::IDENTITY, 20.0 * 2f64.sqrt() * 2.0);
+}
+
+/// Art drawn under a placement stretches the cut corners of its live shapes with their outline. The shape
+/// stays live where its corners stay circular, and where it has none.
+#[test]
+fn the_corners_of_a_live_shape_stretch_with_placed_art() {
+    let placed = |n: &Node, a: Affine| {
+        let mut n = n.clone();
+        n.transform(a, Scaling { stretch_corners: true, ..Default::default() });
+        n
+    };
+    let rounded = live_rect(100.0, 60.0, 10.0, Affine::IDENTITY);
+    let shear = Affine::new([1.0, 0.0, 0.5, 1.0, 0.0, 0.0]);
+    for a in [Affine::scale_non_uniform(4.0, 1.0), Affine::scale_non_uniform(-1.0, 2.0), shear] {
+        let mut want = rounded.path_data().unwrap().clone();
+        want.transform(a);
+        let n = placed(&rounded, a);
+        assert_eq!(n.path_data().unwrap(), &want, "{a:?}");
+        assert!(n.live_shape().is_none(), "{a:?}: the shape cannot have these corners");
+    }
+    let turned = Affine::rotate(std::f64::consts::FRAC_PI_2) * Affine::scale(2.0);
+    let n = placed(&rounded, turned);
+    assert_live(&n, 200.0, 120.0, 20.0);
+    assert_round_corners(&n, Affine::rotate(-std::f64::consts::FRAC_PI_2), 20.0);
+    assert_live(&placed(&live_rect(100.0, 60.0, 0.0, Affine::IDENTITY), Affine::scale_non_uniform(4.0, 1.0)), 400.0, 60.0, 0.0);
+
+    // A rectangle with an uneven scale in `xf` has elliptical corners before it is placed.
+    let elliptical = live_rect(50.0, 80.0, 20.0, Affine::scale_non_uniform(4.0, 1.0));
+    let mut want = elliptical.path_data().unwrap().clone();
+    want.transform(Affine::scale(2.0));
+    assert_eq!(placed(&elliptical, Affine::scale(2.0)).path_data().unwrap(), &want);
 }
 
 /// A rectangle saved with an uneven scale in `xf` (before #291) has elliptical corners; Live
@@ -1108,6 +1224,84 @@ fn perspective_type_visual_bounds_use_the_larger_character_stroke_margin_on_both
     // An envelope bends the type as its plane draws it, so its content reaches as far.
     let outset = crate::live::max_outset_enveloped(&[Arc::new(n)], None);
     assert!((outset - mx.max(my)).abs() < 1e-9, "{outset}, not {mx} or {my}");
+}
+
+/// Type stretched three times as wide as it is tall has character strokes that reach three times as far
+/// across. A live object leaves room for that wider reach, also for type skewed so that the strokes
+/// reach farthest at a slant, where it can turn the letters.
+#[test]
+fn live_objects_leave_room_for_the_wider_character_strokes_of_unevenly_scaled_type() {
+    use crate::text::{CharStyle, TextObject};
+    let style = CharStyle { stroke: vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), stroke_width: 4.0, ..Default::default() };
+    let type_with = |xf: Affine| {
+        let mut t = TextObject::point(craft_geom::Point::new(0.0, 0.0), "Ab", style.clone());
+        t.xf = xf;
+        [Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(t))))]
+    };
+    let wide = type_with(Affine::scale_non_uniform(3.0, 1.0));
+    let (still, bent) = (crate::live::max_outset(&wide, None), crate::live::max_outset_enveloped(&wide, None));
+    assert!((still - 6.0).abs() < 1e-9 && (bent - 6.0).abs() < 1e-9, "half of 4 pt, three times as wide: {still}, {bent}");
+    // Turned by 45 degrees, the strokes reach 6 pt along the slant and less along both axes.
+    let slanted = type_with(craft_geom::rotate_deg(45.0) * Affine::scale_non_uniform(3.0, 1.0));
+    let margins = slanted[0].char_stroke_outsets();
+    let along = margins.x.max(margins.y);
+    let (still, turned) = (crate::live::max_outset(&slanted, None), crate::live::max_outset_turned(&slanted, None, true));
+    assert!((still - along).abs() < 1e-9, "copies that lie as their source: {still}, not {along}");
+    assert!(along < 5.0 && (turned - 6.0).abs() < 1e-9, "copies that turn: {turned}, past {along}");
+    // Align to Path turns the steps of a blend, also along the lines between its keys.
+    let blend = |orientation| {
+        let spec = crate::BlendSpec { orientation, ..Default::default() };
+        let children = vec![slanted[0].clone(), slanted[0].clone()];
+        crate::live::max_outset(&[Arc::new(Node::new(NodeId(2), NodeKind::Blend { children, spec: Box::new(spec) }))], None)
+    };
+    let (still, turned) = (blend(crate::BlendOrientation::default()), blend(crate::BlendOrientation::AlignToPath));
+    assert!((still - along).abs() < 1e-9 && (turned - 6.0).abs() < 1e-9, "steps on the page: {still}, on the path: {turned}");
+}
+
+/// A live object leaves room for the strokes that a clip group in it draws: those of its clipping path,
+/// and not those of the art it clips.
+#[test]
+fn live_objects_leave_no_room_for_strokes_that_a_clip_cuts_off() {
+    use vectorcraft_color::{Color, Paint};
+    let square = |id, width: f64| {
+        let stroke = if width > 0.0 { Paint::solid(Color::BLACK) } else { Paint::None };
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::basic(Paint::None, stroke, width)))
+    };
+    let outsets = |n: Arc<Node>| {
+        let content = std::slice::from_ref(&n);
+        [crate::live::max_outset(content, None), crate::live::max_outset_enveloped(content, None)]
+    };
+    let [path, _] = outsets(square(1, 10.0));
+    assert!(path >= 5.0, "half of the 10 pt stroke on its own: {path}");
+    let clip_group = |members: Vec<Arc<Node>>| Arc::new(Node::new(NodeId(3), NodeKind::Group { children: members, clip: true }));
+    for (clip, member, want) in [(0.0, 40.0, 0.0), (10.0, 40.0, path), (10.0, 0.0, path)] {
+        let members = vec![square(1, clip), square(2, member)];
+        let mut layer = Node::layer(NodeId(3), "Layer", LayerColor::Preset(0));
+        let NodeKind::Layer { children, clip: clips, .. } = &mut layer.kind else { panic!("a layer") };
+        (*children, *clips) = (members.clone(), true);
+        // Divide draws every piece of the layer's members, without the clip.
+        let mut divided = layer.clone();
+        divided.appearance.effects = vec![crate::Effect { id: "pathfinder.divide".into(), params: serde_json::json!({}), visible: true }];
+        let mut trapped = layer.clone();
+        trapped.appearance.effects = vec![crate::Effect { id: "pathfinder.trap".into(), params: serde_json::json!({}), visible: true }];
+        for (what, n) in [("group", clip_group(members)), ("layer", Arc::new(layer)), ("layer with Trap", Arc::new(trapped))] {
+            assert_eq!(outsets(n), [want; 2], "a {what}: a clipping path with a stroke of {clip} pt over art with one of {member} pt");
+        }
+        let widest = outsets(square(2, clip.max(member)));
+        assert_eq!(outsets(Arc::new(divided)), widest, "a layer with Divide: strokes of {clip} pt and {member} pt");
+    }
+    // Between an inside stroke and a centered one, the steps of a blend can paint past both keys, but not
+    // past the clipping paths.
+    let mut inside = Node::clone(&square(2, 40.0));
+    inside.appearance.stroke_mut().unwrap().align = crate::StrokeAlign::Inside;
+    let inside = Arc::new(inside);
+    let blend = |keys: Vec<Arc<Node>>| Arc::new(Node::new(NodeId(4), NodeKind::Blend { children: keys, spec: Box::default() }));
+    let [open, _] = outsets(blend(vec![inside.clone(), square(2, 40.0)]));
+    assert!(open >= 20.0, "half of the 40 pt stroke of the steps: {open}");
+    for (clip, want) in [(0.0, 0.0), (10.0, path)] {
+        let keys = vec![clip_group(vec![square(1, clip), inside.clone()]), clip_group(vec![square(1, clip), square(2, 40.0)])];
+        assert_eq!(outsets(blend(keys)), [want; 2], "a blend of clip groups whose clipping paths have a stroke of {clip} pt");
+    }
 }
 
 /// Strokes outlined under uneven scaling grow with a projection that enlarges them, while their
@@ -1952,6 +2146,44 @@ fn a_marked_group_keeps_path_paint_in_its_own_pass() {
     assert!(!stroke_members[1].appearance.has_drawn_fill(), "a paintless stroke row does not bring a fill into the stroke pass");
 }
 
+/// The hidden stroke of a piece goes with its fill, for the effects around the pieces that take its width, but
+/// not under a plug-in effect alone, which is given hidden rows as it is given those that show. A hidden fill
+/// beside a stroke stays out under any plug-in effect.
+#[test]
+fn hidden_rows_of_a_piece_stay_out_of_the_other_pass_under_a_plug_in_effect() {
+    use vectorcraft_color::{Color, Paint};
+
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+    let mut filled = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), look);
+    let mut stroked = filled.clone();
+    stroked.id = NodeId(3);
+    filled.appearance.stroke_mut().unwrap().visible = false;
+    stroked.appearance.fill_mut().unwrap().visible = false;
+    let nested = Node::group(NodeId(4), vec![Arc::new(filled), Arc::new(stroked)]);
+    let mut pieces = Node::group(NodeId(1), vec![Arc::new(nested)]);
+    pieces.extras_mut().clip_pieces = true;
+    // How many rows each piece of a part has.
+    let rows = |part: Option<Node>| {
+        let mut found = vec![];
+        part.unwrap().walk(&mut |n| {
+            if n.path_data().is_some() {
+                found.push((n.id.0, n.appearance.items.len()));
+            }
+        });
+        found
+    };
+    let effect = |id: &str| crate::Effect { id: id.into(), params: serde_json::json!({}), visible: true };
+    let (plugin, outline) = (effect("plugin.test.pieces"), effect("path.outlineStroke"));
+    // The effects, and how many rows the filled piece has in the fills and the stroked one in the strokes.
+    for (effects, filled, stroked) in [(vec![], 2, 2), (vec![plugin.clone()], 1, 1), (vec![plugin, outline], 2, 1)] {
+        let ids: Vec<String> = effects.iter().map(|e| e.id.clone()).collect();
+        pieces.appearance.effects = effects;
+        let paint = pieces.clip_paint();
+        assert_eq!(rows(paint.fill), [(2, filled), (3, 1)], "{ids:?}");
+        assert_eq!(rows(paint.stroke), [(3, stroked)], "{ids:?}");
+    }
+}
+
 /// In a document separated for one plate, an overprinting row without a paint counts as one that
 /// draws, so a path in a marked group has it in the part for its own kind of row only.
 #[test]
@@ -2398,6 +2630,17 @@ fn crop_marks_alone_make_a_type_frame_drawn() {
         assert_eq!(n.clip_paint().background.is_some(), drawn, "{what}, behind clipping type");
         n.visible = false;
         assert!(n.clip_paint().background.is_none(), "{what}, behind hidden clipping type");
+        assert!(n.clip_paint_kept(false).background.is_none(), "{what}, in output without hidden objects");
+        let kept = n.clip_paint_kept(true).background;
+        assert_eq!(kept.map(|frame| frame.visible), drawn.then_some(false), "{what}, in output with hidden objects");
+
+        // A hidden piece of a clipping path gives its frame in the group of the pieces.
+        let mut pieces = Node::group(NodeId(10), vec![std::sync::Arc::new(n)]);
+        pieces.extras_mut().clip_pieces = true;
+        assert!(pieces.clip_paint().background.is_none(), "{what}, behind a hidden piece");
+        let kept = pieces.clip_paint_kept(true).background;
+        let frame = kept.as_ref().and_then(|group| group.children()).map(|members| members[0].visible);
+        assert_eq!(frame, drawn.then_some(false), "{what}, behind a hidden piece in output with hidden objects");
     }
 }
 
@@ -2501,7 +2744,7 @@ fn crop_marks_of_a_group_of_clipping_pieces_go_around_all_of_them() {
     assert_eq!(kept, ids[1..], "only the effects that change shapes stay beside the marks");
     let painted: Vec<bool> = marks.children().unwrap().iter().map(|c| c.strokes_as_clip()).collect();
     assert_eq!(painted, [false, false], "no stroke is drawn with the marks");
-    assert_eq!(marks.geometric_bounds(), Some(reach.union(Rect::new(30.0, 0.0, 40.0, 10.0))));
+    assert_eq!(marks.visual_bounds(), Some(reach.union(Rect::new(30.0, 0.0, 40.0, 10.0))));
 
     // An image clips by its frame, which the marks go around without its pixels.
     let xf = Affine::translate((50.0, 0.0));
@@ -2511,6 +2754,10 @@ fn crop_marks_of_a_group_of_clipping_pieces_go_around_all_of_them() {
     let stroke = framed.clip_paint().stroke.unwrap();
     assert!(matches!(stroke.children().unwrap()[2].kind, NodeKind::Path { .. }), "the image is not drawn over the art");
     assert_eq!(stroke.geometric_bounds(), Some(Rect::new(0.0, 0.0, 60.0, 20.0)));
+    // A stroke of the group paints around the pieces, and not around the frame.
+    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    let painted: Vec<_> = stroke.children().unwrap().iter().map(|c| c.painted_by_container(&look, None)).collect();
+    assert_eq!(painted, [Some(Rect::new(-2.0, -2.0, 12.0, 12.0)), Some(Rect::new(28.0, -2.0, 42.0, 12.0)), None]);
 
     pieces.appearance.effects[3].visible = false;
     assert!(pieces.clip_crop_marks().is_none(), "hidden Crop Marks draw nothing");
@@ -2618,6 +2865,97 @@ fn crop_marks_split_nested_clipping_pieces_without_marks_of_their_own() {
     let marked = &inner.children().unwrap()[0].children().unwrap()[0];
     assert!(marked.appearance.has_crop_marks());
     assert_eq!(marked.children().unwrap().len(), 2);
+}
+
+/// A nested group with a Transform effect stays whole in the stroke pass. The fill of the group around it
+/// goes to its stroked piece, and its other piece, at any depth, is marked to take none of it.
+#[test]
+fn group_paint_leaves_out_unstroked_members_of_whole_nested_clipping_pieces() {
+    let square = |id: u64, x: f64, look| Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), look);
+    let stroked = square(1, 0.0, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0));
+    let inner = Node::group(NodeId(6), vec![Arc::new(stroked), Arc::new(square(2, 30.0, Appearance::default()))]);
+    let mut nested = Node::group(NodeId(3), vec![Arc::new(inner), Arc::new(square(7, 60.0, Appearance::default()))]);
+    nested.appearance.effects.push(crate::Effect { id: "distort.transform".into(), params: serde_json::json!({"rotate": 30}), visible: true });
+    let mut pieces = Node::group(NodeId(5), vec![Arc::new(nested)]);
+    pieces.extras_mut().clip_pieces = true;
+    pieces.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    pieces.appearance.effects.push(crate::Effect { id: crate::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible: true });
+
+    let mut left_out = vec![];
+    pieces.clip_paint().stroke.unwrap().walk(&mut |n| {
+        if n.path_data().is_some() {
+            left_out.push((n.id, n.extras().operand_instance));
+        }
+    });
+    assert_eq!(left_out, [(NodeId(1), false), (NodeId(2), true), (NodeId(7), true)]);
+}
+
+/// The marks of a stroked square without its stroke have the path of the square, for its effects to
+/// change, and the visual bounds of the square with its stroke, which paints nothing, and with a contour
+/// fill that reaches past it. A square in perspective has its visual box as the path.
+#[test]
+fn crop_marks_without_strokes_keep_the_path_and_the_reach_of_the_stroke() {
+    use crate::color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
+    let square = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    let mut piece = Node::path(NodeId(1), shapes::rectangle(square), look);
+    piece.appearance.effects.push(crate::Effect { id: crate::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible: true });
+    let aligned = |align| {
+        let mut n = piece.clone();
+        n.appearance.stroke_mut().unwrap().align = align;
+        n
+    };
+    let mut projected = piece.clone();
+    let mut perspective = crate::PerspectiveAttachment::new("left", 0.0);
+    perspective.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+    projected.extras_mut().perspective = Some(Box::new(perspective));
+    let mut filled = piece.clone();
+    filled.appearance.set_fill(Paint::Gradient(Box::new(GradientPaint {
+        contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward, ..Default::default() }),
+        ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]))
+    })));
+    let cases = [
+        ("inside", aligned(crate::StrokeAlign::Inside), true),
+        ("centered", aligned(crate::StrokeAlign::Center), true),
+        ("outside", aligned(crate::StrokeAlign::Outside), true),
+        ("in perspective", projected, false),
+        ("contour fill", filled, true),
+    ];
+    let mut reaches = vec![];
+    for (what, piece, keeps_path) in cases {
+        let marks = piece.clip_crop_marks().unwrap();
+        assert!(!marks.strokes_as_clip() && !marks.appearance.has_drawn_stroke(), "{what}: no stroke is drawn");
+        assert_eq!(marks.path_data() == piece.path_data(), keeps_path, "{what}");
+        let reach = piece.visual_bounds().unwrap();
+        assert_eq!(marks.visual_bounds(), Some(reach), "{what}");
+        reaches.push(reach);
+    }
+    assert_eq!(reaches[..3], [square, square.inflate(2.0, 2.0), square.inflate(4.0, 4.0)]);
+}
+
+/// Without a region, a group of clipping pieces draws its Crop Marks alone over the art. A clipping path
+/// and pieces with a region draw their strokes, and pieces without strokes do not ask for the region.
+#[test]
+fn clipping_pieces_draw_strokes_over_the_art_with_a_region_only() {
+    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    let piece = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+    let mut pieces = Node::group(NodeId(2), vec![Arc::new(piece.clone())]);
+    pieces.extras_mut().clip_pieces = true;
+    let over = |clip: &Node, region: bool| clip.strokes_over_clip(clip.clip_paint().stroke, || region);
+    assert_eq!(over(&pieces, false), None);
+    assert_eq!(over(&pieces, true), pieces.clip_paint().stroke);
+    let mut path = piece;
+    path.set_clipping_path(true);
+    let stroke = over(&path, false).unwrap();
+    assert_eq!(stroke.appearance.stroke_paint(), Paint::solid(Color::BLACK));
+    assert_eq!(pieces.strokes_over_clip(None, || panic!("no stroke needs a region")), None);
+
+    pieces.appearance.effects.push(crate::Effect { id: crate::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible: true });
+    let marks = over(&pieces, false).unwrap();
+    assert!(marks.appearance.has_crop_marks());
+    let mut painted = 0;
+    marks.walk(&mut |n| painted += usize::from(n.strokes_as_clip()));
+    assert_eq!(painted, 0, "the marks have no stroke");
 }
 
 /// Beside a stroked piece, a nested group that is in the stroke pass for Crop Marks alone keeps no effect
@@ -2753,7 +3091,10 @@ fn the_fills_of_a_clipping_object_keep_the_strokes_that_outline_stroke_takes() {
     let mut unmeasured = plain.clone();
     unmeasured.appearance.effects.push(warp(false));
     assert!(!unmeasured.clip_paint().fill.unwrap().extras().hidden_text_strokes, "a Warp without stroke bounds");
-    for (what, effect) in [("Outline Stroke", outline()), ("a Warp with stroke bounds", warp(true))] {
+    let mut numeric = warp(true);
+    numeric.params = serde_json::json!({"strokeBounds": 1});
+    let effects = [("Outline Stroke", outline()), ("a Warp with stroke bounds", warp(true)), ("stroke bounds as a number", numeric)];
+    for (what, effect) in effects {
         let mut text = plain.clone();
         text.appearance.effects.push(effect);
         let fill = text.clip_paint().fill.unwrap();
@@ -2764,6 +3105,64 @@ fn the_fills_of_a_clipping_object_keep_the_strokes_that_outline_stroke_takes() {
         t.xf = Affine::scale_non_uniform(1.0, 2.0);
         assert!(!text.clip_paint().fill.unwrap().extras().hidden_text_strokes, "{what}: type placed unevenly");
     }
+}
+
+/// The fills and the strokes of a clipping path each hold the other rows hidden for a visible live-effect
+/// plug-in that is given them, and the fills of clipping type hold the weights of its characters' strokes.
+#[test]
+fn the_parts_of_a_clipping_object_keep_the_rows_a_plug_in_is_given() {
+    let plugin = |visible: bool| crate::Effect { id: "plugin.test.shape".into(), params: serde_json::json!({}), visible };
+    let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 8.0);
+    let plain = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+    // Whether each row of the part is a fill, and whether it shows.
+    let rows = |n: &Node| n.appearance.items.iter().map(|i| (i.is_fill(), i.visible())).collect::<Vec<_>>();
+    let parts = |n: &Node| {
+        let paint = n.clip_paint();
+        (paint.fill.unwrap(), paint.stroke.unwrap())
+    };
+    let alone = |n: &Node| {
+        let (fill, stroke) = parts(n);
+        rows(&fill) == [(true, true)] && rows(&stroke) == [(false, true)]
+    };
+    assert!(alone(&plain), "no plug-in");
+    let mut hidden = plain.clone();
+    hidden.appearance.effects.push(plugin(false));
+    assert!(alone(&hidden), "a hidden plug-in");
+
+    let mut on_path = plain.clone();
+    on_path.appearance.effects.push(plugin(true));
+    let (fill, stroke) = parts(&on_path);
+    assert_eq!((rows(&fill), rows(&stroke)), (vec![(true, true), (false, false)], vec![(true, false), (false, true)]), "on the path");
+    assert!(fill.clip_paint().stroke.is_none() && stroke.clip_paint().fill.is_none(), "hidden rows paint nothing");
+    assert_eq!((fill.clip_paint().fill, stroke.clip_paint().stroke), (Some(fill.clone()), Some(stroke.clone())), "the parts of the parts");
+
+    // On one row, only the part with that row holds the other.
+    let on_row = |fill: bool| {
+        let mut n = plain.clone();
+        n.appearance.items.iter_mut().filter(|i| i.is_fill() == fill).for_each(|i| i.effects_mut().push(plugin(true)));
+        let (fill, stroke) = parts(&n);
+        (rows(&fill), rows(&stroke))
+    };
+    assert_eq!(on_row(true), (vec![(true, true), (false, false)], vec![(false, true)]), "on the fill");
+    assert_eq!(on_row(false), (vec![(true, true)], vec![(true, false), (false, true)]), "on the stroke");
+
+    let white = Paint::solid(Color::WHITE);
+    let mut t = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle { fill: white.clone(), ..Default::default() });
+    (t.runs[0].style.stroke, t.runs[0].style.stroke_width) = (Paint::solid(Color::BLACK), 4.0);
+    let mut text = Node::new(NodeId(2), NodeKind::Text(Box::new(t)));
+    text.appearance.effects.push(plugin(true));
+    let (fill, stroke) = parts(&text);
+    let NodeKind::Text(t) = &fill.kind else { panic!("expected text") };
+    assert_eq!((fill.extras().hidden_text_strokes, t.runs[0].style.stroke_width), (true, 4.0), "the weight of the characters' stroke");
+    // The paint of the characters that each part does not paint, as (fill, stroke) for each run.
+    let kept = |n: &Node| n.extras().hidden_text_paints.iter().map(|p| (p.fill.clone(), p.stroke.clone())).collect::<Vec<_>>();
+    assert_eq!(kept(&fill), [(Paint::None, Paint::solid(Color::BLACK))], "the fill of type");
+    assert_eq!(kept(&stroke), [(white.clone(), Paint::None)], "the stroke of type");
+    assert_eq!(kept(&fill.clip_paint().fill.unwrap()), kept(&fill), "the fill of the fill");
+    assert_eq!(kept(&text.only_fills().only_strokes()), [(white, Paint::solid(Color::BLACK))], "neither painted");
+    text.appearance.effects[0].visible = false;
+    let (fill, stroke) = parts(&text);
+    assert_eq!([kept(&fill), kept(&stroke)], [vec![], vec![]], "a hidden plug-in");
 }
 
 #[test]
@@ -2876,9 +3275,9 @@ fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
 }
 
 /// The group that takes the place of one object leaves out its visible Pathfinder effects, unless a
-/// visible 3D effect builds faces for them to combine: from a path, a compound path, type, a blend,
-/// an envelope or a repeat, but not from the other live objects. On a visible fill or stroke it does
-/// so only for the first three. The Pathfinder effects of a symbol instance do nothing on its faces either.
+/// visible 3D effect builds faces for them to combine: from a path, a compound path, type or a live
+/// object. On a visible fill or stroke it does so only for the first three. The Pathfinder effects of a
+/// symbol instance do nothing on its faces either.
 #[test]
 fn effects_as_group_leave_out_pathfinder_effects_without_faces() {
     let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
@@ -2895,6 +3294,18 @@ fn effects_as_group_leave_out_pathfinder_effects_without_faces() {
         options: Default::default(),
         frame: Box::new(Affine::IDENTITY),
     };
+    let placed = crate::PlacedDocument {
+        link: crate::LinkInfo::new("a.vectorcraft"),
+        key: "k".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 10.0,
+        height: 10.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let grid = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let mesh = crate::GradientMesh::for_path(&grid, 1, 1, vectorcraft_color::Color::BLACK, crate::live::MeshAppearance::Flat, 0.0).unwrap();
     // Whether a 3D effect on the object, and one on its fill, build faces.
     let kinds = [
         ("path", square().kind.clone(), true, true),
@@ -2904,7 +3315,9 @@ fn effects_as_group_leave_out_pathfinder_effects_without_faces() {
         ("blend", NodeKind::Blend { children: vec![square(), square()], spec: Box::default() }, true, false),
         ("envelope", envelope, true, false),
         ("repeat", NodeKind::Repeat(RepeatSpec::grid(vec![square()], 2.0, 2.0)), true, false),
-        ("Intertwine group", NodeKind::Intertwine { children: vec![square(), square()] }, false, false),
+        ("Intertwine group", NodeKind::Intertwine { children: vec![square(), square()] }, true, false),
+        ("gradient mesh", NodeKind::Mesh(mesh), true, false),
+        ("placed document", NodeKind::PlacedDocument(Box::new(placed)), true, false),
     ];
     for (what, kind, on_object, on_fill) in kinds {
         let mut n = Node::new(NodeId(1), kind);
@@ -3119,6 +3532,129 @@ fn nested_plate_source_keys_are_transformed_once() {
             assert_eq!(transformed(&mut plate), 2 * nodes - 1, "{key} as the key, {depth} deep, transformed again");
         }
     }
+}
+
+/// The 10 by 10 square `id` at the origin.
+fn plain_square(id: u64) -> Node {
+    let art = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 4.0);
+    Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), art)
+}
+
+/// The art of the opacity mask of `n`.
+fn mask_art(n: &Node) -> &Arc<Node> {
+    &n.extras().mask.as_deref().unwrap().art
+}
+
+/// A linked mask shared by graph design art and regular art moves once and stays shared.
+#[test]
+fn graph_design_and_regular_art_share_a_transformed_linked_mask() {
+    let mask = OpacityMask::new(plain_square(3), true);
+    let mut design = plain_square(1).with_mask(Some(Box::new(mask.clone())));
+    design.extras_mut().graph_design_art = true;
+    let regular = plain_square(2).with_mask(Some(Box::new(mask)));
+    let mut graph = Node::group(NodeId(4), vec![Arc::new(design), Arc::new(regular)]);
+    graph.extras_mut().graph = Some(Box::default());
+
+    graph.transform(Affine::translate((5.0, 0.0)), false);
+
+    let children = graph.children().unwrap();
+    let art = mask_art(&children[0]);
+    assert!(Arc::ptr_eq(art, mask_art(&children[1])));
+    assert_eq!(art.geometric_bounds().unwrap().x0, 5.0);
+}
+
+/// Opacity masks nested in one another, each shared by two objects, are transformed once each
+/// however deep they are, and the objects go on sharing them. So are unlinked ones that placed art takes along.
+#[test]
+fn nested_shared_opacity_masks_are_transformed_once() {
+    const DEPTH: u64 = 20;
+    for linked in [true, false] {
+        let mut art = (1..=DEPTH).fold(plain_square(1), |inner, level| {
+            let mask = OpacityMask { linked, ..OpacityMask::new(inner, true) };
+            let masked = |id| Arc::new(plain_square(id).with_mask(Some(Box::new(mask.clone()))));
+            Node::group(NodeId(10 * level), vec![masked(10 * level + 1), masked(10 * level + 2)])
+        });
+        let before = NODES_TRANSFORMED.with(std::cell::Cell::get);
+        crate::pattern::place_art(&mut art, Affine::translate((5.0, 0.0)), false);
+        // A group and its two members at each depth, and the innermost square.
+        assert_eq!(NODES_TRANSFORMED.with(std::cell::Cell::get) - before, 3 * DEPTH as usize + 1, "linked {linked}");
+        for depth in 0..DEPTH {
+            let [a, b] = [0, 1].map(|i| mask_art(&art.children().unwrap()[i]).clone());
+            assert!(Arc::ptr_eq(&a, &b), "linked {linked}, {depth} deep");
+            art = (*a).clone();
+        }
+        assert_eq!(art.geometric_bounds(), Some(Rect::new(5.0, 0.0, 15.0, 10.0)), "linked {linked}");
+    }
+}
+
+/// Placing unlinked masks stops on a canceled thread when its record says so, and only then.
+#[test]
+fn placing_opacity_masks_stops_when_canceled() {
+    let mask = OpacityMask { linked: false, ..OpacityMask::new(plain_square(1), true) };
+    let masked = |id| Arc::new(plain_square(id).with_mask(Some(Box::new(mask.clone()))));
+    let token = crate::cancel::CancelToken::new();
+    token.cancel();
+    let left_edges = [TransformedMasks::stopping_when_canceled(), TransformedMasks::default()].map(|mut masks| {
+        let mut art = Node::group(NodeId(4), vec![masked(2), masked(3)]);
+        crate::cancel::scope(&token, None, || {
+            crate::pattern::place_unlinked_masks(&mut art, Affine::translate((5.0, 0.0)), false, &mut masks);
+        });
+        [0, 1].map(|i| mask_art(&art.children().unwrap()[i]).geometric_bounds().unwrap().x0)
+    });
+    assert_eq!(left_edges, [[0.0, 0.0], [5.0, 5.0]]);
+}
+
+/// Repeats whose source art shares an opacity mask go on sharing it when they are transformed together.
+#[test]
+fn repeats_share_a_transformed_opacity_mask() {
+    let source = Arc::new(plain_square(1).with_mask(Some(Box::new(OpacityMask::new(plain_square(2), true)))));
+    let repeat = |id| Arc::new(Node::new(NodeId(id), NodeKind::Repeat(RepeatSpec::grid(vec![source.clone()], 5.0, 5.0))));
+    let mut art = Node::group(NodeId(3), vec![repeat(4), repeat(5)]);
+    art.transform(Affine::translate((5.0, 0.0)), false);
+    let [a, b] = [0, 1].map(|i| match &art.children().unwrap()[i].kind {
+        NodeKind::Repeat(spec) => mask_art(&spec.source[0]).clone(),
+        kind => panic!("not a Repeat: {kind:?}"),
+    });
+    assert!(Arc::ptr_eq(&a, &b));
+    assert_eq!(a.geometric_bounds(), Some(Rect::new(5.0, 0.0, 15.0, 10.0)));
+}
+
+/// Of the objects that one edit transforms, those that take the same transform go on sharing their
+/// opacity mask, and the others get a copy with their own transform and stroke scaling.
+#[test]
+fn an_edit_shares_an_opacity_mask_for_each_transform_of_it() {
+    let masked = plain_square(1).with_mask(Some(Box::new(OpacityMask::new(plain_square(2), true))));
+    let mut masks = TransformedMasks::default();
+    let mut transformed = |by: Affine, strokes: bool| {
+        let mut n = masked.clone();
+        n.transform_with(by, strokes, &mut masks);
+        mask_art(&n).clone()
+    };
+    let [first, other, same] = [5.0, 7.0, 5.0].map(|x| transformed(Affine::translate((x, 0.0)), false));
+    assert_eq!([&same, &other].map(|art| Arc::ptr_eq(&first, art)), [true, false]);
+    assert_eq!([&first, &other].map(|art| art.geometric_bounds().unwrap().x0), [5.0, 7.0]);
+    let [thin, thick, same] = [false, true, false].map(|strokes| transformed(Affine::scale(2.0), strokes));
+    assert_eq!([&same, &thick].map(|art| Arc::ptr_eq(&thin, art)), [true, false]);
+    assert_eq!([&thin, &thick].map(|art| art.appearance.stroke().unwrap().width), [4.0, 8.0]);
+}
+
+/// A linked and an unlinked opacity mask with the same art share the placed one, and so do the masks nested in them.
+#[test]
+fn placed_art_shares_a_mask_that_is_linked_on_one_object_only() {
+    let masked = |id, inner: &Arc<Node>, linked| {
+        let mask = OpacityMask { art: inner.clone(), linked, ..OpacityMask::new(plain_square(1), true) };
+        Arc::new(plain_square(id).with_mask(Some(Box::new(mask))))
+    };
+    let pair = |id, inner: &Arc<Node>| Node::group(NodeId(id), vec![masked(id + 1, inner, true), masked(id + 2, inner, false)]);
+    let inner = Arc::new(pair(20, &Arc::new(plain_square(10))));
+    let mut art = pair(30, &inner);
+    crate::pattern::place_art(&mut art, Affine::translate((5.0, 0.0)), false);
+    let arts = |n: &Node| [0, 1].map(|i| mask_art(&n.children().unwrap()[i]).clone());
+    let [a, b] = arts(&art);
+    assert!(Arc::ptr_eq(&a, &b));
+    let [a, b] = arts(&a);
+    assert!(Arc::ptr_eq(&a, &b));
+    assert_eq!(a.geometric_bounds(), Some(Rect::new(5.0, 0.0, 15.0, 10.0)));
 }
 
 /// An envelope that clips bends no live art of hidden members, of what a nested clip group clips or
@@ -3474,4 +4010,30 @@ fn a_clipping_path_keeps_a_stroke_of_no_weight_that_its_effect_paints() {
         path.set_clipping_path(true);
         assert_eq!(path.clip_paint().stroke.is_some(), kept, "{what} on a path");
     }
+}
+
+/// Groups that clip to where their two squares overlap, beside a path with many points: the area holds
+/// each shape once, and it ends at the overlap of the squares and at the path.
+#[test]
+fn the_area_of_a_clipping_path_holds_each_shape_once() {
+    let square = |id, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default()));
+    let overlap = |id| {
+        let mut group = Node::group(NodeId(id), vec![square(1, 0.0), square(2, 10.0)]);
+        group.extras_mut().clip_intersect = true;
+        Arc::new(group)
+    };
+    let mut outline: Vec<Point> = (0..100_000).map(|i| Point::new(200.0 + f64::from(i) / 1000.0, 0.0)).collect();
+    outline.extend([Point::new(300.0, 0.0), Point::new(300.0, 20.0), Point::new(200.0, 20.0)]);
+    let path = Node::path(NodeId(3), PathData::single(craft_geom::SubPath::polyline(&outline, true)), Appearance::default());
+    let members = std::iter::once(Arc::new(path)).chain((10..30).map(overlap)).collect();
+    let area = Node::group(NodeId(4), members).clip_area(None);
+    let (mut shapes, mut elements) = (0, 0);
+    area.each_shapes(&mut |part| {
+        shapes += part.len();
+        elements += part.iter().map(|(path, _)| path.elements().len()).sum::<usize>();
+    });
+    assert_eq!(shapes, 41);
+    assert!((100_000..101_000).contains(&elements), "{elements} elements");
+    let shown = |x: f64| area.holds(&|part| part.iter().any(|(shape, _)| shape.contains(Point::new(x, 10.0))));
+    assert_eq!([5.0, 15.0, 25.0, 100.0, 250.0].map(shown), [false, true, false, false, true]);
 }

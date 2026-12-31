@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RulerMode, Selection, SymbolBoxes, Unit};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RulerMode, Selection, SymbolBoxes, TransformedMasks, Unit};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 use vectorcraft_tools::meshedit::EditPoints;
 
@@ -755,7 +755,7 @@ fn undo_group_end(s: &mut Session, p: &Value) -> Result<Value> {
 /// document. A preview that Real-time Drawing off left unapplied is applied first, as the tool's own
 /// commit applies it; when it fails, the interaction is canceled. The applied preview's warning
 /// goes to the running command's result or the tool's status messages, as the tool's own commit
-/// reports it ([`Session::note_settled_warning`]). A dialog's live preview is canceled instead:
+/// reports it ([`Session::note_settled_preview_warnings`]). A dialog's live preview is canceled instead:
 /// only the dialog's OK keeps its values. So is a gesture with a plug-in's tool, which only its
 /// release keeps. Commands that ran on the preview, such as Copy, stay in the journal for their
 /// effects outside the document.
@@ -781,9 +781,7 @@ pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
                 if by_tool {
                     s.mark_pen_endpoint(&cmd);
                 }
-                if let Some(w) = v.get("warning").and_then(Value::as_str) {
-                    s.note_settled_warning(w);
-                }
+                s.note_settled_preview_warnings(&v);
                 s.commit_interaction()
             }
             Err(_) => s.cancel_interaction(),
@@ -1020,6 +1018,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.transform_again = follow_transform_again(st, e.transform_again, follow, group_step);
     // Move ordinary stamps for IDs the restored allocator can give to a new object.
     let previous_next_id = turned.doc.peek_next_id();
+    turned.studio_makers = vectorcraft_doc::ActionStudio::note_undone(&mut st.action_studio, st.doc.peek_next_id());
     turned.svg_source_targets = st.take_freed_svg_source_targets(previous_next_id);
     turned.recost_paints();
     st.history.push_redo(turned);
@@ -1104,6 +1103,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.gradient_marks = restored.map(|step| step.redoing(marks));
     turned.transform_again = follow_transform_again(st, e.transform_again, follow, e.group_redo);
     st.svg_source_targets.extend(e.svg_source_targets);
+    vectorcraft_doc::ActionStudio::note_redone(&mut st.action_studio, &e.studio_makers, st.doc.peek_next_id());
     let previous_next_id = turned.doc.peek_next_id();
     turned.recost_paints();
     st.history.push_undo(turned);
@@ -2301,10 +2301,12 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         // Objects pasted into each parent so far (keeps their order in front and back pastes).
         let mut placed: BTreeMap<Option<NodeId>, usize> = BTreeMap::new();
         let mut new_ids = vec![];
+        let parts: Vec<Arc<Node>> = clip.nodes.iter().cloned().map(Arc::new).collect();
         for xf in placements {
             let mut frames = HashMap::new();
-            for (k, n) in clip.nodes.iter().enumerate() {
-                let mut c = d.reid(n);
+            // A pasted connector is attached to the objects pasted with it.
+            let copies = d.reid_connector_parts(&parts);
+            for (k, (n, mut c)) in clip.nodes.iter().zip(copies).enumerate() {
                 if !clip.text_threads.is_empty() {
                     pasted_frame_ids(n, &c, &mut frames);
                 }
@@ -2348,8 +2350,6 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                             let count = children.len();
                             for (offset, child) in children.into_iter().enumerate() {
                                 let mut child_node = Arc::unwrap_or_clone(child);
-                                let child_id = d.alloc_id();
-                                child_node.id = child_id;
                                 child_node.appearance = Default::default();
                                 if let NodeKind::Path { live, .. } = &mut child_node.kind {
                                     *live = None;
@@ -2395,8 +2395,9 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         }
         limit_pasted(d, clip, placed.keys().copied().flatten(), &mut new_ids, &mut imported.warnings)?;
         super::intertwine::check_placed(d, &new_ids, mode.label())?;
+        let mut masks = TransformedMasks::default();
         for id in &new_ids {
-            super::object::keep_compound_aligned(d, *id, vectorcraft_doc::Scaling::default());
+            super::object::keep_compound_aligned(d, *id, vectorcraft_doc::Scaling::default(), &mut masks);
         }
         // A pasted graph whose design the document has under the same name draws with the document's,
         // as those in the art of the symbols the paste added do already. The pasted instances'
@@ -2410,7 +2411,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         // The graphs already in the document that draw with a design the paste added are drawn
         // again with it; the pasted ones already draw with it.
         if !imported.added_designs.is_empty() {
-            super::graph::refresh_graphs(d, &imported.added_designs, &new_ids, &imported.added_symbols)?;
+            super::graph::refresh_graphs(d, &imported.added_designs, &new_ids, &imported.added_symbols, &imported.added_patterns)?;
         }
         sel.set(new_ids.iter().copied());
         // Copied ruler guides (#3226): on the layer new art goes to, moved as the objects are (a

@@ -132,6 +132,56 @@ fn a_new_effect_of_a_compound_clipping_path_has_no_on_art() {
     }
 }
 
+/// `Session::effect_on_art` is on for a new effect of a path, and none for one of its stroke, for a
+/// path with a group and for an effect without the option. For an applied effect it is the option
+/// that all the edited objects have, off when an effect is saved without it.
+#[test]
+fn effect_on_art_is_the_option_every_target_takes() {
+    let effect = "stylize.scribble";
+    let (mut s, path) = session_with_rect();
+    let other = NodeId(run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}))["id"].as_u64().unwrap());
+    let group = grouped_rect(&mut s);
+    let new = |s: &Session, id: &str, p: Value| s.effect_on_art(id, &p, None);
+    assert_eq!(new(&s, effect, json!({"ids": [path.0, other.0], "item": null})), Some(true));
+    assert_eq!(new(&s, effect, json!({"ids": [path.0], "item": 1})), None);
+    assert_eq!(new(&s, effect, json!({"ids": [path.0, group.0], "item": null})), None);
+    assert_eq!(new(&s, "distort.roughen", json!({"ids": [path.0], "item": null})), None);
+
+    run(&mut s, "effect.apply", json!({"ids": [path.0], "item": null, "effect": effect}));
+    run(&mut s, "effect.apply", json!({"ids": [other.0], "item": null, "effect": effect, "defaultOnArt": false}));
+    let applied = |s: &Session, ids: Value| s.effect_on_art(effect, &json!({"ids": ids, "item": null, "aligned": true}), Some(0));
+    assert_eq!(applied(&s, json!([path.0])), Some(true));
+    assert_eq!(applied(&s, json!([other.0])), Some(false));
+    assert_eq!(applied(&s, json!([path.0, other.0])), None);
+
+    // A row that doesn't exist and another effect at the index give none. An edit by index leaves out a path
+    // with no effect there.
+    assert_eq!(new(&s, effect, json!({"ids": [path.0], "item": 9})), None);
+    assert_eq!(s.effect_on_art("path.outlineStroke", &json!({"ids": [path.0], "item": null}), Some(0)), None);
+    let bare = run(&mut s, "shape.rectangle", json!({"x": 40, "y": 10, "width": 20, "height": 20}))["id"].clone();
+    assert_eq!(s.effect_on_art(effect, &json!({"ids": [path.0, bare], "item": null}), Some(0)), Some(true));
+}
+
+/// A compound clipping path without its mark, as read from a file, can't have `onArt` on: it is the first member
+/// of its clip group.
+#[test]
+fn effect_on_art_is_none_for_an_unmarked_compound_clipping_path() {
+    let (mut s, _) = session_with_rect();
+    let parts = [100, 150].map(|x| run(&mut s, "shape.rectangle", json!({"x": x, "y": 100, "width": 20, "height": 20}))["id"].clone());
+    run(&mut s, "select.set", json!({"ids": parts}));
+    let compound = NodeId(run(&mut s, "object.compoundPath.make", json!({}))["id"].as_u64().unwrap());
+    let given = json!({"ids": [compound.0], "item": null});
+    assert_eq!(s.effect_on_art("path.outlineStroke", &given, None), Some(true));
+    let above = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 10}))["id"].clone();
+    let group = NodeId(run(&mut s, "object.group", json!({"ids": [compound.0, above]}))["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let vectorcraft_doc::NodeKind::Group { clip, .. } = &mut doc.node_mut(group).unwrap().kind else { panic!("a group") };
+    *clip = true;
+    assert_eq!(node(&s, group).clipping_path().map(|n| n.id), Some(compound));
+    assert!(node(&s, compound).accepts_on_art(None));
+    assert_eq!(s.effect_on_art("path.outlineStroke", &given, None), None);
+}
+
 /// `defaultOnArt: false` leaves the option out on a path, and an `onArt` in `params` is taken over it. The
 /// journal keeps the `defaultOnArt` used, for a step of a batch too, so playing it gives the same effect.
 #[test]

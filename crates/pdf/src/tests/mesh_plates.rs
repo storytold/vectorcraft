@@ -6,7 +6,7 @@ use serde_json::json;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
-use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Effect, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, Node, NodeId, NodeKind};
 use vectorcraft_testkit::raster::render_region;
 
 use crate::*;
@@ -160,14 +160,253 @@ fn separations_warn_about_a_mesh_that_a_3d_effect_recolors() {
     }
 }
 
-/// An instance's fill stains the fills, strokes and type of its symbol and leaves a mesh as it is, so
-/// the pieces that an effect cuts the mesh into print their inks, without a warning.
+/// The warning is about art that the job prints: a mesh on an artboard outside the print range, or in a symbol placed
+/// there, gives none. One that reaches into the bleed of a printed artboard does.
 #[test]
-fn a_cut_mesh_in_a_stained_instance_keeps_its_inks_on_the_plates() {
+fn separations_warn_about_a_mesh_on_the_artboards_that_print() {
+    let extrude = Effect { id: "threeD.extrude".into(), params: json!({}), visible: true };
+    let range = |range: &str, bleed: f64| -> PrintSettings {
+        let bleed = json!({"useDocument": false, "top": 0, "bottom": 0, "left": 0, "right": bleed});
+        serde_json::from_value(json!({"output": {"mode": "separations"}, "artboards": "range", "range": range, "bleed": bleed})).unwrap()
+    };
+    let mut direct = mesh_doc(&linked("Gold", ORANGE), &Paint::solid(CYAN), &[("Gold", ORANGE)], Some(extrude));
+    let mut second = direct.artboards[0].clone();
+    // The mesh is on the first artboard, which starts where this one ends, with its spot ink on that side.
+    second.id += 1;
+    second.rect = Rect::new(-200.0, 0.0, 0.0, 100.0);
+    direct.artboards.push(second);
+    let mut placed = direct.clone();
+    let art = placed.remove(NodeId(900)).unwrap();
+    placed.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), art, dynamic: false });
+    let instance = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY });
+    placed.insert(placed.default_layer(), 0, instance).unwrap();
+    for (what, d) in [("on the layer", &direct), ("in a symbol", &placed)] {
+        for (set, expected) in [(range("1", 0.0), 1), (range("2", 0.0), 0), (range("1-2", 0.0), 1), (range("2", 72.0), 1)] {
+            assert_eq!(ink_warnings(d, &set), expected, "{what}, range {}, bleed {:?}", set.range, set.bleed);
+        }
+    }
+    // An artboard that is skipped as blank prints no bleed either.
+    let mut third = direct.artboards[0].clone();
+    third.id += 2;
+    third.rect = Rect::new(1000.0, 0.0, 1200.0, 100.0);
+    direct.artboards.push(third);
+    let look = Appearance::basic(Paint::solid(CYAN), Paint::None, 0.0);
+    let square = Node::path(NodeId(902), shapes::rectangle(Rect::new(1010.0, 10.0, 1050.0, 50.0)), look);
+    direct.insert(direct.default_layer(), 0, square).unwrap();
+    for (skip_blank, expected) in [(false, 1), (true, 0)] {
+        let set = PrintSettings { skip_blank, ..range("2-3", 72.0) };
+        assert_eq!(ink_warnings(&direct, &set), expected, "skip blank artboards: {skip_blank}");
+    }
+}
+
+/// A file whose mesh lost its ink gives the warning when a brush on the printed artboard shows it, itself or in a symbol
+/// or a pattern, also when the file is placed on another artboard too. A stroke with that brush on another artboard gives
+/// none. A symbol that draws a brushed stroke is left out of the brush, and so is the file in it.
+#[test]
+fn separations_warn_about_a_mesh_in_a_file_that_a_brush_shows() {
+    use std::sync::Arc;
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PatternDef, PlacedDocument, Symbol, placed_document};
+
+    let set: PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}, "artboards": "range", "range": "1"})).unwrap();
+    let square = |id: u64, paint: Paint| {
+        let look = Appearance::basic(paint, Paint::None, 0.0);
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look)
+    };
+    for (key, stroke, tile, beside, expected) in [
+        ("mesh-in-brush", Some((20.0, 1.0)), "file", false, 1),
+        ("mesh-in-brush-and-beside", Some((20.0, 1.0)), "file", true, 1),
+        ("mesh-in-symbol-in-brush", Some((20.0, 1.0)), "symbol", false, 1),
+        ("mesh-in-pattern-in-brush", Some((20.0, 1.0)), "pattern", false, 1),
+        ("mesh-in-brushed-symbol-in-brush", Some((20.0, 1.0)), "brushed symbol", false, 0),
+        ("mesh-in-brush-elsewhere", Some((1020.0, 1.0)), "file", false, 0),
+        ("mesh-in-clear-brush", Some((20.0, 0.0)), "file", false, 0),
+        ("mesh-beside", None, "file", true, 0),
+    ] {
+        let mut d = mesh_doc(&Paint::solid(CYAN), &Paint::solid(CYAN), &[("Gold", ORANGE)], None);
+        let mut second = d.artboards[0].clone();
+        second.id += 1;
+        second.rect = Rect::new(1000.0, 0.0, 1200.0, 100.0);
+        d.artboards.push(second);
+        d.insert(d.default_layer(), 0, square(901, linked("Gold", ORANGE))).unwrap();
+        let placed = |x: f64| PlacedDocument {
+            link: LinkInfo::new("/art/mesh.vectorcraft"),
+            key: key.into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 20.0,
+            height: 20.0,
+            xf: craft_geom::Affine::translate((x, 0.0)),
+            placement: Default::default(),
+        };
+        let mut piece = square(1, Paint::solid(CYAN));
+        piece.extras_mut().mesh_ink_sources = Some(Arc::new(vec![(ORANGE, Some("Gold".into()))]));
+        let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+        let art = Node::group(NodeId(0), vec![Arc::new(piece)]);
+        placed_document::prime(&placed(0.0), blob.bytes.clone(), (Document::new(20.0, 20.0), art, Rect::new(0.0, 0.0, 20.0, 20.0)));
+        d.images.insert(key.into(), blob);
+        let file = |id: u64, x: f64| Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placed(x))));
+        let line = |id: u64, x: f64, opacity: f32| {
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            let brushed = look.stroke_mut().unwrap();
+            (brushed.brush, brushed.opacity) = (Some("Files".into()), opacity);
+            Node::path(NodeId(id), shapes::line((x, 50.0).into(), (x + 160.0, 50.0).into()), look)
+        };
+        let mut held = vec![Arc::new(file(3, 0.0))];
+        if tile == "brushed symbol" {
+            held.push(Arc::new(line(4, 20.0, 1.0)));
+        }
+        d.symbols.push(Symbol { name: "Holder".into(), art: Arc::new(Node::group(NodeId(2), held)), dynamic: false });
+        d.patterns.push(PatternDef::new("Files", vec![Arc::new(file(5, 0.0))]));
+        let art = match tile {
+            "file" => file(1, 0.0),
+            "pattern" => square(1, Paint::Pattern { pattern: "Files".into(), xf: craft_geom::Affine::IDENTITY }),
+            _ => Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Holder".into(), xf: craft_geom::Affine::IDENTITY }),
+        };
+        store(&mut d, &[Brush { name: "Files".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        if let Some((x, opacity)) = stroke {
+            d.insert(d.default_layer(), 0, line(902, x, opacity)).unwrap();
+        }
+        if beside {
+            d.insert(d.default_layer(), 0, file(903, 1050.0)).unwrap();
+        }
+        assert_eq!(ink_warnings(&d, &set), expected, "{key}");
+    }
+}
+
+/// A 3D effect on an instance, or on a group that holds it, draws a stained mesh, which has no spot
+/// ink to lose. An unstained instance beside it still loses the ink of its mesh.
+#[test]
+fn separations_warn_about_a_symbols_mesh_only_where_no_stain_covers_its_ink() {
+    let extrude = Effect { id: "threeD.extrude".into(), params: json!({}), visible: true };
+    let mut plain = mesh_doc(&linked("Gold", ORANGE), &Paint::solid(CYAN), &[("Gold", ORANGE)], None);
+    let art = plain.remove(NodeId(900)).unwrap();
+    plain.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), art, dynamic: false });
+    let instance = |id, stain: Option<f32>| {
+        let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY });
+        n.appearance.items.extend(stain.map(|opacity| {
+            let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(BLACK));
+            fill.opacity = opacity;
+            AppearanceItem::Fill(fill)
+        }));
+        n
+    };
+    let group = |members: Vec<Node>| Node::group(NodeId(910), members.into_iter().map(std::sync::Arc::new).collect());
+    for (what, mut n, expected) in [
+        ("an instance", instance(901, None), 1),
+        ("a half stained instance", instance(901, Some(0.5)), 0),
+        ("a stained instance", instance(901, Some(1.0)), 0),
+        ("a group of an instance", group(vec![instance(901, None)]), 1),
+        ("a group of a half stained instance", group(vec![instance(901, Some(0.5))]), 0),
+        ("a group of a stained instance", group(vec![instance(901, Some(1.0))]), 0),
+        ("a group of a stained and an unstained instance", group(vec![instance(901, Some(1.0)), instance(902, None)]), 1),
+    ] {
+        n.appearance.effects.push(extrude.clone());
+        let mut d = plain.clone();
+        d.insert(d.default_layer(), 0, n).unwrap();
+        assert_eq!(ink_warnings(&d, &separations()), expected, "{what}");
+    }
+}
+
+/// A stained instance prints on the plates of a path in the paint that the stain gives its art: a full
+/// stain in a spot ink on that ink, half black on a spot ink in process colors, and half black on black
+/// on Black alone. An effect that reshapes the instance and Overprint Black, which both place the art
+/// first, change none of its plates.
+#[test]
+fn a_stained_instance_prints_as_a_path_in_its_stained_paint() {
+    let gold = linked("Gold", ORANGE);
+    let paint_doc = |paint: &Paint| {
+        let mut d = mesh_doc(&gold, &gold, &[("Gold", ORANGE)], None);
+        d.remove(NodeId(900)).unwrap();
+        let square = |id, paint: Paint| {
+            let shape = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 80.0));
+            Node::path(NodeId(id), shape, vectorcraft_doc::Appearance::basic(paint, Paint::None, 0.0))
+        };
+        d.insert(d.default_layer(), 0, square(910, Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)))).unwrap();
+        (d, square(900, paint.clone()))
+    };
+    let mix = Paint::solid(Color::cmyk(0.0, 0.25, 0.5, 0.5));
+    for (art, stain, opacity, shown, prints) in [
+        (Paint::solid(CYAN), gold.clone(), 1.0, gold.clone(), "Gold"),
+        (gold.clone(), Paint::solid(BLACK), 0.5, mix, "Yellow"),
+        (Paint::solid(BLACK), Paint::solid(BLACK), 0.5, Paint::solid(BLACK), "Black"),
+    ] {
+        for (effect, overprint_black) in [(false, false), (false, true), (true, false), (true, true)] {
+            let set: PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations", "overprintBlack": overprint_black}})).unwrap();
+            let (mut stained, mark) = paint_doc(&art);
+            stained.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), art: std::sync::Arc::new(mark), dynamic: false });
+            let mut instance = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY });
+            let mut fill = vectorcraft_doc::FillLayer::new(stain.clone());
+            fill.opacity = opacity;
+            instance.appearance.items.push(AppearanceItem::Fill(fill));
+            let (mut painted, mut path) = paint_doc(&shown);
+            if effect {
+                instance.appearance.effects.push(offset());
+                path.appearance.effects.push(offset());
+            }
+            stained.insert(stained.default_layer(), 1, instance).unwrap();
+            painted.insert(painted.default_layer(), 1, path).unwrap();
+            for ink in ["Cyan", "Magenta", "Yellow", "Black", "Gold"] {
+                let [got, want] = [&stained, &painted].map(|d| grays(&plate_document(d, &set, ink)));
+                assert!(near(got, want), "{ink}, {stain:?} at {opacity}, effect {effect}, black {overprint_black}: {got:?}, not {want:?}");
+                assert!(ink != prints || got[1] < 200, "{ink} holds the art: {got:?}");
+            }
+        }
+    }
+}
+
+/// The stain of an instance reaches the half stained instances in its symbol also when type shows that
+/// symbol as an inline graphic, whose art is placed on its own.
+#[test]
+fn a_stain_reaches_a_half_stain_in_a_symbol_that_type_shows_too() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{CharStyle, InlineArt, TextObject, TextRun};
+
+    let gold = linked("Gold", ORANGE);
+    let mut d = mesh_doc(&gold, &gold, &[("Gold", ORANGE)], None);
+    d.remove(NodeId(900)).unwrap();
+    let shape = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 80.0));
+    let mark = Node::path(NodeId(900), shape, vectorcraft_doc::Appearance::basic(Paint::solid(CYAN), Paint::None, 0.0));
+    let instance = |id, symbol: &str, stain: Option<(&Paint, f32)>| {
+        let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY });
+        n.appearance.items.extend(stain.map(|(paint, opacity)| {
+            let mut fill = vectorcraft_doc::FillLayer::new(paint.clone());
+            fill.opacity = opacity;
+            AppearanceItem::Fill(fill)
+        }));
+        n
+    };
+    let group = |id, member: Node| Node::group(NodeId(id), vec![Arc::new(member)]);
+    let black = Paint::solid(BLACK);
+    for (name, art) in [
+        ("Mark", mark),
+        ("Half", group(901, instance(902, "Mark", Some((&black, 0.5))))),
+        ("Outer", group(903, instance(904, "Half", Some((&gold, 1.0))))),
+    ] {
+        d.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+    }
+    let style = CharStyle { size: 10.0, ..Default::default() };
+    let mut text = TextObject::point(craft_geom::Point::new(0.0, 400.0), "", style.clone());
+    text.runs = vec![TextRun::inline(InlineArt::new("Half"), style)];
+    d.insert(d.default_layer(), 0, Node::new(NodeId(905), NodeKind::Text(Box::new(text)))).unwrap();
+    d.insert(d.default_layer(), 1, instance(906, "Outer", None)).unwrap();
+
+    // Half of the gold stain over cyan is in process inks.
+    let set = separations();
+    let gold_plate = grays(&plate_document(&d, &set, "Gold"));
+    assert!(near(gold_plate, [255; 3]), "{gold_plate:?}");
+    let cyan_plate = grays(&plate_document(&d, &set, "Cyan"));
+    assert!(near(cyan_plate, [128; 3]), "{cyan_plate:?}");
+}
+
+/// An instance's fill stains the meshes of its symbol as it stains solid fills, so the pieces that an
+/// effect cuts a mesh into print the stained color and not the spot ink of the mesh, without a warning.
+#[test]
+fn a_cut_mesh_in_a_stained_instance_prints_the_stained_color() {
     let set: PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations", "overprintBlack": true}})).unwrap();
     let plain = mesh_doc(&linked("Gold", ORANGE), &Paint::solid(CYAN), &[("Gold", ORANGE)], Some(offset()));
-    let want = grays(&plate_document(&plain, &set, "Gold"));
-    assert!(want[0] < 80, "{want:?}");
+    let unstained = grays(&plate_document(&plain, &set, "Gold"));
+    assert!(unstained[0] < 80, "{unstained:?}");
     for opacity in [0.5, 1.0] {
         let mut d = plain.clone();
         let art = d.remove(NodeId(900)).unwrap();
@@ -178,7 +417,11 @@ fn a_cut_mesh_in_a_stained_instance_keeps_its_inks_on_the_plates() {
         instance.appearance.items.push(AppearanceItem::Fill(stain));
         d.insert(d.default_layer(), 0, instance).unwrap();
         let got = grays(&plate_document(&d, &set, "Gold"));
-        assert!(near(got, want), "a stain at {opacity}: {got:?}, not {want:?}");
+        assert!(near(got, [255; 3]), "a stain at {opacity}: {got:?}");
+        if opacity == 1.0 {
+            let black = grays(&plate_document(&d, &set, "Black"));
+            assert!(black.into_iter().max() < Some(128), "{black:?}");
+        }
         assert_eq!(ink_warnings(&d, &set), 0, "a stain at {opacity}");
     }
 }

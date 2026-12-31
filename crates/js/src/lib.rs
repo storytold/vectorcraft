@@ -63,8 +63,10 @@
 //! closes its iterator. In a realm made without the option and later given it with
 //! [`Realm::set_es2015`], which has no `Symbol.iterator`, they walk arrays and `arguments` objects
 //! by index and strings by code point, and throw a `TypeError` for other values.
-//! Object rest properties (`{ a, ...rest }`) stay syntax errors, and so do `import` and `export`
-//! in a script.
+//! Object rest properties (`{ a, ...rest }`) stay syntax errors, and so do a module's `import` and
+//! `export` declarations in a script. With [`Options::engine_statements`] a script has the
+//! statements `export name;` and `import engine.name;`, which share names between realms
+//! ([`EngineLinks`]).
 //!
 //! [`parse_module`] reads a module (section 15.2): strict mode code with those forms and `import`
 //! and `export` declarations at its top. [`Realm::start_module`] and [`Realm::run_module`] run a
@@ -140,6 +142,7 @@ mod chars;
 mod class_ops;
 mod compiler;
 mod date_builtins;
+mod engines;
 mod error;
 mod file_classes;
 mod generator;
@@ -173,12 +176,14 @@ mod xmp_classes;
 mod xpath;
 
 pub use ast::{
-    AssignOp, Ast, BinaryOp, Binding, CatchClause, ClassDef, ClassElement, ClassKey, DEFAULT_BINDING, ExportEntry, Expr, ExprId, ForInTarget,
-    ForInit, Function, FunctionId, FunctionKind, ImportEntry, ImportName, LexKind, LogicalOp, MethodKind, ModuleInfo, ModuleRequest, Name, Program,
-    Property, PropertyKey, PropertyValue, Stmt, StmtId, SwitchCase, TemplatePiece, UnaryOp, UpdateOp, VarDecl, XmlNamePart, XmlPart, XmlQualifier,
+    AssignOp, Ast, BinaryOp, Binding, CatchClause, ClassDef, ClassElement, ClassKey, DEFAULT_BINDING, EngineImport, ExportEntry, Expr, ExprId,
+    ForInTarget, ForInit, Function, FunctionId, FunctionKind, ImportEntry, ImportName, LexKind, LogicalOp, MethodKind, ModuleInfo, ModuleRequest,
+    Name, Program, Property, PropertyKey, PropertyValue, Stmt, StmtId, SwitchCase, TemplatePiece, UnaryOp, UpdateOp, VarDecl, XmlNamePart, XmlPart,
+    XmlQualifier,
 };
 pub use builtins::extensions::Localization;
 pub use chars::is_identifier_name;
+pub use engines::{CallMeter, EngineCall, EngineLinks, Exported, MAX_EXPORTS};
 pub use error::{SyntaxError, TOO_DEEP, TOO_LONG};
 pub use file_classes::{FOLDER_REF_KEY, file_ref, folder_ref};
 pub use host::{Arg, CallSite, Data, DataLimits, HostError, HostFunction, HostItem, ScriptItem, SiteFunction};
@@ -241,6 +246,10 @@ pub struct Options {
     /// setter. In a function the name is an ordinary variable. No effect with [`Options::es2015`],
     /// whose own `const` is read then. Off, `const` is a syntax error outside ES2015 code.
     pub var_constants: bool,
+    /// Read and run the `export name, …;` and `import engine.name, …;` statements that share names
+    /// between script engines ([`EngineLinks`]). They are read in scripts, never in modules. Off,
+    /// they are syntax errors.
+    pub engine_statements: bool,
 }
 
 impl Options {
@@ -261,6 +270,7 @@ impl Default for Options {
             es2015: false,
             es2017: false,
             var_constants: false,
+            engine_statements: false,
         }
     }
 }
@@ -283,8 +293,8 @@ pub fn parse_utf16(source: &[u16], options: &Options) -> Result<Program, SyntaxE
 
 /// Parses `source` as a module (ECMA-262 2015 section 15.2): strict mode code with
 /// [`Options::es2015`]'s forms, `import` and `export` declarations at its top, and no preprocessor
-/// lines, whatever `options` says about those three. Gives its statements and what it imports and
-/// exports.
+/// lines or engine statements, whatever `options` says about those four. Gives its statements and
+/// what it imports and exports.
 pub fn parse_module(source: &str, options: &Options) -> Result<(Program, ModuleInfo), SyntaxError> {
     let units = to_utf16(source, options)?;
     parse_module_utf16(&units, options)
@@ -306,7 +316,7 @@ pub fn tokenize_module(source: &str, options: &Options) -> Result<Vec<Token>, Sy
 
 /// `options` as a module is read with them.
 pub(crate) fn module_options(options: &Options) -> Options {
-    Options { strict: true, es2015: true, preprocessor_lines: false, ..options.clone() }
+    Options { strict: true, es2015: true, preprocessor_lines: false, engine_statements: false, ..options.clone() }
 }
 
 /// [`parse_utf16`] for code a direct `eval` runs, which may use `super` and `new.target` as the
@@ -398,6 +408,8 @@ mod async_tests;
 mod builtins_tests;
 #[cfg(test)]
 mod collections_tests;
+#[cfg(test)]
+mod engines_tests;
 #[cfg(test)]
 mod es2015_object_tests;
 #[cfg(test)]

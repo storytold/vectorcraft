@@ -194,6 +194,8 @@ pub struct CanvasCache {
     pub zoom_tool: Option<craft::ui::canvas::ZoomTool>,
     /// The selected Rotate View tool keeps its press angle and view between canvas passes.
     pub(crate) rotate_view_tool: Option<canvas::RotateViewCanvasTool>,
+    /// Whether the last `tool_adapter::run` pass ran the selected `rotateView` tool branch.
+    pub(crate) rotate_view_ran: bool,
     /// [`VectorcraftApp::selection_box`] for (document uid, revision, Use Preview Bounds and
     /// Measure Type by Glyph Bounds), with the stroke trimming key for preview bounds, and for
     /// Keep Bounding Box Square to the Page.
@@ -634,10 +636,24 @@ pub struct SymbolInstances {
 /// [`CanvasCache::print_tiling`]: pages and the inputs of the completed layout.
 pub type PrintTilingCache = (PrintTilingInputs, Arc<Vec<vectorcraft_pdf::TilingPage>>);
 
+/// A paper with the Width and Height kept beside it.
+pub(crate) type FirstPaper = (vectorcraft_pdf::Media, f64, f64);
+
+/// The paper that `doc`, a document of `session` never set up for printing, takes from the session; `None` for one
+/// with print settings. Printing another document can change it without a revision of this one, so what is kept of a
+/// document's print layout has it in its key.
+pub(crate) fn first_paper(session: &vectorcraft_engine::Session, doc: &vectorcraft_doc::Document) -> Option<FirstPaper> {
+    doc.print_setup.is_none().then(|| {
+        let set = session.first_print_settings();
+        (set.media, set.width, set.height)
+    })
+}
+
 /// Layout inputs and the last comparison of the document's held placed files.
 pub struct PrintTilingInputs {
     /// The document uid and revision, PPD stamp, stroke trimming, plug-ins and font layout.
     pub(crate) key: ((u64, u64), Option<crate::print::PpdStamp>, [u64; 3]),
+    pub(crate) first_paper: Option<FirstPaper>,
     /// The process-wide read revision at which the document's placed reads were last checked.
     pub(crate) checked_reads: u64,
     /// The document's full parsed files, including the files that they place.

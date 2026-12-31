@@ -67,7 +67,7 @@ fn close(a: f64, b: f64) -> bool {
 #[test]
 fn the_options_default_to_what_the_effect_did_before() {
     let o = TransformOptions::of(&crate::merged_params("distort.transform", &json!({})));
-    assert_eq!(o, TransformOptions { objects: true, patterns: false, strokes: false });
+    assert_eq!(o, TransformOptions { objects: true, patterns: false, strokes: false, copies_above: false });
     assert!(!o.reach_appearance());
     // An old effect, with no options stored, still draws as geometry alone.
     let n = stroked(json!({"scaleH": 50, "scaleV": 50, "copies": 2}));
@@ -523,6 +523,61 @@ fn preview_bounds_follow_trimmed_strokes_through_groups_and_symbols() {
     });
 }
 
+/// The scale and the stroke width in each place that `transforms` put the image of a Rasterize in, by
+/// scale: the image of a 100 pt square with a 10 pt stroke and its left side at `x`.
+fn placed_strokes(x: f64, transforms: impl IntoIterator<Item = Value>) -> Vec<[f64; 2]> {
+    let square = shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0));
+    let mut n = Node::path(NodeId(7), square, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0));
+    n.appearance.effects = vec![Effect { id: crate::RASTERIZE.into(), params: json!({}), visible: true }];
+    n.appearance.effects.extend(transforms.into_iter().map(transform));
+    let d = Document::new(200.0, 200.0);
+    let art = crate::preview::drawn_art(&d.symbol_boxes(), &n).expect("the smaller images are measured as art");
+    let mut places: Vec<[f64; 2]> = leaves(&art).iter().map(|c| [c.geometric_bounds().unwrap().width() / 100.0, stroke_of(c).0]).collect();
+    places.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    places
+}
+
+/// Asserts that `places` ([`placed_strokes`]) are `want`.
+fn assert_places(places: &[[f64; 2]], want: &[[f64; 2]]) {
+    assert_eq!(places.len(), want.len(), "{places:?}");
+    for (place, want) in places.iter().zip(want) {
+        assert!((place[0] - want[0]).abs() < 1e-6 && (place[1] - want[1]).abs() < 1e-6, "{places:?}");
+    }
+}
+
+/// Transform effects after a Rasterize place its image four times, and only the first of them scales
+/// strokes. Each place enlarges the 10 pt stroke by what that effect does to it there, at most by the
+/// scale of the place, and a place that is smaller narrows it.
+#[test]
+fn each_place_of_an_image_has_the_stroke_its_own_transforms_make() {
+    let places = placed_strokes(
+        0.0,
+        [
+            json!({"scaleH": 200, "scaleV": 200, "copies": 1, "strokes": true}),
+            json!({"scaleH": 300, "scaleV": 300, "copies": 1}),
+            json!({"scaleH": 75, "scaleV": 75}),
+        ],
+    );
+    assert_places(&places, &[[0.75, 7.5], [1.5, 15.0], [2.25, 10.0], [4.5, 20.0]]);
+}
+
+/// The second Transform effect makes one of its three copies, because the next one lies too far from
+/// the origin. Every enlarged place then has the most that the effects enlarge a stroke in any place,
+/// twice its width, and a place that is smaller narrows it.
+#[test]
+fn places_of_an_image_whose_copies_stop_early_share_the_widest_stroke() {
+    let places = placed_strokes(
+        crate::distort::MAX_REACH - 3550.0,
+        [
+            json!({"scaleH": 300, "scaleV": 300}),
+            json!({"moveH": 2000, "copies": 3}),
+            json!({"scaleH": 200, "scaleV": 200, "copies": 1, "strokes": true}),
+            json!({"scaleH": 10, "scaleV": 10, "copies": 1}),
+        ],
+    );
+    assert_places(&places, &[[0.3, 3.0], [0.3, 3.0], [0.6, 6.0], [0.6, 6.0], [3.0, 20.0], [3.0, 20.0], [6.0, 20.0], [6.0, 20.0]]);
+}
+
 /// Three strokes, each with three max-detail Roughens (#3578: nearly one effect budget on their
 /// own) before its own Transform effect: their paths keep to one effect budget together, not one
 /// each.
@@ -929,4 +984,112 @@ fn a_groups_copies_are_whole_only_when_nothing_inside_makes_more_art() {
         }),
         "an effect in an opacity mask"
     );
+}
+
+#[test]
+fn copies_above_stacks_each_copy_on_top_of_the_previous() {
+    let params = json!({"moveH": 25, "scaleH": 90, "scaleV": 90, "copies": 4, "stackOrder": "above"});
+    let n = filled_and_stroked(Paint::solid(Color::BLACK), params.clone());
+    assert!(has_transform_art(&n));
+    let art = reshape(None, &n, None).unwrap();
+    let paths = leaves(&art);
+    assert_eq!(paths.len(), 5, "the original and 4 copies");
+    // Original sits at the bottom (index 0); each subsequent copy sits above and smaller.
+    assert_eq!(paths[0].geometric_bounds().unwrap(), Rect::new(0.0, 0.0, 100.0, 100.0));
+    let widths: Vec<f64> = paths.iter().map(|p| p.geometric_bounds().unwrap().width()).collect();
+    assert!((0..4).all(|i| widths[i] > widths[i + 1]), "{widths:?}");
+    // Expand Appearance preserves the same order.
+    let expanded = expand_outlined(None, &n, None).unwrap();
+    let exp_paths = leaves(&expanded);
+    assert_eq!(exp_paths.len(), 5);
+    assert_eq!(exp_paths[0].geometric_bounds().unwrap(), Rect::new(0.0, 0.0, 100.0, 100.0));
+    let exp_widths: Vec<f64> = exp_paths.iter().map(|p| p.geometric_bounds().unwrap().width()).collect();
+    assert_eq!(exp_widths, widths, "expanded copy order matches live copy order");
+}
+
+#[test]
+fn a_groups_copies_above_are_whole_groups_on_top_of_the_original() {
+    let mut g = two_squares(json!({"scaleH": 95, "scaleV": 95, "copies": 5, "stackOrder": "above"}));
+    let mut guide = Node::path(NodeId(23), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    if let NodeKind::Path { guide: on, .. } = &mut guide.kind {
+        *on = true;
+    }
+    if let Some(members) = g.children_mut() {
+        members.push(std::sync::Arc::new(guide));
+    }
+    let art = crate::evaluate_container(None, &g).unwrap();
+    let copies = art.children().unwrap();
+    assert_eq!(copies.len(), 6, "original group + 5 copied groups");
+    assert_eq!(copies[0].geometric_bounds().unwrap(), Rect::new(0.0, 0.0, 220.0, 100.0), "original group at bottom");
+    let widths: Vec<f64> = copies.iter().map(|c| c.geometric_bounds().unwrap().width()).collect();
+    assert!((0..5).all(|i| widths[i] > widths[i + 1]), "{widths:?}");
+    let mut guides = 0;
+    art.walk(&mut |n| guides += usize::from(matches!(n.kind, NodeKind::Path { guide: true, .. })));
+    assert_eq!(guides, 1, "guide is not duplicated");
+    for c in &copies[1..] {
+        assert_eq!(c.children().map(Vec::len), Some(2), "each copy holds both squares without the guide");
+    }
+}
+
+/// The copies of a brushed stroke are objects of their own when the Transform effect has a stack order, and
+/// contours of one path without it. A hidden effect makes none.
+#[test]
+fn copies_of_a_brushed_stroke_are_separate_with_a_stack_order_only() {
+    let mut n =
+        Node::path(NodeId(31), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0));
+    n.appearance.stroke_mut().unwrap().brush = Some("Charcoal".into());
+    let ordered = transform(json!({"moveH": 25, "copies": 2, "stackOrder": "above"}));
+    let unordered = transform(json!({"moveH": 25, "copies": 2}));
+    let hidden = Effect { visible: false, ..ordered.clone() };
+    for (effects, separate) in [(vec![ordered], true), (vec![unordered.clone()], false), (vec![unordered, hidden], false)] {
+        assert_eq!(crate::makes_separate_copies(&effects, &n), separate, "{effects:?}");
+    }
+}
+
+#[test]
+fn art_brush_stroke_copies_match_expand_for_both_stack_orders() {
+    for (order, want_first_x, want_last_x) in [("below", 50.0, 0.0), ("above", 0.0, 50.0)] {
+        let mut n = Node::path(
+            NodeId(31),
+            shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+            Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0),
+        );
+        n.appearance.stroke_mut().unwrap().brush = Some("Charcoal".into());
+        n.appearance.effects.push(transform(json!({"moveH": 25, "copies": 2, "stackOrder": order})));
+        assert!(has_transform_art(&n), "art brush stroke paints copies apart for {order}");
+        let live = reshape(None, &n, None).expect("live copies");
+        let expanded = expand_outlined(None, &n, None).expect("expanded copies");
+        let xs = |root: &Node| leaves(root).iter().map(|p| p.geometric_bounds().unwrap().x0).collect::<Vec<_>>();
+        let live_xs = xs(&live);
+        let exp_xs = xs(&expanded);
+        assert_eq!(live_xs.len(), 3, "{order}: {live_xs:?}");
+        assert_eq!(live_xs, exp_xs, "{order}: live matches expand");
+        assert_eq!((live_xs[0], live_xs[2]), (want_first_x, want_last_x), "{order}: {live_xs:?}");
+    }
+}
+
+#[test]
+fn art_brush_row_transform_respects_stack_order_and_leaves_omitted_unsplit() {
+    let make = |params: Value| {
+        let mut n = Node::path(
+            NodeId(32),
+            shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+            Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0),
+        );
+        let s = n.appearance.stroke_mut().unwrap();
+        s.brush = Some("Charcoal".into());
+        s.effects.push(transform(params));
+        n
+    };
+    let omitted = make(json!({"moveH": 10, "copies": 2}));
+    assert!(!has_transform_art(&omitted), "omitted stackOrder keeps brushed row unsplit");
+    assert!(crate::reshape::item_pieces(None, &omitted).is_none());
+
+    for (order, want_xs) in [("below", vec![20.0, 10.0, 0.0]), ("above", vec![0.0, 10.0, 20.0])] {
+        let n = make(json!({"moveH": 10, "copies": 2, "stackOrder": order}));
+        assert!(has_transform_art(&n), "explicit stackOrder {order} splits brushed row");
+        let art = crate::reshape::item_pieces(None, &n).expect("split row pieces");
+        let xs: Vec<f64> = leaves(&art).into_iter().filter(|p| p.appearance.stroke().is_some()).map(|p| p.geometric_bounds().unwrap().x0).collect();
+        assert_eq!(xs, want_xs, "{order}: {xs:?}");
+    }
 }

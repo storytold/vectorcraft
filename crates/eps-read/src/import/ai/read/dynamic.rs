@@ -5,7 +5,7 @@
 //! (`/GObjRef : (style) /ArtStyle ; (id) ,`), then `; (AI19SymbolAppearanceMap) ,`.
 
 use super::document::slot_of;
-use super::ops::appearance_from_art_style;
+use super::ops::{StyleParts, appearance_from_art_style};
 use super::types::{INSTANCE_CHANGES_LEFT_OUT, line_width};
 use super::{
     Appearance, AppearanceItem, Arc, BlendMode, CustomArrowhead, FillLayer, HashMap, HashSet, Knockout, Node, NodeId, NodeKind, Obj, Paint, Reader,
@@ -86,6 +86,16 @@ pub(super) fn part_paths(art: &Node, ids: Vec<(NodeId, String)>) -> Parts {
     out
 }
 
+/// Is the object at `path` in `art` type with a drawn look that shows right before it, in `looks`
+/// ([`Reader::looks_beside`])?
+fn has_look_beside(art: &Node, path: &[u32], looks: &HashMap<NodeId, NodeId>) -> bool {
+    let Some((&at, group)) = path.split_last() else { return false };
+    let Some(before) = at.checked_sub(1) else { return false };
+    let siblings = symbol_overrides::part(art, group).and_then(|n| n.children());
+    let Some([look, object]) = siblings.and_then(|s| s.get(before as usize..=at as usize)) else { return false };
+    looks.get(&object.id) == Some(&look.id) && look.visible && super::ops::draws_shown(look)
+}
+
 /// Does dictionary `o` hold something under `key`, other than an empty dictionary?
 fn holds(o: &Obj, key: &str) -> bool {
     o.get(key).is_some_and(|v| !matches!(v, [V::Obj(d)] if d.entries.is_empty() && d.content.is_empty()))
@@ -103,6 +113,20 @@ impl Reader<'_> {
         if let Some(id) = id.filter(|_| head.parts.len() < most) {
             head.parts.push(id);
         }
+    }
+
+    /// Keep the paths of the objects `ids` names in `art`, the art of symbol `name` as its own reader read it, and which
+    /// of them are type with a drawn look beside it: `looks` is that reader's [`Reader::looks_beside`].
+    pub(super) fn keep_symbol_parts(&mut self, name: &str, art: &Node, ids: Vec<(NodeId, String)>, looks: &HashMap<NodeId, NodeId>) {
+        if ids.is_empty() {
+            return;
+        }
+        let parts = part_paths(art, ids);
+        let beside: HashSet<Vec<u32>> = parts.values().flatten().filter(|path| has_look_beside(art, path, looks)).cloned().collect();
+        if !beside.is_empty() {
+            self.symbol_type_looks.insert(name.to_string(), beside);
+        }
+        self.symbol_parts.insert(name.to_string(), parts);
     }
 
     /// The changes that dictionary `o` gives the symbol instance just read. The instance leaves out
@@ -130,13 +154,12 @@ impl Reader<'_> {
                     kept.extend(list);
                 }
                 let id = n.id;
-                if !named.is_empty() {
-                    // Only the trailing entries belong to the instance just read.
-                    let start = self.type_fills.iter().rposition(|(owner, _)| *owner != id).map_or(0, |i| i + 1);
-                    let given = self.type_fills.split_off(start);
-                    self.type_fills.extend(given.into_iter().filter(|(_, path)| !named.contains(path)));
+                let mut filled = self.type_fills.remove(&id).unwrap_or_default();
+                filled.retain(|path| !named.contains(path));
+                filled.extend(type_fills);
+                if !filled.is_empty() {
+                    self.type_fills.insert(id, filled);
                 }
-                self.type_fills.extend(type_fills.into_iter().map(|path| (id, path)));
             }
         }
         if !all {
@@ -145,14 +168,19 @@ impl Reader<'_> {
     }
 
     /// The overrides that `map` ([`CHANGES`]) gives an instance of `symbol` scaled `k` times.
-    /// `None` when none of it is read.
+    /// `None` when none of it is read. No change to type with a drawn look beside it is: the look is an
+    /// object of its own, which would show without the change.
     fn overrides_of(&self, map: &Obj, symbol: &str, k: f64) -> Option<Changes> {
         if !k.is_finite() || k <= 0.0 {
             return None;
         }
         let art = &self.doc.symbols.iter().find(|s| s.name == symbol).filter(|s| s.dynamic)?.art;
         let parts = self.symbol_parts.get(symbol)?;
+        let looks = self.symbol_type_looks.get(symbol);
         let read = |path: &Vec<u32>, value: &[V]| {
+            if looks.is_some_and(|looks| looks.contains(path)) {
+                return None;
+            }
             let [V::Obj(style)] = value else { return None };
             let name = style.get("ArtStyle")?.iter().find_map(|v| if let V::Str(s) = v { Some(self.names.quiet(s)) } else { None })?;
             let change = part_change(symbol_overrides::part(art, path)?, self.styles.get(&name)?, &self.arrowheads, k)?;
@@ -185,7 +213,9 @@ impl Reader<'_> {
 /// overprints. A text slot changes as [`slot_paints`] says.
 fn part_change(part: &Node, st: &ArtStyle, arrowheads: &HashMap<String, Option<Arc<CustomArrowhead>>>, k: f64) -> Option<SymbolOverride> {
     let unpainted = |ap: &Appearance| ap.items.iter().all(|i| i.paint().is_none());
-    let mut look = appearance_from_art_style(st, &HashMap::new(), arrowheads, |_, _, _| None)?;
+    let gradients = HashMap::new();
+    let mut parts = StyleParts { gradients: &gradients, arrowheads, pattern: &mut |_, _, _| None, brushes: &[] };
+    let mut look = appearance_from_art_style(st, &mut parts)?;
     let slot = slot_of(part.name.as_deref()).is_some();
     match part.kind {
         _ if slot => {}

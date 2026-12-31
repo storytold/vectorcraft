@@ -1,4 +1,6 @@
 use super::{Appearance, Arc, Document, EngineError, FillRule, Node, NodeId, NodeKind, PathData, Result, Session, Value, json, ok, selected_roots};
+use crate::cmd::intertwine::{fit_freed_wraps, joining_with_wraps_fitted};
+use crate::cmd::textwrap_results::{warn_dropped, with_dropped};
 use craft_geom::SubPath;
 pub(in super::super) use vectorcraft_flatten::clipping::{as_clipping_path, is_clipping_path_kind};
 use vectorcraft_flatten::clipping::{check_clipping_path, mark_clipping_path, unpaint};
@@ -6,7 +8,7 @@ use vectorcraft_flatten::clipping::{check_clipping_path, mark_clipping_path, unp
 pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = selected_roots(s)?;
     let Some(backmost) = ids.first().copied() else { return Err(EngineError::Other("nothing selected".into())) };
-    let id = s.edit("Make Compound Path", |d, sel| {
+    let make = |d: &mut Document| -> Result<NodeId> {
         d.node(backmost).ok_or(EngineError::NoNode(backmost))?;
         let mut units: Vec<Unit> = vec![];
         let mut backmost = None;
@@ -74,13 +76,24 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
             c.extras_mut().pixel_aligned = true;
             super::pixelgrid::snap_if_aligned(&mut c);
         }
+        if let Some(b) = &backmost {
+            link_to_style_of(d, &mut c, b);
+        }
         super::mark_replacement(d, &ids, &mut c);
         c.gather_text_wrap();
         d.wrap(&ids, |_| c)?;
-        sel.set([cid]);
         Ok(cid)
+    };
+    let (id, wrap_dropped) = with_dropped(|| {
+        s.edit("Make Compound Path", |d, sel| {
+            let cid = joining_with_wraps_fitted(d, &ids, make)?;
+            sel.set([cid]);
+            Ok(cid)
+        })
     })?;
-    Ok(json!({ "id": id.0 }))
+    let mut reply = json!({ "id": id.0 });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// Paths that Make Compound Path takes together, and the fill rule they were painted with.
@@ -161,9 +174,10 @@ pub(crate) fn copy_transparency(to: &mut Node, from: &Node) {
 /// Give `path`, a path of `compound`, the look the compound path drew it with: its paint, fill rule,
 /// transparency and pixel alignment. The path keeps its own opacity mask when the compound path has
 /// none. A gradient without a placement of its own fits the bounds of the path, not those of the
-/// compound path, after Release Compound Path as after a move. The art of the compound path's mask
-/// keeps its ids.
-pub(crate) fn give_compound_look(path: &mut Node, compound: &Node) {
+/// compound path, after Release Compound Path as after a move. The path is linked to the compound
+/// path's graphic style while it has that style's look, else to none. The art of the compound path's
+/// mask keeps its ids.
+pub(crate) fn give_compound_look(d: &Document, path: &mut Node, compound: &Node) {
     if let (NodeKind::Compound { rule: compound_rule, .. }, NodeKind::Path { rule, .. }) = (&compound.kind, &mut path.kind) {
         *rule = *compound_rule;
     }
@@ -176,6 +190,15 @@ pub(crate) fn give_compound_look(path: &mut Node, compound: &Node) {
     if compound.extras().pixel_aligned {
         path.extras_mut().pixel_aligned = true;
     }
+    link_to_style_of(d, path, compound);
+}
+
+/// Link `n` to the graphic style that `from`, whose look it took, is linked to, or to none when `n`
+/// does not have that style's look.
+fn link_to_style_of(d: &Document, n: &mut Node, from: &Node) {
+    n.extras_mut().graphic_style = from.extras().graphic_style;
+    let link = crate::cmd::style::linked_style(d, n).map(|g| g.id);
+    n.extras_mut().graphic_style = link;
 }
 
 /// The look that compound path `id` of `d` gives a path that leaves it ([`give_compound_look`]), as a
@@ -188,6 +211,7 @@ pub(crate) fn compound_look(d: &mut Document, id: NodeId) -> Option<Node> {
     look.appearance = n.appearance.clone();
     copy_transparency(&mut look, n);
     look.extras_mut().pixel_aligned = n.extras().pixel_aligned;
+    look.extras_mut().graphic_style = n.extras().graphic_style;
     if let Some(mask) = look.extras_if_any().and_then(|e| e.mask.as_mut()) {
         mask.art = copy_mask_art(d, &mask.art);
     }
@@ -373,8 +397,10 @@ pub(crate) fn take_compound_look(d: &mut Document, id: NodeId, from: NodeId) {
         return;
     }
     let Some(look) = compound_look(d, from) else { return };
+    let Some(mut path) = d.node(id).cloned() else { return };
+    give_compound_look(d, &mut path, &look);
     if let Some(n) = d.node_mut(id) {
-        give_compound_look(n, &look);
+        *n = path;
     }
     // Type in the copied mask art whose layout caches `reid` dropped has them again.
     if look.extras().mask.is_some() {
@@ -413,7 +439,8 @@ pub(super) fn compound_release(s: &mut Session, _: &Value) -> Result<Value> {
     }
     let copied = ids.iter().filter_map(|id| d.node(*id)).map(released_mask_objects);
     check_mask_objects(copied.fold(0, usize::saturating_add))?;
-    s.edit_keeping_template_sources("Release Compound Path", &ids, |d, sel| {
+    let release = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| {
+        let before = d.clone();
         let mut out = vec![];
         let mut released = vec![];
         for id in &ids {
@@ -423,7 +450,7 @@ pub(super) fn compound_release(s: &mut Session, _: &Value) -> Result<Value> {
                 NodeKind::Compound { children, .. } => {
                     for (k, c) in children.iter().enumerate() {
                         let mut c = (**c).clone();
-                        give_compound_look(&mut c, &n);
+                        give_compound_look(d, &mut c, &n);
                         // Each path keeps the compound path's opacity mask; after the first, a copy
                         // of its art with ids of its own.
                         if k > 0
@@ -459,10 +486,14 @@ pub(super) fn compound_release(s: &mut Session, _: &Value) -> Result<Value> {
             released.push((*id, parts));
         }
         d.insert_beside(released, true)?;
+        fit_freed_wraps(&before, d, out.iter().copied())?;
         sel.set(out);
         Ok(())
-    })?;
-    ok()
+    };
+    let ((), wrap_dropped) = with_dropped(|| s.edit_keeping_template_sources("Release Compound Path", &ids, release))?;
+    let mut reply = Value::Null;
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// Make `top` (a path, compound path or text object) the clipping path: it loses its paint (it
@@ -569,7 +600,7 @@ pub(super) fn can_make_clip(s: &Session) -> std::result::Result<(), String> {
 
 pub(super) fn clip_make(s: &mut Session, _: &Value) -> Result<Value> {
     let (ids, top) = clipping_selection(s)?;
-    let gid = s.edit("Make Clipping Mask", |d, sel| {
+    let clip = |d: &mut Document| {
         let n = d.node_mut(top).ok_or(EngineError::NoNode(top))?;
         if matches!(n.kind, NodeKind::Group { .. }) {
             as_clipping_group(n);
@@ -584,10 +615,18 @@ pub(super) fn clip_make(s: &mut Session, _: &Value) -> Result<Value> {
             g.extras_mut().clip_wrapper = true;
             g
         })?;
-        sel.set([gid]);
         Ok(gid)
+    };
+    let (gid, wrap_dropped) = with_dropped(|| {
+        s.edit("Make Clipping Mask", |d, sel| {
+            let gid = joining_with_wraps_fitted(d, &ids, clip)?;
+            sel.set([gid]);
+            Ok(gid)
+        })
     })?;
-    Ok(json!({ "id": gid.0 }))
+    let mut reply = json!({ "id": gid.0 });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// Whether Release Clipping Mask can act on an outermost selected object.
@@ -607,7 +646,8 @@ pub(super) fn clip_release(s: &mut Session, _: &Value) -> Result<Value> {
     if !ids.iter().any(|id| releases_clipping_mask(d, *id)) {
         return ok();
     }
-    s.edit_keeping_template_sources("Release Clipping Mask", &ids, |d, sel| {
+    let release = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<()> {
+        let before = d.clone();
         let mut taken_apart = vec![];
         for id in &ids {
             if stray_clipping_path(d, *id)
@@ -628,16 +668,24 @@ pub(super) fn clip_release(s: &mut Session, _: &Value) -> Result<Value> {
             }
         }
         if taken_apart.is_empty() {
-            return Ok(());
+            return fit_freed_wraps(&before, d, ids.iter().copied());
         }
+        let left = taken_apart.iter().map(|(id, members)| (*id, members.iter().map(|m| m.id).collect())).collect();
+        crate::cmd::addons::keep_clip_paint(d, &ids, &left);
         // The members of the clip groups taken apart are selected in their place.
         let mut new_sel: Vec<NodeId> = ids.iter().copied().filter(|id| !taken_apart.iter().any(|(g, _)| g == id)).collect();
         new_sel.extend(taken_apart.iter().flat_map(|(_, members)| members.iter().map(|m| m.id)));
         d.insert_beside(taken_apart, true)?;
+        // A plain group has the outline of all its members, and so does a clipping path that clipped to
+        // where its members overlap.
+        fit_freed_wraps(&before, d, new_sel.iter().copied())?;
         sel.set(new_sel);
         Ok(())
-    })?;
-    ok()
+    };
+    let ((), wrap_dropped) = with_dropped(|| s.edit_keeping_template_sources("Release Clipping Mask", &ids, release))?;
+    let mut reply = Value::Null;
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// Does clip group `n` carry something of its own that its members would lose if Release took it
@@ -1027,6 +1075,9 @@ mod tests {
             assert_eq!(clip.flavour_data(mime, || clip.copy_svg()).data, None, "{mime}");
         }
         let note = clip.mask_note().unwrap();
+        assert_eq!(clip.private_or_note(usize::MAX).as_ref(), Err(&note));
+        #[cfg(feature = "craft-objects")]
+        assert_eq!(clip.objects_bundle_or_note(usize::MAX).as_ref(), Err(&note));
         assert_eq!(clip.copy_note(), Some(note));
         assert_eq!(DOCUMENTS_MADE.get(), 0);
 
@@ -1309,7 +1360,7 @@ mod tests {
     fn definitions_of_objects_that_share_a_large_opacity_mask_are_refused() {
         let (mut s, ..) = masked_compound(1, 1000);
         add_definitions_with_the_first_mask(&mut s, 1);
-        // Replace Pattern Art takes the first path, an unpainted rectangle, as the tile and not as art.
+        // The pattern commands read the unpainted rectangle at the back as the tile, which is not copied.
         let ids = add_paths_with_the_first_mask(&mut s, 253);
         s.execute("select.set", &json!({"ids": ids})).unwrap();
         let commands = [

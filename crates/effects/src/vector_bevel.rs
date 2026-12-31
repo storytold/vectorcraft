@@ -11,9 +11,10 @@ use std::sync::Arc;
 use craft_geom::{BezPath, FillRule, PathData, Point, Vec2};
 use craft_pathops::{BoolOp, Join};
 use serde_json::{Value, json};
-use vectorcraft_doc::color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind};
+use vectorcraft_doc::color::{BlendMode, Color, Paint};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeId, NodeKind};
 
+use crate::reshape::ArtOf;
 use crate::util::{num, text};
 
 /// Stable catalog id for the live Vector Bevel effect.
@@ -193,10 +194,88 @@ pub fn profile_points(profile: &str, steps: usize) -> Vec<(f64, f64)> {
 /// Evaluate the live Vector Bevel effect on `n`, returning a `Group` of pure-vector shaded facet
 /// paths (or `None` when `n` has no visible `stylize.vectorBevel` effect). The visible Pathfinder
 /// effects of type combine its letters before the bevel, wherever the list has them
-/// ([`Node::combines_letters`]). The facets of an object that is no group or layer do not carry its
-/// Pathfinder effects, except with a 3D effect. The clipping path, the hidden members and the guides
-/// of a group or layer get no facets.
+/// ([`Node::combines_letters`]). Those of a group or layer that are listed before the bevel combine its
+/// members first, and those listed after it stay on the facets. The own fills of a group or layer get
+/// facets like its members, and its own strokes stay strokes. The facets of an object that is no group
+/// or layer do not carry its Pathfinder effects, except with a 3D effect. The clipping path, the hidden
+/// members and the guides of a group or layer get no facets.
 pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
+    // A path without a fill gets facets too, so the fill and stroke of a letter stay on one path.
+    let _shapes = crate::TypeOnOnePath::enter();
+    beveled(d, n, None, ArtOf::MEMBERS)
+}
+
+/// The group or layer `n` as the effects listed before the bevel at `at` leave it, when Pathfinder
+/// effects, the operation of a compound shape or its own fills and strokes make art of it. The raster
+/// effects before the bevel that the art does not hold are left on it. `None` for the members as they
+/// are.
+fn art_before_bevel(d: &Document, n: &Node, at: usize) -> Option<Node> {
+    let mut before = n.clone();
+    before.appearance.effects.truncate(at);
+    let drawn = |e: &Effect| crate::is_geometry(&e.id) || crate::is_pathfinder(&e.id) || crate::is_raster(&e.id);
+    before.appearance.effects.retain(|e| e.visible && drawn(e));
+    let made = crate::has_pathfinder(&before) || crate::group::has_own_paint(&before);
+    let mut art = made.then(|| crate::evaluate_container(Some(d), &before)).flatten()?;
+    art.appearance.effects.retain(|e| e.visible && crate::is_raster(&e.id));
+    Some(art)
+}
+
+/// Does no fill paint in `n`, at any depth of its groups?
+fn only_strokes(n: &Node) -> bool {
+    !crate::reshape::paints_a_fill(&n.appearance.items) && n.children().into_iter().flatten().all(|c| only_strokes(c))
+}
+
+/// Make `art`, that of an own fill of a group, the shapes that the geometry effects of the fill give, for
+/// a bevel, which takes only the paint of a fill. The opacity, blend mode and raster effects of the fill
+/// go on each shape.
+fn shape_own_fill(d: &Document, art: &mut Node) {
+    crate::reshape::for_each_leaf(art, &mut |leaf| {
+        if let Some(pieces) = crate::reshape::item_pieces(Some(d), leaf) {
+            *leaf = pieces;
+        }
+    });
+    crate::reshape::for_each_leaf(art, &mut |leaf| {
+        *leaf = crate::group::shaped_by_paint(Some(d), leaf.clone());
+        let top_fill = leaf.appearance.items.iter().rfind(|i| i.is_fill() && crate::paints(i));
+        let Some(fill) = top_fill.cloned() else { return };
+        leaf.opacity *= fill.opacity();
+        if fill.blend() != BlendMode::Normal {
+            leaf.blend = fill.blend();
+        }
+        let raster = fill.effects().iter().filter(|e| e.visible && crate::is_raster(&e.id));
+        leaf.appearance.effects.extend(raster.cloned());
+        // What the shape has now is no longer the fill's, whose paint is all that a bevel takes.
+        leaf.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(fill.paint().clone()))];
+    });
+}
+
+/// The members of `base`, a group or layer, each with the bevel `fx`. The clipping path, hidden members
+/// and guides stay as they are, and so does the art of the own strokes of the group `own`. The art of
+/// its own fills takes their geometry effects before it gets facets.
+fn beveled_members(d: &Document, base: &Node, fx: &Effect, own: Option<NodeId>) -> Vec<Arc<Node>> {
+    let clipping = base.clipping_path_index();
+    let bevel = |(idx, kid): (usize, &Arc<Node>)| {
+        if Some(idx) == clipping || !kid.visible || kid.is_guide() {
+            return Arc::clone(kid);
+        }
+        let own_paint = own.is_some_and(|id| crate::group::is_own_paint_art(kid, id));
+        if own_paint && only_strokes(kid) {
+            return Arc::clone(kid);
+        }
+        let mut sub = (**kid).clone();
+        if own_paint {
+            shape_own_fill(d, &mut sub);
+        }
+        sub.appearance.effects.push(fx.clone());
+        // The facets have the member's paints, which its color adjustments then recolor.
+        beveled(d, &sub, own, ArtOf::MEMBERS).map_or_else(|| Arc::clone(kid), |art| Arc::new(crate::adjust::with_adjustments_of(kid, art)))
+    };
+    base.children().into_iter().flatten().enumerate().map(bevel).collect()
+}
+
+/// [`vector_bevel_art`] of `n`, itself or in the art of the group `own`, which made art of its own
+/// strokes ([`art_before_bevel`]). A group or layer `n` holds the art `made_of` an object.
+fn beveled(d: &Document, n: &Node, own: Option<NodeId>, made_of: ArtOf) -> Option<Node> {
     let at = n.appearance.effects.iter().rposition(|e| e.visible && e.id == VECTOR_BEVEL)?;
     let fx = &n.appearance.effects[at];
     let opts = VectorBevel::from_params(&fx.params);
@@ -205,34 +284,27 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
     let combines_facets = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || n.has_faces();
     let on_facets = |e: &Effect| e.visible && e.id != VECTOR_BEVEL && !crate::is_geometry(&e.id) && (combines_facets || e.goes_on_art());
     let after_non_geom: Vec<Effect> = n.appearance.effects[at + 1..].iter().filter(|e| on_facets(e)).cloned().collect();
-    let before_raster: Vec<Effect> = n.appearance.effects[..at].iter().filter(|e| e.visible && crate::is_raster(&e.id)).cloned().collect();
+    let mut before_raster: Vec<Effect> = n.appearance.effects[..at].iter().filter(|e| e.visible && crate::is_raster(&e.id)).cloned().collect();
     let combines_letters = n.combines_letters();
-    let mut base_node = n.clone();
+    let mut base_node = crate::adjust::rows_recolored(d, n).unwrap_or_else(|| n.clone());
     base_node.appearance.effects.retain(|e| combines_letters && !e.goes_on_art());
 
     let mut is_clip = false;
-    let mut children = Vec::new();
+    let children;
     if matches!(base_node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
-        if !before_refs.is_empty() {
-            crate::reshape::reshape_leaves(&mut base_node, &before_refs, &n.appearance.effects, Some(d));
-        }
-        let clipping = base_node.clipping_path_index();
-        if let NodeKind::Group { children: kids, clip } | NodeKind::Layer { children: kids, clip, .. } = &base_node.kind {
-            is_clip = *clip;
-            for (idx, kid) in kids.iter().enumerate() {
-                if Some(idx) == clipping || !kid.visible || kid.is_guide() {
-                    children.push(Arc::clone(kid));
-                    continue;
-                }
-                let mut sub = (**kid).clone();
-                sub.appearance.effects.push(fx.clone());
-                if let Some(art) = vector_bevel_art(d, &sub) {
-                    children.push(Arc::new(art));
-                } else {
-                    children.push(Arc::clone(kid));
-                }
+        let mut own = own;
+        if let Some(art) = art_before_bevel(d, n, at) {
+            before_raster.clone_from(&art.appearance.effects);
+            (base_node, own) = (art, Some(n.id));
+        } else {
+            // The original shapes of a Shaper group are not drawn.
+            crate::group::drop_shaper_sources(&mut base_node);
+            if !before_refs.is_empty() {
+                crate::reshape::reshape_leaves(&mut base_node, &before_refs, &n.appearance.effects, made_of, Some(d));
             }
         }
+        is_clip = base_node.clips();
+        children = beveled_members(d, &base_node, fx, own);
     } else {
         let before_geom: Vec<Effect> = before_refs.iter().map(|e| (*e).clone()).collect();
         match &base_node.kind {
@@ -276,7 +348,12 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
                     sub.appearance.effects.extend(before_geom);
                     sub.appearance.effects.push(fx.clone());
                     sub.appearance.effects.extend(after_refs.iter().map(|e| (*e).clone()));
-                    if let Some(mut art) = vector_bevel_art(d, &sub) {
+                    // The effects before the bevel measure the outlines of type with their inline graphics.
+                    let made_of = match ArtOf::object(&base_node) {
+                        ArtOf::Type => ArtOf::Object,
+                        of => of,
+                    };
+                    if let Some(mut art) = beveled(d, &sub, own, made_of) {
                         art.id = n.id;
                         art.opacity = n.opacity;
                         art.blend = n.blend;
@@ -309,7 +386,11 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
     g.name = n.name.clone();
     g.extras_mut().mask = n.extras().mask.clone();
     if !after_refs.is_empty() {
-        crate::reshape::reshape_leaves(&mut g, &after_refs, &n.appearance.effects, Some(d));
+        // The strokes over the facets are not measured, whatever the id of `n` is: they have the id 0. Of the
+        // outlines of type (`made_of` an object), a type path that the bevel leaves as it is counts with its
+        // stroke, so those are measured one group deeper.
+        let of = if made_of == ArtOf::Object { ArtOf::Members(1) } else { ArtOf::MEMBERS };
+        crate::reshape::reshape_leaves(&mut g, &after_refs, &n.appearance.effects, of, Some(d));
     }
     g.appearance.effects = before_raster.into_iter().chain(after_non_geom).collect();
     Some(g)
@@ -363,6 +444,20 @@ fn base_fill_paint(d: &Document, n: &Node) -> (Paint, Color) {
     }
 }
 
+/// The part of `outer` around `inner`, a path inset from it, and the rule that fills it. Outlines that
+/// cannot be combined are both kept in one even-odd path, which leaves the inside of `inner` empty.
+/// Empty for two equal outlines, as an outline too complex to inset gives.
+fn band_between(outer: &PathData, inner: &PathData) -> (PathData, FillRule) {
+    if outer == inner {
+        return (PathData::default(), FillRule::NonZero);
+    }
+    let band = craft_pathops::try_boolean(outer, FillRule::NonZero, inner, FillRule::NonZero, BoolOp::Difference, craft_pathops::DEFAULT_PRECISION);
+    band.map_or_else(
+        |_| (PathData::new(outer.subpaths.iter().chain(&inner.subpaths).cloned().collect()), FillRule::EvenOdd),
+        |band| (band, FillRule::NonZero),
+    )
+}
+
 /// Build the shaded bevel nodes (clipped facet rings + flat cap + stroke overlay) for `path`.
 fn build_bevel_nodes(source: &Node, path: &PathData, rule: FillRule, flat_paint: &Paint, base_color: Color, opts: &VectorBevel) -> Vec<Arc<Node>> {
     let profile = profile_points(opts.profile, opts.steps);
@@ -373,8 +468,11 @@ fn build_bevel_nodes(source: &Node, path: &PathData, rule: FillRule, flat_paint:
     // same-winding nested contours survive `offset_path` (which treats closed subpaths as NonZero).
     let region = if rule == FillRule::EvenOdd {
         let empty = PathData::new(vec![]);
-        let r = craft_pathops::boolean(path, FillRule::EvenOdd, &empty, FillRule::NonZero, BoolOp::Union);
-        if r.subpaths.is_empty() { path.clone() } else { r }
+        // A path that crosses itself too often to resolve is beveled as it is.
+        match craft_pathops::try_boolean(path, FillRule::EvenOdd, &empty, FillRule::NonZero, BoolOp::Union, craft_pathops::DEFAULT_PRECISION) {
+            Ok(r) if !r.subpaths.is_empty() => r,
+            _ => path.clone(),
+        }
     } else {
         path.clone()
     };
@@ -407,11 +505,7 @@ fn build_bevel_nodes(source: &Node, path: &PathData, rule: FillRule, flat_paint:
         let (d0, d1) = if opts.outside { (t0 * opts.size, t1 * opts.size) } else { (-t0 * opts.size, -t1 * opts.size) };
         let r0 = craft_pathops::offset_path(outline, d0, opts.join, 4.0);
         let r1 = craft_pathops::offset_path(outline, d1, opts.join, 4.0);
-        let band = if opts.outside {
-            craft_pathops::boolean(&r1, FillRule::NonZero, &r0, FillRule::NonZero, BoolOp::Difference)
-        } else {
-            craft_pathops::boolean(&r0, FillRule::NonZero, &r1, FillRule::NonZero, BoolOp::Difference)
-        };
+        let (band, band_rule) = if opts.outside { band_between(&r1, &r0) } else { band_between(&r0, &r1) };
         if band.subpaths.is_empty() {
             continue;
         }
@@ -420,7 +514,7 @@ fn build_bevel_nodes(source: &Node, path: &PathData, rule: FillRule, flat_paint:
         let slope = ((h1 - h0) / dt) * (opts.depth / 100.0) * if opts.outside { -1.0 } else { 1.0 };
         if slope.abs() < 1e-9 {
             // Flat plateau band: keep the object's original fill paint verbatim (CMYK/spot safe).
-            out.push(Arc::new(solid_paint_node(NodeId(0), band, FillRule::NonZero, flat_paint.clone())));
+            out.push(Arc::new(solid_paint_node(NodeId(0), band, band_rule, flat_paint.clone())));
             continue;
         }
         let band_lo = t0 * opts.size;
@@ -428,7 +522,7 @@ fn build_bevel_nodes(source: &Node, path: &PathData, rule: FillRule, flat_paint:
         let mut facets = Vec::new();
 
         // Fill the band with the flat paint as a safety backdrop against hairline anti-aliasing gaps.
-        facets.push(Arc::new(solid_paint_node(NodeId(0), band.clone(), FillRule::NonZero, flat_paint.clone())));
+        facets.push(Arc::new(solid_paint_node(NodeId(0), band.clone(), band_rule, flat_paint.clone())));
 
         for poly in &polys {
             let m = poly.verts.len();
@@ -463,7 +557,7 @@ fn build_bevel_nodes(source: &Node, path: &PathData, rule: FillRule, flat_paint:
             }
         }
 
-        let mut clip_node = Node::new(NodeId(0), NodeKind::Path { path: band, rule: FillRule::NonZero, live: None, clipping: true, guide: false });
+        let mut clip_node = Node::new(NodeId(0), NodeKind::Path { path: band, rule: band_rule, live: None, clipping: true, guide: false });
         clip_node.appearance = Appearance::default().into();
         let mut group_children = Vec::with_capacity(facets.len() + 1);
         group_children.push(Arc::new(clip_node));
@@ -982,6 +1076,28 @@ mod tests {
         n
     }
 
+    /// A band whose two outlines cross too often to combine keeps both of them, filled even-odd.
+    #[test]
+    fn a_band_between_outlines_too_complex_to_combine_keeps_both() {
+        // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+        let bars = |across: bool| {
+            let bar = |i: u32| {
+                let at = f64::from(i) * 0.5;
+                shapes::rectangle(if across { Rect::new(0.0, at, 550.0, at + 0.25) } else { Rect::new(at, 0.0, at + 0.25, 550.0) }).subpaths
+            };
+            PathData::new((0..1100).flat_map(bar).collect())
+        };
+        let (across, down) = (bars(true), bars(false));
+        let (band, rule) = band_between(&across, &down);
+        assert_eq!((band.subpaths.len(), rule), (across.subpaths.len() + down.subpaths.len(), FillRule::EvenOdd));
+        assert!(band_between(&band, &band).0.is_empty(), "nothing lies between equal outlines");
+
+        let square = |by: f64| shapes::rectangle(Rect::new(by, by, 100.0 - by, 100.0 - by));
+        let (band, rule) = band_between(&square(0.0), &square(10.0));
+        assert_eq!(rule, FillRule::NonZero);
+        assert!((craft_pathops::area(&band, rule) - 3600.0).abs() < 1e-6, "100 x 100 without 80 x 80");
+    }
+
     #[test]
     fn all_15_profiles_sample_in_unit_range() {
         assert_eq!(PROFILES.len(), 15);
@@ -1195,6 +1311,56 @@ mod tests {
         assert!(b.x0 <= 29.0 && b.y0 <= 29.0 && b.x1 >= 111.0 && b.y1 >= 111.0, "expected offset path expansion, got {b:?}");
     }
 
+    /// A Warp after the bevel is measured without the strokes over the facets, for a path and for a
+    /// group, with ids and with the id 0 that the steps of a blend have.
+    #[test]
+    fn an_effect_after_the_bevel_measures_a_blend_step_as_its_source() {
+        let doc = Document::new(400.0, 400.0);
+        let effects = |measured: bool| {
+            let warp = json!({"bend": 50, "version": 1, "strokeBounds": measured});
+            vec![
+                Effect { id: VECTOR_BEVEL.into(), params: json!({"profile": "flat", "direction": "inside", "size": 12.0}), visible: true },
+                Effect { id: "warp.arc".into(), params: warp, visible: true },
+            ]
+        };
+        let path = |id: u64| {
+            let paint = Appearance::basic(Paint::solid(Color::rgb8(60, 120, 200)), Paint::solid(Color::BLACK), 20.0);
+            Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), paint)
+        };
+        let group = |id: u64, member: u64| Node::group(NodeId(id), vec![Arc::new(path(member))]);
+        let bent = |mut n: Node, measured: bool| {
+            n.appearance.effects = effects(measured);
+            vector_bevel_art(&doc, &n).expect("a warped bevel").geometric_bounds().expect("bounds")
+        };
+        for (what, source, step) in [("path", path(1), path(0)), ("group", group(1, 2), group(0, 0))] {
+            let plain = bent(source.clone(), false);
+            assert_eq!([bent(source, true), bent(step, true)], [plain, plain], "{what}");
+        }
+    }
+
+    /// A Warp after the bevel measures the stroke of an open type path, which the bevel leaves as it is, for
+    /// type with an id and for type with the id 0 that the steps of a blend have.
+    #[test]
+    fn an_effect_after_the_bevel_measures_the_stroke_of_an_open_type_path() {
+        let doc = Document::new(400.0, 400.0);
+        // The outlines of type are pieces with its id.
+        let bent = |id: u64, measured: bool| {
+            let fill = Appearance::basic(Paint::solid(Color::rgb8(60, 120, 200)), Paint::None, 0.0);
+            let letter = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), fill);
+            let line = PathData::single(craft_geom::SubPath::polyline(&[Point::new(0.0, 120.0), Point::new(100.0, 120.0)], false));
+            let line = Node::path(NodeId(id), line, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0));
+            let mut outlines = Node::group(NodeId(id), vec![Arc::new(line), Arc::new(letter)]);
+            let bevel = json!({"profile": "flat", "direction": "inside", "size": 12.0});
+            let warp = json!({"bend": 50, "version": 1, "strokeBounds": measured});
+            outlines.appearance.effects.push(Effect { id: VECTOR_BEVEL.into(), params: bevel, visible: true });
+            outlines.appearance.effects.push(Effect { id: "warp.arc".into(), params: warp, visible: true });
+            let art = beveled(&doc, &outlines, None, ArtOf::Object).expect("a warped bevel");
+            art.geometric_bounds().expect("bounds")
+        };
+        assert_eq!(bent(20, true), bent(0, true));
+        assert_ne!(bent(20, true), bent(20, false), "the stroke of the path counts");
+    }
+
     #[test]
     fn clipped_group_before_geom_transforms_clip_and_keeps_hidden_child() {
         let doc = Document::new(400.0, 400.0);
@@ -1278,6 +1444,188 @@ mod tests {
         group.appearance.effects.push(add.clone());
         assert!(vector_bevel_art(&doc, &path).expect("beveled path").appearance.effects.is_empty());
         assert_eq!(vector_bevel_art(&doc, &group).expect("beveled group").appearance.effects, [add]);
+    }
+
+    /// The group `id` with `effects`, of two squares of 100 pt whose left edges are at `x`.
+    fn squares(id: u64, x: [f64; 2], effects: Vec<Effect>) -> Node {
+        let square = |(i, x): (u64, f64)| {
+            let paint = Appearance::basic(Paint::solid(Color::rgb8(110, 120, 230)), Paint::None, 0.0);
+            Arc::new(Node::path(NodeId(id + i), shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0)), paint))
+        };
+        let mut group = Node::group(NodeId(id), vec![square((1, x[0])), square((2, x[1]))]);
+        group.appearance.effects = effects;
+        group
+    }
+
+    fn fx(id: &str, params: Value) -> Effect {
+        Effect { id: id.into(), params, visible: true }
+    }
+
+    /// The left and right edges of the bevel of `n`.
+    fn beveled_span(n: &Node) -> [i64; 2] {
+        let bounds = vector_bevel_art(&Document::new(400.0, 200.0), n).expect("a bevel").visual_bounds().expect("bounds");
+        [bounds.x0.round() as i64, bounds.x1.round() as i64]
+    }
+
+    /// A Pathfinder effect listed before the bevel combines the members of the group before they get
+    /// facets, in a group inside the beveled one too, and one listed after it stays on the facets.
+    #[test]
+    fn a_pathfinder_effect_before_the_bevel_combines_the_members_first() {
+        let bevel = || fx(VECTOR_BEVEL, json!({"size": 8.0}));
+        let intersect = || fx("pathfinder.intersect", json!({}));
+        let overlap = [0.0, 60.0];
+        assert_eq!(beveled_span(&squares(10, overlap, vec![bevel()])), [0, 160]);
+        assert_eq!(beveled_span(&squares(10, overlap, vec![intersect(), bevel()])), [60, 100]);
+        let moved = fx("distort.transform", json!({"moveH": 100.0}));
+        assert_eq!(beveled_span(&squares(10, overlap, vec![intersect(), moved, bevel()])), [160, 200]);
+
+        let mut outer = Node::group(NodeId(20), vec![Arc::new(squares(10, overlap, vec![intersect()]))]);
+        outer.appearance.effects.push(bevel());
+        assert_eq!(beveled_span(&outer), [60, 100]);
+
+        let after = squares(10, overlap, vec![bevel(), intersect()]);
+        assert_eq!(beveled_span(&after), [0, 160]);
+        assert_eq!(vector_bevel_art(&Document::new(400.0, 200.0), &after).expect("a bevel").appearance.effects, [intersect()]);
+    }
+
+    /// The shape modes of a compound shape combine its members before they get facets.
+    #[test]
+    fn the_members_of_a_compound_shape_combine_before_the_bevel() {
+        let mut shape = squares(10, [0.0, 60.0], vec![fx(VECTOR_BEVEL, json!({"size": 8.0}))]);
+        shape.appearance.items = Appearance::basic(Paint::solid(Color::rgb8(210, 30, 30)), Paint::None, 0.0).items;
+        shape.extras_mut().compound_shape = true;
+        assert_eq!(beveled_span(&shape), [0, 160]);
+        Arc::make_mut(&mut shape.children_mut().unwrap()[1]).extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+        assert_eq!(beveled_span(&shape), [0, 60]);
+    }
+
+    /// The own stroke of a beveled group keeps its geometry and raster effects on each of its paths.
+    #[test]
+    fn the_own_stroke_of_a_beveled_group_keeps_its_effects() {
+        let mut group = squares(10, [0.0, 120.0], vec![fx(VECTOR_BEVEL, json!({"size": 8.0}))]);
+        let black = Paint::solid(Color::BLACK);
+        let effects = vec![fx("path.offsetPath", json!({"offset": 10.0})), fx("blur.gaussian", json!({"radius": 3.0}))];
+        group.appearance.items = Appearance::basic(Paint::None, black.clone(), 4.0).items;
+        for item in group.appearance.items.iter_mut().filter(|i| !i.is_fill()) {
+            item.effects_mut().clone_from(&effects);
+        }
+        let art = vector_bevel_art(&Document::new(400.0, 200.0), &group).expect("a bevel");
+        let mut kept = vec![];
+        art.walk(&mut |n| {
+            if n.path_data().is_some() {
+                kept.extend(n.appearance.items.iter().filter(|i| !i.is_fill() && *i.paint() == black).map(|i| i.effects().clone()));
+            }
+        });
+        assert_eq!(kept, [effects.clone(), effects]);
+    }
+
+    /// The own fill of a beveled group gets facets, and its own stroke stays a stroke over them.
+    #[test]
+    fn the_own_fill_and_stroke_of_a_beveled_group_are_drawn() {
+        let mut group = squares(10, [0.0, 120.0], vec![fx(VECTOR_BEVEL, json!({"profile": "flatTopFrame", "size": 8.0}))]);
+        let (red, black) = (Paint::solid(Color::rgb8(210, 30, 30)), Paint::solid(Color::BLACK));
+        group.appearance.items = Appearance::basic(red.clone(), black.clone(), 4.0).items;
+        let art = vector_bevel_art(&Document::new(400.0, 200.0), &group).expect("a bevel");
+        let (mut fills, mut strokes) = (vec![], vec![]);
+        art.walk(&mut |n| {
+            if n.path_data().is_some() {
+                fills.push(n.appearance.fill_paint());
+                let width = n.geometric_bounds().map(|b| b.width().round());
+                let stroke = n.appearance.stroke().filter(|s| !s.paint.is_none());
+                strokes.extend(stroke.map(|s| (s.paint.clone(), n.appearance.fill_paint(), width)));
+            }
+        });
+        assert!(fills.contains(&red), "flat faces in the fill of the group");
+        let square = (black, Paint::None, Some(100.0));
+        assert_eq!(strokes, [square.clone(), square]);
+
+        group.appearance.items[0].effects_mut().push(fx("path.offsetPath", json!({"offset": 10.0})));
+        assert_eq!(beveled_span(&group), [-10, 230], "the facets of the fill go by its own effect");
+        // Copies that a Transform effect of the fill makes with its strokes and effects are paths of their own.
+        *group.appearance.items[0].effects_mut() = vec![fx("distort.transform", json!({"moveH": 300.0, "copies": 1, "strokes": true}))];
+        assert_eq!(beveled_span(&group)[1], 520, "the facets reach the right edge of the fill copy");
+    }
+
+    /// The opacity, blend mode and raster effects of the own fill of a group go on its facets.
+    #[test]
+    fn the_facets_of_an_own_fill_keep_its_transparency() {
+        let mut group = squares(10, [0.0, 120.0], vec![fx(VECTOR_BEVEL, json!({"size": 8.0}))]);
+        group.children_mut().unwrap().truncate(1);
+        let blur = fx("blur.gaussian", json!({"radius": 3.0}));
+        let mut fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(210, 30, 30))));
+        fill.effects_mut().push(blur.clone());
+        if let AppearanceItem::Fill(f) = &mut fill {
+            (f.opacity, f.blend) = (0.5, BlendMode::Multiply);
+        }
+        group.appearance.items = vec![fill];
+        let art = vector_bevel_art(&Document::new(400.0, 200.0), &group).expect("a bevel");
+        let facets = art.children().and_then(|kids| kids.last()).expect("the facets of the fill");
+        assert_eq!((facets.opacity, facets.blend), (0.5, BlendMode::Multiply));
+        assert_eq!(facets.appearance.effects, [blur]);
+    }
+
+    #[test]
+    fn each_blurred_transform_copy_keeps_its_member_strokes_after_beveling() {
+        let mut group = squares(
+            10,
+            [0.0, 120.0],
+            vec![
+                fx("blur.gaussian", json!({"radius": 3.0})),
+                fx("distort.transform", json!({"moveH": 240.0, "copies": 1})),
+                fx(VECTOR_BEVEL, json!({"size": 8.0})),
+            ],
+        );
+        group.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(210, 30, 30))))];
+        let stroke = Paint::solid(Color::BLACK);
+        let members = group.children_mut().unwrap();
+        let member_count = members.len();
+        for member in members {
+            let fill = member.appearance.fill_paint();
+            Arc::make_mut(member).appearance = Appearance::basic(fill, stroke.clone(), 4.0).into();
+        }
+        let art = vector_bevel_art(&Document::new(500.0, 200.0), &group).expect("a bevel");
+        let copies = art.children().expect("the original and its copy");
+        assert_eq!(copies.len(), 2);
+        for copy in copies {
+            let mut strokes = 0;
+            copy.walk(&mut |n| {
+                if n.path_data().is_some() && n.appearance.stroke().is_some_and(|s| s.visible && s.paint == stroke) {
+                    strokes += 1;
+                }
+            });
+            assert_eq!(strokes, member_count);
+        }
+    }
+
+    /// The original shapes of a Shaper group, its first member, get no facets.
+    #[test]
+    fn the_original_shapes_of_a_shaper_group_get_no_facets() {
+        let mut group = squares(10, [300.0, 0.0], vec![fx(VECTOR_BEVEL, json!({"size": 8.0}))]);
+        group.extras_mut().shaper = Some(Box::default());
+        assert_eq!(beveled_span(&group), [0, 100]);
+    }
+
+    /// The fill and the stroke of a letter that another one crosses are beveled from one path.
+    #[test]
+    fn stroked_type_is_beveled_from_one_path() {
+        let style = vectorcraft_doc::CharStyle {
+            size: 100.0,
+            fill: Paint::solid(Color::BLACK),
+            stroke: Paint::solid(Color::rgb8(210, 30, 30)),
+            stroke_width: 4.0,
+            ..Default::default()
+        };
+        let text = vectorcraft_text::test_fonts::crossed_type(Point::ZERO, false, style).unwrap();
+        let mut n = Node::new(NodeId(30), NodeKind::Text(Box::new(text)));
+        n.appearance.effects.push(fx(VECTOR_BEVEL, json!({"size": 2.0})));
+        let doc = Document::new(200.0, 200.0);
+        assert_eq!(vector_bevel_art(&doc, &n).expect("a bevel").children().map(Vec::len), Some(1));
+        let bevel = n.appearance.effects.clone();
+        n.appearance.effects.clear();
+        let mut group = Node::group(NodeId(31), vec![Arc::new(n)]);
+        group.appearance.effects = bevel;
+        let art = vector_bevel_art(&doc, &group).expect("a bevel");
+        assert_eq!(art.children().and_then(|kids| kids[0].children()).map(Vec::len), Some(1));
     }
 
     #[test]

@@ -129,6 +129,102 @@ mod tests {
         assert_eq!((pa["detail"].as_f64(), pb["detail"].as_f64()), (Some(3.0), Some(8.0)), "each keeps its untouched value");
     }
 
+    /// The `onArt` that the first effect of `node` stores.
+    fn on_art(app: &VectorcraftApp, node: u64) -> Option<bool> {
+        params(app, node).get("onArt").and_then(Value::as_bool)
+    }
+
+    /// What the open dialog's Apply to Fills and Strokes box shows; none without the box.
+    fn on_art_box(app: &VectorcraftApp) -> Option<bool> {
+        fields(app, id(app)).bool("onArt")
+    }
+
+    /// The dialog of a new Scribble or Convert to Shape has the Apply to Fills and Strokes box, on, for a path. OK
+    /// applies the effect with the option as the box shows it. The dialog of Last Effect opens with the option that
+    /// was applied.
+    #[test]
+    fn a_new_effects_dialog_has_the_on_art_box_where_the_target_takes_it() {
+        for effect in ["stylize.scribble", "convertToShape.ellipse"] {
+            let mut app = app();
+            let on = rect(&mut app, 10);
+            app.run("effect.dialog", json!({"effect": effect})).unwrap();
+            assert_eq!(on_art_box(&app), Some(true), "{effect}");
+            ok(&mut app);
+            assert_eq!(on_art(&app, on), Some(true), "{effect}");
+
+            let off = rect(&mut app, 80);
+            app.run("effect.dialog", json!({"effect": effect})).unwrap();
+            set(&mut app, "onArt", json!(false));
+            ok(&mut app);
+            assert_eq!(on_art(&app, off), Some(false), "{effect}");
+
+            let again = rect(&mut app, 120);
+            app.run("effect.last", json!({})).unwrap();
+            assert_eq!(on_art_box(&app), Some(false), "{effect}");
+            set(&mut app, "onArt", json!(true));
+            ok(&mut app);
+            assert_eq!(on_art(&app, again), Some(true), "{effect}");
+        }
+    }
+
+    /// With a path and a group selected, the dialog of a new effect has no Apply to Fills and Strokes box. The path's
+    /// effect has the option on from the Effect menu, and as it was last applied from Last Effect.
+    #[test]
+    fn a_new_effects_dialog_for_a_path_and_a_group_has_no_on_art_box() {
+        let effect = "stylize.scribble";
+        for (command, last, want) in [
+            ("effect.dialog", json!({"onArt": false}), true),
+            ("effect.last", json!({"onArt": false}), false),
+            ("effect.last", json!({"onArt": true}), true),
+        ] {
+            let mut app = app();
+            let (path, member) = (rect(&mut app, 10), rect(&mut app, 80));
+            let group = app.run("object.group", json!({"ids": [member]})).unwrap()["id"].as_u64().unwrap();
+            app.run("select.set", json!({"ids": [path, group]})).unwrap();
+            app.last_effect = Some((effect.into(), last.clone()));
+            app.run(command, json!({"effect": effect})).unwrap();
+            assert_eq!(on_art_box(&app), None, "{command} {last}");
+            ok(&mut app);
+            assert_eq!(on_art(&app, path), Some(want), "{command} {last}");
+            assert_ne!(on_art(&app, group), Some(true), "{command} {last}");
+        }
+    }
+
+    /// The dialog of an applied effect shows the option off when the effect is saved without it, and OK changes that
+    /// value alone. It has no box for a path and a group that share the effect, or for two paths that differ in the
+    /// option.
+    #[test]
+    fn an_applied_effects_dialog_edits_its_on_art() {
+        let effect = "convertToShape.ellipse";
+        let mut app = app();
+        let (a, b, member) = (rect(&mut app, 10), rect(&mut app, 80), rect(&mut app, 140));
+        let group = app.run("object.group", json!({"ids": [member]})).unwrap()["id"].as_u64().unwrap();
+        app.run("effect.apply", json!({"ids": [a, b, group], "effect": effect, "item": null, "defaultOnArt": false})).unwrap();
+        let before = params(&app, a);
+        let edit = |app: &mut VectorcraftApp, ids: Value| {
+            app.run("select.set", json!({"ids": ids})).unwrap();
+            app.run("effect.dialog", json!({"effect": effect, "index": 0, "item": null, "aligned": true})).unwrap();
+        };
+        edit(&mut app, json!([a]));
+        assert_eq!(on_art_box(&app), Some(false));
+        set(&mut app, "onArt", json!(true));
+        ok(&mut app);
+        let mut want = before;
+        want["onArt"] = json!(true);
+        assert_eq!(params(&app, a), want);
+
+        for ids in [json!([b, group]), json!([a, b])] {
+            edit(&mut app, ids.clone());
+            assert_eq!(on_art_box(&app), None, "{ids}");
+        }
+        // OK of the dialog without the box keeps each path's own option.
+        set(&mut app, "extraW", json!(5));
+        ok(&mut app);
+        for (path, option) in [(a, Some(true)), (b, None)] {
+            assert_eq!((params(&app, path)["extraW"].as_f64(), on_art(&app, path)), (Some(5.0), option));
+        }
+    }
+
     /// Chooses `effect` as the Effect menu does, with nothing but the effect's ID, and answers Edit to the question.
     fn edit_from_the_menu(app: &mut VectorcraftApp, effect: &str) {
         assert_eq!(app.run("effect.dialog", json!({"effect": effect})).unwrap(), json!({"pending": "effectExists"}));

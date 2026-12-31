@@ -275,6 +275,17 @@ pub(super) fn link_target<'a, 'i>(u: XNode<'a, 'i>, ids: &HashMap<&'a str, XNode
     ids.get(shown_id(u)?).copied()
 }
 
+/// Each id of `xml` with the first element that has it ([`link_target`]).
+pub(super) fn first_ids<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> HashMap<&'a str, XNode<'a, 'i>> {
+    let mut ids = HashMap::new();
+    for n in xml.descendants() {
+        if let Some(id) = n.attribute("id") {
+            ids.entry(id).or_insert(n);
+        }
+    }
+    ids
+}
+
 #[cfg(test)]
 thread_local! {
     /// The selector tests the last measurement on this thread made as usvg matches the style

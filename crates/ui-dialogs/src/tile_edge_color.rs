@@ -6,6 +6,7 @@
 
 use serde_json::{Map, Value, json};
 use vectorcraft_color::Color;
+use vectorcraft_color::value::hex_with_alpha;
 use vectorcraft_doc::LAYER_COLORS;
 
 use super::option_form::{self, OptionSpec};
@@ -40,27 +41,17 @@ fn run(app: &mut VectorcraftApp, values: &Map<String, Value>, _: &Value) -> Resu
     app.run("prefs.set", json!({ "key": "patternTileEdgeColor", "value": hex }))
 }
 
-/// `color` (a preset's name or a hex colour) as a colour.
+/// `color` (a preset's name or a hex colour) as a colour. `None` for a hex color with an alpha part
+/// (`#rrggbbaa` or `#rgba`).
 pub(crate) fn resolve(color: &str) -> Option<Color> {
     match LAYER_COLORS.iter().find(|(name, _)| name.eq_ignore_ascii_case(color.trim())) {
         Some((_, [r, g, b])) => Some(Color::rgb8(*r, *g, *b)),
+        None if hex_with_alpha(color) => None,
         None => Color::from_hex(color),
     }
 }
 
-/// Whether `color` is an 8-digit hex color, `#rrggbbaa` (with or without `#`).
-pub(crate) fn has_alpha(color: &str) -> bool {
-    let color = color.trim();
-    let digits = color.strip_prefix('#').unwrap_or(color);
-    digits.len() == 8 && digits.chars().all(|c| c.is_ascii_hexdigit())
-}
-
-/// `color` as [`resolve`] reads it, or an error naming the forms it takes. A hex color with an
-/// alpha part (`#rrggbbaa` or `#rgba`) is an error.
+/// `color` as [`resolve`] reads it, or an error naming the forms it takes.
 pub(crate) fn checked(color: &str) -> Result<Color, String> {
-    let refused = || format!("`{color}` is not a colour (#rrggbb or a preset name)");
-    if has_alpha(color) {
-        return Err(refused());
-    }
-    resolve(color).ok_or_else(refused)
+    resolve(color).ok_or_else(|| format!("`{color}` is not a colour (#rrggbb or a preset name)"))
 }

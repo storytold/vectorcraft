@@ -503,10 +503,11 @@ fn document_target(app: &VectorcraftApp) -> Option<(u64, u64, u64, u64)> {
     app.session.active().map(|st| (st.uid, st.reverts, st.history_restores, st.rollbacks))
 }
 
-/// The target of X, Y, W and H, and of the Path Length panel's field, includes the document, selected objects,
-/// anchors, segments, ruler guides, the selected symbol part or Objects on Path member, and selected type paths.
+/// The target of the fields that show and set a value of the selection, such as X, Y, W and H, Path Length, the Anchor
+/// Inspector's fields and Fold Angle. It includes the document, selected objects, anchors, segments, ruler guides, the
+/// selected symbol part or Objects on Path member, and selected type paths.
 /// The cache uses the active document's ID and revision.
-pub(super) fn selection_target(app: &mut VectorcraftApp) -> IdSalt {
+pub(crate) fn selection_target(app: &mut VectorcraftApp) -> IdSalt {
     let Some(st) = app.session.active() else { return IdSalt::new(None::<()>) };
     let key = (st.uid, st.revision);
     if let Some((k, target)) = app.ui.transform_panel.selection_edit_target
@@ -741,7 +742,7 @@ pub(super) fn end_interrupted_rotate_preview(app: &mut VectorcraftApp, ui: &Ui) 
 /// The plain field of [`rotate_field`] without its edits, for measuring a row.
 pub(crate) fn rotate_field_shape(app: &mut VectorcraftApp, ui: &mut Ui) {
     let angle = app.selection_angle();
-    angle_field(ui, tl!("Rotate"), Some("rotate-ccw"), Some(angle), -360.0..=f64::INFINITY, &[], None);
+    angle_field(ui, tl!("Rotate"), Some("dc-angle"), Some(angle), -360.0..=f64::INFINITY, &[], None);
 }
 
 /// Rotate: the angle the selected objects keep ([`VectorcraftApp::selection_angle`]), at which their bounding box
@@ -754,7 +755,7 @@ pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64
     let revision = app.session.active().map(|st| (st.uid, st.revision));
     let target = app.ui.transform_panel.rotate_edit_target.filter(|target| Some(target.revision) == revision).map(|target| target.key).or(revision);
     let shown = measured.then_some(angle);
-    let Some(out) = angle_field(ui, tl!("Rotate"), Some("rotate-ccw"), shown, -360.0..=f64::INFINITY, presets, target) else {
+    let Some(out) = angle_field(ui, tl!("Rotate"), Some("dc-angle"), shown, -360.0..=f64::INFINITY, presets, target) else {
         return false;
     };
     use craft::ui::runtime::focus::{self, FocusTarget};
@@ -887,14 +888,14 @@ pub(crate) fn selected_guides(app: &VectorcraftApp) -> Option<(Option<f64>, Opti
 
 /// The selected ruler guides' view of the panel (#1597), also the Properties panel's Transform
 /// section for them: X moves the vertical ones and Y the horizontal ones, together, and Rotate
-/// turns them ([`guide_rotate_field`]).
+/// turns them ([`guide_rotate_field`]). X and Y drop an unfinished value when the selection changes.
 pub(crate) fn guide_fields(app: &mut VectorcraftApp, ui: &mut Ui, (x, y): (Option<f64>, Option<f64>)) {
-    let lengths = general_lengths(app);
+    let (lengths, target) = (general_lengths(app), selection_target(app));
     let origin = app.ruler_origin();
     for (label, pos, zero, vertical) in [("X", x, origin.x, true), ("Y", y, origin.y, false)] {
         let edit = Field::new(tl!(label))
             .enabled(pos.is_some())
-            .show(ui, |ui, _| NumberField::length(tl!(label), Bind::given(pos.map(|p| p - zero)), lengths).show(ui).edit)
+            .show(ui, |ui, _| NumberField::length(tl!(label), Bind::given(pos.map(|p| p - zero)), lengths).edit_target(target).show(ui).edit)
             .inner;
         let Some(edit) = edit else { continue };
         apply_edits(app, &edit, EditPath::Scope, |app, v, _| {
@@ -958,7 +959,7 @@ fn guide_rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, absolute: bool) {
     let field = if absolute {
         field
     } else {
-        field.side(SideLabel::new().tooltip(tl!(label)).scrub(true).kind(LabelKind::Glyph(GlyphLabel::icon(IconId::new("rotate-ccw")))))
+        field.side(SideLabel::new().tooltip(tl!(label)).scrub(true).kind(LabelKind::Glyph(GlyphLabel::icon(IconId::new("dc-angle")))))
     };
     let out = field
         .show(ui, |ui, _| {
@@ -1000,13 +1001,11 @@ fn guide_rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, absolute: bool) {
     }
 }
 
-/// The icon of a button that mirrors left to right on the page. Lucide's flip icons are named for
-/// their mirror line, so this is `flip-vertical-2`, which draws a vertical line.
-pub(crate) const FLIP_LEFT_RIGHT_ICON: &str = "flip-vertical-2";
+/// The icon of a button that mirrors left to right on the page, with a vertical mirror line.
+pub(crate) const FLIP_LEFT_RIGHT_ICON: &str = "dc-flip-left-right";
 
-/// The icon of a button that mirrors top to bottom on the page: `flip-horizontal-2`, which draws a
-/// horizontal mirror line.
-pub(crate) const FLIP_TOP_BOTTOM_ICON: &str = "flip-horizontal-2";
+/// The icon of a button that mirrors top to bottom on the page, with a horizontal mirror line.
+pub(crate) const FLIP_TOP_BOTTOM_ICON: &str = "dc-flip-top-bottom";
 
 /// Whether axes turned by `degrees` lie nearer a quarter turn than upright, so that each one runs
 /// nearer the other page axis.

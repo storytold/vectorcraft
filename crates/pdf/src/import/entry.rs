@@ -111,10 +111,10 @@ pub(super) const SPAN_OUTLINES_OVER_LETTERS: &str = "some text with replacement 
 pub(crate) const SPAN_LETTERS_SHOW_BELOW: &str = "some see-through letters of text with replacement text are drawn over letters at the same place: \
      they show the letters below them, which they replace in the file";
 
-/// Warning: the import's objects and memory left no room for the knockout group of filled type and a see-through stroke
-/// that replaces the fill in the file ([`crate::import_lines`]).
+/// Warning: the import's objects and memory left no room for the knockout group of type and see-through type
+/// over it, such as a stroke over its fill, that replaces it in the file ([`crate::import_lines`]).
 pub(crate) const TYPE_STROKES_SHOW_FILLS: &str = "the file draws more objects than can be imported: \
-     some see-through strokes of type show the fill below them, which they replace in the file";
+     some see-through type shows the type below it, which it replaces in the file";
 
 /// Warning: where glyphs in text with replacement text overlap, their strokes at another opacity than the
 /// fills are over the fills of all of them, and strokes show through each other between type objects only
@@ -918,6 +918,8 @@ fn read_pages(
     // The page's art can come in beside art of the editing data, in the profile that has.
     let in_profile = opts.placed || any_picked(crate::pages::has_editing_data);
     b.colors.rgb_apart = in_profile;
+    b.colors.picked = Some(picked.clone());
+    b.colors.all_layers = all_on;
     let cache = InterpreterCache::new();
     let mut x = 0.0;
     // Where the next page's art may begin (a `.ai` page's art reaches past its artboard).
@@ -929,6 +931,8 @@ fn read_pages(
     let mut group_art: HashMap<usize, Vec<Arc<Node>>> = HashMap::new();
     let mut nesting = Nesting::new();
     let mut turns = Turns::default();
+    // The empty layers of the pages of a `.ai` that draw nothing.
+    let mut blank_pages = HashSet::new();
     let mut bounding_source = None;
     let mut first_trim_transform = Affine::IDENTITY;
     // The top-level groups in the order the pages mark them, bottom first.
@@ -1084,7 +1088,11 @@ fn read_pages(
             layer
         };
         if parts.is_empty() {
-            slots.push(Slot::Page(Box::new(page_layer(&mut b, vec![], true))));
+            let layer = page_layer(&mut b, vec![], true);
+            if ai {
+                blank_pages.insert(layer.id);
+            }
+            slots.push(Slot::Page(Box::new(layer)));
         }
         let mut page_layers = vec![];
         for (key, art) in parts {
@@ -1162,6 +1170,11 @@ fn read_pages(
             b.outlined_lines = outlined_lines;
         }
         doc.layers.push(Arc::new(layer));
+    }
+    // The layers of a `.ai` are the editor's: a blank page adds none to them. Without them each page has its
+    // own.
+    if route && doc.layers.iter().any(|l| !blank_pages.contains(&l.id)) {
+        doc.layers.retain(|l| !blank_pages.contains(&l.id));
     }
     if full {
         b.warn(TYPE_STROKES_SHOW_FILLS);
@@ -1427,7 +1440,7 @@ fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<
         // What the page's lines of type were is told where their glyphs are (the outlines
         // stroked on them are looked for there), so that moves with them.
         for (_, facts) in b.lines.iter_mut().filter(|(id, _)| id.0 >= first_id) {
-            for ink in &mut facts.ink {
+            for ink in facts.ink.iter_mut().chain(&mut facts.undrawn_ink) {
                 *ink = *ink + kurbo::Vec2::new(dx, 0.0);
             }
             for ink in &mut facts.ink_turned {

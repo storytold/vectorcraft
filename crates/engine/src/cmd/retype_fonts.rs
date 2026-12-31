@@ -20,7 +20,7 @@ use std::sync::Arc;
 use kurbo::{BezPath, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_text::retype::{GlyphMatch, RetypeIndex, Script, is_plain, shape_key};
+use vectorcraft_text::retype::{GlyphMatch, MAX_FACES, RetypeIndex, Script, is_plain, shape_key};
 use vectorcraft_text::{FontDb, FontFace};
 
 use super::super::{CommandSpec, Result, Session, bad, cmd};
@@ -387,12 +387,62 @@ fn remove_near_hits(ranked: &mut Vec<Ranked>, exact: &HashSet<usize>) {
 /// still count for ranking because a shape's paint doesn't change its glyph. The letters in an image's
 /// other ink are left out: [`inks::read`] matches them.
 pub(super) fn rank_paths(pieces: &[Piece]) -> (Vec<&BezPath>, Vec<&BezPath>) {
+    rank_paths_in(pieces, None)
+}
+
+/// [`rank_paths`] of the pieces centered in `area`, when one is given.
+pub(super) fn rank_paths_in(pieces: &[Piece], area: Option<Rect>) -> (Vec<&BezPath>, Vec<&BezPath>) {
     let (mut shapes, mut letters) = (Vec::new(), Vec::new());
-    for pc in pieces.iter().filter(|pc| pc.other.is_none()) {
+    for pc in pieces.iter().filter(|pc| pc.other.is_none() && inks::is_centered_in(pc, area)) {
         let target = if pc.image.is_some() { &mut letters } else { &mut shapes };
         target.push(&pc.path);
     }
     (shapes, letters)
+}
+
+/// Reads the pieces from number `inside` on, which lie across the edge of the area, as touching or united
+/// letters in the fonts `faces`, and whether a limit left some unread. `fitted` has the fonts that the pieces
+/// before them fit whole, and takes those of the others: one that is a letter by itself is not cut. The
+/// comparisons and the cuts have limits of their own, so they take nothing from the pieces in the area.
+fn read_across(
+    db: &FontDb,
+    d: &Document,
+    pieces: &[Piece],
+    inside: usize,
+    faces: &[Arc<FontFace>],
+    script: Option<Script>,
+    fitted: &mut [super::touching::Fitted],
+) -> Result<(Vec<super::touching::Touching>, bool)> {
+    use super::touching;
+    let tolerance = super::image::DEFAULT_TOLERANCE;
+    let across = pieces.get(inside..).unwrap_or_default();
+    let (false, Some(first)) = (across.is_empty(), faces.first()) else { return Ok((vec![], false)) };
+    let wanted: BTreeSet<u64> = across.iter().filter_map(|pc| shape_key(&pc.path)).collect();
+    let (_, near) = super::lookup_keys(across.iter().filter(|pc| pc.image.is_some()).map(|pc| (&pc.path, &[][..])), tolerance);
+    let mut limited = false;
+    for set in faces.chunks(MAX_FACES) {
+        let index = RetypeIndex::build_near_in(db, set.iter().cloned(), &wanted, &near, script).with_near_work(super::near_work());
+        for (pc, fit) in across.iter().zip(fitted.iter_mut().skip(inside)) {
+            vectorcraft_doc::cancel::check()?;
+            let matches = if pc.image.is_some() { super::traced_candidates(&[&index], &pc.path, tolerance) } else { index.all_matches(&pc.path) };
+            fit.extend(touching::fitted(&[matches]));
+        }
+        limited |= !near.is_empty() && super::is_spent(&index);
+    }
+    // The pieces in the area are read apart from these. A fit that is no letter keeps them whole here and
+    // gives no font.
+    let mut held = fitted.to_vec();
+    for fit in held.iter_mut().take(inside).filter(|fit| fit.is_empty()) {
+        fit.push(touching::FaceFit { face: first.clone(), residual: 0.0, character: false });
+    }
+    let search = touching::Search { db, d, pieces, fitted: &held, script, tolerance };
+    let mut room = touching::Room::new(0);
+    let (mut read, left) = touching::read(&search, &mut room, || faces.to_vec())?;
+    limited |= left;
+    let united = touching::Search { tolerance: super::united::TOLERANCE, ..search };
+    let (united, left) = super::united::read(&united, &mut room, true, || faces.to_vec())?;
+    read.extend(united.into_iter().filter_map(super::united::United::into_touching));
+    Ok((read, limited || left))
 }
 
 /// The pieces compared and the fonts that match them.
@@ -401,8 +451,8 @@ pub(super) struct RankedPieces {
     /// Which of the pieces given, from 0 in paint order, each one is, or, for letters that touch in an
     /// image or are united in an outline, is a letter of.
     pub(super) from: Vec<usize>,
-    /// Which of the pieces given are read as letters that all lie outside the area: none of `pieces` is from
-    /// them. Those in an image's other ink are not listed.
+    /// Which of the pieces given that are centered in the area are read as letters that all lie outside it:
+    /// none of `pieces` is from them. Those in an image's other ink are not listed.
     pub(super) outside: Vec<usize>,
     /// The fonts, unranked.
     pub(super) ranked: Vec<Ranked>,
@@ -414,8 +464,9 @@ pub(super) struct RankedPieces {
 /// [`rank_fonts`] of the [`listed_faces`] for `pieces`, a part of an image that matches nothing read as
 /// letters that touch ([`super::touching`]) and an outline that matches nothing as united letters
 /// ([`super::united`]) where it can be. An exact match to a glyph's outside replaces all near hits for
-/// that shape. `pieces` are what [`listed_pieces`] gives. With an `area`, only split letters centered in
-/// it are ranked. A cancel stops it between the parts it reads.
+/// that shape. `pieces` are what [`listed_pieces`] gives. With an `area`, only shapes and split letters
+/// centered in it are ranked; the shapes across its edge are compared to find such letters. A cancel stops
+/// it between the parts it reads.
 pub(super) fn rank_pieces(
     db: &FontDb,
     d: &Document,
@@ -431,7 +482,9 @@ pub(super) fn rank_pieces(
     numbers.sort_by_key(|i| pieces.get(*i).is_some_and(|pc| pc.other.is_some()));
     let (pieces, others) = inks::split(pieces);
     let count = pieces.len();
-    let (shapes, letters) = rank_paths(&pieces);
+    // Those that lie across the edge of the area come after those centered in it.
+    let inside = pieces.iter().filter(|pc| inks::is_centered_in(pc, area)).count();
+    let (shapes, letters) = rank_paths_in(&pieces, area);
     let (mut ranked, installed, near, spent) = rank_fonts_within(db, faces.clone(), &shapes, &letters, script, search_installed, handed)?;
     vectorcraft_doc::cancel::check()?;
     // Stroked letters may be the outside of a glyph of the loaded fonts.
@@ -455,20 +508,31 @@ pub(super) fn rank_pieces(
             }
         }
     }
-    let search = super::touching::Search { db, d, pieces: &pieces, fitted: &fitted, script, tolerance: super::image::DEFAULT_TOLERANCE };
     // The fonts found for the outlined shapes are compared with an image's letters too.
     let compared = || -> Vec<Arc<FontFace>> {
         let found = installed.faces.iter().filter(|f| !faces.iter().any(|k| k.id() == f.id())).cloned();
         faces.iter().cloned().chain(found).collect()
     };
-    let mut room = super::touching::Room::new(count);
+    let (across, across_limited) = read_across(db, d, &pieces, inside, &compared(), script, &mut fitted)?;
+    let tolerance = super::image::DEFAULT_TOLERANCE;
+    let search = super::touching::Search { db, d, pieces: &pieces[..inside], fitted: &fitted[..inside], script, tolerance };
+    let mut room = super::touching::Room::new(inside);
     let (mut read, left) = super::touching::read(&search, &mut room, compared)?;
-    let mut limited = truncated || spent || left;
+    let mut limited = truncated || spent || across_limited || left;
     // Outlined letters united into one contour are read in the fonts compared, whatever their paint.
     let (united, left) = super::united::read(&super::touching::Search { tolerance: super::united::TOLERANCE, ..search }, &mut room, true, compared)?;
-    limited |= left | outsides.limited_beside(&united.iter().map(|u| u.piece).collect());
+    // An outline across the edge of the area that was read as letters is no glyph's outside either.
+    let read_as_letters = united.iter().map(|u| u.piece).chain(across.iter().map(super::touching::Touching::piece));
+    limited |= left | outsides.limited_beside(&read_as_letters.collect());
     read.extend(united.into_iter().filter_map(super::united::United::into_touching));
-    let super::touching::Separated { pieces, from, matches, outside, .. } = super::touching::separated(pieces, read, area);
+    let other_count = others.len();
+    read.extend(across.into_iter().filter(|part| {
+        let fits = room.take_beside(part.centered_letters(area), other_count);
+        limited |= !fits;
+        fits
+    }));
+    let super::touching::Separated { pieces, from, matches, mut outside, .. } = super::touching::separated(pieces, read, area);
+    outside.retain(|i| *i < inside);
     let other = {
         let fits = |(from, ms): (&usize, &Option<Vec<GlyphMatch>>)| match ms {
             Some(ms) => !ms.is_empty(),
@@ -479,7 +543,10 @@ pub(super) fn rank_pieces(
         inks::read_for_list(&search, others, near, room, compared)?
     };
     limited |= other.limited;
-    let gone: HashSet<usize> = other.hidden.iter().filter_map(|i| from.get(*i)).copied().collect();
+    // A shape across the edge of the area counts only through the letters read from it.
+    let across = pieces.iter().enumerate().filter(|(_, pc)| !inks::is_centered_in(pc, area)).map(|(i, _)| i);
+    let left_out: HashSet<usize> = other.hidden.iter().copied().chain(across).collect();
+    let gone: HashSet<usize> = left_out.iter().filter_map(|i| from.get(*i)).copied().collect();
     if !gone.is_empty() {
         for font in &mut ranked {
             font.hits.retain(|hit| at.get(&hit.shape).is_none_or(|i| !gone.contains(i)));
@@ -488,7 +555,7 @@ pub(super) fn rank_pieces(
         ranked.retain(|font| font.matched > 0);
     }
     // The inside of a letter in the other ink is part of that letter, which comes after the others.
-    let first = pieces.into_iter().zip(from).zip(matches).enumerate().filter(|(i, _)| !other.hidden.contains(i)).map(|(_, kept)| kept);
+    let first = pieces.into_iter().zip(from).zip(matches).enumerate().filter(|(i, _)| !left_out.contains(i)).map(|(_, kept)| kept);
     let after = other.pieces.into_iter().zip(other.from.into_iter().map(|i| count + i)).zip(other.matches);
     let mut kept = (vec![], vec![], vec![]);
     for ((pc, from), ms) in first.chain(after) {
@@ -515,7 +582,7 @@ pub(super) fn rank_pieces(
 }
 
 /// The shapes `type.retypeFonts` and `type.retypeScan` compare for the selected `roots` of `d`, those in
-/// `area` when one is given, and whether shapes past the limits were left out.
+/// `area` and across its edge when one is given, and whether shapes past the limits were left out.
 pub(super) fn listed_pieces(d: &Document, roots: &[NodeId], area: Option<Rect>) -> Result<(Vec<Piece>, bool)> {
     let has_image = roots.iter().any(|id| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Image(_))));
     if !has_image && area.is_none() {

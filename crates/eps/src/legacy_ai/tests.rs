@@ -5654,6 +5654,36 @@ fn an_opacity_override_keeps_a_symbol_members_paint() {
     assert!(painted);
 }
 
+/// Type with an effect is laid out by all of the art of a symbol in it, also when the file leaves out
+/// the hidden objects of that symbol.
+#[test]
+fn hidden_objects_left_out_do_not_move_the_type_after_an_inline_graphic() {
+    let width = |wide: bool, hidden: HiddenObjects| {
+        let mut doc = Document::new(400.0, 100.0);
+        let mut art = vec![Arc::new(shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red(), Paint::None))];
+        if wide {
+            let mut far = shape(&mut doc, shapes::rectangle(Rect::new(50.0, 0.0, 60.0, 10.0)), red(), Paint::None);
+            far.visible = false;
+            art.push(Arc::new(far));
+        }
+        let art = Arc::new(Node::group(doc.alloc_id(), art));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art });
+        let style = vectorcraft_doc::CharStyle { size: 20.0, fill: red(), ..Default::default() };
+        let mut t = vectorcraft_doc::TextObject::point(Point::new(20.0, 50.0), "O", style.clone());
+        t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Mark"), style.clone()));
+        t.runs.push(vectorcraft_doc::TextRun::new("O", style));
+        let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        text.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 5})));
+        doc.insert(doc.default_layer(), 0, text).unwrap();
+        doc.resolve_inline_art();
+        let baked = bake_written(&doc, hidden).doc.unwrap();
+        baked.layers[0].visual_bounds().unwrap().width()
+    };
+    let shown = width(true, HiddenObjects::Layer);
+    assert!(shown > width(false, HiddenObjects::Layer) + 1.0, "the hidden object widens the graphic: {shown}");
+    assert!((width(true, HiddenObjects::Omit) - shown).abs() < 1e-6);
+}
+
 /// A distorted Repeater in a group whose clipping path has no outline is not in the file, so it takes
 /// nothing from what the shown one may generate. With a clipping path that has one, it does.
 #[test]
@@ -6125,6 +6155,33 @@ fn hidden_members_in_expanding_symbol_instances_are_reported() {
         Arc::make_mut(&mut doc.layers[0]).visible = false;
         assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Omit), (expands, false));
         assert!(Arc::ptr_eq(&doc.symbols[0].art, &art));
+    }
+}
+
+/// An Offset Path or a color adjustment of a group expands a symbol instance without effects in a group
+/// inside it, so the hidden operand in its symbol is reported as lost. A Transform keeps the instance.
+#[test]
+fn hidden_members_in_instances_that_the_effects_around_them_expand_are_reported() {
+    for (id, params, lost) in [
+        ("path.offsetPath", serde_json::json!({"offset": 2}), true),
+        ("adjust.hueSaturation", serde_json::json!({"hue": 90}), true),
+        ("distort.transform", serde_json::json!({"moveH": 10}), false),
+    ] {
+        let mut doc = Document::new(100.0, 100.0);
+        let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+        let shown = shape(&mut doc, square.clone(), red(), Paint::None);
+        let mut off = shape(&mut doc, square, red(), Paint::None);
+        off.visible = false;
+        let mut art = Node::group(doc.alloc_id(), vec![Arc::new(shown), Arc::new(off)]);
+        art.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::IDENTITY });
+        let inner = Node::group(doc.alloc_id(), vec![Arc::new(instance)]);
+        let mut around = Node::group(doc.alloc_id(), vec![Arc::new(inner)]);
+        around.appearance.effects.push(effect(id, params));
+        doc.insert(doc.default_layer(), 0, around).unwrap();
+
+        assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Visible), (lost, false), "{id}");
     }
 }
 
@@ -6903,6 +6960,29 @@ fn paint_left_out_of_a_clipping_group_with_a_template_layer_is_reported() {
         doc.insert(doc.default_layer(), 0, group).unwrap();
         let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
         assert_eq!(out.warnings.iter().any(|w| w == TEMPLATE_BETWEEN), painted, "{:?}", out.warnings);
+    }
+}
+
+/// A clipping path of two stroked squares paints over a template layer that it clips while the squares
+/// overlap. Apart they show no stroke, and the template layer is all that the group draws.
+#[test]
+fn strokes_of_clipping_pieces_apart_do_not_cover_a_template_layer() {
+    for (second, parts) in [(30.0, vec![false, true, false]), (120.0, vec![true])] {
+        let mut doc = Document::new(200.0, 100.0);
+        let square = |x: f64| shapes::rectangle(Rect::new(x, 10.0, x + 40.0, 50.0));
+        let pieces = [10.0, second].map(|x| Arc::new(shape(&mut doc, square(x), Paint::None, red())));
+        let mut clip = Node::group(doc.alloc_id(), pieces.to_vec());
+        clip.extras_mut().clip_pieces = true;
+        clip.extras_mut().clip_intersect = true;
+        let member = shape(&mut doc, square(20.0), red(), Paint::None);
+        let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+        if let NodeKind::Layer { template, children, .. } = &mut sketch.kind {
+            (*template, *children) = (true, vec![Arc::new(member)]);
+        }
+        let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(sketch)], clip: true });
+        let mut runs = vec![];
+        add_runs(&group, &Sketched::default(), LeftOut::default(), &mut runs);
+        assert_eq!(runs, parts, "second square from {second}");
     }
 }
 

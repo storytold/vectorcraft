@@ -75,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater",
             ["Object", "Repeat"],
             None,
-            "{ids?: two or more outermost objects (one is enough with createMode all; default: the selection),boundary?: id (the path, compound path, text object or image the copies fill: type by its letters, which follow edits of the text, and an image by its frame), createMode?: largest|first|all (what the copies fill without boundary; largest: the outermost path, compound path, text object or image with the largest geometric bounds area, guides and text without a visible character excluded, backmost in a tie; first: the first of ids, or the object selected first; all: every object is repeated, on a new rectangle without paint, three steps of the grid wide and high around them; an error with boundary; default: prefs repeaterCreateMode; a saved step or a call from a running filter plug-in without it fills the largest path or compound path), data?: {format, geometry} (start from copied geometry even with repeaterLastSettings off; without data use the preference, or defaults in saved steps and calls from a running filter plug-in; listed defaults assume no starting settings; a hex grid in them is fitted to the shapes; call options apply over any start), geometry?: grid|alongPath|offsetPath|zigZag|waves|concentric|spiral|offsetSpiral|polygonalSpiral|swirlingLines|sunflower|random|dispersed|halton|hammersley|scattered|shapes|template|recursion (grid), pathOptions?: {mode?: distance|nodes|nodesAndSegments, shape?: default|line|ellipse|rectangle, shift?, spacing?, gap?, amplitude?: pt, scaling?: %, frequency?: cycles, rotateByPath?, scaledPath?, proportionalScaling?, fixedSegmentGap?: bool (ZigZag and Waves with fixedSegments 0 then need a gap of at least 0.001 pt; Concentric, Spiral, Offset Spiral and Polygonal Spiral read radialOptions.gap), fixedCount?, fixedStripes?, fixedSegments?: integer (0 means automatic)}, radialOptions?: object (radii, gap, ring or spiral settings), scatterOptions?: {count?, seed?, baseX?, baseY?: integers (count is a target: a crowded boundary or the work limit can leave fewer copies), minimumSeparation?: pt}, randomize?: bool, shapeOptions?: {guide?: circle|rectangle|boundary (a boundary with several contours makes at most one ring), radius?, ringSpacing?: pt, rings?: integer}, recursionOptions?: {minSize?, maxSize?: pt, tolerance?: 0..1, sampleColors?: bool}, templateId?: id of a group whose named areas match source objects, sourceSelection?: together|cycle|random|backdrop (together), sourceSeed?: nonnegative 32-bit integer, extentW?, extentH?: pt (the cell; default: the shapes' size, scaled up with its proportions kept until the larger side is at least 1 pt, then a side under 0.01 pt raised to 0.01 pt; a side with no length gets 1 pt), spaceX?, spaceY?: pt (the gap between cells; default: a quarter of the default cell, even when extentW or extentH is given; extentW + spaceX and extentH + spaceY must each be above 0), shiftX?, shiftY?: % (every other row moves across, every other column down, by this much of a step; -1000..1000 inclusive; 0), hexGrid?: none|auto|hexByRow|hexByColumn (none; the others fit the cell to the shapes, with symbol instances measured by their artwork, keeping their proportions inside extentW and extentH, and set the spaces and shifts for an even gap around each hexagon; auto is by row for a cell at least as tall as it is wide, otherwise by column; an error with a different spaceX, spaceY, shiftX or shiftY, or with fixedTileCount), hexGap?: pt between the tiles of a hex grid (above minus the cell's width by row or height by column; 0; needs hexGrid), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), copyRotation?: deg clockwise (turns every copy about its own center; -360..360 inclusive; 0), fixedTileCount?: bool (a whole number of cells across and down the boundary), resizeChangesCount?: bool (a stretch changes the number of copies instead of scaling them, as object.transform's repeaterExtent, with Grid geometry and no template; default: the starting settings', else prefs repeaterResizeChangesCount; a saved step or a call from a running filter plug-in with neither leaves the Repeater without one), verticalFirst?: bool (draw column by column), flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool (flip every other row or column), clipped?: bool (true, or false with createMode all; true: clip the copies to the boundary; false: draw whole copies whose centers are inside it), distorted?: bool (false, apply the boundary's shape effects to the repeated content), scaling?, colorizer?: none|backdropContent (default none), scaleMin?, scaleMax?: % 0..1000 (20, 100; outside it: an error), rotateByTone?: bool (false), toneRotation?: deg clockwise -360..360 (45; outside it: an error)} make a Repeater that arranges copies of the shapes in the boundary. If the default Grid without a hex grid reaches the 100,000-copy limit or runs out of layout work, VectorCraft tries a minimum of 1 pt per cell side with gaps of a quarter of that side → {id}",
+            "{ids?: two or more outermost objects (one is enough with createMode all; default: the selection),boundary?: id (the path, compound path, text object or image the copies fill: type by its letters, which follow edits of the text, and an image by its frame), createMode?: largest|first|all (what the copies fill without boundary; largest: the outermost path, compound path, text object or image with the largest geometric bounds area, guides and text without a visible character excluded, backmost in a tie; first: the first of ids, or the object selected first; all: every object is repeated, on a new rectangle without paint, three steps of the grid wide and high around them; an error with boundary; default: prefs repeaterCreateMode; a saved step or a call from a running filter plug-in without it fills the largest path or compound path), data?: {format, geometry} (start from copied geometry even with repeaterLastSettings off; without data use the preference, or defaults in saved steps and calls from a running filter plug-in; listed defaults assume no starting settings; a hex grid in them is fitted to the shapes; call options apply over any start), geometry?: grid|alongPath|offsetPath|zigZag|waves|concentric|spiral|offsetSpiral|polygonalSpiral|swirlingLines|sunflower|random|dispersed|halton|hammersley|scattered|shapes|template|recursion (grid), pathOptions?: {mode?: distance|nodes|nodesAndSegments, shape?: default|line|ellipse|rectangle, shift?, spacing?, gap?, amplitude?: pt, scaling?: %, frequency?: cycles, rotateByPath?, scaledPath?, proportionalScaling?, fixedSegmentGap?: bool (ZigZag and Waves with fixedSegments 0 then need a gap of at least 0.001 pt; Concentric, Spiral, Offset Spiral and Polygonal Spiral read radialOptions.gap), fixedCount?, fixedStripes?, fixedSegments?: integer (0 means automatic)}, radialOptions?: object (radii, gap, ring or spiral settings), scatterOptions?: {count?, seed?, baseX?, baseY?: integers (count is a target: a crowded boundary or the work limit can leave fewer copies), minimumSeparation?: pt}, randomize?: bool, shapeOptions?: {guide?: circle|rectangle|boundary (a boundary with several contours makes at most one ring), radius?, ringSpacing?: pt, rings?: integer}, recursionOptions?: {minSize?, maxSize?: pt, tolerance?: 0..1, sampleColors?: bool}, templateId?: id of a group whose named areas match source objects, sourceSelection?: together|cycle|random|backdrop (together), sourceSeed?: nonnegative 32-bit integer, extentW?, extentH?: pt (the cell; default: the shapes' size, scaled up with its proportions kept until the larger side is at least 1 pt, then a side under 0.01 pt raised to 0.01 pt; a side with no length gets 1 pt), spaceX?, spaceY?: pt (the gap between cells; default: a quarter of the default cell, even when extentW or extentH is given; extentW + spaceX and extentH + spaceY must each be above 0), shiftX?, shiftY?: % (every other row moves across, every other column down, by this much of a step; -1000..1000 inclusive; 0), hexGrid?: none|auto|hexByRow|hexByColumn|matchShape (none; the others fit the cell to the shapes, with symbol instances measured by their artwork, keeping their proportions inside extentW and extentH, and set the spaces and shifts for an even gap around each hexagon; auto is by row for a cell at least as tall as it is wide, otherwise by column; matchShape sets angle from the edges of the one closed regular hexagon among ids, an error for other shapes or with a different angle; an error with a different spaceX, spaceY, shiftX or shiftY, or with fixedTileCount), hexGap?: pt between the tiles of a hex grid (above minus the cell's width by row or height by column; 0; needs hexGrid), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), copyRotation?: deg clockwise (turns every copy about its own center; -360..360 inclusive; 0), fixedTileCount?: bool (a whole number of cells across and down the boundary), resizeChangesCount?: bool (a stretch changes the number of copies instead of scaling them, as object.transform's repeaterExtent, with Grid geometry and no template; default: the starting settings', else prefs repeaterResizeChangesCount; a saved step or a call from a running filter plug-in with neither leaves the Repeater without one), verticalFirst?: bool (draw column by column), flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool (flip every other row or column), clipped?: bool (true, or false with createMode all; true: clip the copies to the boundary; false: draw whole copies whose centers are inside it), distorted?: bool (false, apply the boundary's shape effects to the repeated content), scaling?, colorizer?: none|backdropContent (default none), scaleMin?, scaleMax?: % 0..1000 (20, 100; outside it: an error), rotateByTone?: bool (false), toneRotation?: deg clockwise -360..360 (45; outside it: an error)} make a Repeater that arranges copies of the shapes in the boundary. If the default Grid without a hex grid reaches the 100,000-copy limit or runs out of layout work, VectorCraft tries a minimum of 1 pt per cell side with gaps of a quarter of that side → {id}",
             has_selection,
             make
         ),
@@ -269,11 +269,21 @@ struct BackdropSampler<'a> {
     inputs: Option<(RenderInputs, &'a Document)>,
     /// The document before the edit.
     before: Option<&'a Document>,
+    /// The art of the opacity masks refreshed so far ([`refreshed_mask`]), by the art now and before the edit.
+    masks: HashMap<(*const Node, Option<*const Node>), RefreshedMask>,
+}
+
+/// The art of an opacity mask now and before the edit, kept so that no other art gets their addresses, and
+/// what refreshing it made: `None` when nothing in it changed.
+struct RefreshedMask {
+    _art: Arc<Node>,
+    _old: Option<Arc<Node>>,
+    refreshed: Option<Arc<Node>>,
 }
 
 impl<'a> BackdropSampler<'a> {
     fn new(source: &'a Document) -> Self {
-        Self { source, isolated: None, brushes: None, inputs: None, before: None }
+        Self { source, isolated: None, brushes: None, inputs: None, before: None, masks: HashMap::new() }
     }
 
     /// Whether Repeater `id` had `boundary` before the edit, wherever in the document it was.
@@ -646,7 +656,9 @@ pub(crate) fn stored_art_has_wrap(doc: &Document) -> bool {
 /// Inline measurement updates placed text children without resolving the text that wraps
 /// around them. Return whether stored art changed and whether resolving its wrap changed any
 /// more art, so another inline measurement is needed only after a layout actually changes.
+/// An opacity mask that objects share is resolved once, and its work is counted once.
 pub(crate) fn refresh_stored_inline_wrap(before: &Document, doc: &mut Document, wrap: &mut WrapRefreshBudget) -> Result<(bool, bool)> {
+    let mut masks = WrappedMasks::default();
     let mut stored_changed = false;
     let mut layout_changed = false;
     let roots = doc
@@ -657,8 +669,7 @@ pub(crate) fn refresh_stored_inline_wrap(before: &Document, doc: &mut Document, 
         .chain(doc.mounted_art.iter_mut().map(|(art, _)| art));
     for (old, art) in definition_roots(before).zip(roots) {
         if !Arc::ptr_eq(old, art) {
-            let masks = refresh_inline_mask_wrap(old, art, wrap)?.unwrap_or_else(|| art.clone());
-            let resolved = refresh_changed_stored_wrap(old, masks, wrap)?;
+            let resolved = masks.resolved(old, art, wrap)?;
             layout_changed |= !Arc::ptr_eq(art, &resolved);
             *art = resolved;
             stored_changed = true;
@@ -667,22 +678,14 @@ pub(crate) fn refresh_stored_inline_wrap(before: &Document, doc: &mut Document, 
     let patterns = doc.patterns.iter_mut().chain(doc.pattern_edit.iter_mut().filter_map(|edit| edit.original.as_mut()));
     for (old, tile) in stored_patterns(before).zip(patterns) {
         if old.art.iter().zip(&tile.art).any(|(a, b)| !Arc::ptr_eq(a, b)) {
-            for (old, art) in old.art.iter().zip(&mut tile.art) {
-                if let Some(updated) = refresh_inline_mask_wrap(old, art, wrap)? {
-                    *art = updated;
-                    layout_changed = true;
-                }
-            }
-            if !vectorcraft_doc::text::same_wrap_inputs(&old.art, &tile.art) {
-                let resolved = resolve_tile_wrap(tile.art.clone(), wrap)?;
-                layout_changed |= tile.art.iter().zip(&resolved).any(|(a, b)| !Arc::ptr_eq(a, b));
-                tile.art = resolved;
-            }
+            let resolved = masks.resolved_tile(&old.art, &tile.art, wrap)?;
+            layout_changed |= tile.art.iter().zip(&resolved).any(|(a, b)| !Arc::ptr_eq(a, b));
+            tile.art = resolved;
             stored_changed = true;
         }
     }
     for (old, layer) in before.layers.iter().zip(&mut doc.layers) {
-        if let Some(updated) = refresh_inline_mask_wrap(old, layer, wrap)? {
+        if let Some(updated) = masks.refresh(old, layer, wrap)? {
             *layer = updated;
             stored_changed = true;
             layout_changed = true;
@@ -691,36 +694,80 @@ pub(crate) fn refresh_stored_inline_wrap(before: &Document, doc: &mut Document, 
     Ok((stored_changed, layout_changed))
 }
 
-// The inline pass only updates and clones art. Positions and IDs of the stack members stay fixed.
-fn refresh_inline_mask_wrap(old: &Arc<Node>, art: &Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Option<Arc<Node>>> {
-    if Arc::ptr_eq(old, art) {
-        return Ok(None);
+/// The art of the opacity masks whose Text Wrap one pass has resolved, by the art before the change and
+/// after it. Both are kept here, so that no other art gets their addresses.
+#[derive(Default)]
+pub(crate) struct WrappedMasks(HashMap<(*const Node, *const Node), WrappedMask>);
+
+/// The art of a mask before the change, after it, and with its wrap resolved.
+struct WrappedMask {
+    _old: Arc<Node>,
+    _art: Arc<Node>,
+    resolved: Arc<Node>,
+}
+
+impl WrappedMasks {
+    /// `art`, the art of a symbol or graph design or of a mask, which is `old` with the inline graphics in it
+    /// sized again, with Text Wrap resolved in it and in its opacity masks where that changed a wrap object
+    /// or area type.
+    pub(crate) fn resolved(&mut self, old: &Arc<Node>, art: &Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {
+        let masks = self.refresh(old, art, wrap)?.unwrap_or_else(|| art.clone());
+        refresh_changed_stored_wrap(old, masks, wrap)
     }
-    let mut updated = None;
-    if let Some(old) = old.extras().mask.as_ref()
-        && let Some(mask) = art.extras().mask.as_ref()
-        && !Arc::ptr_eq(&old.art, &mask.art)
-    {
-        let masks = refresh_inline_mask_wrap(&old.art, &mask.art, wrap)?.unwrap_or_else(|| mask.art.clone());
-        let resolved = refresh_changed_stored_wrap(&old.art, masks, wrap)?;
-        if !Arc::ptr_eq(&resolved, &mask.art) {
-            let mut root = (**art).clone();
-            if let Some(mask) = root.extras_mut().mask.as_mut() {
-                mask.art = resolved;
+
+    /// [`Self::resolved`] for the art of a pattern tile, whose objects wrap one another.
+    pub(crate) fn resolved_tile(&mut self, old: &[Arc<Node>], art: &[Arc<Node>], wrap: &mut WrapRefreshBudget) -> Result<Vec<Arc<Node>>> {
+        let mut now = art.to_vec();
+        for (old, art) in old.iter().zip(&mut now) {
+            if let Some(updated) = self.refresh(old, art, wrap)? {
+                *art = updated;
             }
-            updated = Some(root);
         }
+        if vectorcraft_doc::text::same_wrap_inputs(old, &now) { Ok(now) } else { resolve_tile_wrap(now, wrap) }
     }
-    if let (Some(old), Some(children)) = (old.children(), art.children()) {
-        for (i, (old, child)) in old.iter().zip(children).enumerate() {
-            if let Some(child) = refresh_inline_mask_wrap(old, child, wrap)?
-                && let Some(children) = updated.get_or_insert_with(|| (**art).clone()).children_mut()
-            {
-                children[i] = child;
+
+    /// [`Self::resolved`] of the art of an opacity mask, resolved once for all the objects that share it.
+    fn mask(&mut self, old: &Arc<Node>, art: &Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {
+        let key = (Arc::as_ptr(old), Arc::as_ptr(art));
+        if let Some(known) = self.0.get(&key) {
+            return Ok(known.resolved.clone());
+        }
+        let resolved = self.resolved(old, art, wrap)?;
+        self.0.insert(key, WrappedMask { _old: old.clone(), _art: art.clone(), resolved: resolved.clone() });
+        Ok(resolved)
+    }
+
+    /// `art`, which was `old`, with the wrap in its opacity masks resolved; `None` when that changes nothing.
+    /// The inline pass only updates and clones art, so the positions and ids of the stack members stay fixed.
+    fn refresh(&mut self, old: &Arc<Node>, art: &Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Option<Arc<Node>>> {
+        if Arc::ptr_eq(old, art) {
+            return Ok(None);
+        }
+        let mut updated = None;
+        if let Some(old) = old.extras().mask.as_ref()
+            && let Some(mask) = art.extras().mask.as_ref()
+            && !Arc::ptr_eq(&old.art, &mask.art)
+        {
+            let resolved = self.mask(&old.art, &mask.art, wrap)?;
+            if !Arc::ptr_eq(&resolved, &mask.art) {
+                let mut root = (**art).clone();
+                if let Some(mask) = root.extras_mut().mask.as_mut() {
+                    mask.art = resolved;
+                }
+                updated = Some(root);
             }
         }
+        if let (Some(old), Some(children)) = (old.children(), art.children()) {
+            for (i, (old, child)) in old.iter().zip(children).enumerate() {
+                if let Some(child) = self.refresh(old, child, wrap)?
+                    && let Some(children) = updated.get_or_insert_with(|| (**art).clone()).children_mut()
+                {
+                    children[i] = child;
+                }
+            }
+        }
+        Ok(updated.map(Arc::new))
     }
-    Ok(updated.map(Arc::new))
 }
 
 /// Resolve Text Wrap in stored art `art`, `before` with some of its objects changed. The art stays as
@@ -731,14 +778,13 @@ pub(crate) fn refresh_changed_stored_wrap(before: &Arc<Node>, art: Arc<Node>, wr
 
 /// Does stored art `art` have the very wrap objects and area type that `before` has?
 pub(crate) fn same_stored_wrap_inputs(before: &Arc<Node>, art: &Arc<Node>) -> bool {
-    fn roots(root: &Arc<Node>) -> &[Arc<Node>] {
-        if matches!(root.kind, NodeKind::Group { clip: false, .. }) {
-            root.children().map_or(&[][..], Vec::as_slice)
-        } else {
-            std::slice::from_ref(root)
-        }
-    }
-    vectorcraft_doc::text::same_wrap_inputs(roots(before), roots(art))
+    vectorcraft_doc::text::same_wrap_inputs(stored_wrap_stack(before), stored_wrap_stack(art))
+}
+
+/// The objects of stored art `root` that wrap one another as those of a layer do: the members of a plain
+/// group, or the art itself.
+pub(crate) fn stored_wrap_stack(root: &Arc<Node>) -> &[Arc<Node>] {
+    if matches!(root.kind, NodeKind::Group { clip: false, .. }) { root.children().map_or(&[][..], Vec::as_slice) } else { std::slice::from_ref(root) }
 }
 
 fn refresh_stored_backdrops(
@@ -896,7 +942,7 @@ fn resolve_tile_wrap(children: Vec<Arc<Node>>, wrap: &mut WrapRefreshBudget) -> 
     Ok(Arc::unwrap_or_clone(stack).children_mut().map(std::mem::take).unwrap_or_default())
 }
 
-fn refresh_stored_wrap(art: Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {
+pub(crate) fn refresh_stored_wrap(art: Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {
     let group = matches!(art.kind, NodeKind::Group { clip: false, .. });
     Ok(wrap.resolve(&art, group)?.unwrap_or(art))
 }
@@ -945,6 +991,28 @@ fn with_boundary_region(mut n: Node, region: Option<Box<(PathData, FillRule)>>) 
         grid.boundary_region = region;
     }
     n
+}
+
+/// [`refreshed_backdrop`] of `art`, the art of an opacity mask, with its Text Wrap resolved. The objects of one pass
+/// that share a mask go on sharing it, and its work is done and counted once.
+fn refreshed_mask(
+    sampler: &mut BackdropSampler<'_>,
+    art: &Arc<Node>,
+    old: Option<&Arc<Node>>,
+    changes: BackdropChanges,
+    placed: &HashSet<NodeId>,
+    wrap: &mut WrapRefreshBudget,
+) -> Result<Option<Arc<Node>>> {
+    let key = (Arc::as_ptr(art), old.map(Arc::as_ptr));
+    if let Some(known) = sampler.masks.get(&key) {
+        return Ok(known.refreshed.clone());
+    }
+    let refreshed = match refreshed_backdrop(sampler, art, old, changes, placed, wrap)? {
+        Some(new) => Some(refresh_stored_wrap(new, wrap)?),
+        None => None,
+    };
+    sampler.masks.insert(key, RefreshedMask { _art: art.clone(), _old: old.cloned(), refreshed: refreshed.clone() });
+    Ok(refreshed)
 }
 
 /// Rebuild only branches that need a new sample, outline or region, including artwork stored in opacity masks. An edit
@@ -1029,10 +1097,10 @@ fn refreshed_backdrop(
         }
     }
     if let Some(mask) = &root.extras().mask
-        && let Some(art) = refreshed_backdrop(sampler, &mask.art, old.and_then(|n| n.extras().mask.as_ref()).map(|m| &m.art), changes, placed, wrap)?
+        && let Some(art) = refreshed_mask(sampler, &mask.art, old.and_then(|n| n.extras().mask.as_ref()).map(|m| &m.art), changes, placed, wrap)?
         && let Some(mask) = result.get_or_insert_with(|| (**root).clone()).extras_mut().mask.as_mut()
     {
-        mask.art = refresh_stored_wrap(art, wrap)?;
+        mask.art = art;
     }
     if let Some(children) = root.children() {
         let before = old.and_then(|n| n.children()).map_or(&[][..], Vec::as_slice);
@@ -1074,10 +1142,12 @@ fn hex_source(spec: &RepeatSpec, grid: &RepeaterGrid, doc: &Document, cmd: &str)
     spec.repeater_source_bounds(grid, doc).ok_or_else(|| bad(cmd, "the shapes have no size to fit a hex grid to, or are too complex to measure"))
 }
 
-/// Fits a hex grid to the source artwork inside its current cell and updates the spacing. A grid without a hex grid
-/// stays as it is.
+/// Fits a hex grid to the source artwork inside its current cell and updates the spacing. One that matches the angle of
+/// its hexagon reads that angle again, and becomes automatic when the artwork is not one regular hexagon. A grid without
+/// a hex grid stays as it is.
 fn fit_hex_cell(spec: &RepeatSpec, geometry: &mut RepeaterGrid, doc: &Document, cmd: &str) -> Result<()> {
     if geometry.hex.is_some() {
+        geometry.match_hexagon(spec.hexagon_angle());
         let source = hex_source(spec, geometry, doc, cmd)?;
         let scale = geometry.cell_scale(source);
         if !geometry.fit_cell(source, true, true, scale) {
@@ -1095,13 +1165,40 @@ fn hex_choice(p: &Value, cmd: &str) -> Result<Option<Option<HexLayout>>> {
         Some(v) if v == "none" => Ok(Some(None)),
         Some(v) => serde_json::from_value(v.clone())
             .map(|layout| Some(Some(layout)))
-            .map_err(|_| bad(cmd, "hexGrid must be none, auto, hexByRow or hexByColumn")),
+            .map_err(|_| bad(cmd, "hexGrid must be none, auto, hexByRow, hexByColumn or matchShape")),
     }
+}
+
+/// Turn `n` to the hexagon that `spec` repeats when its hex grid matches the shape's angle. `chosen` says that the call
+/// `p` picks that layout: shapes that are not one regular hexagon, and an `angle` other than the hexagon's, are then
+/// errors. Without it, such shapes or an angle that differs from the one of `old` make the hex grid automatic.
+/// Another geometry than Grid keeps its angle, and the match then waits for the Grid geometry.
+fn match_hex_angle(p: &Value, old: &RepeaterGrid, n: &mut RepeaterGrid, spec: &RepeatSpec, chosen: bool, cmd: &str) -> Result<()> {
+    if n.hex.is_none_or(|hex| hex.layout != HexLayout::MatchShape) {
+        return Ok(());
+    }
+    let mut angle = spec.hexagon_angle();
+    if chosen && angle.is_none() {
+        return Err(bad(cmd, "hexGrid matchShape needs one shape to repeat, a closed regular hexagon with straight edges"));
+    }
+    if n.geometry != RepeaterGeometry::Grid {
+        return Ok(());
+    }
+    let turned = if chosen { given(p, "angle").is_some() } else { n.angle != old.angle };
+    if turned && angle.is_some_and(|angle| !n.has_hexagon_angle(angle)) {
+        if chosen {
+            return Err(bad(cmd, "hexGrid matchShape sets angle: leave it out, or set hexGrid to auto"));
+        }
+        angle = None;
+    }
+    n.match_hexagon(angle);
+    Ok(())
 }
 
 /// Set the hex grid of `n`, which holds the other options `p` gives on `old`, a layout of `spec`.
 /// Turning it on, or changing its gap, the cell or the frame the art is measured in, fits the cell to
-/// the art and works out Space and Shift. A different Space or Shift, or Fixed Tile Count, turns it off.
+/// the art and works out Space and Shift, after reading the angle of a hexagon it matches
+/// ([`match_hex_angle`]). A different Space or Shift, or Fixed Tile Count, turns it off.
 fn apply_hex(p: &Value, old: &RepeaterGrid, n: &mut RepeaterGrid, spec: &RepeatSpec, doc: &Document, cmd: &str) -> Result<()> {
     let chosen = hex_choice(p, cmd)?;
     let gap = given(p, "hexGap").map(|_| number_or(p, "hexGap", 0.0, cmd)).transpose()?;
@@ -1114,7 +1211,7 @@ fn apply_hex(p: &Value, old: &RepeaterGrid, n: &mut RepeaterGrid, spec: &RepeatS
         if gap.is_some() {
             return Err(bad(
                 cmd,
-                "hexGap needs a hex grid: set hexGrid to auto, hexByRow or hexByColumn, and leave out spaces, shifts and fixedTileCount",
+                "hexGap needs a hex grid: set hexGrid to auto, hexByRow, hexByColumn or matchShape, and leave out spaces, shifts and fixedTileCount",
             ));
         }
         n.turn_hex_off();
@@ -1131,6 +1228,7 @@ fn apply_hex(p: &Value, old: &RepeaterGrid, n: &mut RepeaterGrid, spec: &RepeatS
     }
     let gap = gap.unwrap_or_else(|| old.hex.map_or(0.0, |hex| hex.gap));
     n.hex = Some(HexGrid { layout, gap });
+    match_hex_angle(p, old, n, spec, chosen.is_some(), cmd)?;
     // The copies keep the size they have in the old cell, measured as the old layout measures the shapes.
     let scale = old.cell_scale(hex_source(spec, old, doc, cmd)?);
     if !n.fit_cell(hex_source(spec, n, doc, cmd)?, sets("extentW"), sets("extentH"), scale) {

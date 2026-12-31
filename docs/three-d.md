@@ -471,7 +471,10 @@ solids are ([Groups](#groups)), turned about one shared axis.
 - The solids of a blend, an envelope or a repeat never knock each other out, whatever its Knockout Group setting.
   The group that Expand or Release puts the 3D effect on has Knockout Group off, so Expand does not change the
   drawing. Without a visible 3D effect the steps of a blend knock each other out as the setting says, and the art of an
-  envelope or a repeat never does. This is VectorCraft's own rule.
+  envelope or a repeat never does. The steps of a blend whose 3D effect builds nothing, for example because a key holds
+  an image, knock each other out as the setting says too, and Expand and Release keep the setting. When a visible
+  geometry effect such as Transform also reshapes such a blend, its steps don't knock each other out, and Expand and
+  Release turn Knockout Group off. A setting of Off stays Off. This is VectorCraft's own rule.
 - A symbol instance builds from its symbol's art where the instance places it. Redefining the symbol reshapes the
   solid. An instance of a symbol that is not in the document, a symbol that holds an instance of itself, or art
   nested more than 64 levels deep is refused.

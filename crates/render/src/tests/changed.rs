@@ -662,6 +662,17 @@ fn moving_an_anchor_of_a_long_path_changes_only_round_its_segments() {
     }
 }
 
+/// A path that was scaled has the axes of its connector ports, which draw nothing: moving one of its
+/// anchors also changes only round the segments there.
+#[test]
+fn moving_an_anchor_of_a_scaled_path_changes_only_round_its_segments() {
+    let (mut old, id) = long_path(wavy(2000, 45.0, 32.0), FillRule::NonZero, 0.0);
+    old.node_mut(id).unwrap().transform(Affine::scale_non_uniform(0.8, 1.0), false);
+    assert!(old.node(id).unwrap().extras().port_frame.is_some());
+    let a = area(redraw(&old, &move_anchor(&old, id, 700, Vec2::new(4.0, -3.0))));
+    assert!(a.width() < 8.0 && a.height() < 8.0, "{a:?}");
+}
+
 /// The fill of an open path closes it with a line from its last anchor to its first: moving an
 /// end changes where that line was and is too.
 #[test]

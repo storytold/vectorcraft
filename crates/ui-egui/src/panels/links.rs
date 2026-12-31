@@ -57,7 +57,7 @@ const THUMBS: [(&str, ThumbSize, &str); 4] = [
 const FOOTER: [(Act, &str, &str); 5] = [
     (Act::Edit, "pencil", "Edit Original"),
     (Act::Update, "rotate-cw", "Update Link"),
-    (Act::GoTo, "zoom-in", "Go To Link"),
+    (Act::GoTo, "dc-go-to-link", "Go To Link"),
     (Act::Relink, "link", "Relink…"),
     (Act::BreakLink, "link-2-off", "Break Link"),
 ];
@@ -444,10 +444,28 @@ pub(crate) fn update_from_menu(app: &mut VectorcraftApp, p: Value) -> Result<(),
     crate::placing::update(app, p, true, |app, p| app.run("links.update", p).map(drop))
 }
 
-/// Runs `links.embed` or `links.update` with `p` from a menu, a shortcut or a toolbar, which read their
-/// files off the UI thread → whether `id` is one of them.
+/// Asks the watch of linked files to look at the active document's now and to read the changed ones again
+/// ([`crate::placing::update_changed`]), as `links.updateChanged` with `p` does at once → whether it does.
+/// The command runs instead where files aren't read off the UI thread, for automation confined to its
+/// folders, while an action is recorded, which keeps the command, and with params, which it refuses.
+fn look_for_changes(app: &mut VectorcraftApp, p: &Value) -> bool {
+    let plain = p.is_null() || p.as_object().is_some_and(serde_json::Map::is_empty);
+    let at_once = !crate::placing::available(app) || vectorcraft_engine::file_access::current().is_some() || app.ui.recording.is_some();
+    if !plain || at_once || app.session.active().is_none() {
+        return false;
+    }
+    app.session.ask_link_update();
+    if let Some(ctx) = &app.ui_ctx {
+        ctx.request_repaint();
+    }
+    true
+}
+
+/// Runs `links.embed`, `links.update` or `links.updateChanged` with `p` from a menu, a shortcut or a toolbar,
+/// which read their files off the UI thread → whether `id` is one of them.
 pub(crate) fn run_menu_item(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     match id {
+        "links.updateChanged" => return look_for_changes(app, p),
         "links.embed" => embed_from_menu(app, p.clone()),
         "links.update" => {
             let done = update_from_menu(app, p.clone());
@@ -465,6 +483,13 @@ pub(crate) fn with_warnings(status: String, reply: &Value) -> String {
     let warnings = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
     let warnings = warnings.map(bare).collect::<Vec<_>>().join(". ");
     if warnings.is_empty() { status } else { format!("{}. {warnings}", bare(&status)) }
+}
+
+/// Adds `sentence` to the message the status bar shows, which keeps its notes.
+pub(crate) fn add_to_status(app: &mut VectorcraftApp, sentence: &str) {
+    let status = with_warnings(app.ui.status.clone(), &json!({ "warnings": [sentence] }));
+    let notes = app.ui.status_notes.take().filter(|(shown, _)| *shown == app.ui.status);
+    crate::io::show_with_notes(app, status, notes.map(|(_, notes)| notes).unwrap_or_default());
 }
 
 /// `links.embed` with `p` from a menu, a shortcut or a toolbar: Embed Image without the counts. The
@@ -1273,6 +1298,7 @@ pub(crate) fn break_link(app: &mut VectorcraftApp, ids: Vec<u64>) {
 
 /// Run `links.embed` with `p` and report it as Break Link.
 fn break_link_of(app: &mut VectorcraftApp, p: Value) {
+    // test-lint: allow link-on-ui placing::embed runs it
     let r = app.run("links.embed", p);
     let clip_groups = r.as_ref().is_ok_and(|v| embedded_clip_groups(app, v));
     report(app, r, |v| {
@@ -1324,6 +1350,7 @@ fn embed_images_of(app: &mut VectorcraftApp, ids: &[u64], p: Value) {
     let documents = app.session.active().is_some_and(|st| {
         ids.iter().any(|id| st.doc.node(vectorcraft_doc::NodeId(*id)).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::PlacedDocument(_))))
     });
+    // test-lint: allow link-on-ui placing::embed runs it
     let r = app.run("links.embed", p);
     let clip_groups = r.as_ref().is_ok_and(|v| embedded_clip_groups(app, v));
     report(app, r, |v| {

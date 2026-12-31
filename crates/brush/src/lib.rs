@@ -24,14 +24,14 @@ pub use warp::{art_brush_placeable, closed_pattern_corners, pattern_corner_place
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::{BezPath, Rect};
+use craft_geom::{Affine, BezPath, Rect};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::placed_document::brushed_strokes;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
 
-pub use colorize::{art_colors, colorize, instance_art, stain, tint_node};
+pub use colorize::{TileColors, art_colors, colorize, instance_art, stain, tint_node};
 pub use defaults::defaults;
 pub use serde_json;
 pub use vectorcraft_doc::live::type_size;
@@ -841,7 +841,7 @@ impl Brush {
         let follows_path =
             n.appearance.effects.is_empty() && stroke.effects.is_empty() && stroke.dash.is_none() && n.extras().mounted_stroke_path.is_none();
         let path = if follows_path { path() } else { None };
-        let drawn = path.map_or([true; 5], |path| warp::drawn_pattern_tiles(p, &path));
+        let drawn = path.map_or([true; 5], |path| warp::drawn_pattern_tiles(p, &path_in_file(stroke, &path)));
         self.numbered_art().into_iter().filter(|(i, _)| drawn[*i]).collect()
     }
 
@@ -871,6 +871,14 @@ impl Brush {
                 .collect(),
             BrushKind::Calligraphic(_) | BrushKind::Bristle(_) => vec![],
         }
+    }
+
+    /// The brush with an empty group for each piece of its art, and the pieces in the order of
+    /// [`Brush::art_mut`], to compare apart.
+    pub fn apart(&self) -> (Brush, Vec<Arc<Node>>) {
+        let mut brush = self.clone();
+        let art = brush.art_mut().into_iter().map(|art| Arc::new(std::mem::replace(art, Node::group(NodeId(0), vec![])))).collect();
+        (brush, art)
     }
 
     /// The brush that `v` holds, its values as they are ([`Brush::from_json`] keeps them within their
@@ -1344,7 +1352,7 @@ impl BrushLookup {
         let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
         let brush = with_stroke_settings(&brush, &stroke);
         let BrushKind::Pattern(pattern) = &brush.kind else { return None };
-        let drawn = warp::drawn_pattern_tiles(pattern, path);
+        let drawn = warp::drawn_pattern_tiles(pattern, &path_in_file(&stroke, path));
         let used = brush.numbered_art().into_iter().filter(|(tile, _)| drawn[*tile]);
         let mut tiles: Vec<Node> = used.filter_map(|(_, art)| warp::tile_art(art)).collect();
         leave_out_brushed(doc, &mut tiles, &mut Known::new());
@@ -1388,6 +1396,65 @@ impl BrushLookup {
         let boxes = stroke_pieces_within(doc, &brush, path, &stroke, left).into_iter().filter_map(|p| p.visual_bounds_with(symbols));
         boxes.reduce(|a, b| a.union(b))
     }
+
+    /// The [`random_reach`] of the stroke's brush along `path`, the same wherever the path lies. The
+    /// objects and anchors of the brush's art come off `left` before `art_box` measures it. `None` when
+    /// they use it up, when nothing random is drawn and without a brush.
+    pub fn random_reach_along(
+        &self,
+        doc: &Document,
+        path: &BezPath,
+        stroke: &StrokeLayer,
+        left: &mut usize,
+        art_box: impl FnOnce(&Node) -> Option<Rect>,
+    ) -> Option<f64> {
+        let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
+        let measured = |art: &Node| {
+            warp::Room::Size(&mut *left).charge(art, || warp::anchors_of(art));
+            if *left == 0 { None } else { art_box(art) }
+        };
+        random_reach(&brush, path, &stroke, measured)
+    }
+
+    /// The pieces that the stroke's brush draws along `path`: [`Self::pieces_along`], or for a brush
+    /// without art of its own the shapes it makes from the path. `None` when the brush is unknown. The
+    /// pieces come off `left` ([`stroke_pieces_within`]). Shapes that may take more than `left` are not
+    /// made, which sets it to 0.
+    pub fn drawn_along(&self, doc: &Document, path: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Option<Vec<Node>> {
+        let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
+        if let Some(pieces) = brush.art_along(doc, Some(path), &stroke, left) {
+            return Some(composited(pieces, &stroke));
+        }
+        if !shapes_fit(&brush, path, &stroke, *left) {
+            *left = 0;
+            return Some(vec![]);
+        }
+        let shapes = stroke_pieces(doc, &brush, path, &stroke);
+        let mut room = warp::Room::Size(left);
+        for shape in &shapes {
+            room.charge(shape, || warp::anchors_of(shape));
+        }
+        Some(shapes)
+    }
+}
+
+/// Whether the shapes that `brush`, a Calligraphic or a Bristle brush, makes along `bp` have at most
+/// about `most` anchors, counted before any is made.
+fn shapes_fit(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, most: usize) -> bool {
+    use kurbo::{ParamCurve, PathEl};
+
+    let brush = with_stroke_settings(brush, stroke);
+    let BrushKind::Bristle(bristle) = &brush.kind else { return draw_count(&brush, bp, stroke, most).is_ok() };
+    // Each strand has an anchor on both sides of each point of the flattened path.
+    let each = 2 * calli::strands(bristle);
+    let mut count = 0usize;
+    for segment in bp.segments() {
+        craft_geom::flatten([PathEl::MoveTo(segment.start()), segment.as_path_el()], warp::TRACK_TOL, |_| count = count.saturating_add(each));
+        if count > most {
+            return false;
+        }
+    }
+    true
 }
 
 /// [`mounted_brush`], and whether its art uses images, patterns, symbols or placed files.
@@ -2274,6 +2341,9 @@ pub fn pattern_has_open_tracks(bp: &BezPath) -> bool {
 /// the smallest value in its range. `art_width` comes from [`scatter_art_width`]. The stroke's
 /// own brush settings apply as in [`stroke_pieces`]. Other brush kinds return true.
 pub fn scatter_places_copy(brush: &Brush, art_width: f64, bp: &BezPath, stroke: &StrokeLayer) -> bool {
+    if let Some((stroke, placed)) = file_stroke(stroke) {
+        return scatter_places_copy(brush, art_width, &(placed.inverse() * bp), &stroke);
+    }
     let brush = with_stroke_settings(brush, stroke);
     let BrushKind::Scatter(s) = &brush.kind else { return true };
     warp::scatter_can_place(s, art_width, bp, stroke_weight(stroke), stroke)
@@ -2285,11 +2355,15 @@ pub fn scatter_places_copy(brush: &Brush, art_width: f64, bp: &BezPath, stroke: 
 /// own brush settings apply as in [`stroke_pieces`]. `None` for a brush without random values and
 /// when the brush draws nothing along `bp`.
 pub fn random_reach(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, art_box: impl FnOnce(&Node) -> Option<Rect>) -> Option<f64> {
+    if let Some((stroke, placed)) = file_stroke(stroke) {
+        let reach = random_reach(brush, &(placed.inverse() * bp), &stroke, art_box)?;
+        return Some(reach * vectorcraft_doc::image_quad::max_stretch(placed));
+    }
     let brush = with_stroke_settings(brush, stroke);
     let w = stroke_weight(stroke);
     let drawn = || !track::tracks(bp, tolerance(w)).is_empty();
     match &brush.kind {
-        BrushKind::Calligraphic(c) => calli::random_reach(c, w).filter(|_| drawn()),
+        BrushKind::Calligraphic(c) => calli::random_reach(c, w, stroke).filter(|_| drawn()),
         BrushKind::Bristle(b) => drawn().then(|| calli::bristle_reach(b, w, stroke)),
         BrushKind::Scatter(s) => warp::random_reach(s, bp, w, stroke, art_box),
         BrushKind::Art(_) | BrushKind::Pattern(_) => None,
@@ -2309,7 +2383,75 @@ fn stroke_weight(stroke: &StrokeLayer) -> f64 {
     if stroke.width > 0.0 { stroke.width } else { 1.0 }
 }
 
+/// Stroke `stroke` of the art of a placed file as that file has it, and the transform that places it:
+/// the canvas makes the file's brush art in the file's own coordinates and then transforms it, so a
+/// nib turns with the file and random values stay. `None` for a stroke that lies in the coordinates
+/// of its path ([`StrokeLayer::brush_space`]).
+pub(crate) fn file_stroke(stroke: &StrokeLayer) -> Option<(StrokeLayer, Affine)> {
+    stroke.brush_placement.as_ref()?;
+    let placed = *stroke.brush_space.as_deref()?;
+    let back = placed.inverse();
+    if placed == Affine::IDENTITY || !placed.is_finite() || !back.is_finite() {
+        return None;
+    }
+    let own = StrokeLayer { brush_space: None, ..stroke.clone() };
+    let look = Appearance { items: vec![AppearanceItem::Stroke(own)], ..Appearance::default() };
+    let mut holder = Node::path(NodeId(0), craft_geom::PathData::default(), look);
+    vectorcraft_doc::placed_document::place_file_art(&mut holder, back);
+    match holder.appearance.items.first() {
+        Some(AppearanceItem::Stroke(own)) => Some((own.clone(), placed)),
+        _ => None,
+    }
+}
+
+/// `path` as `stroke` has it in the coordinates its art is made in ([`file_stroke`]).
+fn path_in_file<'a>(stroke: &StrokeLayer, path: &'a BezPath) -> std::borrow::Cow<'a, BezPath> {
+    file_stroke(stroke).map_or(std::borrow::Cow::Borrowed(path), |(_, placed)| std::borrow::Cow::Owned(placed.inverse() * path))
+}
+
+/// `path`, transformed back into its file, without the rounding of the transforms: each coordinate at
+/// the nearest multiple of 2⁻³² pt. The random values start from the coordinates in steps of 1/64 pt,
+/// and a coordinate halfway between two steps takes the same one as in the file.
+fn settled(path: &BezPath) -> BezPath {
+    const STEPS: f64 = 4_294_967_296.0;
+    let at = |p: craft_geom::Point| craft_geom::Point::new((p.x * STEPS).round() / STEPS, (p.y * STEPS).round() / STEPS);
+    let settle = |el: &kurbo::PathEl| match *el {
+        kurbo::PathEl::MoveTo(p) => kurbo::PathEl::MoveTo(at(p)),
+        kurbo::PathEl::LineTo(p) => kurbo::PathEl::LineTo(at(p)),
+        kurbo::PathEl::QuadTo(a, p) => kurbo::PathEl::QuadTo(at(a), at(p)),
+        kurbo::PathEl::CurveTo(a, b, p) => kurbo::PathEl::CurveTo(at(a), at(b), at(p)),
+        kurbo::PathEl::ClosePath => kurbo::PathEl::ClosePath,
+    };
+    path.elements().iter().map(settle).collect()
+}
+
+/// [`pieces_along`] of a stroke as its placed file has it, transformed to where the file is placed
+/// ([`file_stroke`]). A source path is in the coordinates that `origin` moves the path from.
 fn stroke_pieces_at(
+    doc: &Document,
+    brush: &Brush,
+    bp: &BezPath,
+    stroke: &StrokeLayer,
+    plate: Option<&vectorcraft_doc::BrushPlate>,
+    (origin, source_path, values): (craft_geom::Vec2, Option<&BezPath>, Option<&mut ContourValues>),
+    work: (&mut BrushSymbolBudget<'_>, &mut warp::Room<'_>),
+) -> (Vec<Node>, BlendMode) {
+    let Some((stroke, placed)) = file_stroke(stroke) else {
+        return pieces_along(doc, brush, bp, stroke, plate, (origin, source_path, values), work);
+    };
+    let back = placed.inverse();
+    let own = back * bp;
+    let source = source_path.map_or_else(|| own.clone(), |source| back * Affine::translate(-origin) * source);
+    let source = settled(&source);
+    let geometry = (craft_geom::Vec2::ZERO, Some(&source), values);
+    let (mut pieces, blend) = pieces_along(doc, brush, &own, &stroke, plate, geometry, work);
+    for piece in &mut pieces {
+        vectorcraft_doc::placed_document::place_file_art(piece, placed);
+    }
+    (pieces, blend)
+}
+
+fn pieces_along(
     doc: &Document,
     brush: &Brush,
     bp: &BezPath,
@@ -2397,10 +2539,10 @@ fn stroke_pieces_at(
         n.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     }
     let overprints = stroke.overprint && stroke.blend == BlendMode::Normal;
-    if let Some(plate) = plate.filter(|plate| overprints && plate.has_source_symbols()) {
+    if let Some(plate) = plate.filter(|plate| (overprints || plate.replaces_ink()) && plate.has_source_symbols()) {
         vectorcraft_doc::live::with_generation_budget(vectorcraft_doc::live::MAX_GENERATED, || {
             for piece in &mut out {
-                materialize_brush_symbols(piece, doc, plate, budget, 0);
+                materialize_brush_symbols(piece, doc, plate, budget, overprints, 0);
             }
         });
     }
@@ -2422,6 +2564,7 @@ fn stroke_pieces_at(
         if overprints && plate.replaces_ink() {
             for piece in &mut out {
                 mark_brush_overprints(piece);
+                use_overprinting_files(piece, plate);
             }
         } else if overprints {
             // Classify the generated paints while they still carry their source inks. Once
@@ -2449,11 +2592,20 @@ fn stroke_pieces_at(
     (out, blend)
 }
 
-fn materialize_brush_symbols(n: &mut Node, doc: &Document, plate: &vectorcraft_doc::BrushPlate, budget: &mut BrushSymbolBudget<'_>, depth: usize) {
+fn materialize_brush_symbols(
+    n: &mut Node,
+    doc: &Document,
+    plate: &vectorcraft_doc::BrushPlate,
+    budget: &mut BrushSymbolBudget<'_>,
+    all: bool,
+    depth: usize,
+) {
     if !n.visible || n.opacity <= 0.0 {
         return;
     }
     if let NodeKind::SymbolInstance { symbol, xf } = &n.kind
+        // Pattern overrides inherit the overprint of the paint they replace.
+        && (all || plate.repaints_with_pattern(n))
         && let Some(source) = plate.source_symbol_art(symbol)
     {
         let map = doc.symbol_slice_map(symbol, *xf);
@@ -2484,7 +2636,7 @@ fn materialize_brush_symbols(n: &mut Node, doc: &Document, plate: &vectorcraft_d
             // Ordinary symbol drawing forces the placed definition root. The new group
             // must draw that root as a child while respecting its descendants' visibility.
             art.visible = true;
-            materialize_brush_symbols(&mut art, doc, plate, budget, depth + 1);
+            materialize_brush_symbols(&mut art, doc, plate, budget, all, depth + 1);
             n.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(n);
             n.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
         } else {
@@ -2494,7 +2646,7 @@ fn materialize_brush_symbols(n: &mut Node, doc: &Document, plate: &vectorcraft_d
         return;
     }
     for child in n.children_mut().into_iter().flatten() {
-        materialize_brush_symbols(Arc::make_mut(child), doc, plate, budget, depth);
+        materialize_brush_symbols(Arc::make_mut(child), doc, plate, budget, all, depth);
     }
 }
 
@@ -2515,8 +2667,30 @@ fn brush_paint_items(n: &mut Node) -> impl Iterator<Item = &mut AppearanceItem> 
 }
 
 /// Make the art `n` of a stroke's brush ([`stroke_pieces`]) overprint as an overprinting stroke does:
-/// its fills and strokes in Normal mode, colorized images and type.
+/// its fills and strokes in Normal mode, colorized images and type. The art of a placed file is not in
+/// `n`: a plate has a copy of the file for it ([`vectorcraft_doc::BrushPlate::overprinting_file`]).
 pub fn mark_brush_overprints(n: &mut Node) {
+    mark_own_overprints(n);
+    for child in n.children_mut().into_iter().flatten() {
+        mark_brush_overprints(Arc::make_mut(child));
+    }
+}
+
+/// Place the copies whose art overprints ([`vectorcraft_doc::BrushPlate::overprinting_file`]) of the files
+/// placed in `n`, the art of an overprinting stroke's brush.
+fn use_overprinting_files(n: &mut Node, plate: &vectorcraft_doc::BrushPlate) {
+    if let NodeKind::PlacedDocument(placed) = &mut n.kind
+        && let Some(copy) = plate.overprinting_file(&placed.key)
+    {
+        placed.key = copy.to_owned();
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        use_overprinting_files(Arc::make_mut(child), plate);
+    }
+}
+
+/// [`mark_brush_overprints`] for `n` alone, without the objects in it.
+pub fn mark_own_overprints(n: &mut Node) {
     for item in brush_paint_items(n) {
         if item.blend() == BlendMode::Normal {
             *item.overprint_mut() = true;
@@ -2530,9 +2704,6 @@ pub fn mark_brush_overprints(n: &mut Node) {
             run.style.overprint_fill = true;
             run.style.overprint_stroke = true;
         }
-    }
-    for child in n.children_mut().into_iter().flatten() {
-        mark_brush_overprints(Arc::make_mut(child));
     }
 }
 

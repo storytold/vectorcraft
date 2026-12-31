@@ -17,6 +17,7 @@ use vectorcraft_text::LineInfo;
 use super::edit::check_named_editable;
 use super::object::choice;
 use super::textedit::CharChange;
+use super::textstyles::PlainType;
 use super::threads::ThreadIndex;
 use super::typecmd::{area_text, block_gaps, needed_room, refresh_bounds};
 use super::{
@@ -31,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Change Case",
             ["Type", "Change Case"],
             None,
-            "{case: \"upper\"|\"lower\"|\"title\"|\"sentence\", ids?|id?, start?, end? (byte offsets between characters; an offset inside a character is refused), selectedText?: {id, start, end}|{ids} (the journal records the Type tool's selection here, for a replay)} change the case of the named type. Without ids, id, start and end: of the characters the Type tool has selected, which stay selected, or of every frame of the story after Select All in threaded text, and with no characters selected of the selected type objects → {ids, end? (with a range: where the changed characters end)}",
+            "{case: \"upper\"|\"lower\"|\"title\"|\"sentence\", ids?|id?, start?, end? (byte offsets between characters; an offset inside a character is refused), selectedText?: {id, start, end}|{ids} (the journal records the Type tool's selection here, for a replay), typeSelection?: bool = false (as text.setFormat)} change the case of the named type. Without ids, id, start and end: of the characters the Type tool has selected, which stay selected, or of every frame of the story after Select All in threaded text, and with no characters selected of the selected type objects → {ids, end? (with a range: where the changed characters end)}",
             has_selected_text,
             change_case
         ),
@@ -40,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Punctuation…",
             ["Type"],
             None,
-            "{fiLigatures?: false (ff, fi, ffi → the ligatures U+FB00, U+FB01, U+FB03), flLigatures?: false (ff, fl, ffl → U+FB00, U+FB02, U+FB04), quotes?: true (straight quotes become the Document Setup quotes, and ' between two Latin, Greek, Cyrillic or Armenian letters ’), spaces?: false (two or more spaces after a period → one), dashes?: true (-- → en dash, --- → em dash), ellipsis?: true (... → …), fractions?: false (1/2, 1/4, 3/4 and the other fractions Unicode encodes as one character, with no digit, slash or decimal point next to them, → ½, ¼, ¾ …), scope?: \"selection\"|\"document\"} the selected type, or every text object with scope document or nothing selected; a ligature or a fraction is written only where the run's font has a glyph for it. Nothing to replace records no undo step → {changed: text objects changed, replaced: {fiLigatures, flLigatures, quotes, spaces, dashes, ellipses, fractions}: how many of each were replaced}",
+            "{fiLigatures?: false (ff, fi, ffi → the ligatures U+FB00, U+FB01, U+FB03), flLigatures?: false (ff, fl, ffl → U+FB00, U+FB02, U+FB04), quotes?: true (straight quotes become the Document Setup quotes, and ' between two Latin, Greek, Cyrillic or Armenian letters, or after a Greek word that loses its last vowel, such as απ' and κι', ’), spaces?: false (two or more spaces after a period → one), dashes?: true (-- → en dash, --- → em dash), ellipsis?: true (... → …), fractions?: false (1/2, 1/4, 3/4 and the other fractions Unicode encodes as one character, with no digit, slash or decimal point next to them, → ½, ¼, ¾ …), scope?: \"selection\"|\"document\"} the selected type, or every text object with scope document or nothing selected; a ligature or a fraction is written only where the run's font has a glyph for it. Nothing to replace records no undo step → {changed: text objects changed, replaced: {fiLigatures, flLigatures, quotes, spaces, dashes, ellipses, fractions}: how many of each were replaced}",
             has_doc,
             smart_punctuation
         ),
@@ -121,7 +122,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Character",
             ["Type"],
             None,
-            "{char: \"bullet\"|\"copyright\"|\"ellipsis\"|\"paragraph\"|\"registered\"|\"section\"|\"trademark\"|\"emDash\"|\"enDash\"|\"discretionaryHyphen\"|\"nonBreakingHyphen\"|\"doubleLeftQuote\"|\"doubleRightQuote\"|\"singleLeftQuote\"|\"singleRightQuote\"|\"emSpace\"|\"enSpace\"|\"hairSpace\"|\"sixthSpace\"|\"thinSpace\"|\"nonBreakingSpace\"|\"figureSpace\"|\"punctuationSpace\"|\"thirdSpace\"|\"quarterSpace\"|\"tab\"|\"forcedLineBreak\"|\"paragraphReturn\" | text: string | code: Windows Alt+0 code (0–255 in Windows-1252, a Unicode code point above: 176 → °, 151 → —) | unicode: hex code point (\"00B0\" or \"U+00B0\"), font?: font family of the inserted text (default: the font of the text it goes into; without `style`, its closest style to that text's), style?: font style of the inserted text, ids?|id?: object ids (default: the selection)} insert at the Type tool's caret, replacing its selection, while it edits text and no ids are given; otherwise append to the selected text objects. The inserted text takes the size, color and other formatting of the text it goes into, whatever `font` is. forcedLineBreak is U+2028, a new line in the same paragraph; paragraphReturn is a line feed, which starts a new paragraph → {ids, warning?: text (the font or style isn't available: the inserted text is drawn in the fallback font or the family's closest style)}",
+            "{char: \"bullet\"|\"copyright\"|\"ellipsis\"|\"paragraph\"|\"registered\"|\"section\"|\"trademark\"|\"emDash\"|\"enDash\"|\"discretionaryHyphen\"|\"nonBreakingHyphen\"|\"doubleLeftQuote\"|\"doubleRightQuote\"|\"singleLeftQuote\"|\"singleRightQuote\"|\"emSpace\"|\"enSpace\"|\"hairSpace\"|\"sixthSpace\"|\"thinSpace\"|\"nonBreakingSpace\"|\"figureSpace\"|\"punctuationSpace\"|\"thirdSpace\"|\"quarterSpace\"|\"tab\"|\"forcedLineBreak\"|\"paragraphReturn\" | text: string | code: Windows Alt+0 code (0–255 in Windows-1252, a Unicode code point above: 176 → °, 151 → —) | unicode: hex code point (\"00B0\" or \"U+00B0\"), font?: font family of the inserted text (default: the font of the text it goes into; without `style`, its closest style to that text's), style?: font style of the inserted text, ids?|id?: object ids (default: the selection)} insert at the Type tool's caret, replacing its selection, while it edits text and no ids are given; otherwise append to the selected text objects. The inserted text takes the size, color and other formatting of the text it goes into, whatever `font` is. forcedLineBreak is U+2028, a new line in the same paragraph; paragraphReturn is a line feed, which starts a new paragraph → {ids, warning?: text (the font or style isn't available: the inserted text is drawn in the fallback font or the family's closest style), warningDetails?: [each warning by itself]}",
             has_text_to_insert_in,
             insert_char
         ),
@@ -157,7 +158,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste without Formatting",
             ["Edit"],
             Some("Cmd+Alt+V"),
-            "{center?, artboardsAt?: [x, y], dx?, dy?, swatchConflict?, profileMismatch?} paste as edit.paste; pasted text takes the default character style (one run) and leaves its character and paragraph styles behind, as do the labels of pasted graphs, which take a new graph's label character style and paragraph attributes (keeping their alignment); a pasted graph no longer keeps its labels' character and paragraph formats, so a later redraw sets them the same way → {ids, added, merged, renamed}",
+            "{center?, artboardsAt?: [x, y], dx?, dy?, swatchConflict?, profileMismatch?} paste as edit.paste; pasted text takes the attributes of the document's [Normal Character Style] and [Normal Paragraph Style] (one run), in the document's language, and leaves its character and paragraph styles behind, as do the labels of pasted graphs, which take a new graph's label character style and paragraph attributes (keeping their alignment); a pasted graph no longer keeps its labels' character and paragraph formats, so a later redraw sets them the same way → {ids, added, merged, renamed}",
             has_clipboard,
             paste_plain
         ),
@@ -586,7 +587,7 @@ struct PunctCounts {
 #[derive(Default)]
 struct PunctState {
     /// The characters before the run, back to an inline graphic. Without Smart Quotes, only the last
-    /// two are kept.
+    /// ones are kept, and whether a quote opens is not read.
     before: QuoteContext,
     /// The number of spaces since the last period, while only spaces follow it.
     after_period: Option<usize>,
@@ -757,7 +758,7 @@ fn smarten(text: &str, style: &CharStyle, next: [Option<char>; 2], o: &Punct, st
         .is_some_and(|f| f.covers(c))
     };
     if o.fractions && s.contains('/') {
-        s = expert_fractions(&s, st.before.chars[1], next, &mut covers, &mut n.fractions);
+        s = expert_fractions(&s, st.before.last(), next, &mut covers, &mut n.fractions);
     }
     if (o.fi_ligatures || o.fl_ligatures) && s.contains('f') {
         s = ligatures(&s, o, &mut covers, n);
@@ -769,7 +770,7 @@ fn smarten(text: &str, style: &CharStyle, next: [Option<char>; 2], o: &Punct, st
             out
         }
         None => {
-            st.before.chars = s.chars().fold(st.before.chars, |[_, prev], c| [prev, Some(c)]);
+            s.chars().for_each(|c| st.before.push(c));
             s
         }
     }
@@ -827,7 +828,7 @@ fn smart_punctuation(s: &mut Session, p: &Value) -> Result<Value> {
                     // Fractions and apostrophes; a quote after it still opens or closes by the
                     // character before it.
                     st.after_period = None;
-                    st.before.chars = [None; 2];
+                    st.before.chars = [None; _];
                     (old_at, new_at) = (old_at + len, new_at + len);
                     continue;
                 }
@@ -2324,13 +2325,11 @@ fn in_font(change: &CharChange, st: CharStyle) -> CharStyle {
     vectorcraft_text::edit::with_insert_font(st, fitted.font_family, fitted.font_style)
 }
 
-/// What `type.insert` returns: the objects it changed, and a warning when a font of `fonts`, which
+/// What `type.insert` returns: the objects it changed, and the warnings when a font of `fonts`, which
 /// it set the text in, isn't available.
 fn inserted(ids: &[NodeId], fonts: BTreeSet<super::fonts::UsedFont>) -> Value {
     let mut out = ids_json(ids);
-    if let Some(w) = super::fonts::set_font_warning(fonts) {
-        out["warning"] = json!(w);
-    }
+    super::fonts::warn_set_fonts(&mut out, fonts);
     out
 }
 
@@ -2688,23 +2687,24 @@ fn replace_one(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- Paste without Formatting ----------
 
-fn strip_formatting(n: &mut vectorcraft_doc::Node) {
+/// Set the type in `n` in the attributes `plain`, in one run, but for its paints ([`PlainType::unpainted`]).
+fn strip_formatting(n: &mut vectorcraft_doc::Node, plain: &PlainType) {
     if let NodeKind::Text(t) = &mut n.kind {
         let text = t.plain_text();
-        t.runs = vec![TextRun { text, style: CharStyle::default(), inline: None }];
-        t.set_all_paras(Default::default());
+        t.runs = vec![TextRun { text, style: plain.unpainted(), inline: None }];
+        t.set_all_paras(plain.para.clone());
         refresh_bounds(t);
     }
     // A graph keeps its labels' character and paragraph formats for each redraw: they go with the
     // labels' own formatting, and the labels are set in a new graph's label formats. The graph's generated
     // bounds follow its changed labels, so the next redraw does not read them as a move.
     if n.extras().graph.is_some() {
-        super::graph::edit_graph_art(n, |n| super::graph::plain_labels(n, &strip_formatting));
+        super::graph::edit_graph_art(n, |n| super::graph::plain_labels(n, &|n| strip_formatting(n, plain)));
         return;
     }
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut() {
-            strip_formatting(std::sync::Arc::make_mut(c));
+            strip_formatting(std::sync::Arc::make_mut(c), plain);
         }
     }
 }
@@ -2720,13 +2720,19 @@ fn paste_plain(s: &mut Session, p: &Value) -> Result<Value> {
         let d = std::sync::Arc::clone(&st.doc);
         s.clipboard.show_merged_colors(&d, &choices, same_doc);
     }
-    for n in &mut s.clipboard.nodes {
-        strip_formatting(n);
-    }
     let paste = find_command("edit.paste").map(|c| c.run).ok_or_else(|| EngineError::Other("paste unavailable".into()))?;
-    s.clipboard.unformatted = true;
+    let d = std::sync::Arc::clone(&s.doc()?.doc);
+    let plain = PlainType::of(&d);
+    {
+        // Measured in the fonts of the document, for the place it is pasted at.
+        let _fonts = (!d.composite_fonts.is_empty()).then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
+        s.clipboard.nodes.iter_mut().for_each(|n| strip_formatting(n, &plain));
+    }
+    // The paste edits the document without a copy.
+    drop(d);
+    s.clipboard.unformatted = Some(std::sync::Arc::new(plain));
     let r = paste(s, p);
-    s.clipboard.unformatted = false;
+    s.clipboard.unformatted = None;
     s.clipboard.nodes = saved;
     if r.is_ok()
         && let Some(e) = s.active_mut().and_then(|d| d.history.undo.last_mut())

@@ -412,7 +412,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
 pub(crate) fn pathfinder_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     section(tl!("Pathfinder")).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
-            super::pathfinder::shape_mode_buttons(app, ui, ["squares-unite", "squares-subtract", "squares-intersect", "squares-exclude"]);
+            super::pathfinder::shape_mode_buttons(app, ui, ["dc-pf-unite", "dc-pf-minus-front", "dc-pf-intersect", "dc-pf-exclude"]);
             more_options(ui, "pathfinder", tl!("More Pathfinder options"));
         });
     });

@@ -732,13 +732,6 @@ fn review_8758_unchanged_content(app: &VectorcraftApp) -> Value {
 
 /// Paint the native tooltip over whole app frames, keeping the same window and dock measurements.
 fn review_8758_hovered_texts(app: &mut VectorcraftApp, ctx: &egui::Context, t0: f64, at: Pos2) -> Vec<String> {
-    fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
-        match shape {
-            egui::Shape::Text(text) => out.push(text.galley.text().to_string()),
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
-            _ => {}
-        }
-    }
     let mut shown = vec![];
     for i in 0..20 {
         let events = match i {
@@ -756,7 +749,7 @@ fn review_8758_hovered_texts(app: &mut VectorcraftApp, ctx: &egui::Context, t0: 
                 ..Default::default()
             },
         );
-        out.shapes.iter().for_each(|shape| texts(&shape.shape, &mut shown));
+        shown.extend(crate::testing::labels::text_shapes(&out).into_iter().map(|(text, _)| text.galley.text().to_string()));
     }
     shown
 }
@@ -1106,6 +1099,32 @@ fn with_no_document_the_paint_controls_under_the_tools_are_dimmed() {
     for label in modes {
         assert!(disabled(&nodes, label), "Home over a document: {label} is dimmed");
     }
+}
+
+/// #16764: the dimmed Draw Inside button's tooltip says what to select. Home over the document dims the button with a
+/// path selected too.
+#[test]
+fn the_dimmed_draw_inside_button_says_what_to_select() {
+    const INSIDE: &str = "Draw Inside (Shift+D)";
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
+    let reason = vectorcraft_engine::DRAW_INSIDE_NEEDS_TARGET;
+    let told = |app: &mut VectorcraftApp, t: f64| {
+        let nodes = settled(app, &ctx, t, 1400.0);
+        let rect = named_rect(&nodes, INSIDE);
+        assert!(shown(&rect), "the button is in view: {rect:?}");
+        let texts = review_8758_hovered_texts(app, &ctx, t + 1.0, rect.center());
+        assert!(texts.iter().any(|text| text.contains(INSIDE)), "the tooltip names the button: {texts:?}");
+        texts.iter().any(|text| text.contains(reason))
+    };
+    assert!(told(&mut app, 0.0), "nothing selected: the tooltip gives the reason");
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    assert!(!told(&mut app, 10.0), "one path selected: the tooltip gives no reason");
+    app.run("app.home", json!({})).unwrap();
+    let nodes = settled(&mut app, &ctx, 20.0, TALL);
+    let inside = nodes.iter().find(|n| n.label() == Some(INSIDE)).expect("the button is shown under Home");
+    assert!(inside.is_disabled(), "Home over the document");
 }
 
 /// The Width tool's options are in the Control bar: they select the tool and show a hidden bar and its Tool Options

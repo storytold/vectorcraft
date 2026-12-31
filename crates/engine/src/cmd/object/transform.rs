@@ -7,12 +7,13 @@ use super::{
 use crate::DocState;
 use crate::cmd::oncanvas::{holding, is_drawn, measured_doc, stored_transform_in};
 use crate::cmd::shaper::Released;
+use crate::cmd::textwrap_results::warn_dropped;
 use crate::session::EditValidation;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::hit::{HeldKeys, drawn_transforms};
-use vectorcraft_doc::pattern::{MaskScope, characters_use_pattern, transform_character_patterns};
-use vectorcraft_doc::{AngledGuides, RepeaterExtent};
+use vectorcraft_doc::pattern::{MaskScope, characters_use_pattern, transform_character_patterns, transform_patterns_only_with};
+use vectorcraft_doc::{AngledGuides, RepeaterExtent, TransformedMasks};
 
 /// An error unless the `origin` param is omitted, null, or `[x, y]` with two finite numbers. An
 /// omitted or null `origin` gives the transform's default point.
@@ -587,14 +588,15 @@ pub(super) const TRANSFORM_SWITCHES: [&str; 13] = [
 
 /// `xf` on `n` with Transform Objects (`objects`, see [`transforms_objects`]) on or off. The objects
 /// in `n` that are aligned to the pixel grid snap to it again ([`super::pixelgrid::keep_pixel_aligned`]).
-pub(crate) fn transform_node(n: &mut Node, xf: Affine, sc: Scaling, objects: bool) -> bool {
+/// `masks` is for all the objects of the edit, which go on sharing their opacity masks.
+pub(crate) fn transform_node(n: &mut Node, xf: Affine, sc: Scaling, objects: bool, masks: &mut TransformedMasks) -> bool {
     let sc = sc.for_edit();
     if objects {
-        n.transform(xf, sc);
-        return super::pixelgrid::keep_pixel_aligned(n, sc);
+        n.transform_with(xf, sc, masks);
+        return super::pixelgrid::keep_pixel_aligned_with(n, sc, masks);
     }
     if sc.patterns {
-        vectorcraft_doc::pattern::transform_patterns_only(n, xf);
+        transform_patterns_only_with(n, xf, masks);
     }
     false
 }
@@ -637,18 +639,24 @@ pub(crate) fn transform_character_tiles(d: &mut Document, moves: &[(NodeId, Affi
             lineage.pop();
         }
     }
-    fn shift(n: &mut Node, m: Affine, outer: MaskScope) {
+    fn shift(n: &mut Node, m: Affine, outer: MaskScope, masks: &mut TransformedMasks) {
         transform_character_patterns(n, m);
         let scope = outer.at(n);
         let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|mask| scope.moves(mask)) else { return };
-        let mut found = vec![];
-        find(&mut vec![&*mask.art], &mut vec![], scope.mask_art(), &mut found);
-        for (path, frame, outer) in found {
-            let held = path.iter().try_fold(Arc::make_mut(&mut mask.art), |n, &i| n.children_mut()?.get_mut(i).map(Arc::make_mut));
-            if let Some(held) = held {
-                shift(held, stored_transform_in(frame, m), outer);
-            }
+        let scope = scope.mask_art();
+        if !holds_any(&mask.art, scope) {
+            return;
         }
+        masks.move_character_tiles(&mut mask.art, scope, m, |art, masks| {
+            let mut found = vec![];
+            find(&mut vec![&*art], &mut vec![], scope, &mut found);
+            for (path, frame, outer) in found {
+                let held = path.iter().try_fold(&mut *art, |n, &i| n.children_mut()?.get_mut(i).map(Arc::make_mut));
+                if let Some(held) = held {
+                    shift(held, stored_transform_in(frame, m), outer, masks);
+                }
+            }
+        });
     }
     let paths = d.index_paths(moves.iter().map(|(id, _)| *id));
     let mut typed = vec![];
@@ -665,27 +673,38 @@ pub(crate) fn transform_character_tiles(d: &mut Document, moves: &[(NodeId, Affi
     let ids = || typed.iter().map(|(id, ..)| *id);
     let drawn: HashMap<NodeId, Affine> = drawn_transforms(d, ids()).into_iter().collect();
     let paths = d.index_paths(ids());
+    let mut masks = TransformedMasks::default();
     for (id, m, scope) in &typed {
         if let Some(n) = paths.get(id).and_then(|p| d.node_mut_at(p)) {
-            shift(n, stored_transform_in(drawn.get(id).copied().unwrap_or(Affine::IDENTITY), *m), *scope);
+            shift(n, stored_transform_in(drawn.get(id).copied().unwrap_or(Affine::IDENTITY), *m), *scope, &mut masks);
         }
     }
 }
 
-pub(crate) fn transform_node_in_frame(n: &mut Node, stored: Affine, canvas: Affine, frame: Affine, sc: Scaling, objects: bool) -> bool {
+/// [`transform_node`] for an object that the blends around it draw by `frame`: `stored` transforms its
+/// stored art, and `canvas` is the same transform on the canvas.
+pub(crate) fn transform_node_in_frame(
+    n: &mut Node,
+    stored: Affine,
+    canvas: Affine,
+    frame: Affine,
+    sc: Scaling,
+    objects: bool,
+    masks: &mut TransformedMasks,
+) -> bool {
     if !objects || frame == Affine::IDENTITY {
-        return transform_node(n, stored, sc, objects);
+        return transform_node(n, stored, sc, objects, masks);
     }
     let sc = sc.for_edit();
     if sc.repeater_extent != RepeaterExtent::Whole && sc.patterns {
-        n.transform(stored, Scaling { pattern_frame: Some(frame), ..sc });
+        n.transform_with(stored, Scaling { pattern_frame: Some(frame), ..sc }, masks);
     } else {
-        n.transform(stored, Scaling { patterns: false, ..sc });
+        n.transform_with(stored, Scaling { patterns: false, ..sc }, masks);
         if sc.patterns {
-            vectorcraft_doc::pattern::transform_patterns_only(n, canvas);
+            transform_patterns_only_with(n, canvas, masks);
         }
     }
-    super::pixelgrid::keep_pixel_aligned_drawn(n, sc, frame)
+    super::pixelgrid::keep_pixel_aligned_drawn(n, sc, frame, masks)
 }
 
 /// Returns the subset of `ids` whose nodes currently do not fall completely outside `doc.drawing_area()`.
@@ -996,6 +1015,7 @@ fn apply_transform_moving_guides(
             } else {
                 Vec::new()
             };
+            let mut masks = TransformedMasks::default();
             for id in &targets {
                 let Some(n) = paths.get(id).and_then(|p| d.node_mut_at(p)) else { continue };
                 if check_da && !has_symbols && !Document::node_falls_off_rect(n, da, None) {
@@ -1011,7 +1031,7 @@ fn apply_transform_moving_guides(
                     if let Some(placement) = corners.get(copied_from.get(id).unwrap_or(id)) {
                         n.start_corner_axes(*placement, Some((by, sc.repeater_extent)));
                     }
-                    snapped |= transform_node_in_frame(n, by, xf, frame, sc, objects);
+                    snapped |= transform_node_in_frame(n, by, xf, frame, sc, objects, &mut masks);
                     if before_extent.is_some() {
                         extent_targets.push(*id);
                     }
@@ -1032,9 +1052,9 @@ fn apply_transform_moving_guides(
                     if let Some(path) = paths.get(id) {
                         let frame = frame_for(id);
                         snapped |= if frame == Affine::IDENTITY {
-                            super::pixelgrid::keep_compound_aligned_at(d, path, sc)
+                            super::pixelgrid::keep_compound_aligned_at(d, path, sc, &mut masks)
                         } else {
-                            super::pixelgrid::keep_compound_aligned_drawn(d, *id, sc, frame)
+                            super::pixelgrid::keep_compound_aligned_drawn(d, *id, sc, frame, &mut masks)
                         };
                     }
                 }
@@ -1296,20 +1316,22 @@ pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_sn
     };
     if grouped && let Some(st) = s.active_mut() {
         st.undo_group = None;
-        if matches!(released, Ok(Released::Taken))
+        if matches!(released, Ok(Released::Taken { .. }))
             && let Some(e) = st.history.undo.last_mut()
         {
             e.label = "Remove from Shaper Group".into();
         }
     }
-    if let Released::Refused(e) = released?
-        && let Ok(reply) = &mut r
-    {
-        let kept = format!("The shape stays in its Shaper Group: {e}");
-        reply["warning"] = match reply["warning"].as_str() {
-            Some(warning) => json!(format!("{warning} {kept}")),
-            None => json!(kept),
-        };
+    match (released?, &mut r) {
+        (Released::Refused(e), Ok(reply)) => {
+            let kept = format!("The shape stays in its Shaper Group: {e}");
+            reply["warning"] = match reply["warning"].as_str() {
+                Some(warning) => json!(format!("{warning} {kept}")),
+                None => json!(kept),
+            };
+        }
+        (Released::Taken { wrap_dropped }, Ok(reply)) => warn_dropped(reply, wrap_dropped),
+        _ => {}
     }
     r
 }
@@ -1610,6 +1632,25 @@ pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
 /// The largest angle, either way from horizontal, of the axis `object.shear` takes in degrees.
 const SHEAR_AXIS_MAX: f64 = 359.0;
 
+/// The items `with` of a move by stored offset, without the edges and the anchors on edges of paths that are drawn
+/// `turned`: those were found where the canvas shows them, which is not where the paths are stored. Items that list
+/// nothing else are left out.
+fn without_turned_edges(with: Vec<Value>, turned: impl Fn(&NodeId) -> bool) -> Vec<Value> {
+    let is_turned = |id: Option<&Value>| id.and_then(Value::as_u64).is_some_and(|id| turned(&NodeId(id)));
+    let kept = |mut item: Value| {
+        let own = is_turned(item.get("id"));
+        if own && let Some(item) = item.as_object_mut() {
+            item.remove("splits");
+        }
+        if let Some(entries) = item.get_mut("onEdges").and_then(Value::as_array_mut) {
+            entries.retain(|entry| !own && !is_turned(entry.get(2)));
+        }
+        let lists = |key: &str| item.get(key).and_then(Value::as_array).is_some_and(|list| !list.is_empty());
+        ["anchors", "segments", "splits", "onEdges"].into_iter().any(lists).then_some(item)
+    };
+    with.into_iter().filter_map(kept).collect()
+}
+
 /// The last transform on the selection, with the options `last_transform` keeps for it; an option
 /// that `p` sets to true or false (a recorded Transform Again's) takes precedence. A Transform
 /// Each is repeated by running it again (its transform is per object, about each one's bounds).
@@ -1674,6 +1715,7 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let st = s.doc()?;
             let turned = |id: &NodeId| vectorcraft_doc::hit::drawn_transform(&st.doc, *id) != Affine::IDENTITY;
+            let neighbors = if on_canvas { neighbors } else { without_turned_edges(neighbors, turned) };
             if !neighbors.is_empty() || on_canvas && !st.selection.anchors.is_empty() && st.selection.objects.iter().any(turned) {
                 let neighbor_keys = [crate::history::NEIGHBORS, crate::history::NEIGHBORS_IN_OUTLINE];
                 let mut q = crate::cmd::passed_on(&options, &[&["patterns", "interpolate", "drawn"][..], &neighbor_keys].concat());

@@ -270,6 +270,14 @@ impl Lines {
         self.line_owner
     }
 
+    /// Clear the active line when the selected point is not on it: the next addition then
+    /// continues the selected point's own line instead of the line left active before.
+    pub(super) fn keep_selected(&mut self, selected: Option<usize>) {
+        if self.line_points.as_ref().is_some_and(|points| selected.is_none_or(|i| !points.contains(&i))) {
+            self.clear_line();
+        }
+    }
+
     /// Clear the active line when it belongs to another paint or the gradient's lines are not the
     /// ones the tool last left.
     pub(super) fn sync(&mut self, owner: LineOwner, lines: &[Vec<usize>]) {
@@ -465,9 +473,10 @@ fn select_gesture(g: &Gesture, index: usize) -> Action {
 
 /// Select the gesture's point only while the pressed paint still has the focus: `selectPoint` acts
 /// on the focused paint, so after a Fill/Stroke focus switch or an Appearance row change it would
-/// select the other paint's or row's point.
+/// select the other paint's or row's point. Compare with the annotator shown now rather than the
+/// raw Appearance row: an active row of the other kind falls back to the displayed paint's row.
 fn select_focused(cx: &ToolContext, g: &Gesture, index: usize) -> Option<Action> {
-    (g.stroke == !cx.fill_active && g.owner.item() == cx.appearance_item).then(|| select_gesture(g, index))
+    (Annotator::of(cx).is_some_and(|a| g.owner == a.owner(cx))).then(|| select_gesture(g, index))
 }
 
 /// Is `p` on selected art or on the object whose points the annotator shows, such as the compound

@@ -1870,7 +1870,8 @@ fn mesh_create_reports_every_object_it_leaves() {
 }
 
 /// A blend takes the warp's affine approximation whole, so an image inside it does not stop a
-/// distort whose corners an image could not follow.
+/// distort whose corners an image could not follow. The center of the blend is in front of the warp's
+/// horizon.
 #[test]
 fn distort_of_a_blend_holding_an_image_is_not_refused() {
     let mut s = session();
@@ -1879,7 +1880,7 @@ fn distort_of_a_blend_holding_an_image_is_not_refused() {
     let out = s.execute("object.blend.make", &json!({"ids": [img.0, r.0]})).unwrap();
     let blend = NodeId(out["id"].as_u64().unwrap());
     let undo = undo_len(&s);
-    s.execute("object.distort", &json!({"ids": [blend.0], "corners": [[0, 0], [300, 0], [100, 50], [0, 100]]})).unwrap();
+    s.execute("object.distort", &json!({"ids": [blend.0], "corners": [[0, 0], [100, 50], [300, 100], [0, 100]]})).unwrap();
     assert_eq!(undo_len(&s), undo + 1);
     assert!(!s.doc().unwrap().doc.node(img).unwrap().is_distorted_image());
 }
@@ -1989,6 +1990,109 @@ fn distort_maps_a_repeat_or_blend_of_instances_about_their_symbols_art() {
             s.execute("edit.undo", &json!({})).unwrap();
             assert_eq!(live.map(|id| stored_node(&s, id)), flat, "{what}: undone");
         }
+    }
+}
+
+/// An envelope that draws `content` on `surface`.
+fn mesh_envelope(d: &mut vectorcraft_doc::Document, content: Node, surface: Rect) -> Node {
+    let corners = [(surface.x0, surface.y0), (surface.x1, surface.y0), (surface.x0, surface.y1), (surface.x1, surface.y1)];
+    let kind = vectorcraft_doc::EnvelopeKind::Mesh { rows: 1, cols: 1, points: corners.map(Point::from).to_vec(), handles: vec![] };
+    let kind = vectorcraft_doc::NodeKind::Envelope {
+        content: vec![std::sync::Arc::new(content)],
+        kind: Box::new(kind),
+        fidelity: 50.0,
+        editing: false,
+        options: vectorcraft_doc::live::EnvelopeOptions::NEW,
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+    };
+    Node::new(d.alloc_id(), kind)
+}
+
+/// An envelope that draws the art of a symbol instance past its own shape takes the warp's affine
+/// approximation at the center of that art, alone, in a group and in a repeat: the art goes where a
+/// live object of a plain path in the same place goes. A blend of two envelopes goes where a blend of
+/// two paths goes.
+#[test]
+fn distort_maps_an_envelope_about_the_symbol_art_it_draws() {
+    let drawn_box = |s: &Session, id: NodeId| {
+        let doc = &s.doc().unwrap().doc;
+        doc.node(id).unwrap().drawn_geometric_bounds_with(&doc.symbol_boxes()).unwrap()
+    };
+    let grid = |s: &mut Session, id: NodeId| {
+        let made = s.execute("object.repeat.grid", &json!({"ids": [id.0], "rows": 1, "cols": 1, "hSpacing": 10, "vSpacing": 10}));
+        NodeId(made.unwrap()["id"].as_u64().unwrap())
+    };
+    // Two of what `add` puts 30 pt to each side, in a blend.
+    let blend = |s: &mut Session, add: &dyn Fn(&mut Session, Vec2) -> NodeId| {
+        let ids = [-30.0, 30.0].map(|dx| add(s, Vec2::new(dx, 0.0)).0);
+        NodeId(s.execute("object.blend.make", &json!({ "ids": ids })).unwrap()["id"].as_u64().unwrap())
+    };
+    let add_path = |s: &mut Session, by: Vec2| {
+        add_node(s, |d| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(50.0, 20.0, 150.0, 60.0) + by), Appearance::default_art()))
+    };
+    // The envelope's surface is the 20 pt square of the instance, so the art is drawn unchanged.
+    let add_envelope = |s: &mut Session, by: Vec2| {
+        add_node(s, |d| {
+            let at = Vec2::new(-150.0, -280.0) + by;
+            let content = symbol_instance(d, "Art", at);
+            mesh_envelope(d, content, Rect::new(-10.0, -10.0, 10.0, 10.0) + at)
+        })
+    };
+    for place in ["alone", "in a group", "in a repeat", "in a blend"] {
+        let mut s = symbol_session();
+        let [plain, enveloped] = if place == "in a blend" {
+            [blend(&mut s, &add_path), blend(&mut s, &add_envelope)]
+        } else {
+            let path = add_path(&mut s, Vec2::ZERO);
+            [grid(&mut s, path), add_envelope(&mut s, Vec2::ZERO)]
+        };
+        let enveloped = match place {
+            "in a group" => {
+                let made = s.execute("object.group", &json!({ "ids": [enveloped.0] })).unwrap();
+                NodeId(made["id"].as_u64().unwrap())
+            }
+            "in a repeat" => grid(&mut s, enveloped),
+            _ => enveloped,
+        };
+        assert!(close(drawn_box(&s, enveloped), drawn_box(&s, plain)), "{place}: they start in the same place");
+        for id in [plain, enveloped] {
+            warp_about_art(&mut s, id);
+        }
+        let [got, want] = [enveloped, plain].map(|id| drawn_box(&s, id));
+        assert!(close(got, want), "{place}: {got:?}, not {want:?}");
+        assert!(got.center().distance(WARPED_CENTER) < 1e-6, "{place}: {got:?}");
+    }
+}
+
+/// An envelope that draws symbol art past the warp's horizon, where the warp has no place for it, or
+/// less than 1 pt in front of it is mapped by its own shape, as an envelope of a path with that shape is.
+#[test]
+fn distort_maps_an_envelope_by_its_shape_when_its_art_is_past_the_horizon() {
+    let warps = [
+        // The art is drawn at (-2900, -3360) to (-1900, -2960).
+        ("past", Vec2::new(100.0, 40.0), -10.0, json!([0, 0, 200, 80]), json!([[0, 0], [200, 20], [180, 90], [10, 80]])),
+        // The horizon is at y = 200, and the art is drawn at (52, 199.2) to (53, 199.6).
+        ("just in front", Vec2::new(50.0, 196.2), 0.01, json!([0, 0, 100, 100]), json!([[0, 0], [100, 0], [200, 100], [0, 100]])),
+    ];
+    for (place, at, scale, from, corners) in warps {
+        let mut s = symbol_session();
+        // The envelope has the shape of the square that stands for the instance.
+        let half = 10.0 * f64::abs(scale);
+        let surface = Rect::new(-half, -half, half, half) + at;
+        let [got, plain] = [true, false].map(|instance| {
+            let id = add_node(&mut s, |d| {
+                let content = if instance {
+                    let xf = craft_geom::Affine::translate(at) * craft_geom::Affine::scale(scale);
+                    Node::new(d.alloc_id(), vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Art".into(), xf })
+                } else {
+                    Node::path(d.alloc_id(), shapes::rectangle(surface), Appearance::default_art())
+                };
+                mesh_envelope(d, content, surface)
+            });
+            s.execute("object.distort", &json!({"ids": [id.0], "from": from, "corners": corners})).unwrap();
+            stored_node(&s, id).geometric_bounds().unwrap()
+        });
+        assert!(close(got, plain), "{place}: {got:?}, not {plain:?}");
     }
 }
 
@@ -2309,6 +2413,35 @@ fn distort_refuses_corners_type_and_symbol_instances_cannot_follow() {
         assert_eq!(got.len(), 4, "{got:?}");
         assert!(got.iter().zip(want).all(|(g, w)| g.distance(w) < 1e-3), "{got:?} against {want:?}");
     }
+}
+
+/// A repeat moves as a whole about its center. A distort whose horizon that center is past is refused,
+/// and nothing changes. One close in front of the horizon moves by the warp's own slope at its center.
+#[test]
+fn distort_refuses_a_repeat_whose_center_is_past_the_horizon() {
+    let mut s = session();
+    // The box (0, 0)-(100, 100) widens toward its bottom, with the warp's horizon at y = 200. The warp
+    // takes (50, y) to (50, 100 y / (200 - y)).
+    let p = |ids: &[u64]| json!({"ids": ids, "from": [0, 0, 100, 100], "corners": [[0, 0], [100, 0], [150, 100], [-50, 100]]});
+    let grid = |s: &mut Session, y: f64| {
+        let source = rect(s, 49.9, y - 0.1, 0.2, 0.2);
+        let made = s.execute("object.repeat.grid", &json!({"ids": [source.0], "rows": 1, "cols": 1, "hSpacing": 10, "vSpacing": 10}));
+        NodeId(made.unwrap()["id"].as_u64().unwrap())
+    };
+    let past = grid(&mut s, 250.0);
+    let near = grid(&mut s, 199.5);
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    // The second list has an object in front of the horizon first, which goes back.
+    for ids in [&[past.0][..], &[near.0, past.0]] {
+        let e = s.execute("object.distort", &p(ids)).unwrap_err().to_string();
+        assert!(e.contains(&format!("object {}", past.0)) && e.contains("horizon"), "{e}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_len(&s), undo);
+    }
+    s.execute("object.distort", &p(&[near.0])).unwrap();
+    // The slope of 100 y / (200 - y) is 20000 / (200 - y)², which is 80000 at y = 199.5.
+    let b = stored_node(&s, near).geometric_bounds().unwrap();
+    assert!((b.center().y - 39900.0).abs() < 1e-3 && (b.height() - 16000.0).abs() < 1e-3, "{b:?}");
 }
 
 /// Projective distort refuses type being edited flat without changing the document or history;

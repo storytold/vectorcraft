@@ -1,3 +1,5 @@
+use vectorcraft_engine::cmd::type_selection::TYPE_SELECTION;
+
 use super::state::{SUBJECT_COMMANDS, has_subject, waits_for_ime};
 use super::{Value, VectorcraftApp, json};
 use crate::panels::run_or_report;
@@ -166,11 +168,13 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
             // changes, in thread order (#8521).
             Ok(Some(_)) if let Some(frames) = crate::panels::character::text_story(app) => {
                 p["ids"] = json!(frames.iter().map(|f| f.0).collect::<Vec<_>>());
+                p[TYPE_SELECTION] = json!(true);
             }
             Ok(Some((text, a, b))) if a != b => {
                 p["id"] = json!(text.0);
                 p["start"] = json!(a.min(b));
                 p["end"] = json!(a.max(b));
+                p[TYPE_SELECTION] = json!(true);
                 let before = app.session.active().map_or(0, |st| story_start(crate::panels::character::command_text_doc(st), text));
                 case_selection = Some((text, a.min(b), before));
             }
@@ -211,7 +215,7 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
         crate::addons::packaging::check(app, p);
         return;
     }
-    // Embed Image and Update Link read the files they need off the UI thread first.
+    // Embed Image, Update Link and Update Changed Links read the files they need off the UI thread first.
     if crate::panels::links::run_menu_item(app, id, &p) {
         return;
     }

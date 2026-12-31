@@ -21,6 +21,7 @@ use super::super::flatten::{
     flatten_source_noting_in, live_instance_warning,
 };
 use super::super::links::LinkBase;
+use super::super::rasterfx::MovedImages;
 use super::super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, str_param, switch_or};
 use super::load::{EDITING_DAMAGED, err, importing_drawing, restore};
 use super::reader::{Eps, Read, Reading, Source};
@@ -103,7 +104,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Export EPS",
         [],
         None,
-        "{path?, level?: 2|3 (default; PostScript language level: 3 writes smooth gradients and masks transparent image pixels out, 2 steps gradients and writes those pixels white), previewFormat?: none|tiffBw|tiffColor (default: a TIFF preview other apps show), transparentPreview?: true (else on white), overprints?: preserve (default; brush art inherits Overprint Stroke; paper white fills and strokes knock out with document.setup discardWhiteOverprint; white linked to a spot swatch that has a color, at a tint above 0%, still overprints)|discard, flattenerPreset?: \"medium\" (default; high, low or a saved preset: flattener.presets.list), flattener?: {preset fields of object.flattenTransparency over the preset} (export trimming follows the General preference), editableEps?: false (include an editing copy for other applications; requires the whole document with one artboard; in a CMYK document's copy RGB and Lab colors without a global or spot swatch are stored in CMYK), embedFonts?: true (type is always written as outlines, so no fonts are needed), includeLinkedFiles?: false (the embedded document keeps linked images whole, not just their previews), thumbnails?: true (a PNG thumbnail in the file), cmykPostScript?: true (RGB documents written in CMYK), compatibleGradients?: false (stepped gradients at level 3 too), selectedOnly?: false, useArtboards?: true (one file per chosen artboard, artboards?/range?, {stem}_{artboard}.eps, the bounding box the artboard; with two or more, also the central file {stem}.eps first: the whole document, the bounding box the visible art; none when no art shows) | false (one file, the bounding box the visible art, y up from the first artboard's bottom-left corner, even when artboards are named; the default when none are named), format?: \"eps\", artboard?: i | artboards?: [i…] | range?: \"1-3, 5\" (the artboards written; naming them without useArtboards works as useArtboards: true)} → {path, bytes, warnings, files?}; no path → {dataBase64, …}. Transparency is flattened with the preset (EPS has none), and so is an image with partly transparent pixels (at level 2, fully clear ones too) over other art; the native document is embedded in comments for reopening. If native serialization fails, export writes the visible artwork with a warning and omits the native document, even with includeLinkedFiles or editableEps. That EPS cannot reopen as the original document. Same as document.export {format: eps}. A key EPS doesn't take, and an unknown key inside flattener, are refused",
+        "{path?, level?: 2|3 (default; PostScript language level: 3 writes smooth gradients and masks transparent image pixels out, 2 steps gradients and writes those pixels white), previewFormat?: none|tiffBw|tiffColor (default: a TIFF preview other apps show), transparentPreview?: true (else on white), overprints?: preserve (default; brush art inherits Overprint Stroke; paper white fills and strokes knock out with document.setup discardWhiteOverprint; white linked to a spot swatch that has a color, at a tint above 0%, still overprints)|discard, flattenerPreset?: \"medium\" (default; high, low or a saved preset: flattener.presets.list), flattener?: {preset fields of object.flattenTransparency over the preset} (export trimming follows the General preference), editableEps?: false (include an editing copy for other applications; requires the whole document with one artboard; in a CMYK document's copy RGB and Lab colors without a global or spot swatch are stored in CMYK), embedFonts?: true (type is always written as outlines, so no fonts are needed), includeLinkedFiles?: false (the embedded document keeps linked images whole, not just their previews), thumbnails?: true (a PNG thumbnail in the file), cmykPostScript?: true (RGB documents written in CMYK), compatibleGradients?: false (stepped gradients at level 3 too), selectedOnly?: false, useArtboards?: true (one file per chosen artboard, artboards?/range?, {stem}_{artboard}.eps, the bounding box the artboard; with two or more, also the central file {stem}.eps first: the whole document, the bounding box the visible art; none when no art shows) | false (one file, the bounding box the visible art, y up from the first artboard's bottom-left corner, even when artboards are named; the default when none are named), format?: \"eps\", artboard?: i | artboards?: [i…] | range?: \"1-3, 5\" (the artboards written; naming them without useArtboards works as useArtboards: true)} → {path, bytes, warnings, files?}; no path → {dataBase64, …}. Transparency is flattened with the preset (EPS has none), and so is an image with partly transparent pixels (at level 2, fully clear ones too) over other art; the native document is embedded in comments for reopening. If native serialization fails, export writes the visible artwork with a warning and omits the native document, even with includeLinkedFiles or editableEps. That EPS cannot reopen as the original document. Same as document.export {format: eps}. A format other than eps, a key EPS doesn't take, and an unknown key inside flattener, are refused",
         has_doc,
         export_eps
     )]
@@ -478,6 +479,37 @@ fn encode_document(doc: &Document, p: &Value, base: LinkBase<'_>, saving: bool) 
     Ok(out)
 }
 
+/// `doc` with the Rasterize images that Transform effects move in their places, `None` when it holds
+/// none, and the warnings about making those that show in `shown`. The flattener and the writer apply
+/// geometry effects to the path that Rasterize makes its image of.
+fn moved_images(doc: &Document, shown: &[Rect]) -> Result<(Option<MovedImages>, Vec<String>)> {
+    let hidden = super::export::HiddenArtwork::Omitted;
+    let make = || MovedImages::of(doc);
+    let check = |art: &Document| MovedImages::of(art).map(|m| m.doc);
+    let (mut moved, notes) = super::export::with_band_warning_over(doc, doc, shown, hidden, make, |_| None, check);
+    vectorcraft_doc::cancel::check()?;
+    let mut notes: Vec<String> = notes.into_iter().map(str::to_owned).collect();
+    if let Some(moved) = &mut moved {
+        notes.extend(moved.take_reductions(doc, shown, hidden));
+    }
+    Ok((moved, notes))
+}
+
+/// The document that the file's editing data holds: `original`, and with `include_linked` the files that
+/// `full`, its copy for output, got back. Missing, relinkable objects stay as they are. With it, a
+/// warning for the files that it does not include.
+fn editing_document<'a>(original: &'a Document, full: &Document, include_linked: bool) -> (Cow<'a, Document>, Vec<String>) {
+    use crate::cmd::place::document::{warn_links_not_included, with_files_of};
+
+    let mut warnings = Vec::new();
+    if !include_linked {
+        return (Cow::Borrowed(original), warnings);
+    }
+    let included = with_files_of(original, full);
+    warn_links_not_included(&included, &mut warnings);
+    (Cow::Owned(included), warnings)
+}
+
 /// Prepare the printable art and write the requested EPS files.
 fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: bool) -> Result<Encoded> {
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
@@ -489,12 +521,12 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     let (full, previews) = crate::cmd::place::document::full_documents(doc, base);
     let _reads = full.use_prepared_placed_reads();
     let doc = &*full;
-    // Include available bytes while retaining missing, relinkable objects in the attachment.
-    let editing = if set.include_linked { Cow::Owned(crate::cmd::place::document::with_files_of(original, doc)) } else { Cow::Borrowed(original) };
+    let (editing, not_included) = editing_document(original, doc, set.include_linked);
     // The pages draw no fill in an open path when Document Setup says so; the editing data keeps it.
     let hidden = doc.with_open_fills_hidden();
     let doc = &*hidden;
-    let (pages, blank) = pages(doc, &set, saving)?;
+    let (pages, opened_clips) = crate::cmd::rasterfx::with_opened_clip_warning(|| pages(doc, &set, saving));
+    let (pages, blank) = pages?;
     if pages.is_empty() {
         return Err(bad(C, "the document has no artboard"));
     }
@@ -508,19 +540,6 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     let art = filled.without_template_sublayers();
     let doc = &*art;
     let regions: Vec<Rect> = pages.iter().map(|(_, region, _)| *region).collect();
-    // The writer composites see-through pixels over white (Level 3 masks fully clear ones out), so
-    // over other art they are flattened with it.
-    set.flatten.over_white = Some(OverWhite::of(doc, set.eps.level == Level::Three)?);
-    set.flatten.ink_images = true;
-    set.flatten.process_images = set.eps.level != Level::Three;
-    let expanded = expand_tiles_noting(doc, &set.flatten)?;
-    let source = expanded.as_ref().map_or(doc, |expanded| &expanded.doc);
-    // Template layers are not written, so transparency in them does not count.
-    let written = source.without_template_layers();
-    let shows_transparency = written.layers.iter().any(|l| set.flatten.shows_transparency(&written, l));
-    let transparent = shows_transparency
-        || written.layers.iter().any(|l| set.flatten.draws_see_through_image(l))
-        || drawn_art_shows_transparency(&written, &set.flatten, &regions);
     let trim_regions = if pages.iter().any(|(b, _, _)| b.is_some()) { regions.as_slice() } else { &[] };
     // The EPS pages write the objects within 1 pt of their area when the art is not cropped.
     let shown: Vec<_> = if trim_regions.is_empty() || !vectorcraft_render::effects::stroke::trims_inner_lobes() {
@@ -528,6 +547,21 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     } else {
         regions.clone()
     };
+    let (moved, moved_notes) = moved_images(doc, &shown)?;
+    let placed = moved.as_ref().map_or(doc, |m| &m.doc);
+    // The writer composites see-through pixels over white (Level 3 masks fully clear ones out), so
+    // over other art they are flattened with it.
+    set.flatten.over_white = Some(OverWhite::of(placed, set.eps.level == Level::Three)?);
+    set.flatten.ink_images = true;
+    set.flatten.process_images = set.eps.level != Level::Three;
+    let expanded = expand_tiles_noting(placed, &set.flatten)?;
+    let source = expanded.as_ref().map_or(placed, |expanded| &expanded.doc);
+    // Template layers are not written, so transparency in them does not count.
+    let written = source.without_template_layers();
+    let shows_transparency = written.layers.iter().any(|l| set.flatten.shows_transparency(&written, l));
+    let transparent = shows_transparency
+        || written.layers.iter().any(|l| set.flatten.draws_see_through_image(l))
+        || drawn_art_shows_transparency(&written, &set.flatten, &regions);
     // The flattener prepares the raster effects of all the art; the warnings cover the art over the
     // pages.
     let (flat, prepared) = super::export::with_band_warning_over(
@@ -535,7 +569,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
         source,
         &shown,
         super::export::HiddenArtwork::Omitted,
-        || flatten_source_noting_in(doc, expanded.as_ref(), &set.flatten, &regions),
+        || flatten_source_noting_in(placed, expanded.as_ref(), &set.flatten, &regions),
         |_| transparent.then_some((set.flatten.line_art_ppi.min(set.flatten.gradient_ppi), true)),
         |art| flatten_expanded_noting_in(art, &set.flatten, &regions).ok().and_then(|(flat, _)| flat),
     );
@@ -543,6 +577,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     // Raster fringes can reach the page. Level 2 also writes otherwise clear pixels as paper.
     let drawn = super::export::trim_export_source(flat.as_ref().unwrap_or(source), trim_regions);
     let mut enc = Encoded { joiner: Some("_"), ..Encoded::default() };
+    enc.add_warnings(opened_clips.filter(|_| !blank));
     // See-through images over bare paper are not flattened, and neither is art that draws nothing.
     // A pattern fill that is expanded for the images in its tile counts.
     if transparent && flat_notes.flattened_on_pages {
@@ -562,13 +597,16 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     enc.warnings.extend(live_instance_warning(false, flat_notes.live_strokes));
     enc.warnings.extend(flat_notes.lost_inks_warning(Some(&regions)).map(str::to_owned));
     enc.warnings.extend(flat_notes.nested);
+    moved.iter().for_each(|m| m.note_losses(doc, &regions, super::export::HiddenArtwork::Omitted, &mut enc.warnings));
     let preview_limit = if saving { SAVE_PREVIEW } else { MAX_PREVIEW };
     let created = vectorcraft_doc::metadata::output_time();
     let mut renderer = vectorcraft_render::Renderer::new();
     let mut carries_editing = false;
+    let mut carries_native = false;
     for (board, region, origin) in pages {
         let saved = native(&editing, if whole { None } else { board }, set.include_linked);
         let native = super::encode::editing_attachment(saved, |warning| enc.add_warnings([warning.as_str()]));
+        carries_native |= native.is_some();
         let editable = if set.editable && native.is_some() {
             let options = vectorcraft_eps::AiEditingOptions {
                 title: doc.info_title().to_owned(),
@@ -613,17 +651,18 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
         }
         enc.add_setting_notes(out.setting_notes);
     }
-    for warning in crate::cmd::fonts::export_text_warnings(doc, &doc.layers, &regions) {
+    for warning in crate::cmd::fonts::export_text_warnings(doc, &doc.layers, &regions, super::export::HiddenArtwork::Omitted) {
         if !enc.warnings.contains(&warning) {
             enc.warnings.push(warning);
         }
     }
-    enc.add_warnings(prepared);
+    enc.add_warnings(moved_notes.iter().map(String::as_str).chain(prepared));
     // The dots are made for the whole document. The editing copy holds all of it; the pages only
-    // the art over them.
+    // the art over them. The images that Transform effects move hold their dots already.
     if !carries_editing {
         let hidden = super::export::HiddenArtwork::Omitted;
-        enc.warnings.extend(super::export::uncut_strokes_warning_over(source, &regions, hidden, uncut_before).map(str::to_owned));
+        let halftones = moved.as_ref().map_or(source, |_| doc);
+        enc.warnings.extend(super::export::uncut_strokes_warning_over(halftones, &regions, hidden, uncut_before).map(str::to_owned));
     }
     let warnings = if carries_editing {
         previews
@@ -632,13 +671,17 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     };
     enc.warnings.retain(|warning| !warnings.contains(warning));
     enc.warnings.splice(..0, warnings);
+    // The file's type is always outlines or pixels, for Save as for Export.
+    enc.warnings.extend(crate::cmd::fonts::export_font_warnings(doc, &doc.layers, Some(&shown), super::export::HiddenArtwork::Omitted));
+    // Without the native document, the file holds no placed document.
+    enc.warnings.extend(not_included.into_iter().filter(|_| carries_native));
     enc.areas = Some(regions);
     Ok(enc)
 }
 
 fn export_eps(s: &mut Session, p: &Value) -> Result<Value> {
     let mut q = if p.is_object() { p.clone() } else { json!({}) };
-    q["format"] = json!("eps");
+    q["format"] = json!(super::export::own_format("document.exportEps", p, "eps", &[])?);
     super::export::export(s, &q)
 }
 

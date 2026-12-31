@@ -28,8 +28,8 @@ use serde_json::{Value, json};
 use vectorcraft_brush::Brush;
 use vectorcraft_color::{Color, Swatch};
 use vectorcraft_doc::{
-    ColorMode, ColorProfiles, Document, EmptyInstances, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef,
-    RasterEffectsSettings, Selection, Symbol, TextObject, TextStyleDef, TypeFragment, name_template_sources, name_template_sources_in,
+    ChangedMasks, ColorMode, ColorProfiles, Document, EmptyInstances, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef,
+    RasterEffectsSettings, Selection, Symbol, TextObject, TextStyleDef, TypeFragment, name_template_sources_in_with, name_template_sources_with,
 };
 
 #[cfg(feature = "craft-objects")]
@@ -272,10 +272,10 @@ pub struct Clipboard {
     /// source document its resources of the same names are compared with them, as another
     /// document's are, while its layers are still found by id.
     pub colors_converted: bool,
-    /// The objects' type was reset to the default character style for this paste (Paste without
-    /// Formatting): its family is that of the document it is pasted into, not one of
+    /// The objects' type was reset for this paste to these attributes of the document it is pasted
+    /// into (Paste without Formatting): its family is that document's, not one of
     /// [`Self::composite_fonts`].
-    pub unformatted: bool,
+    pub(crate) unformatted: Option<Arc<super::textstyles::PlainType>>,
     /// The objects were read from another app's data (`clipboard.importEmf` and the like): the
     /// tiles of their patterns move with them when they are pasted.
     pub foreign: bool,
@@ -328,6 +328,8 @@ pub struct SourceSettings {
     /// embeds.
     pub color_mode: ColorMode,
     pub color_profiles: ColorProfiles,
+    /// Whether spot colors defined in Lab show from their Lab values ([`Document::spot_use_lab`]).
+    pub spot_use_lab: bool,
     /// Keeps the bytes of [`Self::color_profiles`] the document's file carried
     /// ([`Document::profile_owners`]).
     #[serde(skip)]
@@ -341,6 +343,7 @@ impl SourceSettings {
         Self {
             color_mode: d.color_mode,
             color_profiles: d.color_profiles.clone(),
+            spot_use_lab: d.spot_use_lab,
             profile_owners: d.profile_owners.clone(),
             raster_effects: d.raster_effects.clone(),
             raster_effects_ppi: d.raster_effects_ppi,
@@ -384,6 +387,7 @@ impl SourceSettings {
     fn give(&self, d: &mut Document) {
         d.color_mode = self.color_mode;
         d.color_profiles = self.color_profiles.clone();
+        d.spot_use_lab = self.spot_use_lab;
         d.profile_owners = self.profile_owners.clone();
         d.raster_effects = self.raster_effects.clone();
         d.raster_effects_ppi = self.raster_effects_ppi;
@@ -396,6 +400,7 @@ impl Default for SourceSettings {
         Self {
             color_mode: ColorMode::default(),
             color_profiles: ColorProfiles::default(),
+            spot_use_lab: true,
             profile_owners: Default::default(),
             raster_effects: RasterEffectsSettings::default(),
             raster_effects_ppi: 72.0,
@@ -903,15 +908,17 @@ impl Clipboard {
     pub(crate) fn pasted_bounds(&self, d: &Document, imported: &mut resources::Imported, shown: bool) -> Option<Rect> {
         let threaded = self.text_threads.iter().flatten().copied().collect();
         let mut nodes = self.nodes.clone();
+        let mut masks = resources::RelinkedMasks::default();
         for n in &mut nodes {
             super::threads::start_unthreaded_stories(n, &threaded);
             n.set_clipping_path(false);
-            imported.apply(n, d);
+            imported.apply_with(n, d, &mut masks);
         }
         let settled = imported.settled(d, &mut nodes);
         let inline = settled.inline_bounds();
+        let mut masks = ChangedMasks::default();
         for n in &mut nodes {
-            each_text_in(n, &mut |t| t.cached_bounds.is_none() || t.runs.iter().any(|r| r.inline.is_some()), &mut |t| {
+            each_text_in(n, &mut masks, &mut |t| t.cached_bounds.is_none() || t.runs.iter().any(|r| r.inline.is_some()), &mut |t| {
                 let resolved = match inline.resolve(t) {
                     Cow::Owned(resolved) => Some(resolved),
                     Cow::Borrowed(_) => None,
@@ -958,20 +965,24 @@ impl Clipboard {
     }
 
     /// The clipboard with each unnamed Template Repeater source that draws a variant named after its
-    /// base symbol ([`name_template_sources`]), for a document without the variants' links.
+    /// base symbol ([`name_template_sources_with`]), for a document without the variants' links.
     pub(crate) fn with_template_names(&self) -> Cow<'_, Self> {
         if self.symbol_variants.is_empty() {
             return Cow::Borrowed(self);
         }
         let base = |name: &str| self.symbol_variants.get(name).map(|v| v.of.as_str());
         let mut clip = self.clone();
-        clip.nodes.iter_mut().chain(clip.brushes.iter_mut().flat_map(|b| b.art_mut())).for_each(|n| name_template_sources(n, &base));
+        let mut masks = ChangedMasks::default();
+        let art = clip.nodes.iter_mut().chain(clip.brushes.iter_mut().flat_map(|b| b.art_mut()));
+        art.for_each(|n| name_template_sources_with(n, &base, &mut masks));
         clip.symbols
             .iter_mut()
             .map(|s| &mut s.art)
             .chain(clip.patterns.iter_mut().flat_map(|p| &mut p.art))
             .chain(clip.graph_designs.iter_mut().map(|g| &mut g.art))
-            .for_each(|art| name_template_sources_in(art, &base));
+            .for_each(|art| {
+                name_template_sources_in_with(art, &base, &mut masks);
+            });
         Cow::Owned(clip)
     }
 
@@ -1151,7 +1162,7 @@ impl Clipboard {
             set_densities: self.set_densities.clone(),
             source_profiles: self.source_profiles.clone(),
             colors_converted: self.colors_converted,
-            unformatted: self.unformatted,
+            unformatted: self.unformatted.clone(),
             foreign: self.foreign,
             units: self.units,
             dont_fill_open_paths: self.dont_fill_open_paths,
@@ -1344,6 +1355,7 @@ fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
             warnings.push(note);
         }
     }
+    flavours::hide_objects_of_hidden_layers(&mut src);
     let mut clip = Clipboard::from_document(&src);
     if clip.is_empty() {
         if let Some(error) = nothing_left(C, &warnings) {

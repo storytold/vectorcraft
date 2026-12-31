@@ -190,7 +190,10 @@ impl Writer<'_> {
     /// other than the em box is written at the em size it is drawn at
     /// ([`vectorcraft_text::FontDb::font_heights_resolved`]). Type in a font only the document
     /// carries is live text only with that font embedded ([`Self::carried_font_outlines`]).
-    pub(super) fn text_node(&mut self, n: &Node, t: &TextObject) {
+    /// `isolated`: the type has nothing below it ([`Writer::wrapped`]).
+    pub(super) fn text_node(&mut self, n: &Node, t: &TextObject, isolated: bool) {
+        // Only the type path can be the lowest art: the characters and inline graphics can be over other paint.
+        let lowest = std::mem::take(&mut self.lowest);
         let doc = self.doc;
         let resolved = doc.inline_resolved(t);
         let heights = vectorcraft_text::FontDb::global().font_heights_resolved(&resolved);
@@ -289,20 +292,24 @@ impl Writer<'_> {
         let summed = || lay.glyphs.len().saturating_mul(2).saturating_sub(1).checked_ilog10().map_or(0, |d| d as u8 + 1);
         let scaled = stroke_scale(to_user).filter(|_| exact).map_or(0, |s| s.extra_decimals);
         let extra_decimals = if own.is_some() { summed().saturating_add(scaled) } else { 0 };
+        let painted = own.is_none() && n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
         let chars = |w: &mut Self, n: &Node| {
             let saved = (w.stroke_first, w.exact_type, w.decimals);
             (w.stroke_first, w.exact_type) = (stroke_first, exact);
             w.decimals = w.decimals.saturating_add(extra_decimals);
             let carried = std::mem::replace(&mut w.carried, carried_faces(db, t));
+            // The patterns the type paints with can hold type of their own, written meanwhile.
+            let outer = std::mem::replace(&mut w.outlined_type, false);
             if outlined {
                 w.text_outlines(n, t, &lay);
             } else {
                 w.text(n, t, &lay);
             }
+            let as_outlines = std::mem::replace(&mut w.outlined_type, outer);
+            w.note_type(t, &lay, as_outlines, painted);
             w.carried = carried;
             (w.stroke_first, w.exact_type, w.decimals) = saved;
         };
-        let painted = own.is_none() && n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
         // Live type with an inside or outside character stroke writes that stroke apart from the
         // text, in the group.
         let apart = !outlined && t.runs.iter().any(|r| aligned(&r.style));
@@ -323,12 +330,16 @@ impl Writer<'_> {
         }
         let id = self.id_attr(n);
         let a = self.attrs(&css::transparency(n));
+        let start = self.body.len();
         self.line(&format!("<g{id}{a}>"));
+        let art = self.body.len();
         self.depth += 1;
         if let Some(frame) = framed {
             let suppressed = self.suppress_identity;
             self.suppress_identity = true;
+            (self.wrapped, self.lowest) = (isolated || n.isolate, lowest);
             self.node_body(&frame);
+            self.lowest = false;
             self.suppress_identity = suppressed;
         }
         let bars = vectorcraft_text::decorations(&lay, db, t);
@@ -336,7 +347,7 @@ impl Writer<'_> {
         let tb = Some(t.xf.transform_rect_bbox(lay.bounds));
         let (below, above) = if own.is_none() { n.appearance.split_contents() } else { (&[][..], &[][..]) };
         let glyphs = |w: &mut Self, items: &[AppearanceItem]| {
-            if items.is_empty() {
+            if items.is_empty() || all.is_empty() {
                 return;
             }
             for (path, items) in all.rows(items) {
@@ -365,7 +376,23 @@ impl Writer<'_> {
         glyphs(self, above);
         self.anonymous = anonymous;
         self.depth -= 1;
-        self.line("</g>");
+        self.end_type_group(start, art);
+    }
+
+    /// Note in [`crate::WrittenType`] how `t`, laid out as `lay`, was written: its characters as
+    /// outlines (`outlined`) or as live text, where the outlines of its glyphs can still hold the
+    /// fills and strokes of the object (`painted`) and strokes that aren't centered
+    /// ([`Self::aligned_char_strokes`]).
+    fn note_type(&mut self, t: &TextObject, lay: &vectorcraft_text::TextLayout, outlined: bool, painted: bool) {
+        let db = FontDb::global();
+        let by_file = &self.carried;
+        let carried = |st: &CharStyle| by_file.iter().any(|(family, style, _)| *family == st.font_family && *style == st.font_style);
+        if !outlined {
+            self.written_type.note_live(db, t, &carried);
+        }
+        if outlined || painted || t.runs.iter().any(|r| aligned(&r.style)) {
+            self.written_type.note_outlined(db, t, lay, &|st| outlined || painted || aligned(st), &carried);
+        }
     }
 
     /// The warning for type `t`, laid out as `lay`, that must be written as outlines because it is
@@ -462,6 +489,7 @@ impl Writer<'_> {
         }
         let id = self.id_attr(n);
         self.note_outlined(n.id);
+        self.outlined_type = true;
         let a = self.attrs(&css::transparency(n));
         // Text outlined because SVG text can't draw it (bent glyphs, vertical type, ruby, effects on
         // a path and the like) names its text for screen readers and search; Convert to Outlines
@@ -483,7 +511,9 @@ impl Writer<'_> {
         let xf = self.xf * t.xf;
         let scale = stroke_scale(xf).filter(|_| t.runs.iter().any(|r| r.style.has_stroke()));
         let matrix = scale.map(|_| super::paint::exact_matrix(xf));
+        let start = self.body.len();
         self.line(&format!("<g{id}{a}{label}>"));
+        let art = self.body.len();
         self.depth += 1;
         self.xf = xf;
         for ((bp, run), glyphs) in runs.iter().zip(&t.runs).zip(&run_glyphs) {
@@ -525,7 +555,18 @@ impl Writer<'_> {
         }
         (self.xf, self.outer_xf, self.decimals) = saved;
         self.depth -= 1;
-        self.line("</g>");
+        self.end_type_group(start, art);
+    }
+
+    /// Ends the group of a type object that starts at `start`, with its content from `art` on. One without
+    /// content, as for spaces written as outlines, is taken out again, except where SVG Source shows each
+    /// object as its own element.
+    fn end_type_group(&mut self, start: usize, art: usize) {
+        if self.body.len() == art && !self.opts.editor_markers {
+            self.body.truncate(start);
+        } else {
+            self.line("</g>");
+        }
     }
 
     /// Point and area type, every laid-out line at its own position: wraps, indents, tabs and
@@ -1562,8 +1603,8 @@ impl Capitals {
 }
 
 /// What the underline and strikethrough of a run on a line are drawn by: the [`FontFace::id`] of the
-/// run's first glyph there, and the height the glyph stands at. That has its Baseline Shift, and how
-/// far the font moves it from its letter when it is a mark.
+/// run's first glyph there, and the height of that glyph's pen. That has its Baseline Shift, and not
+/// how far the font moves a mark from its letter.
 type LinesBy = (u32, f64);
 
 impl Segment {
@@ -1615,7 +1656,7 @@ fn lines_by(lay: &vectorcraft_text::TextLayout, line: &vectorcraft_text::LineInf
     let mut out = Vec::with_capacity(line.glyph_end.saturating_sub(line.glyph_start));
     for (k, g) in lay.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default().iter().enumerate() {
         let marker = lay.marker_of(line.glyph_start + k).is_some();
-        let by = row.filter(|(run, m, _)| (*run, *m) == (g.run, marker)).map_or((g.font_id, g.xf.translation().y), |(.., by)| by);
+        let by = row.filter(|(run, m, _)| (*run, *m) == (g.run, marker)).map_or((g.font_id, (g.xf * g.pivot).y), |(.., by)| by);
         row = Some((g.run, marker, by));
         out.push(by);
     }

@@ -48,12 +48,15 @@ struct Row {
     /// - `.name()`: a call of a method of that name, whatever its type is;
     /// - `.name(_, _)`: such a call with as many arguments as there are `_`;
     /// - `a.b`: any use of that field, and not a call of a method of that name;
+    /// - `.b`: a use of that field of any value, and not an assignment to it;
     /// - `a.b =`: an assignment to that field, also one such as `+=`. `.b =` is an assignment to that field of
     ///   any value;
     /// - `Type::new(caption) before its control`: a caption that a widget of that name draws right before the
     ///   control with the same caption ([`captions`]).
     ///
-    /// With a dot at the start, `.a.b` or `.a.b =`, the `a` is a field too, and no local of that name.
+    /// With a dot at the start, `.a.b` or `.a.b =`, the `a` is a field too, and no local of that name. With
+    /// `a()` in place of the `a`, as in `.a().b`, the `b` is a field of what a call of `a` gives. The rule
+    /// does not follow a local that holds it.
     calls: &'static [&'static str],
     /// The start of the paths of the files that the row applies to.
     within: &'static [&'static str],
@@ -156,6 +159,11 @@ const ROWS: &[Row] = &[
             },
             Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "writes_band_fallback", why: "the copy is searched for images" },
             Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "writes_blend_loss", why: "the copy is searched for images" },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/export.rs",
+                function: "shows_incomplete_effect",
+                why: "the copy is baked to look for effects left incomplete and not written",
+            },
             Keep {
                 file: "crates/engine/src/cmd/fileio/export.rs",
                 function: "art_over_regions",
@@ -408,6 +416,16 @@ const ROWS: &[Row] = &[
                 why: "it spreads the entries of hash maps in memory, and nothing outside this run reads it",
             },
             Keep {
+                file: "crates/engine/src/cmd/pathops.rs",
+                function: "aside_mark",
+                why: "it names a mark that an operation takes off its art again, and the mark needs no secret",
+            },
+            Keep {
+                file: "crates/eps/src/ai_editing/writer/copies.rs",
+                function: "StandIns::default",
+                why: "it marks names that a save shortens in memory, and a save without random numbers must not fail",
+            },
+            Keep {
                 file: "crates/js/src/interp.rs",
                 function: "random_seed_from",
                 why: "`Math.random` cannot fail, so it still gets a seed when the system has no random numbers",
@@ -415,6 +433,318 @@ const ROWS: &[Row] = &[
         ],
         older: &[],
     },
+    Row {
+        calls: &[".reid(_)"],
+        within: &["crates/addons/src/", "crates/effects/src/", "crates/engine/src/cmd/", "crates/flatten/src/", "crates/graph/src/"],
+        tests: false,
+        instead: "`Document::reid_with_connectors` for one object, `Document::reid_connector_parts` for objects copied together or `Document::reid_drawn` for art that is drawn",
+        reason: "it detaches the connectors in the copy from the objects copied with them",
+        keeps: REID_KEEPS,
+        older: &[],
+    },
+    Row {
+        calls: &[
+            "vectorcraft_engine::cmd::links::LinkBase::default",
+            "vectorcraft_engine::cmd::fileio::encode",
+            "vectorcraft_engine::cmd::fileio::encode::encode",
+            "vectorcraft_engine::cmd::fileio::encode_all",
+            "vectorcraft_engine::cmd::fileio::encode::encode_all",
+            "vectorcraft_engine::cmd::fileio::encode_with_notes",
+            "vectorcraft_engine::cmd::fileio::encode::encode_with_notes",
+            "vectorcraft_engine::cmd::fileio::encode_with_warnings",
+            "vectorcraft_engine::cmd::fileio::encode::encode_with_warnings",
+            "vectorcraft_engine::cmd::fileio::pdf::encode",
+        ],
+        within: &["crates/engine/src/", "crates/ui-egui/src/", "crates/ui-dialogs/src/", "apps/"],
+        tests: false,
+        instead: "`LinkBase::of(st)`, or `LinkBase::file(path)` for a file that is not open, with an encoder that takes a base, such as `encode_all_with_base`",
+        reason: "a linked file is then not looked for beside the document, and the output gets its preview",
+        keeps: &[
+            Keep { file: "crates/engine/src/cmd/fileio/encode.rs", function: "encode", why: "it is for a document with no file" },
+            Keep { file: "crates/engine/src/cmd/fileio/encode.rs", function: "encode_all", why: "it is for a document with no file" },
+            Keep { file: "crates/engine/src/cmd/fileio/encode.rs", function: "encode_with_notes", why: "it is for a document with no file" },
+            Keep { file: "crates/engine/src/cmd/fileio/encode.rs", function: "encode_with_warnings", why: "it is for a document with no file" },
+            Keep { file: "crates/engine/src/cmd/fileio/pdf.rs", function: "encode", why: "it is for a document with no file" },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/hpgl.rs",
+                function: "with_plotted",
+                why: "its callers give the document its placed files back first, and it only measures the art",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/pdfimport.rs",
+                function: "thumbnail",
+                why: "the art of an imported file holds no link to a file beside it",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/links.rs",
+                function: "files_linked",
+                why: "it lists the files found from the document and those found without it",
+            },
+        ],
+        older: &[],
+    },
+    Row {
+        calls: &[".page_knockout"],
+        within: &["crates/", "apps/"],
+        tests: false,
+        instead: "`Document::in_knockout_page(id)`",
+        reason: "the art of an opacity mask or a pattern that is being edited is drawn apart from the page, so it is in no knockout page",
+        keeps: &[
+            Keep { file: "crates/doc/src/document_ext.rs", function: "Document::in_knockout_page", why: "it is the shared method" },
+            Keep { file: "crates/doc/src/document_ext.rs", function: "Document::layers_in_knockout_page", why: "it is the shared method for layers" },
+            Keep { file: "crates/doc/src/document.rs", function: "Document::same_outside_layers", why: "it compares the setting of two documents" },
+            Keep {
+                file: "crates/engine/src/cmd/effectcmd.rs",
+                function: "expand_brushed_art",
+                why: "it turns the setting off while the art of a mask takes the place of the layers, and puts it back",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/outlines.rs",
+                function: "TypeOutliner::objects",
+                why: "it turns the setting off while the art of a mask or a definition takes the place of the layers, and puts it back",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fonts.rs",
+                function: "Printed::for_layers",
+                why: "the document of an output has no layer of an edited mask, and the writers draw that of an edited pattern in the page's group",
+            },
+            Keep { file: "crates/engine/src/cmd/library.rs", function: "document_notes", why: "it reads the setting of the page" },
+            Keep { file: "crates/engine/src/cmd/opacitymask.rs", function: "flag", why: "it changes the setting of the page" },
+            Keep { file: "crates/engine/src/cmd/opacitymask.rs", function: "toggle_page", why: "it changes the setting of the page" },
+            Keep { file: "crates/engine/src/cmd/opacitymask.rs", function: "info", why: "it reports the setting of the page" },
+            Keep {
+                file: "crates/engine/src/cmd/rasterfx.rs",
+                function: "rasterize_effect_image",
+                why: "it turns the setting off while it draws a copy that is in no layer, and puts it back",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/rasterfx.rs",
+                function: "render_with",
+                why: "it turns the setting off while it draws an object that is in no layer, and puts it back",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/rasterfx.rs",
+                function: "staged_document",
+                why: "the document of an output has no layer of an edited mask, and the writers draw that of an edited pattern in the page's group",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/rasterfx.rs",
+                function: "flatten",
+                why: "the document of an output has no layer of an edited mask, and the writers draw that of an edited pattern in the page's group",
+            },
+            Keep {
+                file: "crates/eps-read/src/import/native/symbols_left_out.rs",
+                function: "Instances::of",
+                why: "a document that is being read from such a file has no layer that is being edited",
+            },
+            Keep {
+                file: "crates/flatten/src/apply.rs",
+                function: "with_page_knockout",
+                why: "it compares the setting with the one that the copy gets",
+            },
+            Keep {
+                file: "crates/flatten/src/art.rs",
+                function: "with_knockout_around",
+                why: "it compares the setting with the one that the copy gets",
+            },
+            Keep {
+                file: "crates/flatten/src/art.rs",
+                function: "shared_knockout",
+                why: "it gives the setting of the page where the objects share no layer or group that changes it",
+            },
+            Keep {
+                file: "crates/flatten/src/art.rs",
+                function: "knockout_changes",
+                why: "it compares the setting with what the shared method says of the object",
+            },
+            Keep {
+                file: "crates/flatten/src/place.rs",
+                function: "Places::new",
+                why: "it makes the frame of the page, and one beside it for the layers that the shared method leaves out",
+            },
+            Keep {
+                file: "crates/pdf/src/export/entry.rs",
+                function: "export_with_report_inner",
+                why: "a page that is a knockout group has no PDF layers, whatever its objects are",
+            },
+            Keep {
+                file: "crates/pdf/src/export/entry.rs",
+                function: "writes_hidden_layers",
+                why: "a page that is a knockout group has no PDF layers, whatever its objects are",
+            },
+            Keep {
+                file: "crates/pdf/src/export/exporter.rs",
+                function: "Exporter::new",
+                why: "the exported document has no layer of an edited mask, and the page's group holds every layer of it",
+            },
+            Keep { file: "crates/pdf/src/export/writer.rs", function: "Writer::page", why: "it writes the group of the page" },
+            Keep {
+                file: "crates/render/src/changed.rs",
+                function: "moved_rigidly",
+                why: "it asks for the page, and gives up while a mask or a pattern is edited",
+            },
+            Keep {
+                file: "crates/render/src/encode/psd.rs",
+                function: "Parts::add_parts",
+                why: "the exported document has no layer of an edited mask, and the parts are drawn as art of the page",
+            },
+            Keep {
+                file: "crates/render/src/encode/psd.rs",
+                function: "Parts::over",
+                why: "the exported document has no layer of an edited mask, and the parts are drawn as art of the page",
+            },
+            Keep {
+                file: "crates/render/src/renderer.rs",
+                function: "Renderer::draw_page",
+                why: "it draws the group of the page, without the layer that is being edited",
+            },
+            Keep {
+                file: "crates/render/src/renderer/clipped_art.rs",
+                function: "Renderer::clipped_isolated_art",
+                why: "it draws nothing while a mask is edited, and is not called for the pattern that is being edited",
+            },
+            Keep {
+                file: "crates/svg/src/export.rs",
+                function: "write",
+                why: "the exported document has no layer of an edited mask, and the page's group holds every layer of it",
+            },
+            Keep { file: "crates/ui-egui/src/panels/transparency.rs", function: "menu_states", why: "it shows the setting of the page" },
+        ],
+        older: &[],
+    },
+    Row {
+        calls: &["vectorcraft_render::encode::held_placed_keys"],
+        within: &["crates/engine/src/"],
+        tests: false,
+        instead: "`placed_links(part)` of crates/engine/src/cmd/place/document.rs",
+        reason: "equal files placed from two folders have keys with and without a copy number, and links looked up by the exact key leave out those of the other folder",
+        keeps: &[Keep { file: "crates/engine/src/cmd/place/document.rs", function: "placed_links", why: "it is the shared method" }],
+        older: &[],
+    },
+    Row {
+        // The modules below import the crate as `po`, and their child modules take the name from them.
+        calls: &[
+            "craft_pathops::area",
+            "vectorcraft_effects::addons::halftone::po::area",
+            "vectorcraft_effects::group::po::area",
+            "vectorcraft_engine::cmd::buildcmds::po::area",
+            "vectorcraft_engine::cmd::draw2::po::area",
+            "vectorcraft_engine::cmd::pathops::po::area",
+            "vectorcraft_engine::cmd::shaper::po::area",
+            "vectorcraft_flatten::po::area",
+            "vectorcraft_tools::builder::po::area",
+            "vectorcraft_tools::draw2::po::area",
+            "vectorcraft_tools::draw2::gesture::po::area",
+        ],
+        within: &["crates/", "apps/"],
+        tests: false,
+        instead: "`craft_pathops::try_area`, and decide what its error means here",
+        reason: "`area` gives 0 for a path it cannot measure, which looks like a path without an area",
+        keeps: &[],
+        older: &[],
+    },
+    Row {
+        calls: &[".extras().clip_intersect", ".clips_by_overlap()"],
+        within: &["crates/", "apps/"],
+        tests: false,
+        instead: "`Node::holds_clip_overlap()`, or `Node::clip_area` for the area",
+        reason: "a group in the clipping path can clip to an overlap too, and its members then count by all that each of them covers",
+        keeps: OVERLAP_KEEPS,
+        older: &[],
+    },
+];
+
+/// The functions that read the overlap mark of a group: each looks at one group, or adds the area of each member.
+const OVERLAP_KEEPS: &[Keep] = &[
+    Keep { file: "crates/doc/src/node/clip.rs", function: "Node::clips_by_overlap", why: "it reads the mark of a group" },
+    Keep { file: "crates/doc/src/node/clip.rs", function: "Node::holds_clip_overlap", why: "it is the shared method" },
+    Keep { file: "crates/doc/src/node/clip.rs", function: "Node::clip_area", why: "it is the shared method" },
+    Keep { file: "crates/doc/src/node/clip.rs", function: "Node::clip_outline_with", why: "it adds the region of each member" },
+    Keep { file: "crates/doc/src/node/clip.rs", function: "Node::push_clip_regions", why: "it adds the region of each member" },
+    Keep { file: "crates/doc/src/node/ops.rs", function: "Node::clip_box", why: "it adds the box of each member" },
+    Keep { file: "crates/doc/src/symbols.rs", function: "SymbolBoxes::sort_sliced_clip", why: "it adds the parts of each member" },
+    Keep { file: "crates/doc/src/pattern.rs", function: "overlap_member_bounds", why: "it adds the box of each member" },
+    Keep { file: "crates/doc/src/text/wrap.rs", function: "push", why: "it adds each member that does not clip to an overlap" },
+    Keep { file: "crates/doc/src/text/wrap.rs", function: "overlap_members", why: "it adds the area of each member" },
+    Keep {
+        file: "crates/doc/src/text/wrap.rs",
+        function: "clipping_wrap_members",
+        why: "an overlap inside another group is a wrap member of its own",
+    },
+    Keep { file: "crates/doc/src/text/wrap.rs", function: "overlaps_as_clip", why: "it asks each member outside a clip group" },
+    Keep { file: "crates/doc/src/blend.rs", function: "matching_copy_points", why: "it compares the marks of two groups" },
+    Keep { file: "crates/doc/src/blend.rs", function: "with_whole_overlaps", why: "it looks at each group in the key by itself" },
+    Keep { file: "crates/doc/src/intertwine.rs", function: "Comparison::holds_alike", why: "it compares the marks of two groups" },
+    Keep {
+        file: "crates/effects/src/reshape.rs",
+        function: "is_overlap_group",
+        why: "the effects of a group reshape the overlap of its own members",
+    },
+    Keep {
+        file: "crates/engine/src/cmd/effectcmd.rs",
+        function: "clip_region_holds_plugin_effect",
+        why: "it looks at the members of each group by itself",
+    },
+    Keep {
+        file: "crates/engine/src/cmd/object/compound.rs",
+        function: "release_clip",
+        why: "it removes the mark of the clipping path that is released",
+    },
+    Keep {
+        file: "crates/engine/src/cmd/typecmd.rs",
+        function: "clipping_ancestor_reshapes_runs",
+        why: "it looks at the effects of each group around the type by itself",
+    },
+    Keep { file: "crates/flatten/src/wraps.rs", function: "wraps_clip_region", why: "it looks at each member by itself" },
+    Keep {
+        file: "crates/render/src/fx/bounds.rs",
+        function: "clipping_letters_box",
+        why: "it asks for the overlaps of the members in the same condition",
+    },
+    Keep { file: "crates/tools/src/distort/perspective.rs", function: "MappedBounds::add_clip", why: "it adds the region of each member" },
+];
+
+/// The functions that copy with `Document::reid`: what each copies holds no connector whose objects are
+/// copied with it.
+const REID_KEEPS: &[Keep] = &[
+    Keep { file: "crates/addons/src/cleanup/release.rs", function: "Release::split", why: "it copies one path for each subpath" },
+    Keep { file: "crates/engine/src/cmd/addons/cleanup/text.rs", function: "replace_with_pieces", why: "it copies one type object" },
+    Keep { file: "crates/engine/src/cmd/addons/pathtools.rs", function: "expand_dashes", why: "it copies one path" },
+    Keep { file: "crates/engine/src/cmd/addons/pathtools/bridge.rs", function: "bridge", why: "it copies one path" },
+    Keep { file: "crates/engine/src/cmd/arrowheads.rs", function: "starter", why: "it copies a built-in arrowhead" },
+    Keep { file: "crates/engine/src/cmd/bevels.rs", function: "starter", why: "it copies a built-in bevel" },
+    Keep { file: "crates/engine/src/cmd/expand.rs", function: "baked_open_fill", why: "it copies the fill of one path" },
+    Keep { file: "crates/engine/src/cmd/fileio/legacy_ai.rs", function: "separate_changed_clip", why: "it copies one clipping path" },
+    Keep { file: "crates/engine/src/cmd/fileio/legacy_ai.rs", function: "clip_around_templates", why: "it copies one clipping path" },
+    Keep {
+        file: "crates/engine/src/cmd/fileio/legacy_ai/symbols.rs",
+        function: "Placer::art_of",
+        why: "the older file that it writes has no connectors",
+    },
+    Keep {
+        file: "crates/engine/src/cmd/fileio/outlines.rs",
+        function: "TypeOutliner::brush",
+        why: "it copies brush art into the document of a written file, which is not edited",
+    },
+    Keep { file: "crates/engine/src/cmd/object/compound.rs", function: "compound_release", why: "it copies one path for each subpath" },
+    Keep { file: "crates/engine/src/cmd/place.rs", function: "build", why: "it copies the clipping path of a placed image" },
+    Keep { file: "crates/engine/src/cmd/place/pictures.rs", function: "drawn", why: "it copies a picture of a placed file, which has no connectors" },
+    Keep {
+        file: "crates/engine/src/cmd/printadvanced.rs",
+        function: "CharacterOutlines::replace_parts",
+        why: "it copies art into the document of a print, which is not edited",
+    },
+    Keep { file: "crates/engine/src/cmd/rasterfx.rs", function: "rasterize_effect_image", why: "it copies one image" },
+    Keep { file: "crates/engine/src/cmd/rasterfx.rs", function: "shared_raster", why: "it copies one image" },
+    Keep { file: "crates/engine/src/cmd/typecmd.rs", function: "outline_runs_in_place", why: "it copies the outlines of type" },
+    Keep { file: "crates/engine/src/cmd/typecmd.rs", function: "outline_reshaped_clip_in_place", why: "it copies the outlines of type" },
+    Keep { file: "crates/engine/src/cmd/typecmd.rs", function: "outline_children", why: "it copies the art of a character" },
+    Keep { file: "crates/flatten/src/analysis.rs", function: "Scratch::tiles_expanded", why: "it copies one object to measure it" },
+    Keep { file: "crates/flatten/src/apply.rs", function: "take_hidden", why: "it copies a layer without its members" },
+    Keep { file: "crates/flatten/src/apply.rs", function: "take_unflattened", why: "it copies a layer without its members" },
+    Keep { file: "crates/flatten/src/outline.rs", function: "styled_copy", why: "it copies one path" },
+    Keep { file: "crates/graph/src/columns.rs", function: "column_art", why: "it copies the type of a total" },
+    Keep { file: "crates/graph/src/labels.rs", function: "shadow_of", why: "it copies one shape that a graph draws" },
 ];
 
 /// The keys that have only the color settings, because no plug-in changes what is kept under them or because the
@@ -595,6 +925,8 @@ enum Call {
     /// A name, and the number of arguments when the text gives one.
     Method(&'static str, Option<usize>),
     Field(Vec<&'static str>),
+    /// A field of any value that is not assigned.
+    Read(&'static str),
     Assigned(Vec<&'static str>),
     /// The name of the widget that draws the caption.
     Caption(&'static str),
@@ -611,8 +943,11 @@ impl Call {
         match text.strip_prefix('.').and_then(|call| call.strip_suffix(')')).and_then(|call| call.split_once('(')) {
             Some((name, "")) => Call::Method(name, None),
             Some((name, arguments)) => Call::Method(name, Some(arguments.split(", ").count())),
-            None if text.contains('.') => Call::Field(text.split('.').collect()),
-            None => Call::Path(text.split("::").collect()),
+            None => match text.strip_prefix('.') {
+                Some(field) if !field.contains('.') => Call::Read(field),
+                _ if text.contains('.') => Call::Field(text.split('.').collect()),
+                _ => Call::Path(text.split("::").collect()),
+            },
         }
     }
 
@@ -624,8 +959,10 @@ impl Call {
                 [.., owner, name] if owner.starts_with(|c: char| c.is_ascii_uppercase()) => vec![owner, name],
                 path => path.last().copied().into_iter().collect(),
             },
-            Call::Method(name, _) | Call::Caption(name) => vec![name],
-            Call::Field(fields) | Call::Assigned(fields) => fields.iter().copied().filter(|field| !field.is_empty()).collect(),
+            Call::Method(name, _) | Call::Caption(name) | Call::Read(name) => vec![name],
+            Call::Field(fields) | Call::Assigned(fields) => {
+                fields.iter().map(|field| field.trim_end_matches("()")).filter(|field| !field.is_empty()).collect()
+            }
         }
     }
 
@@ -642,6 +979,7 @@ impl Call {
             }
             Call::Caption(widget) => captions(m, file.src, widget),
             Call::Field(fields) => fields_that(m, fields, is_field),
+            Call::Read(field) => fields_that(m, &["", field], is_read),
             Call::Assigned(fields) => fields_that(m, fields, is_assigned),
         };
         let Some(cfgs) = cfgs else { return uses(m) };
@@ -751,6 +1089,32 @@ fn is_field(m: &[u8], fields: &[&str], at: usize) -> bool {
     m.get(skip_turbofish(m, skip_ws(m, at + last.len()))) != Some(&b'(') && is_of_owners(m, owners, at)
 }
 
+/// [`is_field`] without an assignment to the field. `&mut` of it counts.
+fn is_read(m: &[u8], fields: &[&str], at: usize) -> bool {
+    let Some(last) = fields.last() else { return false };
+    // An `=` after a bracket is for what the brackets hold.
+    let closes = matches!(m.get(skip_ws(m, at + last.len())), Some(b')' | b']'));
+    is_field(m, fields, at) && (closes || !is_assigned(m, fields, at)) && !in_assigned_brackets(m, at)
+}
+
+/// Whether `at` is in parentheses, a tuple or an array that is assigned to: `(d.a, [d.b, d.c]) = value;`.
+fn in_assigned_brackets(m: &[u8], at: usize) -> bool {
+    let mut inside = at;
+    while let Some(open) = enclosing_open(m, inside).filter(|&open| matches!(m[open], b'(' | b'[')) {
+        // The arguments of a call and an index are read: `*slot(d.a) = 1;`. A tuple can follow a block.
+        let head = m[..open].trim_ascii_end();
+        if has_left(m, open) && !head.ends_with(b"}") || ends_in_angles(m, head.len()) {
+            return false;
+        }
+        let Some(close) = matching(m, open) else { return false };
+        if assigns(m, skip_ws(m, close + 1)) {
+            return true;
+        }
+        inside = open;
+    }
+    false
+}
+
 /// Whether the last of `fields`, at `at`, is assigned.
 fn is_assigned(m: &[u8], fields: &[&str], at: usize) -> bool {
     let Some((last, owners)) = fields.split_last() else { return false };
@@ -759,14 +1123,18 @@ fn is_assigned(m: &[u8], fields: &[&str], at: usize) -> bool {
     while m.get(next) == Some(&b')') {
         next = skip_ws(m, next + 1);
     }
-    // `+=`, `|=` and the like; a shift has two characters before the `=`.
-    let operator = m[next..].iter().take(2).take_while(|c| b"+-*/%&|^<>".contains(c)).count();
-    let assigns =
-        is_assignment(m, next) || (operator == 1 && !matches!(m[next], b'<' | b'>') || operator == 2) && m.get(next + operator) == Some(&b'=');
-    assigns && is_of_owners(m, owners, at)
+    assigns(m, next) && is_of_owners(m, owners, at)
 }
 
-/// Whether the field at `at` is reached through `owners`, each a field of the one before it.
+/// Whether an assignment starts at `at`: `=`, or `+=`, `|=` and the like.
+fn assigns(m: &[u8], at: usize) -> bool {
+    // A shift has two characters before the `=`.
+    let operator = m[at.min(m.len())..].iter().take(2).take_while(|c| b"+-*/%&|^<>".contains(c)).count();
+    is_assignment(m, at) || (operator == 1 && !matches!(m[at], b'<' | b'>') || operator == 2) && m.get(at + operator) == Some(&b'=')
+}
+
+/// Whether the field at `at` is reached through `owners`, each a field, or a call with `()`, of the one
+/// before it.
 fn is_of_owners(m: &[u8], owners: &[&str], at: usize) -> bool {
     let mut own = at;
     owners.iter().rev().all(|owner| {
@@ -774,6 +1142,16 @@ fn is_of_owners(m: &[u8], owners: &[&str], at: usize) -> bool {
             return before_dot(m, own).is_some();
         }
         let Some(mut before) = before_dot(m, own).map(<[u8]>::trim_ascii_end) else { return false };
+        if let Some(method) = owner.strip_suffix("()") {
+            let close = before.len().saturating_sub(1);
+            let Some(open) = before.ends_with(b")").then(|| enclosing_open(before, close)).flatten() else { return false };
+            before = m[..open].trim_ascii_end();
+            if m[open] != b'(' || !ends_with_word(before, method) {
+                return false;
+            }
+            own = before.len() - method.len();
+            return true;
+        }
         while before.ends_with(b")") {
             let close = before.len() - 1;
             let Some(open) = enclosing_open(before, close).filter(|&open| m[open] == b'(') else { return false };
@@ -1113,10 +1491,14 @@ mod tests {
         match Call::of(text) {
             Call::Path(parts) => parts.into_iter().all(ident),
             Call::Method(name, count) => ident(name) && count.is_none_or(|count| text.ends_with(&format!("({})", vec!["_"; count].join(", ")))),
-            Call::Caption(widget) => ident(widget),
-            // `.guess` names a field and no owner.
-            Call::Field(fields) if fields.len() == 2 && fields[0].is_empty() => false,
-            Call::Field(fields) | Call::Assigned(fields) => fields.strip_prefix(&[""]).unwrap_or(&fields).iter().all(|name| ident(name)),
+            Call::Caption(name) | Call::Read(name) => ident(name),
+            Call::Field(fields) | Call::Assigned(fields) => {
+                let named = fields.strip_prefix(&[""]).unwrap_or(&fields);
+                // The last one is the field, and each one before it can be a call.
+                named
+                    .split_last()
+                    .is_some_and(|(field, owners)| ident(field) && owners.iter().all(|owner| ident(owner.strip_suffix("()").unwrap_or(owner))))
+            }
         }
     }
 
@@ -1132,11 +1514,11 @@ mod tests {
     #[test]
     fn malformed_call_forms_are_rejected() {
         let caption = "Text::new(caption) before its control";
-        for valid in ["a::b::name", ".guess()", ".guess(_)", ".guess(_, _)", "a.b", ".a.b", "a.b =", ".a.b =", ".b =", caption] {
+        for valid in ["a::b::name", ".guess()", ".guess(_)", ".guess(_, _)", "a.b", ".a.b", ".a().b", ".b", "a.b =", ".a.b =", ".b =", caption] {
             assert!(has_call_form(valid), "{valid}");
         }
         let short = "Text::new(caption)";
-        for invalid in ["", ".guess", ".guess(_,_)", ".guess(a)", "a.", "a::", "a::2b", ".()", "a.b=", "..a.b", "..a.b =", "a. =", short] {
+        for invalid in ["", ".", ".guess(_,_)", ".guess(a)", "a.", "a::", "a::2b", ".()", ".().b", "a.b=", "..a.b", "..a.b =", "a. =", short] {
             assert!(!has_call_form(invalid), "{invalid}");
         }
     }
@@ -1222,6 +1604,31 @@ mod tests {
         assert_eq!(lines("crates/svg/src/read.rs", src), [0; 0], "another crate has a module of that name");
     }
 
+    /// Copied art keeps its connectors attached, and the copies of one path are in `keeps`.
+    #[test]
+    fn copied_art_goes_through_the_methods_that_keep_connectors() {
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().filter(|direct| !direct.is_kept(super::ROWS)).map(|direct| (direct.line, direct.call)).collect()
+        };
+        let copy = "fn stepped(d: &mut Document, n: &Node) -> Node {\n    d.reid(n)\n}\n";
+        let copying = [
+            "crates/engine/src/cmd/edit.rs",
+            "crates/effects/src/placed_image.rs",
+            "crates/flatten/src/expand.rs",
+            "crates/graph/src/markers.rs",
+            "crates/addons/src/lib.rs",
+        ];
+        for path in copying {
+            assert_eq!(told(path, copy), [(2, ".reid(_)")], "{path}");
+        }
+        assert_eq!(told("crates/doc/src/document_guides.rs", copy), [(0, ""); 0], "the shared methods are in this crate");
+        let attached = "fn stepped(d: &mut Document, n: &Node) -> Node {\n    d.reid_with_connectors(n)\n}\n";
+        assert_eq!(told("crates/engine/src/cmd/edit.rs", attached), [(0, ""); 0]);
+        let dashes = "fn expand_dashes(d: &mut Document, n: &Node) -> Node {\n    d.reid(n)\n}\n";
+        assert_eq!(told("crates/engine/src/cmd/addons/pathtools.rs", dashes), [(0, ""); 0]);
+    }
+
     /// A file of some objects is written from a copy that leaves out the resources of the others.
     #[test]
     fn a_document_cut_to_other_layers_goes_through_the_shared_method() {
@@ -1264,6 +1671,70 @@ mod tests {
         assert_eq!(told("crates/ui-egui/src/canvas/raster.rs", raster), [(0, ""); 0], "another function of that name");
     }
 
+    /// An encoder without a base looks for a linked file by its own path only, and not beside the document.
+    #[test]
+    fn an_encoder_without_the_place_of_the_document_is_reported() {
+        const FILE: &str = "crates/engine/src/cmd/fileio/export.rs";
+        const DIALOG: &str = "crates/ui-egui/src/dialogs/save.rs";
+        const OF_FILEIO: &str = "vectorcraft_engine::cmd::fileio::encode_all";
+        const BASE: &str = "vectorcraft_engine::cmd::links::LinkBase::default";
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().filter(|direct| !direct.is_kept(super::ROWS)).map(|direct| (direct.line, direct.call)).collect()
+        };
+        for (path, src, call) in [
+            (FILE, "fn export(doc: &Document) {\n    super::encode_all(doc, ID, P);\n}\n", OF_FILEIO),
+            (DIALOG, "fn export(doc: &Document) {\n    vectorcraft_engine::cmd::fileio::encode_all(doc, ID, P);\n}\n", OF_FILEIO),
+            (DIALOG, "use vectorcraft_engine::cmd::fileio;\nfn export(doc: &Document) { fileio::encode_all(doc, ID, P); }\n", OF_FILEIO),
+            (FILE, "fn export(doc: &Document) {\n    super::pdf::encode(C, doc, P);\n}\n", "vectorcraft_engine::cmd::fileio::pdf::encode"),
+            (FILE, "use super::super::links::LinkBase;\nfn export(doc: &Document) { with_base(doc, LinkBase::default()); }\n", BASE),
+        ] {
+            assert_eq!(told(path, src), [(2, call)], "{src}");
+        }
+        let with_base =
+            "use super::super::links::LinkBase;\nfn export(st: &DocState) {\n    super::encode_all_with_base(&st.doc, ID, P, LinkBase::of(st));\n}\n";
+        let own = "fn encode(doc: &Document) {}\nfn export(doc: &Document) {\n    encode(doc);\n    super::encode::anti_alias(P);\n    super::dxf::encode(doc);\n}\n";
+        let kept =
+            "use super::super::links::LinkBase;\nfn encode_all(doc: &Document) {\n    encode_all_with_base(doc, ID, P, LinkBase::default());\n}\n";
+        assert_eq!(told(FILE, with_base), [(0, ""); 0]);
+        assert_eq!(told(FILE, own), [(0, ""); 0], "the encoders of single formats take no base or need one");
+        assert_eq!(told("crates/engine/src/cmd/fileio/encode.rs", kept), [(0, ""); 0]);
+        assert_eq!(told(FILE, kept), [(3, BASE)], "only the encoder of that name in its own file is kept");
+    }
+
+    /// `area` gives 0 for a path it cannot measure, so shipped code measures with `try_area`.
+    #[test]
+    fn an_area_that_hides_a_failure_is_reported() {
+        const FILE: &str = "crates/engine/src/cmd/cut.rs";
+        const DIRECT: &str = "craft_pathops::area";
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().map(|direct| (direct.line, direct.call)).collect()
+        };
+        for (path, import, code, call) in [
+            (FILE, "use craft_geom::FillRule;", "craft_pathops::area(p, RULE) > 0.0", DIRECT),
+            (FILE, "use craft_pathops as po;", "po::area(p, RULE) > 0.0", DIRECT),
+            (FILE, "use craft_pathops::{self as po, BoolOp};", "po::area(p, RULE) > 0.0", DIRECT),
+            (FILE, "use craft_pathops::{BoolOp, area};", "area(p, RULE) > 0.0", DIRECT),
+            (
+                "crates/engine/src/cmd/buildcmds/live_paint.rs",
+                "use super::{b, po};",
+                "po::area(p, RULE) > 0.0",
+                "vectorcraft_engine::cmd::buildcmds::po::area",
+            ),
+            ("crates/tools/src/builder/map.rs", "use super::*;", "po::area(p, RULE) > 0.0", "vectorcraft_tools::builder::po::area"),
+            ("crates/flatten/src/apply.rs", "use super::{Paint, po};", "po::area(p, RULE) > 0.0", "vectorcraft_flatten::po::area"),
+        ] {
+            let src = format!("{import}\nfn shows(p: &PathData) -> bool {{\n    {code}\n}}\n");
+            assert_eq!(told(path, &src), [(3, call)], "{src}");
+        }
+        let measured = "use craft_pathops as po;\nfn shows(p: &PathData) -> bool {\n    po::try_area(p, RULE).map_or(true, |area| area > 0.0)\n}\n";
+        assert_eq!(told(FILE, measured), [(0, ""); 0]);
+        let test =
+            "use craft_pathops as po;\n#[cfg(test)]\nmod tests {\n    fn filled(p: &PathData) -> f64 {\n        super::po::area(p, RULE)\n    }\n}\n";
+        assert_eq!(told(FILE, test), [(0, ""); 0], "a test that measures its own paths may use it");
+    }
+
     #[test]
     fn an_assignment_to_the_field_is_found() {
         let src = "fn f(app: &mut App) {\n    app.ui.status = a();\n    app.ui\n        .status = b();\n    app.ui.status += c();\n    (app.ui.status) = d();\n    (app.ui).status = text;\n    ui.status = None;\n    f(app.ui).status = 1;\n    app.ui().status = 1;\n}\n";
@@ -1282,6 +1753,29 @@ mod tests {
         let other = "struct Host { show: u8 }\nfn f(app: &App, show: u8) {\n    app.show;\n    app.ghost.show;\n    app.host.show(path);\n    app.host.shows;\n    Host { show };\n    // app.host.show\n}\n";
         assert_eq!(lines("crates/doc/src/a.rs", other), [0; 0]);
         assert_eq!(lines("crates/svg/src/a.rs", src), [0; 0], "the row is for another crate");
+    }
+
+    /// `&mut` of the field counts, and an assignment to it does not.
+    #[test]
+    fn a_read_of_the_page_knockout_goes_through_the_shared_method() {
+        const READ: &str = ".page_knockout";
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().filter(|direct| !direct.is_kept(super::ROWS)).map(|direct| (direct.line, direct.call)).collect()
+        };
+        let file = "crates/engine/src/cmd/fileio/outlines.rs";
+        let reads = "fn document(doc: &mut Document) {\n    let used = Use { knocks_out: doc.page_knockout };\n    let was = std::mem::take(&mut self.doc\n        .page_knockout);\n    if src.page_knockout == was {}\n    *slot(doc.page_knockout) = 2;\n    let (a, b) = (doc.page_knockout, 1);\n}\n";
+        assert_eq!(told(file, reads), [(2, READ), (4, READ), (5, READ), (6, READ), (7, READ)]);
+        let calls = "fn f(doc: &mut Document) {\n    *slot::<bool>(doc.page_knockout) = false;\n    *slot::<Vec<u8>>(doc.page_knockout) |= 1;\n    let on = (doc.page_knockout) == was;\n    let on = (doc.page_knockout) <= was;\n}\n";
+        assert_eq!(told(file, calls), [(2, READ), (3, READ), (4, READ), (5, READ)]);
+        let grouped = "fn f(d: &mut Document) {\n    (d.page_knockout) = true;\n    (d.page_knockout) |= true;\n    ((d.page_knockout)) &= on;\n    d.page_knockout |= true;\n}\n";
+        assert_eq!(told(file, grouped), [(0, ""); 0]);
+        let others = "fn f(doc: &mut Document, page_knockout: bool) {\n    doc.page_knockout = page_knockout;\n    (doc.page_isolate, doc.page_knockout) = (false, false);\n    (doc.page_knockout, [doc.page_isolate, on]) = flags;\n    [doc.page_knockout, on] = flags;\n    let on = doc.in_knockout_page(id);\n    doc.page_knockout();\n    Self { page_knockout, on }\n}\n";
+        assert_eq!(told(file, others), [(0, ""); 0]);
+        let kept = "impl TypeOutliner {\n    fn objects(&mut self, doc: &mut Document) {\n        let was = std::mem::take(&mut doc.page_knockout);\n    }\n    fn document(&mut self, doc: &Document) {\n        self.masks(doc.page_knockout);\n    }\n}\n";
+        assert_eq!(told(file, kept), [(6, READ)]);
+        let tested = "#[cfg(test)]\nmod tests {\n    fn f(doc: &Document) {\n        assert!(doc.page_knockout);\n    }\n}\n";
+        assert_eq!(told(file, tested), [(0, ""); 0]);
     }
 
     #[test]
@@ -1304,6 +1798,24 @@ mod tests {
         assert_eq!(found("crates/ui-dialogs/src/a.rs", viewed), ["vectorcraft_ui_dialogs::io::file_url"]);
         let imported = "use vectorcraft_ui_dialogs::io::export::file_url;\nfn f(app: &mut App) {\n    app.open_url(&file_url(path));\n}\n";
         assert_eq!(found(panel, imported), ["vectorcraft_ui_dialogs::io::export::file_url"]);
+    }
+
+    #[test]
+    fn a_region_with_an_overlap_in_a_group_is_asked_for_by_the_shared_method() {
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().filter(|direct| !direct.is_kept(super::ROWS)).map(|direct| (direct.line, direct.call)).collect()
+        };
+        let own = "fn measured(clip: &Node) -> bool {\n    clip.extras().clip_intersect\n        || clip\n            .extras()\n            .clip_intersect\n        || clip.clips_by_overlap()\n}\n";
+        let hits = [(2, ".extras().clip_intersect"), (5, ".extras().clip_intersect"), (6, ".clips_by_overlap()")];
+        assert_eq!(told("crates/doc/src/pattern.rs", own), hits);
+        let kept = "impl Node {\n    pub fn clip_box(&self) -> bool {\n        self.clips_by_overlap()\n    }\n}\n";
+        assert_eq!(told("crates/doc/src/node/ops.rs", kept), [(0, ""); 0]);
+        assert_eq!(told("crates/doc/src/pattern.rs", kept), [(3, ".clips_by_overlap()")]);
+        let other = "fn mark(n: &mut Node) -> bool {\n    n.extras_mut().clip_intersect = true;\n    n.extras().clip_pieces || n.extras.clip_intersect || n.holds_clip_overlap() || (n.extras)().clip_intersect\n}\n";
+        assert_eq!(told("crates/doc/src/pattern.rs", other), [(0, ""); 0]);
+        let test = "#[cfg(test)]\nmod tests {\n    fn f(n: &Node) -> bool {\n        n.extras().clip_intersect\n    }\n}\n";
+        assert_eq!(told("crates/doc/src/pattern.rs", test), [(0, ""); 0], "a test can read the mark");
     }
 
     #[test]

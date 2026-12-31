@@ -5,7 +5,7 @@ use super::limits::MAX_NEXT_ID;
 use super::records::{ImageBlob, SavedSelection, SavedView, Symbol};
 use super::repeater_template::template_name_in;
 use super::{
-    Appearance, Arc, Document, EnvelopeKind, ImageObject, LiveShape, Node, NodeKind, Point, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
+    Appearance, Arc, Document, EnvelopeKind, ImageObject, LiveShape, Node, NodeId, NodeKind, Point, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
     SYMBOL_REGISTRATION, SymbolBoxes, SymbolExportType, SymbolNineSlice, SymbolOverride, SymbolRegistration, placed_document,
 };
 
@@ -126,6 +126,38 @@ impl Document {
             kept.push(SavedView { name, rotation, ..v });
         }
         self.views = kept;
+    }
+
+    /// The layers of the opacity mask and the pattern that are being edited, which are drawn apart from the
+    /// page. Such a layer can be missing from the document.
+    pub(crate) fn layers_edited_apart(&self) -> [Option<NodeId>; 2] {
+        // Without its definition, a pattern is not drawn: its layer is one of the page then.
+        let tile = self.pattern_edit.as_ref().filter(|pe| self.pattern(&pe.pattern).is_some());
+        [self.mask_edit.map(|me| me.layer), tile.map(|pe| pe.layer)]
+    }
+
+    /// Is object `id` art of an opacity mask or a pattern that is being edited, which is drawn apart from
+    /// the page?
+    pub fn is_edited_apart(&self, id: NodeId) -> bool {
+        let edited = self.layers_edited_apart();
+        if edited == [None, None] {
+            return false;
+        }
+        let apart = |layer: NodeId| edited.contains(&Some(layer));
+        // The object is looked up only when such a layer is there.
+        self.layers.iter().any(|l| apart(l.id)) && self.layer_of(id).is_some_and(apart)
+    }
+
+    /// Is the layer that holds object `id` in a page that is a knockout group ([`Self::is_edited_apart`])?
+    pub fn in_knockout_page(&self, id: NodeId) -> bool {
+        self.page_knockout && !self.is_edited_apart(id)
+    }
+
+    /// [`Self::in_knockout_page`] for the top-level layers of this document. It finds the edited layers
+    /// once, for a caller that asks about each layer.
+    pub fn layers_in_knockout_page(&self) -> impl Fn(NodeId) -> bool + use<> {
+        let (knockout, edited) = (self.page_knockout, self.layers_edited_apart());
+        move |layer| knockout && !edited.contains(&Some(layer))
     }
 
     /// Leave opacity-mask editing and symbol editing: drop the temporary editing layer, a working
@@ -377,12 +409,14 @@ impl Document {
     /// measured by what they paint there. An instance whose own paint draws along a clipping path in an
     /// object that is hidden for the others shows a copy of the symbol that keeps the object
     /// ([`ArtlessObjects::show_copies_with_hidden_objects`]). An instance in a blend, envelope or
-    /// repeat keeps the art that places it ([`Self::with_placing_art_of`]).
+    /// repeat keeps the art that places it ([`Self::with_placing_art_of`]), and the inline graphics in
+    /// type keep the sizes that lay out the type ([`Self::keep_inline_sizes_of`]).
     pub fn measuring_without_template_layers(&self) -> Document {
         // Emptied further, so that both have the same symbols.
         let drawn = self.without_template_sublayers();
         let bare = drawn.without_template_layers();
         let mut d = Document::clone(&drawn);
+        d.keep_inline_sizes_of(&drawn);
         d.layers.clone_from(&bare.layers);
         bare.empty_artless_objects(&mut d.layers);
         let (symbols, mut known) = (bare.symbol_boxes(), HashMap::new());
@@ -483,6 +517,12 @@ impl Document {
                 *layer = new;
             }
         }
+    }
+
+    /// `n` with every template layer inside it hidden and emptied, as [`Self::without_template_layers`] does, or `None`
+    /// when there is none. When `n` is a template layer itself, it stays as it is.
+    pub fn with_all_template_sublayers_emptied(n: &Arc<Node>) -> Option<Arc<Node>> {
+        if n.is_template() { None } else { with_template_sublayers_emptied(n, false, true, None) }
     }
 
     /// Put an empty group, which has no box, in place of each symbol instance, blend, envelope and

@@ -264,7 +264,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.preferences.toggle",
         "Toggle Preference",
         "",
-        "{key: an on/off preference} toggle and save a preference from Keyboard Shortcuts › Preferences → whether it is on",
+        "{key: an on/off preference} toggle and save a preference from Keyboard Shortcuts › Preferences → whether it is on. On Linux and the BSDs, systemTitleBar and appTitleBar select the System or VectorCraft choice of Title Bar, respectively, set both preferences, and return to Automatic when that choice is already selected.",
     ),
     (
         "ui.whileHeld",
@@ -2386,7 +2386,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.cancelPlace",
         "Cancel Place",
         "",
-        "{} stop placing every file being read in the background (its progress window's Cancel) and every queued paste, waiting for its bitmap or for a dialog or drag to end: the files aren't placed, the pastes aren't pasted, and no undo step is recorded (a paste asking its own Swatch Conflict or Paste Profile Mismatch question waits for that answer) → {cancelled: n}",
+        "{} stop placing every file being read in the background (its progress window's Cancel) and every queued paste, waiting for its bitmap or for a dialog or drag to end: the files aren't placed, the pastes aren't pasted, and no undo step is recorded (a paste asking its own Swatch Conflict or Paste Profile Mismatch question waits for that answer). Linked files read again because they changed on disk are canceled only when nothing else is being read → {cancelled: n}",
     ),
     (
         "ui.dxfOptionsDialog",
@@ -2687,7 +2687,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "print.printerSetup",
         "Printer Setup…",
         "",
-        "{printer?} open the system's settings of the printer (the Print dialog's Setup…; desktop). Windows shows the driver's own dialog, and this session's jobs on that printer use its settings (not directPdf jobs)",
+        "{printer?} open the system's settings of the printer (the Print dialog's Setup…; desktop). Windows shows the driver's own dialog, and this session's jobs on that printer use its settings (not directPdf jobs) → {width?, height? (points; the upright paper, when one of another size was chosen there), landscape? (when the orientation was changed there)}, or null when neither changed and on macOS and Linux; a paper the driver gives no size for is left out; the Print dialog's Setup… sets its Size (not while a PPD supplies the paper sizes) and Orientation to them",
     ),
     (
         "ui.printPresetsDialog",

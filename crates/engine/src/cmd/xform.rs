@@ -7,9 +7,10 @@ use craft_geom::{Affine, Homography, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::hit::{drawn_transforms, placed_within};
+use vectorcraft_doc::live::affine_in_front;
 use vectorcraft_doc::pattern::MaskScope;
-use vectorcraft_doc::{Document, Node, NodeKind, OrientedBox, RepeaterExtent, Scaling, SymbolBoxes};
-use vectorcraft_tools::distort::{affine_of, bounds_by_art, project_node};
+use vectorcraft_doc::{Document, Node, NodeKind, OrientedBox, RepeaterExtent, Scaling, SymbolBoxes, TransformedMasks};
+use vectorcraft_tools::distort::{affine_of, bounds_by_art, bounds_where_drawn, project_node};
 
 use super::edit::{outermost_once, selected_roots};
 use super::oncanvas::{holding, is_drawn, measured_doc};
@@ -26,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Free Distort",
             [],
             None,
-            "{corners: [[x,y]×4] (TL, TR, BR, BL), from?: [x0,y0,x1,y1] (default: selection bounds; required if exact measurement reaches its work limit), angle?: degrees (counter-clockwise; `from`, or the selection bounds, is then a box in the frame turned by it, as a rotated bounding box is; default 0), drawn?: bool (false; true: the corners and the box are on the canvas, as in object.transform), ids? (an object listed twice is warped once)} projective warp of anchors and handles; an image's four corners go exactly where the warp takes them and its pixels are drawn in perspective between them (an error, and nothing changes, when an image's corners would fold over, fall on one line, cross the warp's horizon or lie too close together for a perspective map); the corners of a type object's or symbol instance's box go exactly where the warp takes them too, and it stays type or an instance, drawn through the warp after any projection it had (the same errors, naming the object); a linked opacity mask's art is warped with its object, an unlinked one stays, except that a graph's marker and column designs take their unlinked masks with them when the graph or an object around it is warped; each warped object's bounding box (the objects inside groups and the art of the masks warped with them too) turns as the warp turns the art at its center (object.resetBoundingBox squares it again); corners where the box already stands change nothing and add no undo step",
+            "{corners: [[x,y]×4] (TL, TR, BR, BL), from?: [x0,y0,x1,y1] (default: selection bounds; required if exact measurement reaches its work limit), angle?: degrees (counter-clockwise; `from`, or the selection bounds, is then a box in the frame turned by it, as a rotated bounding box is; default 0), drawn?: bool (false; true: the corners and the box are on the canvas, as in object.transform), ids? (an object listed twice is warped once)} projective warp of anchors and handles; an image's four corners go exactly where the warp takes them and its pixels are drawn in perspective between them (an error, and nothing changes, when an image's corners would fold over, fall on one line, cross the warp's horizon or lie too close together for a perspective map); the corners of a type object's or symbol instance's box go exactly where the warp takes them too, and it stays type or an instance, drawn through the warp after any projection it had (the same errors, naming the object); a linked opacity mask's art is warped with its object, an unlinked one stays, except that a graph's marker and column designs take their unlinked masks with them when the graph or an object around it is warped; each warped object's bounding box (the objects inside groups and the art of the masks warped with them too) turns as the warp turns the art at its center (object.resetBoundingBox squares it again); an envelope, a repeat or another live object moves as a whole, with the affine map closest to the warp at the center of the art it draws, symbol art past an envelope's own shape included (the envelope counts by its shape when the box of that art, with 1 pt added on each side, reaches past the warp's horizon). On objects warped by their points (paths, compound paths, groups, and layers), a placed gradient follows the warp at its center, and each freeform gradient point follows the warp at its own place. At or past the horizon, the gradient or point follows the warp at the object's center, or at the corner of its box farthest in front of the horizon when the center is past the horizon too. When the whole box is past the horizon, the gradient stays where it is. The gradient of an object that moves as a whole takes the same map as the object. Corners where the box already stands change nothing and add no undo step.",
             has_doc,
             distort
         ),
@@ -35,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sample Color",
             [],
             None,
-            "{color (#rrggbbaa and #rgba are refused), stroke?: bool (default: whichever proxy is active), ids?, defaultsOnly?: bool, stop?: index, clearStroke?: bool} sample a color into the chosen fill or stroke for new art and the targeted objects. `ids: []` and `defaultsOnly: true` change only the paint default. `defaultsOnly: true` cannot be combined with `ids`. Without `ids`, a sample also changes only the default while the Live Paint Bucket is active, or for a fill while Shape Builder is active. `clearStroke: true` requires `stroke: false`, `ids: []` and no `stop`, and clears the default stroke after sampling an image into the fill. With `stop`, recolor that stop of the source gradient (paint.editGradient). The source with `ids: []` or `defaultsOnly: true` is the default paint. With objects in `ids`, the source is the topmost fill or stroke of the first object that paint.editGradient edits for those ids (a compound path for its member), whatever tool is active. A nonempty list must resolve to at least one paintable object. Without `ids` or `defaultsOnly: true`, the source is the paint behind the proxy. In a CMYK document an RGB color is stored as CMYK through the color settings, as paint.setFill stores it",
+            "{color (#rrggbbaa and #rgba are refused), stroke?: bool (default: whichever proxy is active), ids?, meshPoints?: [{id, index | points: [index…]}…] (for a fill without `stop`, as paint.setFill), defaultsOnly?: bool, stop?: index, clearStroke?: bool} sample a color into the chosen fill or stroke for new art and the targeted objects. `ids: []` and `defaultsOnly: true` change only the paint default. `defaultsOnly: true` cannot be combined with `ids`. Without `ids`, a sample also changes only the default while the Live Paint Bucket is active, or for a fill while Shape Builder is active. `clearStroke: true` requires `stroke: false`, `ids: []` and no `stop`, and clears the default stroke after sampling an image into the fill. With `stop`, recolor that stop of the source gradient (paint.editGradient). The source with `ids: []` or `defaultsOnly: true` is the default paint. With objects in `ids`, the source is the topmost fill or stroke of the first object that paint.editGradient edits for those ids (a compound path for its member), whatever tool is active. A nonempty list must resolve to at least one paintable object. Without `ids` or `defaultsOnly: true`, the source is the paint behind the proxy. In a CMYK document an RGB color is stored as CMYK through the color settings, as paint.setFill stores it",
             has_doc,
             sample_color
         ),
@@ -138,7 +139,12 @@ impl Projective {
     }
 
     /// Affine approximation at a point (for objects that can't be warped: text, images, symbols).
+    /// A perspective warp gives its own derivative at `p` in front of its horizon. Its slope changes so
+    /// fast beside the horizon that steps of a fixed length would give another one.
     fn affine_near(&self, p: Point) -> Affine {
+        if let Some(exact) = self.is_projective().then(|| self.homography().affine_at(p)).flatten() {
+            return exact;
+        }
         let eps = 1.0;
         let o = self.apply(p);
         let ex = self.apply(p + Vec2::new(eps, 0.0)) - o;
@@ -146,21 +152,30 @@ impl Projective {
         let lin = Affine::new([ex.x / eps, ex.y / eps, ey.x / eps, ey.y / eps, 0.0, 0.0]);
         Affine::translate(o.to_vec2()) * lin * Affine::translate(-p.to_vec2())
     }
+
+    /// Affine approximation for a gradient at `p`. A projective warp uses [`affine_in_front`]
+    /// to place the gradient using `art` when `p` is at or past the horizon. An affine warp uses
+    /// [`Self::affine_near`] directly.
+    fn gradient_near(&self, p: Point, art: Option<Rect>) -> Affine {
+        if self.is_projective() { affine_in_front(&self.homography(), p, || art) } else { self.affine_near(p) }
+    }
 }
 
 /// Warp `n`'s anchors and handles; gradients (pinned first if unplaced) follow the warp's affine
-/// approximation at their center. The art of a linked opacity mask is warped with the object it
-/// masks, and so is that of any mask in a graph's copy of a design ([`MaskScope`], with `outer` the
+/// approximation at their center or use the object's box when the center is at or past the horizon
+/// ([`Projective::gradient_near`]). The art of a linked opacity mask is warped with the object it masks,
+/// and so is that of any mask in a graph's copy of a design ([`MaskScope`], with `outer` the
 /// scope around `n`); another unlinked one stays where it is. Each warped object's bounding-box
 /// angle follows the warp's affine approximation at that object's own center before the warp (as for
 /// the objects with no editable points); an object with no bounds keeps its angle, and a layer has
 /// none. Returns `n`'s geometric bounds before the warp (none for a layer), gathered from its
-/// children's so that each subtree is measured once. `measure` gives the bounds of the objects that
-/// can be or hold symbol instances: [`distort`] measures the art they draw.
+/// children's so that each subtree is measured once. `measure` gives the bounds, for a warp, of the
+/// objects that can be or hold symbol instances: [`distort`] measures the art they draw
+/// ([`bounds_for_warp`]).
 fn warp_node(
     n: &mut Node,
     pr: &Projective,
-    measure: &dyn Fn(&Node) -> Option<Rect>,
+    measure: &dyn Fn(&Node, &Projective) -> Option<Rect>,
     warp_child: &dyn Fn(&Node) -> bool,
     outer: MaskScope,
 ) -> Result<Option<Rect>> {
@@ -170,6 +185,9 @@ fn warp_node(
     let skip = n.children().map_or(0, Vec::len) - n.editing_children().len();
     // Type and symbol instances drawn through the warp keep their gradients in their own art.
     let mut projected = false;
+    // A layer's children are not measured below, but its own gradients follow the warp too.
+    let measured = pr.is_projective() && matches!(n.kind, NodeKind::Layer { .. }) && n.appearance.drawing_gradients().next().is_some();
+    let layer_box = if measured { measure(n, pr) } else { None };
     let before = match &mut n.kind {
         NodeKind::Path { path, live, .. } => {
             let b = path.bounds();
@@ -209,15 +227,15 @@ fn warp_node(
         // [`distort`] has checked that the projection stays finite and their corners in front of
         // the horizon.
         NodeKind::Text(_) | NodeKind::SymbolInstance { .. } if pr.is_projective() => {
-            let b = measure(n);
+            let b = measure(n, pr);
             projected = project_node(n, &pr.homography());
             b
         }
         _ => {
             // No editable points: the affine approximation (which maps the gradients too).
-            let b = measure(n);
+            let b = measure(n, pr);
             if let Some(b) = b {
-                distort_whole(n, pr.affine_near(b.center()), warp_child, outer)?;
+                distort_whole(n, affine_at_center(n, b, pr)?, warp_child, outer)?;
             }
             return Ok(b);
         }
@@ -229,9 +247,20 @@ fn warp_node(
         warp_node(Arc::make_mut(&mut m.art), pr, measure, &|_| true, scope.mask_art())?;
     }
     if !projected {
-        n.appearance.warp_gradients(&|p| pr.affine_near(p));
+        n.appearance.warp_gradients(&|p| pr.gradient_near(p, before.or(layer_box)));
     }
     Ok(before)
+}
+
+/// The affine map that moves `n`, an object without editable points measured by `b`, as the warp does at
+/// the center of `b`. An error when that center is at or past the warp's horizon, where the warp has no
+/// place for it.
+fn affine_at_center(n: &Node, b: Rect, pr: &Projective) -> Result<Affine> {
+    if !pr.is_projective() {
+        return Ok(pr.affine_near(b.center()));
+    }
+    let why = "cannot be distorted this way: its center would cross the warp's horizon";
+    pr.homography().affine_at(b.center()).ok_or_else(|| bad("object.distort", format!("object {} {why}", n.id.0)))
 }
 
 /// Replay an affine Free Distort on the peer's own anchors, meshes, and the mask art that follows it.
@@ -239,8 +268,19 @@ fn warp_node(
 pub(super) fn warp_affine_node(n: &mut Node, xf: Affine, warp_child: &dyn Fn(&Node) -> bool) -> Result<()> {
     let [a, d, b, e, c, f] = xf.as_coeffs();
     let pr = Projective { m: [a, b, c, d, e, f, 0.0, 0.0], src: Rect::new(0.0, 0.0, 1.0, 1.0), pre: Affine::IDENTITY };
-    warp_node(n, &pr, &Node::geometric_bounds, warp_child, MaskScope::default())?;
+    warp_node(n, &pr, &|n, _| n.geometric_bounds(), warp_child, MaskScope::default())?;
     Ok(())
+}
+
+/// The bounds of `n` whose center places it in the warp `pr`: those of the art it draws, with a
+/// blend's own keys where the blend draws them. An envelope counts where it draws the art of its
+/// symbol instances, which can be past its own shape. When those bounds, grown by 1 pt, reach past the warp's horizon, every envelope in `n` counts by its own
+/// shape.
+fn bounds_for_warp(n: &Node, pr: &Projective, symbols: &SymbolBoxes) -> Option<Rect> {
+    let placed = placed_within(n);
+    let n = placed.as_ref().unwrap_or(n);
+    let in_front = |b: &Rect| OrientedBox { angle: 0.0, rect: b.inflate(1.0, 1.0) }.corners().iter().all(|p| pr.in_front(*p));
+    bounds_where_drawn(n, symbols).filter(in_front).or_else(|| bounds_by_art(n, symbols))
 }
 
 /// Apply the affine approximation to a whole object. Ordinary transforms can flatten images
@@ -292,13 +332,13 @@ fn reaches_corners(src: OrientedBox, q: [Point; 4]) -> bool {
 fn warp_children(
     children: &mut [Arc<Node>],
     pr: &Projective,
-    measure: &dyn Fn(&Node) -> Option<Rect>,
+    measure: &dyn Fn(&Node, &Projective) -> Option<Rect>,
     warp_child: &dyn Fn(&Node) -> bool,
     scope: MaskScope,
     counts: impl Fn(usize) -> bool,
 ) -> Result<Option<Rect>> {
     children.iter_mut().enumerate().try_fold(None, |acc, (i, c)| {
-        let b = if warp_child(c) { warp_node(Arc::make_mut(c), pr, measure, warp_child, scope)? } else { measure(c) };
+        let b = if warp_child(c) { warp_node(Arc::make_mut(c), pr, measure, warp_child, scope)? } else { measure(c, pr) };
         Ok(if counts(i) { craft_geom::union_opt(acc, b) } else { acc })
     })
 }
@@ -565,9 +605,7 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
         }
         n.geometric_bounds().map(|b| (pr.affine_near(b.center()), Scaling::default()))
     };
-    // Instances count by their symbols' art, and a blend's own keys where it draws them, as in the
-    // source box.
-    let measure = |n: &Node| bounds_by_art(placed_within(n).as_ref().unwrap_or(n), &symbols);
+    let measure = |n: &Node, pr: &Projective| bounds_for_warp(n, pr, &symbols);
     holding(s, ids.iter().copied().filter(|_| drawn), |s| {
         s.edit_with_mesh_effect("Free Distort", super::globaledit::MeshEffect::Distort(&transform_mesh), |d, _| {
             let corners = d.corner_placements(warps.iter().map(|(id, _)| *id));
@@ -808,6 +846,10 @@ fn sample_color(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(ids) = ids.filter(|_| !empty_ids) {
         q["ids"] = ids.clone();
     }
+    // The paint command notes the points it colors in this command's journal entry, and takes them back from it.
+    if let Some(points) = super::given(p, "meshPoints") {
+        q["meshPoints"] = points.clone();
+    }
     let q = super::paint::with_defaults_only(q, defaults);
     let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?;
     let result = super::run_checked(s, spec, &q)?;
@@ -890,6 +932,7 @@ fn artboard_move(s: &mut Session, p: &Value) -> Result<Value> {
             return super::panelcmds::copy_artboards(d, &arts, dv, sc);
         }
         let (mut index, mut moved) = (vec![], vec![]);
+        let mut masks = TransformedMasks::default();
         for (i, art) in &arts {
             let a = d.artboards.get_mut(*i).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
             a.rect = a.rect + dv;
@@ -897,8 +940,8 @@ fn artboard_move(s: &mut Session, p: &Value) -> Result<Value> {
             d.move_artboard_guides(id, dv);
             for id in art {
                 if let Some(n) = d.node_mut(*id) {
-                    n.transform(Affine::translate(dv), sc);
-                    super::object::keep_pixel_aligned(n, sc);
+                    n.transform_with(Affine::translate(dv), sc, &mut masks);
+                    super::object::keep_pixel_aligned_with(n, sc, &mut masks);
                 }
             }
             index.push(*i);

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_pdf::{APP, ActiveProfiles, PdfPreset, builtin_preset, builtin_presets};
 
-use super::fileio::pdf::{find_preset, resolve};
+use super::fileio::pdf::{find_preset, resolve, settings_value};
 use super::{CommandSpec, Result, Session, always, bad, cmd, str_param, switch_or};
 use crate::store::preset_file;
 
@@ -21,8 +21,20 @@ pub const PRESET_EXTS: &[&str] = &[PRESET_FORMAT];
 #[derive(Serialize, Deserialize)]
 pub(crate) struct PresetFile {
     pub(crate) format: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "untagged_presets")]
     pub(crate) presets: Vec<PdfPreset>,
+}
+
+/// The presets of a presets file or of saved preferences, without `tagged`, which no preset keeps,
+/// whatever its value.
+pub(crate) fn untagged_presets<'de, D: serde::Deserializer<'de>>(file: D) -> std::result::Result<Vec<PdfPreset>, D::Error> {
+    let presets = Vec::<Value>::deserialize(file)?.into_iter().map(|mut preset| {
+        if let Some(settings) = preset.get_mut("settings").and_then(Value::as_object_mut) {
+            settings.remove("tagged");
+        }
+        serde_json::from_value(preset).map_err(serde::de::Error::custom)
+    });
+    presets.collect()
 }
 
 impl PresetFile {
@@ -118,13 +130,14 @@ impl Session {
     }
 }
 
-fn row(p: PdfPreset, built_in: bool) -> Value {
-    json!({ "name": p.name, "builtIn": built_in, "supported": p.settings.check(&ActiveProfiles::default()).is_ok(), "description": p.description, "settings": p.settings })
+fn row(p: PdfPreset, built_in: bool) -> Result<Value> {
+    let supported = p.settings.check(&ActiveProfiles::default()).is_ok();
+    Ok(json!({ "name": p.name, "builtIn": built_in, "supported": supported, "description": p.description, "settings": settings_value(&p.settings)? }))
 }
 
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
     let rows = builtin_presets(APP).into_iter().map(|p| row(p, true)).chain(s.prefs.pdf_presets.iter().cloned().map(|p| row(p, false)));
-    Ok(json!({ "presets": rows.collect::<Vec<_>>() }))
+    Ok(json!({ "presets": rows.collect::<Result<Vec<_>>>()? }))
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
@@ -171,7 +184,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     if changed {
         s.export_presets_changed();
     }
-    Ok(json!({ "name": name, "created": at.is_none(), "settings": settings }))
+    Ok(json!({ "name": name, "created": at.is_none(), "settings": settings_value(&settings)? }))
 }
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {

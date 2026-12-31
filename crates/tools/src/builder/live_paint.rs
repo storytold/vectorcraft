@@ -15,6 +15,7 @@ use super::{
 };
 use craft_pathops as po;
 use vectorcraft_color::Paint;
+use vectorcraft_color::value::hex_with_alpha;
 use vectorcraft_doc::hit::{AncestorClips, HitOptions, live_inputs};
 
 use crate::xform::eyedropper::EyedropperTool;
@@ -150,7 +151,7 @@ fn lp_overlays(h: &LpHover, cache: &RegionCache, color: [u8; 3], width: f32, edg
         LpHover::Part(bp) => vec![Overlay::Path { path: bp.clone(), color, width, dashed: false }],
         LpHover::Edge(bp) => vec![Overlay::Path { path: bp.clone(), color, width: edge_width, dashed: false }],
         LpHover::Region(i) => {
-            let region = cache.built.map.regions.get(*i);
+            let region = cache.built.map.regions.get(*i).filter(|_| !cache.outside_changed());
             region.map(|(_, bp, _)| vec![Overlay::Path { path: bp.clone(), color, width, dashed: false }]).unwrap_or_default()
         }
     }
@@ -690,7 +691,7 @@ impl LivePaintBucketTool {
     fn paints_at(&self, cx: &ToolContext, p: Point, shift: bool) -> Cursor {
         let (wants_face, face, edge) = self.parts_at(cx, p, shift);
         let edge = edge.is_some();
-        let mapped = || self.cache.key.as_ref() == Some(&RegionCache::key_for(cx, true)) && self.cache.built.map.region_at(p).is_some();
+        let mapped = || self.cache.is_current(cx, true) && self.cache.built.map.region_at(p).is_some();
         let region = || !lp_sel_all_live(cx) && mapped() && self.made_shows(cx, p);
         let face = wants_face && !edge && (face.is_some() || region());
         if edge {
@@ -745,8 +746,10 @@ impl Tool for LivePaintBucketTool {
                                 )]
                             });
                         }
-                        if crate::xform::eyedropper::has_sampleable_paint(cx, source) {
-                            vec![Action::Exec("appearance.copyFrom".into(), json!({ "source": source.0, "defaultsOnly": true }))]
+                        if crate::xform::eyedropper::has_sampleable_paint(cx, source, p) {
+                            let mut params = crate::xform::eyedropper::source_params(cx, source, p);
+                            params["defaultsOnly"] = json!(true);
+                            vec![Action::Exec("appearance.copyFrom".into(), params)]
                         } else {
                             vec![]
                         }
@@ -1144,29 +1147,24 @@ fn lp_parts_in(cx: &ToolContext, r: Rect, faces: bool, edges: bool) -> Vec<NodeI
     out
 }
 
-/// A highlight color option: `#rrggbb` or a layer color's name (any case).
+/// A highlight color option: `#rrggbb` or a layer color's name (any case). `None` for a hex color
+/// with an alpha part (`#rrggbbaa` or `#rgba`, with or without the `#`).
 pub(super) fn lp_color(v: &Value) -> Option<[u8; 3]> {
     let s = v.as_str()?.trim();
     if let Some((_, c)) = vectorcraft_doc::LAYER_COLORS.iter().find(|(name, _)| name.eq_ignore_ascii_case(s)) {
         return Some(*c);
     }
+    if hex_with_alpha(s) {
+        return None;
+    }
     let [r, g, b, _] = vectorcraft_color::Color::from_hex(s)?.to_rgba8(1.0);
     Some([r, g, b])
-}
-
-/// Whether `v` is a highlight color [`lp_color`] reads without an alpha part: `#rrggbbaa` (with
-/// or without `#`) is not one.
-pub(super) fn lp_rgb_color(v: &Value) -> bool {
-    let Some(s) = v.as_str() else { return false };
-    let digits = s.trim().trim_start_matches('#');
-    let alpha = digits.len() == 8 && digits.chars().all(|c| c.is_ascii_hexdigit());
-    !alpha && lp_color(v).is_some()
 }
 
 /// Why `tool.setOption` cannot give the Live Paint tool `tool` (`livePaintBucket` or
 /// `livePaintSelection`) the options `values`, checked before any of them is set: an option the
 /// tool does not have, a switch that is not true or false, a `color` that is not an RGB color
-/// ([`lp_rgb_color`]) and a `width` that is not a finite number are errors. A finite width out of
+/// ([`lp_color`]) and a `width` that is not a finite number are errors. A finite width out of
 /// [`LP_BUCKET_WIDTH_RANGE`] or [`LP_SELECT_WIDTH_RANGE`] is not an error: the tool clamps it.
 /// Ok for every other tool. Saved settings go to the tools' `set_option` instead, which skips a
 /// value it cannot read.
@@ -1178,7 +1176,7 @@ pub fn check_live_paint_options(tool: &str, values: &serde_json::Map<String, Val
     };
     for (key, v) in values {
         let error = match key.as_str() {
-            "color" => (!lp_rgb_color(v)).then(|| format!("`{key}` must be a #rrggbb color or a layer color name")),
+            "color" => lp_color(v).is_none().then(|| format!("`{key}` must be a #rrggbb color or a layer color name")),
             "width" => (!v.as_f64().is_some_and(f64::is_finite)).then(|| format!("`{key}` must be a number")),
             k if switches.contains(&k) => (!v.is_boolean()).then(|| format!("`{key}` must be true or false")),
             _ => Some(format!("unknown Live Paint option `{key}`")),

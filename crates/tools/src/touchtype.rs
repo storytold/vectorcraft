@@ -8,6 +8,7 @@
 //! <https://web.archive.org/web/20261007185617/https://helpx.adobe.com/illustrator/using/tool-techniques/touch-type-tool.html>
 //! and <https://web.archive.org/web/20260926095922/https://helpx.adobe.com/illustrator/desktop/design-with-text/add-manage-text/add-text-illustrator-text-tools.html>.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use craft_geom::bez::unit;
@@ -15,10 +16,11 @@ use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::text::CHAR_SCALE;
-use vectorcraft_doc::{CharStyle, NodeId, NodeKind, TextObject};
+use vectorcraft_doc::{CharStyle, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout, edit};
 
 use crate::distort::perspective::in_quad;
+use crate::text::TypeTool;
 use crate::xform::BLUE;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -213,21 +215,51 @@ fn hit_box(boxes: impl Iterator<Item = (usize, [Point; 4])>, p: Point) -> Option
     containing.or(nearest.map(|(byte, _)| byte))
 }
 
+/// The byte where the character of `lay` under `p` (text space) starts: the one whose box holds the
+/// point, else the nearest one. None when the text draws no character.
+fn char_under(lay: &TextLayout, p: Point) -> Option<usize> {
+    let inline: HashSet<usize> = lay.inlines.iter().map(|i| i.glyph).collect();
+    let boxes = lay
+        .glyphs
+        .iter()
+        .enumerate()
+        .filter(|(gi, g)| g.len > 0 && !g.off_path && !inline.contains(gi))
+        .filter_map(|(_, g)| Some((g.byte, glyph_quad(g)?)));
+    hit_box(boxes, p)
+}
+
+/// The layout [`char_byte_at`] read last: a tool asks for the same type while the pointer moves over it, each time from
+/// another thread.
+static LAST_LAYOUT: Mutex<Option<CachedLayout>> = Mutex::new(None);
+
+/// The layout of `t`: the one in `cache` while it is of the same text, fonts and hyphenation
+/// exceptions, else a new one, which goes there.
+fn cached_layout(cache: &mut Option<CachedLayout>, t: &TextObject) -> Arc<TextLayout> {
+    let fonts = vectorcraft_text::layout_inputs();
+    if let Some(((g, k), l)) = cache.as_ref()
+        && *g == fonts
+        && k == t
+    {
+        return l.clone();
+    }
+    let l = Arc::new(vectorcraft_text::layout(FontDb::global(), t));
+    *cache = Some(((fonts, t.clone()), l.clone()));
+    l
+}
+
+/// The byte where the character of `t`, the text of `n`, at `p` (in the document that holds `n`)
+/// starts, as [`char_under`] finds it.
+pub(crate) fn char_byte_at(n: &Node, t: &TextObject, p: Point) -> Option<usize> {
+    let local = TypeTool::node_layout_point(n, t, p)?;
+    let lay = cached_layout(&mut LAST_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()), t);
+    char_under(&lay, local)
+}
+
 impl TouchTypeTool {
     /// Layout of `t`, cached by content (overlays run every frame), by the fonts available and by
     /// the hyphenation exceptions.
     fn layout(&self, t: &TextObject) -> Arc<TextLayout> {
-        let fonts = vectorcraft_text::layout_inputs();
-        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(((g, k), l)) = c.as_ref()
-            && *g == fonts
-            && k == t
-        {
-            return l.clone();
-        }
-        let l = Arc::new(vectorcraft_text::layout(FontDb::global(), t));
-        *c = Some(((fonts, t.clone()), l.clone()));
-        l
+        cached_layout(&mut self.cache.lock().unwrap_or_else(|e| e.into_inner()), t)
     }
 
     /// The selected character's type object and box, while that object is selected.
@@ -245,16 +277,10 @@ impl TouchTypeTool {
     /// the nearest one in the object clicked.
     fn char_at(&self, cx: &ToolContext, p: Point) -> Option<(NodeId, usize)> {
         let h = hit_test(cx.doc, p, vectorcraft_doc::hit::HitOptions { type_path_only: false, ..cx.hit_options() })?;
-        let t = text_of(cx, h.leaf)?;
-        let lay = self.layout(t);
-        let local = t.xf.inverse() * p;
-        let boxes = lay
-            .glyphs
-            .iter()
-            .enumerate()
-            .filter(|(gi, g)| g.len > 0 && !g.off_path && !is_inline(&lay, *gi))
-            .filter_map(|(_, g)| Some((g.byte, glyph_quad(g)?)));
-        Some((h.leaf, hit_box(boxes, local)?))
+        let n = cx.doc.node(h.leaf)?;
+        let NodeKind::Text(t) = &n.kind else { return None };
+        let local = TypeTool::node_layout_point(n, t, crate::direct::to_stored(cx, h.leaf) * p)?;
+        Some((h.leaf, char_under(&self.layout(t), local)?))
     }
 
     /// The handle of `b` (of an object drawn through `xf`) under `p`, document space.

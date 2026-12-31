@@ -344,7 +344,18 @@ fn with_stores(mut h: Headless) -> Headless {
     prefs_dir::attach_arrowheads(&mut h.session);
     prefs_dir::attach_bevels(&mut h.session);
     prefs_dir::attach_own_fonts(&mut h.session);
+    in_system_region(h)
+}
+
+/// `h` with the system's region, whose paper a document never set up prints on.
+fn in_system_region(mut h: Headless) -> Headless {
+    h.session.use_print_region(&craft::i18n::Region::system());
     h
+}
+
+/// A headless session with a new document, confined to the agent folders `roots`: none of the user's stores.
+fn confined(roots: std::sync::Arc<AutomationRoots>) -> Headless {
+    in_system_region(Headless::with_document()).with_automation_roots(Some(roots))
 }
 
 /// The environment variables that a CLI built for the release `channel` asks the launcher to pass on to the app: the one
@@ -365,7 +376,7 @@ fn live_config(dir: std::path::PathBuf, when_closed: Option<WhenAppClosed>) -> L
     cfg.launch =
         std::env::current_exe().ok().and_then(|cli| craft::automation::agents::launcher_with_env(&cli, vectorcraft_mcp::agents::APP_EXE, passed));
     cfg.headless = Box::new(|roots| match roots {
-        Some(roots) => Headless::with_document().with_automation_roots(Some(roots)),
+        Some(roots) => confined(roots),
         None => with_stores(Headless::with_document()),
     });
     cfg
@@ -448,7 +459,7 @@ fn mcp(args: &[String], safe_mode: bool) -> Result<(), String> {
         // Every thread of this process, not only the server's: nothing reaches past the roots.
         file_access::confine_process(roots.clone());
         errln!("vectorcraft-cli: files confined: {}", roots.describe());
-        Box::new(accepting_grants(Headless::with_document().with_automation_roots(Some(roots)), allow_grants))
+        Box::new(accepting_grants(confined(roots), allow_grants))
     } else if headless || safe_mode || allow_grants {
         Box::new(accepting_grants(with_stores(Headless::with_document()), allow_grants))
     } else if let Some(addr) = connect {

@@ -699,6 +699,32 @@ fn styles_keep_a_gradient_swatch_stop_linked_to_a_deleted_swatch() {
     assert_eq!(undo_steps(&s), steps);
 }
 
+/// The gradient of a swatch saved with an aspect ratio has it in a style too, on the box of each type
+/// object that uses the style. The style holds no vector.
+#[test]
+fn a_style_keeps_the_aspect_ratio_of_a_gradient_swatch() {
+    for (kind, aspect) in [("radial", 25.0), ("diamond", 40.0), ("conic", -50.0)] {
+        let mut s = doc();
+        let stops = json!([{"offset": 0, "color": "#ff8800"}, {"offset": 1, "color": "#220044"}]);
+        s.execute("swatch.new", &json!({"name": "Oval", "gradient": {"kind": kind, "aspect": aspect, "stops": stops}})).unwrap();
+        log(
+            &mut s,
+            "var d = app.activeDocument, c = new GradientColor(); c.gradient = d.gradients.getByName('Oval');\
+             d.characterStyles.add('X').characterAttributes.fillColor = c; d.paragraphStyles.add('X').characterAttributes.strokeColor = c;",
+        );
+        let d = &s.active().unwrap().doc;
+        for stored in [&d.char_styles[0].attrs["fill"], &d.para_styles[0].char_attrs["stroke"]] {
+            let Paint::Gradient(g) = serde_json::from_value::<Paint>(stored.clone()).unwrap() else { panic!("{kind}: no gradient") };
+            assert_eq!((g.swatch.as_deref(), g.geom), (Some("Oval"), None), "{kind}");
+            for (x, width) in [(0.0, 30.0), (100.0, 200.0)] {
+                let on = g.resolve(craft_geom::Rect::new(x, 0.0, x + width, 20.0));
+                assert!((on.aspect - aspect / 100.0).abs() < 1e-9, "{kind}: {on:?}");
+                assert!((on.start.x - (x + width / 2.0)).abs() < 1e-9, "{kind}: centered on the type: {on:?}");
+            }
+        }
+    }
+}
+
 /// Each class as the default fill and stroke reads back, paints the next path drawn and records no
 /// undo step; assigning it again runs no command.
 #[test]

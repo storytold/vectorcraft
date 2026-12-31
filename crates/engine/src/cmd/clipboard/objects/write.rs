@@ -10,10 +10,12 @@ use craft_objects::model::{
 };
 use craft_objects::{Payload, model::Paint as CoPaint};
 use serde_json::json;
-use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint, Swatch, cms};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint, Swatch, cms};
 use vectorcraft_doc::appearance::{AppearanceItem, LineCap, LineJoin, StrokeAlign, StrokeGradientMode, StrokeLayer};
+use vectorcraft_doc::inks::{self, SpotInks};
+use vectorcraft_doc::swatches::{node_paints, node_paints_mut};
 use vectorcraft_doc::text::TypeStyles;
-use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Knockout, Node, NodeKind, Scaling};
+use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, ImageObject, Knockout, Node, NodeKind, Scaling};
 use vectorcraft_render::effects;
 
 use super::super::{Clipboard, SymbolOptions};
@@ -33,6 +35,8 @@ const MIN_FALLBACK_SCALE: f64 = 0.01;
 /// The most distorted images that a fallback holds as images of their own. The fallback of an object
 /// with more is a PNG of the whole object.
 const MAX_DISTORTED_IMAGES: usize = 16;
+/// The most stops a copy adds to its gradients. An object whose gradients need more gets a fallback.
+const MAX_ADDED_STOPS: usize = 1 << 19;
 
 /// The features of VectorCraft objects the format's core can't carry. A node that has one lists
 /// it in `requires`; no reader knows these names, so every reader draws the node's fallback.
@@ -102,6 +106,7 @@ pub(super) struct Mark {
     resource_swatches: usize,
     /// The room for symbol art ([`SymbolBudget::left`]).
     room: u64,
+    stop_room: usize,
 }
 
 pub(super) struct Writer<'a> {
@@ -138,6 +143,9 @@ pub(super) struct Writer<'a> {
     showing: Vec<String>,
     /// The symbol art that the copy may still make. An instance that shows more is written as a PNG.
     pub(super) symbols: SymbolBudget,
+    /// How many more stops the copy may add to match the document's gradient colors
+    /// ([`Self::as_mixed`]). An object whose gradients need more gets a fallback.
+    pub(super) stop_room: usize,
     /// The copy goes without this format because its fallbacks draw too much symbol art.
     left_out: bool,
     /// The requirements of the objects written without a fallback. The fallback of an object that holds
@@ -172,6 +180,7 @@ impl<'a> Writer<'a> {
             clipping: false,
             showing: Vec::new(),
             symbols: SymbolBudget::default(),
+            stop_room: MAX_ADDED_STOPS,
             left_out: false,
             missing: Vec::new(),
         };
@@ -189,7 +198,8 @@ impl<'a> Writer<'a> {
         cms::for_document(rgb.filter(|_| self.profiles[0].is_some()).or(Some(cms::SRGB)), cmyk)
     }
 
-    pub(super) fn payload(mut self) -> Option<Payload> {
+    /// The clipboard's objects, or what a Copy says when it goes without this format.
+    pub(super) fn payload(mut self) -> Result<Payload, &'static str> {
         let origin = self.clip.source_artboard.map_or(Point::ZERO, |r| r.origin());
         let to_page = Affine::translate(-origin.to_vec2());
         // Document ids are only unique within a process.
@@ -203,17 +213,21 @@ impl<'a> Writer<'a> {
         let mut bounds: Option<Rect> = None;
         // As [`Self::doc`] holds them: the payload keeps no links of the variants of a symbol.
         let clip = self.clip.with_template_names();
+        let mut masks = vectorcraft_doc::TransformedMasks::default();
         for n in &clip.nodes {
             let mut n = n.clone();
             if origin != Point::ZERO {
-                n.transform(to_page, false);
+                n.transform_with(to_page, false, &mut masks);
             }
             if let Some(b) = n.geometric_bounds() {
                 bounds = Some(bounds.map_or(b, |a| a.union(b)));
             }
             roots.extend(self.node(&n, false, Mode::Full, &mut Vec::new()));
-            if self.over_offer_limit() || !self.missing.is_empty() {
-                return None;
+            if self.over_offer_limit() {
+                return Err(super::TOO_MUCH_FOR_OBJECTS);
+            }
+            if !self.missing.is_empty() {
+                return Err(super::NO_FALLBACK_FOR_OBJECTS);
             }
         }
         self.join_text_threads(&mut roots);
@@ -222,7 +236,7 @@ impl<'a> Writer<'a> {
         for file in self.images.into_files() {
             self.payload.add_asset(file.mime, file.bytes);
         }
-        Some(self.payload)
+        Ok(self.payload)
     }
 
     /// What the writer holds now, for [`Self::drop_since`].
@@ -233,6 +247,7 @@ impl<'a> Writer<'a> {
             swatches: self.payload.swatches.len(),
             resource_swatches: self.doc.swatches.len(),
             room: self.symbols.left(),
+            stop_room: self.stop_room,
         }
     }
 
@@ -253,6 +268,7 @@ impl<'a> Writer<'a> {
             }
         }
         self.symbols.give_back(mark.room);
+        self.stop_room = mark.stop_room;
     }
 
     fn over_offer_limit(&self) -> bool {
@@ -564,7 +580,7 @@ impl<'a> Writer<'a> {
             if paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() {
                 own.push(needs::CLIP_PAINT);
             }
-            if c.clips_by_overlap() {
+            if c.holds_clip_overlap() {
                 own.push(needs::CLIP_OVERLAP);
             }
         }
@@ -729,6 +745,15 @@ impl<'a> Writer<'a> {
                 GradientShape::Radial
             }
         };
+        let mixed = self.as_mixed(gr);
+        if let Some(mixed) = &mixed {
+            let Some(room) = self.stop_room.checked_sub(mixed.stops.len().saturating_sub(gr.stops.len())) else {
+                own.push(needs::GRADIENT_METHOD);
+                return CoPaint::None;
+            };
+            self.stop_room = room;
+        }
+        let gr = mixed.as_ref().unwrap_or(gr);
         if !gr.spread.is_pad() {
             own.push(needs::GRADIENT_SPREAD);
         }
@@ -738,14 +763,14 @@ impl<'a> Writer<'a> {
         if !gr.painted_midpoints().is_straight() {
             own.push(needs::GRADIENT_MIDPOINTS);
         }
-        // The stops of one gradient share a colour space: the first stop's.
-        let model = gr.stops.first().map(|s| s.color.model());
+        // Stops of different models mix in display RGB.
+        let model = one_model(gr).unwrap_or(cms::Model::Rgb);
         let stops = gr
             .stops
             .iter()
             .map(|s| Stop {
                 offset: f64::from(s.offset),
-                colour: self.colour(&model.map_or(s.color, |m| s.color.in_model_separated(m))),
+                colour: self.colour(&s.color.in_model_separated(model)),
                 opacity: f64::from(s.opacity) * opacity,
                 midpoint: f64::from(s.midpoint),
             })
@@ -762,6 +787,20 @@ impl<'a> Writer<'a> {
         CoPaint::Gradient(out)
     }
 
+    /// `g` with stops that the format mixes as the canvas mixes `g`, which has no inks and one color
+    /// space for all stops: two spot inks side by side are printed over each other
+    /// ([`SpotInks::mixed`]), and in a CMYK document stops of different models are separated into inks
+    /// ([`Gradient::in_inks`]). `None` when `g` stays as it is.
+    fn as_mixed(&self, g: &Gradient) -> Option<Gradient> {
+        let cmyk = self.doc.color_mode == ColorMode::Cmyk;
+        let held = |name: &str| self.doc.swatches.iter().find(|s| s.name == name);
+        let ink = |name: &str| held(name).and_then(inks::swatch_ink).map(|c| self.doc.linked_color(c, true));
+        let mixed = if g.mixes_inks() { SpotInks::among(g, cmyk, ink).and_then(|inks| inks.mixed(g)) } else { None };
+        let shown = mixed.as_ref().unwrap_or(g);
+        let separated = if cmyk && one_model(shown).is_none() { shown.in_inks(Color::inks) } else { None };
+        separated.or(mixed)
+    }
+
     fn colour(&self, c: &Color) -> Colour {
         let (space, components, profile) = match *c {
             Color::Rgb { r, g, b } => (ColourSpace::Rgb, vec![r, g, b], self.profiles[0]),
@@ -774,7 +813,8 @@ impl<'a> Writer<'a> {
     }
 
     /// The swatch table's entry for the swatch `name` of [`Self::doc`], added on first use; `None`
-    /// for a swatch it doesn't have (the built-in [Registration]).
+    /// for a swatch it doesn't have (the built-in [Registration]), and for one whose gradient has no
+    /// room for its stops: the paints that use it are written without the link.
     fn swatch(&mut self, name: &str) -> Option<SwatchId> {
         if let Some(id) = self.swatches.get(name) {
             return *id;
@@ -788,7 +828,14 @@ impl<'a> Writer<'a> {
         self.swatches.insert(name.to_string(), Some(id));
         self.payload.swatches.push(co::Swatch { name: sw.name.clone(), global: sw.global, spot: sw.spot, ..co::Swatch::default() });
         // A swatch's paint has no place on the page; what it can't carry its users' fallbacks show.
-        let mut paint = self.paint(&sw.paint, 1.0, None, &mut Vec::new());
+        let mut lost = Vec::new();
+        let mut paint = self.paint(&sw.paint, 1.0, None, &mut lost);
+        // Without room for its stops, [`Self::gradient`] gives no paint and adds no other swatch.
+        if matches!(paint, CoPaint::None) && lost.contains(&needs::GRADIENT_METHOD) {
+            self.payload.swatches.pop();
+            self.swatches.remove(name);
+            return None;
+        }
         if let CoPaint::Solid(s) = &mut paint {
             if sw.spot {
                 s.colour.spot = Some(sw.name.clone());
@@ -976,6 +1023,9 @@ impl<'a> Writer<'a> {
             for n in &mut nodes {
                 if holds_instance(n) {
                     draw_instances(n, &st.doc, &mut Vec::new(), &mut self.symbols).ok()?;
+                }
+                if mixes_inks(n) {
+                    mix_inks(n, &st.doc, &mut self.stop_room)?;
                 }
                 if distorted_images(n) > 0 {
                     distorted = true;
@@ -1321,6 +1371,35 @@ fn paint_groups_in(doc: &mut Document, id: vectorcraft_doc::NodeId, symbols: &mu
         *doc.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
     }
     Ok(())
+}
+
+/// The color model that the stops of `g` share; `None` when they have different ones, or without stops.
+fn one_model(g: &Gradient) -> Option<cms::Model> {
+    let mut models = g.stops.iter().map(|s| s.color.model());
+    let first = models.next()?;
+    models.all(|m| m == first).then_some(first)
+}
+
+/// Whether `n` or one of its members has a gradient that can mix inks ([`Gradient::mixes_inks`]). Masks
+/// are left out.
+fn mixes_inks(n: &Node) -> bool {
+    node_paints(n).any(|p| matches!(p, Paint::Gradient(g) if g.gradient.mixes_inks())) || n.children().into_iter().flatten().any(|c| mixes_inks(c))
+}
+
+/// Give the gradients of `n` and its members the stops that show the spot inks of `doc` printed over
+/// each other ([`inks::shown_gradient`]): the swatches of a placed document are in the document that
+/// Expand ran in, not in the clipboard. Masks stay, since the canvas mixes their inks in display
+/// colors. The added stops are taken from `room`, and this fails without room for them.
+fn mix_inks(n: &mut Node, doc: &Document, room: &mut usize) -> Option<()> {
+    for p in node_paints_mut(n) {
+        if let Paint::Gradient(g) = p
+            && let Some(shown) = inks::shown_gradient(doc, &g.gradient)
+        {
+            *room = room.checked_sub(shown.stops.len().saturating_sub(g.gradient.stops.len()))?;
+            g.gradient = shown;
+        }
+    }
+    n.children_mut().into_iter().flatten().try_for_each(|c| mix_inks(Arc::make_mut(c), doc, room))
 }
 
 /// Give each image in `n`, its masks included, the pixels that `doc` has for it.

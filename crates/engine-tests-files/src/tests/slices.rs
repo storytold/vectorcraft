@@ -883,6 +883,32 @@ fn the_outer_group_of_two_sets_of_crop_marks_stands_for_the_slice() {
     assert!((now.x0 - was.x0 - 10.0).abs() < 1e-6 && (now.x1 - was.x1 - 10.0).abs() < 1e-6, "{was:?} to {now:?}");
 }
 
+/// With a group of an object and its crop marks isolated, Release selects what lies in it: the inner group
+/// when the outer one is isolated, and the object when the inner one is.
+#[test]
+fn releasing_a_slice_with_crop_marks_selects_inside_the_isolated_group() {
+    for isolate_inner in [false, true] {
+        let mut s = session();
+        let outer = rect(&mut s, 100.0, 100.0, 50.0, 40.0);
+        run(&mut s, "object.slice.make", json!({}));
+        for _ in 0..2 {
+            run(&mut s, "select.set", json!({"ids": [outer]}));
+            run(&mut s, "effect.apply", json!({"effect": "cropMarks", "item": null}));
+            run(&mut s, "effect.expandAppearance", json!({}));
+        }
+        let object = s.selected_slice_ids()[0];
+        let inner = s.doc().unwrap().doc.parent_of(object).unwrap();
+        assert_eq!(s.doc().unwrap().doc.parent_of(inner), Some(NodeId(outer)));
+        let (isolated, expected) = if isolate_inner { (inner, object) } else { (NodeId(outer), inner) };
+        run(&mut s, "object.isolate", json!({"id": isolated.0}));
+        run(&mut s, "select.set", json!({"ids": [object.0]}));
+        assert_eq!(run(&mut s, "object.slice.release", json!({}))["ids"], json!([expected.0]), "inner: {isolate_inner}");
+        assert!(!sliced(&s, object.0));
+        let st = s.doc().unwrap();
+        assert_eq!((st.isolation, st.selection.objects.clone()), (Some(isolated), vec![expected]), "inner: {isolate_inner}");
+    }
+}
+
 /// A group of two objects of which one is sliced does not stand for that slice.
 #[test]
 fn a_plain_group_does_not_stand_for_the_slice_of_an_object_in_it() {

@@ -1352,6 +1352,87 @@ fn a_row_change_before_release_keeps_a_held_add_on_the_press_row() {
     assert_eq!(points(&s, id).points[b].at, first_before.points[b].at);
 }
 
+/// With a stroke row active and Fill in front, a click on a joined neighbor and a drag out and
+/// back in Points mode still select the fill point: the annotator shows the fill, not the active
+/// Appearance row of the other kind.
+#[test]
+fn a_fill_point_is_selected_while_the_stroke_row_is_active() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let prepare = |mode: &str| -> (Session, NodeId) {
+        let (mut s, id) = freeform_rect();
+        run(&mut s, "paint.editGradient", json!({"mode": mode}));
+        run(&mut s, "appearance.addStroke", json!({}));
+        let stroke_row = node(&s, id).appearance.items.iter().position(|item| !item.is_fill()).expect("a stroke row");
+        run(&mut s, "appearance.setActiveItem", json!({"index": stroke_row}));
+        if !s.fill_active {
+            run(&mut s, "paint.toggleActive", json!({}));
+        }
+        assert!(s.fill_active, "Fill is in front");
+        // The active paint follows the front layer, so restore the freeform gradient to Fill.
+        run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+        run(&mut s, "paint.editGradient", json!({"mode": mode}));
+        (s, id)
+    };
+    let add = |s: &mut Session, at: [f64; 2]| -> usize {
+        run(s, "paint.freeform.addPoint", json!({"at": at, "stroke": false}))["index"].as_u64().unwrap() as usize
+    };
+    let click = |s: &mut Session, v: ViewInfo, at: Point| {
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
+    };
+    // A click on a joined neighbor while a line is open selects that neighbor.
+    let (mut s, id) = prepare("lines");
+    let (a, b) = (add(&mut s, [130.0, 130.0]), add(&mut s, [170.0, 130.0]));
+    run(&mut s, "paint.freeform.addLine", json!({"points": [a, b], "stroke": false}));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": a}));
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let (a_at, b_at) = (points(&s, id).points[a].at, points(&s, id).points[b].at);
+    click(&mut s, v, a_at);
+    click(&mut s, v, b_at);
+    assert_eq!(s.selected_freeform_point(), Some(b), "the joined neighbor is selected");
+    // In Points mode, a point dragged out of the object and back is selected again on release.
+    let (mut s, id) = prepare("points");
+    let p = add(&mut s, [150.0, 150.0]);
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": p}));
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let at = points(&s, id).points[p].at;
+    s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 400.0, 400.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, at.x, at.y), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
+    assert_eq!(s.selected_freeform_point(), Some(p), "the dragged-out-and-back point is selected again");
+}
+
+/// A command that selects a point on another line drops the active line, so the next click on the
+/// art extends the selected point's line.
+#[test]
+fn a_command_selecting_a_point_on_another_line_ends_the_active_line() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
+    let add = |s: &mut Session, at: [f64; 2]| -> usize { run(s, "paint.freeform.addPoint", json!({"at": at}))["index"].as_u64().unwrap() as usize };
+    let (a, b) = (add(&mut s, [120.0, 120.0]), add(&mut s, [130.0, 130.0]));
+    let (c, d) = (add(&mut s, [180.0, 120.0]), add(&mut s, [170.0, 130.0]));
+    run(&mut s, "paint.freeform.addLine", json!({"points": [a, b]}));
+    run(&mut s, "paint.freeform.addLine", json!({"points": [d, c]}));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": a}));
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let a_at = points(&s, id).points[a].at;
+    for (kind, x, y) in [(PointerKind::Down, a_at.x, a_at.y), (PointerKind::Up, a_at.x, a_at.y)] {
+        s.pointer(&PointerEvent::new(kind, x, y), v).unwrap();
+    }
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": c}));
+    let new = points(&s, id).points.len();
+    let at = Point::new(150.0, 160.0);
+    for (kind, x, y) in [(PointerKind::Down, at.x, at.y), (PointerKind::Up, at.x, at.y)] {
+        s.pointer(&PointerEvent::new(kind, x, y), v).unwrap();
+    }
+    assert_eq!(points(&s, id).lines, vec![vec![a, b], vec![d, c, new]], "the click extends D-C");
+}
+
 /// A point double-click cancels the join from its first release and closes the open line without
 /// adding an undo step.
 #[test]

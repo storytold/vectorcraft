@@ -99,6 +99,8 @@ pub struct Encoded {
     /// The areas of the document the files show, for the checks of their type's fonts and of the
     /// linked files they draw from previews; `None`: the whole of it.
     pub(super) areas: Option<Vec<Rect>>,
+    /// The art the files can hold besides shown objects, for the incomplete-effect check.
+    pub(super) held: super::HeldArt,
     /// The art that a PSD's layer records draw ([`psd::LayerReport::art`]), hidden layers included.
     pub(super) layer_art: Vec<Arc<Node>>,
     /// An EMF, WMF or PICT that differs from the art in a way that can be seen
@@ -995,6 +997,7 @@ fn with_open_parts(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, ent
     }
     for (s, new) in d.symbols.iter_mut().zip(arts) {
         if let Some(n) = new {
+            // test-lint: allow lost-symbol-size the paint of an open part does not change the box of the art
             s.art = n;
         }
     }
@@ -1299,6 +1302,7 @@ fn with_used_symbols(doc: &Document, brushes: &vectorcraft_brush::BrushLookup) -
     }
     for (s, new) in d.symbols.iter_mut().zip(arts) {
         if let Some(n) = new {
+            // test-lint: allow lost-symbol-size a copy that an instance shows has the art of its symbol
             s.art = n;
         }
     }
@@ -2157,10 +2161,14 @@ fn drawn_previews(enc: &Encoded, doc: &Document, format: &str, all: Vec<String>)
         // These files hold no images.
         "txt" | "hpgl" | "cmx" => return vec![],
         "dxf" | "dwg" if enc.linked.is_empty() => return vec![],
-        // Hidden layers are written, switched off.
-        "dxf" | "dwg" => HiddenArtwork::PdfLayers,
+        // Hidden layers are written, switched off, also those in symbols. The art of a placed file is
+        // read without its hidden layers.
+        "dxf" | "dwg" => HiddenArtwork::Layers,
         _ => HiddenArtwork::Omitted,
     };
+    if matches!(format, "png" | "jpg" | "webp" | "jxl" | "gif" | "png8" | "tiff" | "bmp" | "tga" | "psd") {
+        return crate::cmd::fonts::drawn_bitmap_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), hidden, None);
+    }
     crate::cmd::fonts::drawn_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), hidden)
 }
 
@@ -2170,7 +2178,7 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
     if let Some(plugin) = vectorcraft_plugins::export::by_format(f.id) {
         return plugin_file(doc, &plugin, f, p);
     }
-    with_drawing_notes(doc, f, || encode_files(doc, f, p, base))
+    with_drawing_notes(doc, f, base, || encode_files(doc, f, p, base))
 }
 
 /// Returns whether `f` is a native export format supported by [`encode_native_to`].
@@ -2185,7 +2193,7 @@ pub(super) fn encode_native_to(doc: &Document, f: &Format, p: &Value, base: Link
     if !writes_native(f) {
         return Err(bad(C, format!("{} is not a native export format", f.label)));
     }
-    with_drawing_notes(doc, f, || {
+    with_drawing_notes(doc, f, base, || {
         // Only raster formats take a `rect`: this refuses one.
         page_rect(f, p)?;
         let warnings = super::native::encode_to(C, f, doc, p, base, w)?;
@@ -2193,20 +2201,47 @@ pub(super) fn encode_native_to(doc: &Document, f: &Format, p: &Value, base: Link
     })
 }
 
+/// Add to the warnings of `enc`, the files of `doc` in the format `format`, those for what baking its art
+/// left out since `before` ([`crate::cmd::rasterfx::left_out_warnings`]). An effect left incomplete
+/// counts in the art that the files hold: a writer bakes the whole document. The encoders of `.ai` files
+/// give that warning themselves, for the pages and the editing copy they write. The document's links are
+/// looked for from `base`.
+pub(super) fn note_left_out_of_files(enc: &mut Encoded, doc: &Document, format: &str, base: LinkBase<'_>, before: crate::cmd::rasterfx::LeftOut) {
+    let before = if matches!(format, "ai" | "ait") {
+        before.incomplete_effects_over(doc, Some(&[]), enc.held)
+    } else if before.left_incomplete() {
+        // The encoders of these formats are given the document without the files it links to.
+        let full = prepares_its_files(format).then(|| crate::cmd::place::document::full_documents(doc, base).0);
+        let full = full.as_deref().unwrap_or(doc);
+        let _reads = full.use_prepared_placed_reads();
+        before.incomplete_effects_over(full, enc.areas.as_deref(), enc.held)
+    } else {
+        before
+    };
+    crate::cmd::rasterfx::note_left_out(before, &mut enc.warnings);
+}
+
 /// What `encode` makes of `doc` in the format `f`, with the warnings about what drawing it left out
-/// or drew another way.
-fn with_drawing_notes(doc: &Document, f: &Format, encode: impl FnOnce() -> Result<Encoded>) -> Result<Encoded> {
+/// or drew another way. The document's links are looked for from `base`.
+fn with_drawing_notes(doc: &Document, f: &Format, base: LinkBase<'_>, encode: impl FnOnce() -> Result<Encoded>) -> Result<Encoded> {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let contours = crate::cmd::rasterfx::contour_counts();
     let left_out = crate::cmd::rasterfx::LeftOut::so_far();
     let uncut_before = uncut_strokes();
-    let (encoded, fallback) = with_lobe_fallback(encode);
+    let ((encoded, fallback), opened_clips) = crate::cmd::rasterfx::with_opened_clip_warning(|| with_lobe_fallback(encode));
     let mut enc = encoded?;
     // Baking, flattening and drawing stop early when cancelled and leave a truncated result.
     vectorcraft_doc::cancel::check()?;
     if fallback && !enc.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
         enc.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    // A native file has no page the size of its art: only its PDF copy can have one. EPS gives this warning
+    // itself, and not for a drawing without art.
+    if let Some(w) = opened_clips.filter(|_| !writes_native(f) && f.id != "eps")
+        && !enc.warnings.iter().any(|note| note == w)
+    {
+        enc.warnings.push(w.into());
     }
     // An image the renderer couldn't decode draws nothing: say so rather than write a picture
     // that silently lacks it. The other formats draw effects as pictures, which lack an image whose
@@ -2230,19 +2265,18 @@ fn with_drawing_notes(doc: &Document, f: &Format, encode: impl FnOnce() -> Resul
     // A native file keeps the effects: only its PDF copy, whose warnings it does not give, lacks them.
     // The PDF encoder gives these warnings itself, for the pages it writes.
     if !matches!(f.id, "vectorcraft" | "template" | "pdf") {
-        crate::cmd::rasterfx::note_left_out(left_out, &mut enc.warnings);
+        note_left_out_of_files(&mut enc, doc, f.id, base, left_out);
     }
     if let Some(w) = crate::cmd::rasterfx::uncut_strokes_warning(uncut_before)
         && !enc.warnings.iter().any(|note| note == w)
     {
         enc.warnings.push(w.into());
     }
-    // Formats that draw type: missing fonts come out in the fallback font. PSD, PDF and SVG
-    // check their own layer options (SVG warns only when it outlines or embeds fonts).
-    if ((f.raster && f.id != "psd") || matches!(f.id, "eps" | "emf" | "wmf" | "pict" | "hpgl" | "cmx"))
-        && let Some(w) = crate::cmd::fonts::substitution_warning(doc, &doc.layers, enc.areas.as_deref(), super::export::HiddenArtwork::Omitted)
-    {
-        enc.warnings.push(w);
+    // Formats that draw type: missing fonts come out in the fallback font. The encoders of PSD, PDF,
+    // SVG, EPS and legacy .ai check the type they write themselves.
+    if (f.raster && f.id != "psd") || matches!(f.id, "emf" | "wmf" | "pict" | "hpgl" | "cmx") {
+        let hidden = super::export::HiddenArtwork::Omitted;
+        enc.warnings.extend(crate::cmd::fonts::export_font_warnings(doc, &doc.layers, enc.areas.as_deref(), hidden));
     }
     Ok(enc)
 }
@@ -2544,7 +2578,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 enc.warnings.push(imagemap::LINKS_LEFT_OUT.into());
             }
             enc.warnings.extend(lost_blends_warning(&lost_blends));
-            enc.warnings.extend(crate::cmd::fonts::substitution_warning_of(psd_fonts));
+            enc.warnings.extend(crate::cmd::fonts::export_font_warnings_of(psd_fonts));
             enc.areas = Some(regions);
             return Ok(enc);
         }

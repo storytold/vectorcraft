@@ -45,7 +45,7 @@ use craft_geom::{BezPath, Homography, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::text::TypeStyles;
-use vectorcraft_doc::{CharStyle, NodeId, NodeKind, QuoteContext, Quotes, TextKind, TextObject, TextRun, TypeFragment};
+use vectorcraft_doc::{CharStyle, Node, NodeId, NodeKind, QuoteContext, Quotes, TextKind, TextObject, TextRun, TypeFragment};
 use vectorcraft_text::{FontDb, LayoutSharing, TextLayout, edit};
 
 use crate::guides::DrawSnap;
@@ -210,10 +210,15 @@ struct OwnEdit {
     done: bool,
 }
 
-/// What Undo and Redo change in the tool, kept when a `command.batch` begins so that a batch that
-/// fails and is rolled back puts it back ([`TypeTool::batch_notice`]).
+/// What Undo and Redo change in the tool, and what a command that ends the edit clears, kept when a
+/// `command.batch` begins so that a batch that fails and is rolled back puts it back
+/// ([`TypeTool::batch_notice`]).
 struct HistoryState {
     editing: Option<NodeId>,
+    fresh: Option<NodeId>,
+    before_new: Option<DrawingSelection>,
+    story: Vec<NodeId>,
+    prev_tool: Option<String>,
     caret: usize,
     anchor: usize,
     goal_x: Option<f64>,
@@ -290,7 +295,8 @@ pub struct TypeTool {
     /// The canvas sets it; choosing the Type tool another way (the toolbar) leaves it unset, and
     /// Escape then goes to the Selection tool. Clicks that end editing or move it to other text
     /// keep it. Choosing another tool clears it, and so does deactivating this tool when another
-    /// document or another window of the document becomes active.
+    /// document or another window of the document becomes active. The Eyedropper holds it with the
+    /// highlighted characters and gives it back with them.
     prev_tool: Option<String>,
     /// Text object being edited.
     editing: Option<NodeId>,
@@ -452,7 +458,8 @@ impl TypeTool {
         let p = if story {
             json!({"attribute": attribute, "by": by})
         } else {
-            json!({"id": id.0, "start": a, "end": b, "attribute": attribute, "by": by})
+            // A recorded action steps the text selected when it plays.
+            json!({"id": id.0, "start": a, "end": b, "typeSelection": true, "attribute": attribute, "by": by})
         };
         out.push(Action::Exec("type.step".into(), p));
         Some(out)
@@ -610,7 +617,7 @@ impl TypeTool {
         if !quotes.closed_as_apostrophe(Some('a'), quotes.single[1], typed) {
             return None;
         }
-        let [before, Some(quote)] = self.chars_around(cx).0.chars else { return None };
+        let [.., before, Some(quote)] = self.chars_around(cx).0.chars else { return None };
         if !quotes.closed_as_apostrophe(before, quote, typed) {
             return None;
         }
@@ -937,7 +944,7 @@ impl TypeTool {
         if !(1..=max).contains(&level) {
             return Some(vec![]);
         }
-        Some(vec![Action::Exec("text.setFormat".into(), json!({"id": id.0, "start": a, "end": a, "listLevel": level}))])
+        Some(vec![Action::Exec("text.setFormat".into(), json!({"id": id.0, "start": a, "end": a, "typeSelection": true, "listLevel": level}))])
     }
 
     /// Tab (Shift+Tab with `shift`) in type `t` (plain text `text`) with the selection `a..b`: with
@@ -1177,12 +1184,17 @@ impl TypeTool {
     }
 
     /// A `command.batch` began (`batch.begin`), ended (`batch.end`), or failed and was rolled back
-    /// (`batch.rollBack`). After a rollback, what the batch's Undo and Redo steps changed in the tool
-    /// is as it was at the batch's start, when the tool still edits the same object.
+    /// (`batch.rollBack`). After a rollback, the edit the tool had at the batch's start goes on as it
+    /// was then, also when a step ended it: type the tool made is still new, and the selection from
+    /// before it and the tool to go back to are kept.
     fn batch_notice(&mut self, what: &str) {
         match what {
             "batch.begin" => self.batches.push(HistoryState {
                 editing: self.editing,
+                fresh: self.fresh,
+                before_new: self.before_new.clone(),
+                story: self.story.clone(),
+                prev_tool: self.prev_tool.clone(),
                 caret: self.caret,
                 anchor: self.anchor,
                 goal_x: self.goal_x,
@@ -1200,11 +1212,12 @@ impl TypeTool {
                     && s.editing.is_some()
                 {
                     // A step moved the edit to another frame (Change Case selects characters that
-                    // flowed into the next frame): the rollback puts the document back, and the edit
-                    // goes back to the frame it was in.
+                    // flowed into the next frame) or ended it (Split Text replaces the type): the
+                    // rollback puts the document back, and the edit goes back to the frame it was in.
                     if let Some(id) = s.editing.filter(|id| self.editing != Some(*id)) {
                         self.start_editing(id, s.caret);
                     }
+                    (self.fresh, self.before_new, self.story, self.prev_tool) = (s.fresh, s.before_new, s.story, s.prev_tool);
                     (self.caret, self.anchor, self.goal_x) = (s.caret, s.anchor, s.goal_x);
                     (self.known, self.look, self.edits, self.stepped, self.preedit) = (s.known, s.look, s.edits, s.stepped, s.preedit);
                 }
@@ -1242,8 +1255,18 @@ impl TypeTool {
     /// Invert the placement of a blend key and the projection applied to point type before
     /// converting a canvas point to layout space.
     fn layout_point(cx: &ToolContext, id: NodeId, t: &TextObject, p: Point) -> Option<Point> {
-        let p = crate::direct::to_stored(cx, id) * p;
-        let p = match Self::point_type_projection(cx, id, t) {
+        Self::unplaced(t, Self::point_type_projection(cx, id, t), crate::direct::to_stored(cx, id) * p)
+    }
+
+    /// `p`, a point in the document that holds type `n`, in the layout space of its text `t`. Any type in perspective
+    /// is drawn through its projection.
+    pub(crate) fn node_layout_point(n: &Node, t: &TextObject, p: Point) -> Option<Point> {
+        Self::unplaced(t, n.projection(), p)
+    }
+
+    /// Take `p` back through the projection and the transform of `t`.
+    fn unplaced(t: &TextObject, projection: Option<Homography>, p: Point) -> Option<Point> {
+        let p = match projection {
             Some(h) => h.inverse()?.apply(p)?,
             None => p,
         };

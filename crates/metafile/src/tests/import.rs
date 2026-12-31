@@ -630,6 +630,14 @@ fn clips_that_are_not_applied_are_counted() {
         back.warnings,
         vec!["1 clip couldn't be applied as the file sets it: what is drawn after it may show more or less than the file does".to_string()]
     );
+    // The failed union leaves the detailed clip in place, so the same union fails again.
+    detailed.extend_from_slice(&records[..4]);
+    let back = import(&hand_emf(5000, 3000, &detailed)).unwrap();
+    assert_eq!(
+        back.warnings,
+        ["2 clips couldn't be applied as the file sets them: what is drawn after them may show more or less than the file does"]
+    );
+
     // RGN_AND (1) is applied.
     let mut records = records;
     records[3] = (67, le(&[1]));

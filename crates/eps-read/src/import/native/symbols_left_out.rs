@@ -183,6 +183,11 @@ pub(super) struct Look {
     opacity: BTreeMap<NodeId, bool>,
     /// The text slots, by their ids, that the instance takes the fill or the stroke from.
     paints: BTreeMap<NodeId, PaintsSet>,
+    /// The text slots, groups and layers that the instance gives a fill or a stroke. The type in them can
+    /// take it.
+    painted: BTreeSet<NodeId>,
+    /// Every object counts as in `painted` when a look that gives a paint exceeds the budget.
+    any_painted: bool,
 }
 
 impl Look {
@@ -216,6 +221,7 @@ impl Look {
                 look.paints.insert(id, set);
             }
         }
+        look.painted = paints.iter().filter(|(_, (_, _, set))| set.contains(&Some(true))).map(|(id, _)| *id).collect();
         look
     }
 
@@ -229,6 +235,12 @@ impl Look {
         self.paints.get(&slot).copied().unwrap_or_default()
     }
 
+    /// Does the instance give a fill or a stroke to the object `id` of the symbol's art, a text slot, group
+    /// or layer?
+    pub(super) fn gives_paint(&self, id: NodeId) -> bool {
+        self.any_painted || self.painted.contains(&id)
+    }
+
     /// Can the instance show an object of the art `art` that is at 0% opacity there?
     pub(super) fn raises_opacity(&self, art: &Node) -> bool {
         self.opacity.values().any(|above| *above) || (self.any_opacity && has_zero_opacity(art))
@@ -240,6 +252,16 @@ impl Look {
 fn plain_slot(n: &Node) -> bool {
     let name = n.name.as_deref();
     ai::slot_of(name).is_some() && !ai::is_look_slot(name) && !matches!(n.kind, NodeKind::Text(_)) && n.appearance.items.is_empty()
+}
+
+/// Adds to `out` the ids of the text slots in `n` whose type has the paints of its characters and no
+/// others: plain slots ([`plain_slot`]) that no object around them paints.
+pub(super) fn self_painted_slots(n: &Node, out: &mut HashSet<NodeId>) {
+    if plain_slot(n) {
+        out.insert(n.id);
+    } else if !keeps_paint(n, [None; 2]) {
+        n.children().into_iter().flatten().for_each(|c| self_painted_slots(c, out));
+    }
 }
 
 /// Does `n` still have a fill or stroke with a paint in an instance that sets `set` on it? An instance changes
@@ -296,7 +318,8 @@ pub(super) fn shown_symbols(doc: &Document, waiting: &Waiting<'_>) -> HashMap<St
 
 /// [`shown_symbols`], searching a symbol's art once for each of its looks. The searches for looks other
 /// than the art's own spend `budget`, an object and an override each counting as one. Past the budget,
-/// a look that raises opacity shows everything visible. Other looks use the art's default appearance.
+/// a look that raises opacity shows everything visible, and one that adds a paint still does. Other
+/// looks use the art's default appearance.
 fn looks_within(doc: &Document, waiting: &Waiting<'_>, mut budget: usize) -> HashMap<String, HashSet<Look>> {
     let weight = |art: &Node| {
         let mut weight = 0_usize;
@@ -320,7 +343,7 @@ fn looks_within(doc: &Document, waiting: &Waiting<'_>, mut budget: usize) -> Has
             if let Some(left) = budget.checked_sub(*weight) {
                 budget = left;
             } else {
-                look = Look { any_opacity: look.raises_opacity(art), ..Look::default() };
+                look = Look { any_opacity: look.raises_opacity(art), any_painted: !look.painted.is_empty(), ..Look::default() };
                 if looks.contains(&look) {
                     continue;
                 }
@@ -964,10 +987,10 @@ impl LeftOut {
     /// hidden layers miss to `hidden_unread`. Gives the note that names the symbols, if there are any.
     /// `page` has the page's text objects that show and its lone glyphs, and `elsewhere` the other boxes
     /// that placed objects can have there ([`ai::Structure::unread_elsewhere`]). An error when there is no
-    /// page to take replacement art from, when visible text or a glyph straddles a target's box, when a
+    /// page to take replacement art from, when visible text or a glyph straddles a target's box, or when a
     /// box of drawn art with retained instances is inside a target's box or overlaps it with positive
-    /// area ([`meets`]), or when a descendant can be outside its target's box on the page. The targets
-    /// with text slots in them are given to be compared once these are filled. At most
+    /// area ([`meets`]). The targets with text slots in them are given to be compared once these are
+    /// filled, with the boxes outside their target that descendants can have on the page. At most
     /// [`MAX_SLOTS`] replacement targets and [`MAX_PAIRS`] pairs are allowed.
     pub(super) fn settle(
         self,
@@ -995,18 +1018,14 @@ impl LeftOut {
                 return Err(why(self.outlined));
             }
         }
-        // The other boxes of what no group clips in its target, with that target.
+        // The other boxes of what no group clips in its target, with that target, but for those in the box
+        // of a target without text slots.
+        let boxes: HashMap<NodeId, Rect> = self.targets.iter().filter(|(id, _)| !self.unfilled.contains(id)).copied().collect();
         let others = elsewhere.iter().filter_map(|(id, other)| match self.target_of.get(id) {
             Some((target, false)) => Some((*target, *other)),
             _ => None,
         });
-        let (later, others): (Vec<_>, Vec<_>) = others.partition(|(target, _)| self.unfilled.contains(target));
-        if !others.is_empty() {
-            let boxes: HashMap<NodeId, Rect> = self.targets.iter().copied().collect();
-            if others.iter().any(|(target, other)| boxes.get(target).is_some_and(|b| !inside(*other, *b))) {
-                return Err(why(self.outlined));
-            }
-        }
+        let elsewhere = others.filter(|(target, other)| boxes.get(target).is_none_or(|b| !inside(*other, *b))).collect();
         if self.had_hidden() {
             hidden_unread.insert(KIND.into());
         }
@@ -1033,31 +1052,37 @@ impl LeftOut {
                 unread.push((id, more.into_iter().collect()));
             }
         }
-        let unfilled = Unfilled { targets: self.unfilled, page: page_boxes, live: self.live, elsewhere: later, outlined: self.outlined };
+        let unfilled = Unfilled { targets: self.unfilled, page: page_boxes, live: self.live, elsewhere, outlined: self.outlined };
         Ok((Some(symbols_note(self.names)), unfilled))
     }
 }
 
-/// The replacement targets whose boxes are known once the layers' text slots in them are filled.
+/// The replacement targets whose boxes are known once the layers' text slots in them are filled, and the
+/// boxes outside their targets where the page can draw placed files.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Unfilled {
     targets: HashSet<NodeId>,
     /// The boxes of the page's visible text objects and lone glyphs.
     page: Vec<Rect>,
     live: Vec<Rect>,
-    /// The other boxes that objects in the targets can have on the page, each with its target.
+    /// The other boxes that objects in the targets can have on the page, each with its target: any of a
+    /// target with text slots, and those outside of another target.
     elsewhere: Vec<(NodeId, Rect)>,
     outlined: bool,
 }
 
 impl Unfilled {
     /// Compares the boxes of the targets in `doc`, whose slots are filled, as [`LeftOut::settle`] does the
-    /// others. It has counted their pairs.
-    pub(super) fn check(&self, doc: &Document) -> Result<(), &'static str> {
+    /// others. It has counted their pairs. Gives the other boxes of objects that are outside of their
+    /// targets: the page art in them must come in with the targets.
+    pub(super) fn check(&self, doc: &Document) -> Result<Vec<Rect>, &'static str> {
         let by_target: HashMap<NodeId, Rect> = self.targets.iter().filter_map(|id| Some((*id, doc.node(*id)?.visual_bounds()?))).collect();
         let boxes: Vec<Rect> = by_target.values().copied().collect();
-        let outside = |(target, other): &(NodeId, Rect)| by_target.get(target).is_some_and(|b| !inside(*other, *b));
-        if meets(&boxes, &self.page, &self.live) || self.elsewhere.iter().any(outside) { Err(why(self.outlined)) } else { Ok(()) }
+        if meets(&boxes, &self.page, &self.live) {
+            return Err(why(self.outlined));
+        }
+        let outside = self.elsewhere.iter().filter(|(target, other)| by_target.get(target).is_none_or(|b| !inside(*other, *b)));
+        Ok(outside.map(|(_, other)| *other).collect())
     }
 }
 
@@ -1078,7 +1103,7 @@ fn record_descendants(n: &Node, target: NodeId, clipped: bool, target_of: &mut H
 }
 
 /// Why a file isn't read from its layers when symbols can't be left out alone, with type `outlined` or not.
-fn why(outlined: bool) -> &'static str {
+pub(super) fn why(outlined: bool) -> &'static str {
     if outlined { TYPE_AS_OUTLINES } else { SYMBOL_TYPE_UNREAD }
 }
 
@@ -1208,8 +1233,8 @@ mod tests {
     #[test]
     fn the_other_box_of_an_object_beside_a_text_slot_is_compared_once_the_slot_is_filled() {
         let filled = Rect::new(0.0, 0.0, 60.0, 20.0);
-        let cases = [(Rect::new(40.0, 5.0, 50.0, 15.0), None), (Rect::new(70.0, 5.0, 80.0, 15.0), Some(SYMBOL_TYPE_UNREAD))];
-        for (other, error) in cases {
+        let outside = Rect::new(70.0, 5.0, 80.0, 15.0);
+        for (other, given) in [(Rect::new(40.0, 5.0, 50.0, 15.0), vec![]), (outside, vec![outside])] {
             let mut doc = with_bad_symbol();
             let (dropped, placed) = (instance(&mut doc, "Bad"), square(&mut doc));
             let placed_id = placed.id;
@@ -1223,7 +1248,7 @@ mod tests {
             let none: &Objects = &[];
             let (_, unfilled) = left.settle(Some([none, none]), &[(placed_id, other)], &mut vec![], &mut BTreeSet::new()).unwrap();
             *doc.node_mut(slot_id).unwrap() = Node::path(slot_id, shapes::rectangle(filled), Appearance::default());
-            assert_eq!(unfilled.check(&doc).err(), error, "{other:?}");
+            assert_eq!(unfilled.check(&doc), Ok(given), "{other:?}");
         }
     }
 
@@ -1664,6 +1689,31 @@ mod tests {
         }
     }
 
+    /// A look gives a paint to the objects that the instance paints alone. Past the budget, looks that give
+    /// one share a look that gives it to every object.
+    #[test]
+    fn looks_that_give_a_paint_give_it_to_every_object_past_the_budget() {
+        use vectorcraft_color::{Color, Paint};
+        let mut doc = Document::new(100.0, 100.0);
+        let parts = [(); 2].map(|()| Node::group(doc.alloc_id(), vec![]));
+        let ids = [parts[0].id, parts[1].id];
+        let art = Arc::new(Node::group(doc.alloc_id(), parts.map(Arc::new).to_vec()));
+        doc.symbols.push(Symbol { name: "Two".into(), art, dynamic: true });
+        for at in [0, 1] {
+            let mut placed = instance(&mut doc, "Two");
+            let fill = Some(Paint::solid(Color::BLACK));
+            placed.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![at], fill, ..SymbolOverride::default() }];
+            add(&mut doc, placed);
+        }
+        // The symbol's art is three objects.
+        for (budget, expected) in [(6, vec![[false, true], [true, false]]), (0, vec![[true, true]])] {
+            let shown = looks_within(&doc, &waiting(), budget);
+            let mut given: Vec<[bool; 2]> = shown["Two"].iter().map(|look| ids.map(|id| look.gives_paint(id))).collect();
+            given.sort_unstable();
+            assert_eq!(given, expected, "{budget}");
+        }
+    }
+
     /// The page's art stands for a group once, which has the reasons of the unread objects in it, each
     /// once, with its own and that of the symbol left out. An unread object outside keeps its place.
     #[test]
@@ -1712,24 +1762,25 @@ mod tests {
         }
     }
 
-    /// Where the page can draw an unread object of a group outside of the group's box, the page's art in the
-    /// box can miss it, so the layers aren't read, and the unread objects stay as they were.
+    /// Where the page can draw a placed file of a group outside of the group's box, that other box is given,
+    /// as the page art in it must come in with the group. A box inside the group's isn't.
     #[test]
-    fn an_unread_object_the_page_can_draw_outside_its_group_turns_the_layers_down() {
+    fn the_box_outside_its_group_that_a_placed_file_can_be_drawn_in_is_given() {
         let (group, object) = (NodeId(1), NodeId(2));
-        let left = LeftOut {
-            names: bad(),
-            targets: vec![(group, Rect::new(0.0, 0.0, 20.0, 20.0))],
-            target_of: HashMap::from([(object, (group, false))]),
-            ..LeftOut::default()
-        };
-        let none: &Objects = &[];
-        let listed = vec![(object, vec!["placed files".to_string()])];
-        let mut unread = listed.clone();
-        let elsewhere = [(object, Rect::new(10.0, 10.0, 30.0, 30.0))];
-        let settled = left.settle(Some([none, none]), &elsewhere, &mut unread, &mut BTreeSet::new());
-        assert_eq!(settled, Err(SYMBOL_TYPE_UNREAD));
-        assert_eq!(unread, listed);
+        let reaching_out = Rect::new(10.0, 10.0, 30.0, 30.0);
+        for (other, given) in [(reaching_out, vec![reaching_out]), (Rect::new(5.0, 5.0, 15.0, 15.0), vec![])] {
+            let left = LeftOut {
+                names: bad(),
+                targets: vec![(group, Rect::new(0.0, 0.0, 20.0, 20.0))],
+                target_of: HashMap::from([(object, (group, false))]),
+                ..LeftOut::default()
+            };
+            let none: &Objects = &[];
+            let mut unread = vec![(object, vec!["placed files".to_string()])];
+            let (_, unfilled) = left.settle(Some([none, none]), &[(object, other)], &mut unread, &mut BTreeSet::new()).unwrap();
+            assert_eq!(unfilled.check(&with_bad_symbol()), Ok(given), "{other:?}");
+            assert_eq!(unread, [(group, vec!["placed files".to_string(), KIND.to_string()])], "{other:?}");
+        }
     }
 
     #[test]
@@ -1755,15 +1806,12 @@ mod tests {
 
             let left = LeftOut::take(&mut doc, bad(), &BTreeSet::new(), vec![], &waiting, false).unwrap();
             let none: &Objects = &[];
-            let mut unread = listed.clone();
-            let settled = left.settle(Some([none, none]), &elsewhere, &mut unread, &mut BTreeSet::new());
-            if target_clips || nested_clips {
-                assert!(settled.unwrap().0.is_some());
-                assert_eq!(unread, [(target_id, vec!["meshes".to_string(), "placed files".to_string(), KIND.to_string()])]);
-            } else {
-                assert_eq!(settled, Err(SYMBOL_TYPE_UNREAD));
-                assert_eq!(unread, listed);
-            }
+            let mut unread = listed;
+            let (note, unfilled) = left.settle(Some([none, none]), &elsewhere, &mut unread, &mut BTreeSet::new()).unwrap();
+            assert!(note.is_some());
+            assert_eq!(unread, [(target_id, vec!["meshes".to_string(), "placed files".to_string(), KIND.to_string()])]);
+            let given = if target_clips || nested_clips { vec![] } else { vec![elsewhere[0].1] };
+            assert_eq!(unfilled.check(&doc), Ok(given), "{target_clips} {nested_clips}");
         }
     }
 

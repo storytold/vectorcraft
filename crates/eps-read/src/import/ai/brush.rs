@@ -41,10 +41,9 @@
 //! - A Scatter, Art or Pattern brush's parameters are fields split by `/`: a number, the art's
 //!   section names (one for Scatter, five for Art and Pattern, empty where there is none, each
 //!   after a space for Art and Pattern), more fields, and last 15 numbers. Older files write
-//!   brushes with first number 1, one field fewer before the numbers and 8 numbers; an Art brush
-//!   with 8 numbers, whatever its first number, is read from its art's name alone (its numbers
-//!   aren't known, so it keeps the defaults and its paths their drawn look). A Pattern brush needs
-//!   only its first 3 numbers (its scale is the third).
+//!   brushes with first number 1, one field fewer before the numbers and 8 numbers, which for an
+//!   Art brush are the first 8 of the 15 ([`older_art_numbers`]). A Pattern brush needs only its
+//!   first 3 numbers (its scale is the third).
 //!   - Scatter: the size (2, 3), spacing (5, 6) and scatter (8, 9) as (low, high) factors of the
 //!     art, the rotation in degrees (11, 12), how each varies (4, 7, 10, 13) and whether the
 //!     rotation follows the path (14), and the colorization (1). Number 15 is 0 in most files, and
@@ -219,7 +218,7 @@ pub(super) enum DraftKind {
         brush: ArtBrush,
         art: String,
         settings: Option<ArtSettings>,
-        /// Whether the colorization was read. True for the older form.
+        /// Whether the colorization was read.
         color_read: bool,
     },
     /// The five art sections the brush names, in its order ([`PatternTiles`]), its scale (%) and its
@@ -460,7 +459,11 @@ pub(super) type ArtSettings = [f64; 14];
 /// The settings a path's art style gives its stroke's brush.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum PathBrush {
-    Calligraphic(Calligraphic),
+    Calligraphic {
+        settings: Calligraphic,
+        /// Whether all variation codes were recognized.
+        known_variations: bool,
+    },
     Art(ArtSettings),
 }
 
@@ -796,7 +799,7 @@ pub(super) fn note_art(drafts: &[BrushDraft], sections: &HashMap<String, Node>, 
 pub(super) fn own_settings(draft: &BrushDraft, settings: &PathBrush, art: &HashMap<String, BrushArt>) -> Option<Map<String, Value>> {
     let mut own = Map::new();
     match (&draft.kind, settings) {
-        (DraftKind::Calligraphic(d), PathBrush::Calligraphic(c)) => {
+        (DraftKind::Calligraphic(d), PathBrush::Calligraphic { settings: c, .. }) => {
             let angle = Some(c.angle).filter(|a| a.abs() <= 360.0).map(craft_geom::normalize_deg)?;
             let brush_angle = craft_geom::normalize_deg(d.angle);
             let delta = craft_geom::normalize_deg(angle - brush_angle);
@@ -1113,8 +1116,8 @@ impl Drawn {
 /// the brush's art, and the estimated cost of drawing the stroke ([`vectorcraft_brush::draw_count`]).
 /// A Calligraphic brush pays for what it draws, with a minimum of one eighth of the estimate. A count
 /// that stops takes the work it did ([`vectorcraft_brush::CountStopped`]).
-/// Returns `None` when the budget is insufficient, the object is unsupported, an effect is Scribble
-/// or a Transform with copies, or `brush` cannot supply a stroke's brush.
+/// Returns `None` when the budget is insufficient, the object is unsupported, an effect reshapes the
+/// lines of a Scribble or is a Transform with copies, or `brush` cannot supply a stroke's brush.
 pub(super) fn as_drawn<'a>(
     object: &Node,
     appearance: &Appearance,
@@ -1147,7 +1150,10 @@ pub(super) fn as_drawn<'a>(
         *left = left.checked_sub(work)?;
         let mut live = plain(object.clone());
         live.appearance = appearance.clone().into();
-        reshaped = Some(vectorcraft_effects::bake_art(&mut doc, &live)?);
+        let bake = |doc: &mut Document| vectorcraft_effects::bake_art(doc, &live);
+        let made =
+            if appearance.effects.iter().any(|e| e.visible && e.id == SCRIBBLE) { within_work(left, || bake(&mut doc))? } else { bake(&mut doc) };
+        reshaped = Some(made?);
     }
     let (object, appearance) = reshaped.as_ref().map_or((object, appearance), |n| (n, &*n.appearance));
     let outline = vectorcraft_brush::node_bezpath(object)?;
@@ -1204,17 +1210,43 @@ pub(super) fn as_drawn<'a>(
     Some(Drawn { group, brushed, has_other_paint })
 }
 
+/// The id of the Scribble effect.
+const SCRIBBLE: &str = "stylize.scribble";
+
+/// The steps of [`vectorcraft_effects::geometry_work`] that count as one unit of the work left here:
+/// those one point of an outline takes.
+const STEPS_PER_UNIT: u64 = 8;
+
+/// What `make` gives with no more geometry work than `left` has, which the steps it takes come off.
+/// `None`, with nothing left, when it needs more.
+fn within_work<T>(left: &mut usize, make: impl FnOnce() -> T) -> Option<T> {
+    let most = u64::try_from(*left).unwrap_or(u64::MAX).saturating_mul(STEPS_PER_UNIT);
+    let before = vectorcraft_effects::geometry_work();
+    let made = vectorcraft_effects::within_geometry_work(most, make);
+    let steps = vectorcraft_effects::geometry_work() - before;
+    spend(left, usize::try_from(steps.div_ceil(STEPS_PER_UNIT)).unwrap_or(usize::MAX)).then_some(made)
+}
+
 /// Sums the estimated output weights of the visible geometry effects, starting from [`art_weight`]
 /// `weight`. Pucker & Bloat, Tweak, and Transform without copies preserve the weight. Zig Zag grows
-/// it by the ridge count plus two, and other effects use a growth factor of 64. Returns `None` for
-/// Scribble because the weight of its output does not account for the work of generating its rows.
+/// it by the ridge count plus two, and other effects use a growth factor of 64. The lines Scribble
+/// draws depend on the area and their spacing, so its work is counted as they are made
+/// ([`within_work`]). Returns `None` for an effect that reshapes those lines, as their number is not
+/// known ahead.
 fn reshaping_work(mut weight: usize, effects: &[Effect]) -> Option<usize> {
     let mut work = 0usize;
+    let mut scribbled = false;
     for e in effects.iter().filter(|e| e.visible && vectorcraft_effects::is_geometry(&e.id)) {
+        if scribbled {
+            return None;
+        }
         let growth = match e.id.as_str() {
+            SCRIBBLE => {
+                scribbled = true;
+                1
+            }
             "distort.puckerBloat" | "distort.tweak" | "distort.transform" => 1,
             "distort.zigZag" => e.params["ridges"].as_f64().unwrap_or(4.0).clamp(0.0, 100.0) as usize + 2,
-            "stylize.scribble" => return None,
             _ => 64,
         };
         weight = weight.saturating_mul(growth);
@@ -1289,10 +1321,13 @@ fn key_color(fields: &[&str], slots: usize) -> Option<Color> {
     }
 }
 
-/// The older form's 8 numbers for an Art brush with the settings of [`ArtBrush::default`], if they are
-/// in the order of the newer form's first 8: Tints, a width of 100%, a `Spacing` of 0, an `Adjustment`
-/// of 1, no flip and no Scale Proportionately. A brush with other numbers is noted.
-const OLD_ART_DEFAULTS: [f64; 8] = [1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+/// The newer form's 15 numbers for an Art brush with the older form's 8, `n`, which are the first 8: a
+/// width that doesn't follow the pen, no guides and a `FoldAdjustment` of 1, as an art style without
+/// those entries has them. `None` for another count.
+fn older_art_numbers(n: &[f64]) -> Option<[f64; 15]> {
+    let [first, color, width, spacing, adjustment, along, across, proportional] = *<&[f64; 8]>::try_from(n).ok()?;
+    Some([first, color, width, spacing, adjustment, along, across, proportional, width, width, 0.0, 0.0, 0.0, 0.0, 1.0])
+}
 
 /// Builds an Art brush with its resolved colorization if [`art_options`] reads the other settings.
 fn art_definition(s: &ArtSettings, colorization: Colorization) -> Option<ArtBrush> {
@@ -1452,24 +1487,19 @@ pub(super) fn parse_tool_object(kind: Tool, name: &str, params: &str) -> Result<
                     (kind, all_read && first_known(&fields) && fields.len() <= slots + 3)
                 }
                 Tool::Art => {
-                    // The older form's 8 numbers aren't known: its brush keeps the defaults and its
-                    // paths their drawn look. The count tells the form, not the first number.
-                    // Any other count isn't a form this reads. Settings that aren't read keep the
-                    // defaults but the colorization, and their paths their drawn look.
-                    let (brush, settings, color_read, all_read) = if let Ok(&[first, ref settings @ ..]) = <&[f64; 15]>::try_from(n.as_slice()) {
-                        let color = brush_colorization(settings[0], key);
-                        let colorization = color.unwrap_or(Colorization::None);
-                        let (brush, settings) = match art_definition(settings, colorization).filter(|_| first == 1.0) {
-                            Some(brush) => (brush, Some(*settings)),
-                            None => (ArtBrush { colorization, ..ArtBrush::default() }, None),
-                        };
-                        (brush, settings, color.is_some(), settings.is_some())
-                    } else if n.len() == 8 {
-                        (ArtBrush::default(), None, true, n == OLD_ART_DEFAULTS)
-                    } else {
-                        return Err(BrushError::Values);
+                    // The count tells the form: 15 numbers, or the older form's 8. Any other count isn't a
+                    // form this reads. Settings that aren't read keep the defaults but the
+                    // colorization, and their paths their drawn look.
+                    let numbers = <[f64; 15]>::try_from(n.as_slice()).ok().or_else(|| older_art_numbers(&n));
+                    let [first, settings @ ..] = numbers.ok_or(BrushError::Values)?;
+                    let color = brush_colorization(settings[0], key);
+                    let colorization = color.unwrap_or(Colorization::None);
+                    let (brush, settings) = match art_definition(&settings, colorization).filter(|_| first == 1.0) {
+                        Some(brush) => (brush, Some(settings)),
+                        None => (ArtBrush { colorization, ..ArtBrush::default() }, None),
                     };
-                    (DraftKind::Art { brush, art: art()?, settings, color_read }, all_read && art_fields_read(&fields, slots, &tiles))
+                    let all_read = settings.is_some() && art_fields_read(&fields, slots, &tiles);
+                    (DraftKind::Art { brush, art: art()?, settings, color_read: color.is_some() }, all_read)
                 }
                 _ => {
                     let [_, p2, p3, ..] = n.as_slice() else { return Err(BrushError::Values) };
@@ -1967,7 +1997,7 @@ fn unpainted_rectangle(n: &Node) -> bool {
             _ => false,
         });
     n.name.is_none()
-        && *n.extras() == vectorcraft_doc::NodeExtras::default()
+        && n.extras().only_ports()
         && n.visible
         && !n.locked
         && n.opacity >= 1.0
@@ -2107,6 +2137,33 @@ pub fn brushes_kept(brushes: &[(&str, &str, &str, Option<&Node>)]) -> Vec<bool> 
     out
 }
 
+/// What the reader spends on paths written with their brushes ([`BrushesRead::compared`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BrushWork {
+    /// The work of comparing their colors, without that of collecting their art's.
+    colors: usize,
+    /// How many of them are checked against their looks, and the work of drawing those
+    /// ([`ChecksLeft`]).
+    paths: usize,
+    drawn: usize,
+}
+
+impl BrushWork {
+    /// This and `other`.
+    pub fn plus(self, other: Self) -> Self {
+        Self { colors: self.colors + other.colors, paths: self.paths + other.paths, drawn: self.drawn + other.drawn }
+    }
+
+    /// What this has past `other`.
+    pub fn less(self, other: Self) -> Self {
+        Self {
+            colors: self.colors.saturating_sub(other.colors),
+            paths: self.paths.saturating_sub(other.paths),
+            drawn: self.drawn.saturating_sub(other.drawn),
+        }
+    }
+}
+
 /// Brush objects a writer writes, as the reader reads them together from one file, for checking
 /// the art styles that name them ([`Self::style_reads`]).
 pub struct BrushesRead {
@@ -2121,9 +2178,8 @@ pub struct BrushesRead {
     /// How much more work the reader may do comparing the colors of the paths written after those
     /// checked ([`written_look_comparisons`]).
     look_comparisons: usize,
-    /// The work of comparing the colors of the paths checked, without that of collecting their art's
-    /// ([`Self::compare_back`]).
-    compared: usize,
+    /// What the reader spends on the paths checked ([`Self::compare_back`]).
+    compared: BrushWork,
     /// What the reader may still spend checking the paths written after those asked about.
     checks: ChecksLeft,
     /// How much more work may go into drawing paths to see what their checks take ([`as_drawn`]),
@@ -2161,24 +2217,27 @@ impl BrushesRead {
             sections,
             art,
             look_comparisons: written_look_comparisons(),
-            compared: 0,
+            compared: BrushWork::default(),
             checks: ChecksLeft::written(),
             drawing: 4 * max_draw_work().import,
             pixel_checks: 4 * MAX_BRUSH_CHECKS,
         }
     }
 
-    /// The work of comparing the colors of the paths checked so far.
-    pub fn compared(&self) -> usize {
+    /// What the reader spends on the paths checked so far.
+    pub fn compared(&self) -> BrushWork {
         self.compared
     }
 
     /// Of the paths checked, those written take the work `compared` ([`Self::compared`]): the rest is
-    /// left for others. The colors of a brush's art are collected once, so that work stays taken, as
-    /// do the reader's checks ([`ChecksLeft`]) of the paths.
-    pub fn compare_back(&mut self, compared: usize) {
-        self.look_comparisons += self.compared.saturating_sub(compared);
-        self.compared = self.compared.min(compared);
+    /// left for others. The colors of a brush's art are collected once, so that work stays taken. So
+    /// does the work of drawing the paths here ([`Self::drawing`], [`Self::pixel_checks`]).
+    pub fn compare_back(&mut self, compared: BrushWork) {
+        let back = self.compared.less(compared);
+        self.look_comparisons += back.colors;
+        self.checks.paths += back.paths;
+        self.checks.work += back.drawn;
+        self.compared = self.compared.less(back);
     }
 
     /// Check whether the reader gives each brushed stroke of art style `parsed` its brush and
@@ -2214,7 +2273,7 @@ impl BrushesRead {
             let shown = matches!(settings, PathBrush::Art(s) if needs_look(s));
             let apart = !own.is_empty() || profile.is_some() || shown || stroked(draft, &self.art);
             checked |= apart || checks_effects(&st.effects, matches!(settings, PathBrush::Art(_)));
-            if let PathBrush::Calligraphic(c) = settings {
+            if let PathBrush::Calligraphic { settings: c, .. } = settings {
                 random |= c.modes().iter().zip(c.variation).any(|(m, by)| *m == Variation::Random && by != 0.0);
             }
             read.push(own);
@@ -2259,7 +2318,8 @@ impl BrushesRead {
             self.look_comparisons += compared;
             return None;
         }
-        self.compared += compared;
+        let spent = BrushWork { colors: compared, paths: self.checks.paths - checks.paths, drawn: self.checks.work - checks.work };
+        self.compared = self.compared.plus(spent);
         self.checks = checks;
         Some(refused)
     }

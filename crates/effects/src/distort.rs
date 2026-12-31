@@ -5,7 +5,7 @@ use craft_geom::{Affine, Anchor, CubicBez, ParamCurve, PathData, PathSeg, Point,
 use craft_pathops::addons::pathtools::insert_at;
 use serde_json::{Map, Value};
 use vectorcraft_doc::random_transform::share;
-pub(crate) use vectorcraft_doc::random_transform::{MAX_MOVE, MAX_SCALE, SCALE_SHARES_SWAPPED};
+pub(crate) use vectorcraft_doc::random_transform::{MAX_MOVE, MAX_SCALE, RANDOM_SETTLED, SCALE_SHARES_SWAPPED};
 use vectorcraft_doc::segment_length::{segment_length, segment_param, segment_point};
 use vectorcraft_doc::{Appearance, Effect};
 
@@ -359,19 +359,33 @@ pub(crate) struct TransformOptions {
     /// Scale Strokes & Effects (default off): stroke weights and dashes, and the distances of the
     /// effects on the fills and strokes, scale by the map's mean scale (`√|det|`).
     pub strokes: bool,
+    /// Stack each copy above the previous one (`"stackOrder": "above"`, default `"below"`):
+    /// off keeps the original on top with copies below (#6316); on puts the original at the bottom
+    /// with each copy on top of the one before.
+    pub copies_above: bool,
 }
 
 impl TransformOptions {
     /// The options of a Transform effect with params `p`. Missing keys take their defaults, so
     /// effects saved before the options existed draw as they did.
     pub fn of(p: &Value) -> Self {
-        Self { objects: flag(p, "objects", true), patterns: flag(p, "patterns", false), strokes: flag(p, "strokes", false) }
+        Self {
+            objects: flag(p, "objects", true),
+            patterns: flag(p, "patterns", false),
+            strokes: flag(p, "strokes", false),
+            copies_above: matches!(p.get("stackOrder").and_then(Value::as_str), Some("above")),
+        }
     }
 
     /// Do they reach past the geometry (Transform Patterns or Scale Strokes & Effects)?
     pub fn reach_appearance(self) -> bool {
         self.patterns || self.strokes
     }
+}
+
+/// Does `p` (the unmerged parameters of a Transform effect) explicitly specify `stackOrder`?
+pub(crate) fn has_stack_order(p: &Value) -> bool {
+    matches!(p.get("stackOrder").and_then(Value::as_str), Some("below" | "above"))
 }
 
 /// The Transform effect's map and how many copies of what it is applied to it makes, for bounds
@@ -384,7 +398,7 @@ pub(crate) fn transform_map(b: Rect, p: &Value, seed: u64) -> (Affine, usize) {
     if !TransformOptions::of(p).objects {
         return (Affine::IDENTITY, 0);
     }
-    (transform_affine(b, p, seed), num(p, "copies", 0.0).clamp(0.0, 1000.0) as usize)
+    (transform_affine(b, p, seed), vectorcraft_doc::random_transform::copies(p))
 }
 
 /// The one transformation of the Transform effect with params `p` on an object of bounds `b`
@@ -524,7 +538,7 @@ pub fn transform_growth(effects: &[vectorcraft_doc::Effect], seed: Option<u64>) 
         };
         // Each copy applies the map once more to the last, and the object stays. The copies stop before
         // one grows more than `most` times.
-        let copies = if options.objects { num(&p, "copies", 0.0).clamp(0.0, 1000.0) as i32 } else { 0 };
+        let copies = vectorcraft_doc::random_transform::copies(&p) as i32;
         let grown = |by: f64, most: f64| if copies > 0 { by.max(1.0).powi(copies).min(most) } else { by };
         // With Transform Objects off, a map that flattens leaves the strokes as they are.
         let scaled = options.strokes && (options.objects || strokes > 0.0);
@@ -542,11 +556,6 @@ pub fn transform_growth(effects: &[vectorcraft_doc::Effect], seed: Option<u64>) 
 /// The parameter of a Transform effect in placed art that holds the linear map `[a, b, c, d]` its
 /// move goes through once Random has taken its shares ([`crate::placed`]).
 pub(crate) const MOVE_MAP: &str = "moveMap";
-
-/// The parameter of a Transform effect whose values are the ones that Random took
-/// ([`settle_random`]). Placements treat it as one with Random on ([`is_random`]), so that the art
-/// looks as it did, until the effect is edited ([`edit_settled`]).
-pub(crate) const RANDOM_SETTLED: &str = "randomSettled";
 
 /// Prepares the stored params `cur` of effect `id` for the values `new`: a Transform effect that
 /// gets another value has values of its own, no longer the ones Random took, so
@@ -576,39 +585,6 @@ fn same_value(a: &Value, b: &Value) -> bool {
 /// settled ([`RANDOM_SETTLED`]).
 pub(crate) fn is_random(p: &Value) -> bool {
     flag(p, "random", false) || flag(p, RANDOM_SETTLED, false)
-}
-
-/// Gives the Transform effect with params `p`, and those it stores
-/// ([`vectorcraft_doc::random_transform::RASTER_BEFORE`]), the values that Random takes for `seed`,
-/// with Random off and [`RANDOM_SETTLED`] on: [`transform_affine`] of it is the same, whatever the
-/// seed. Without Random an effect stays.
-pub(crate) fn settle_random(p: &mut Value, seed: u64) {
-    let stored = p.get_mut(vectorcraft_doc::random_transform::RASTER_BEFORE).and_then(Value::as_array_mut);
-    for e in stored.into_iter().flatten().filter(|e| e.get("id").and_then(Value::as_str) == Some("distort.transform")) {
-        if let Some(p) = e.get_mut("params") {
-            settle_random(p, seed);
-        }
-    }
-    if !flag(p, "random", false) {
-        return;
-    }
-    let m = move_values(p);
-    let (h, v) = if flag(p, SCALE_SHARES_SWAPPED, false) { (1, 0) } else { (0, 1) };
-    let scale = |key: &str, k: u64| 100.0 + (num(p, key, 100.0).clamp(-MAX_SCALE, MAX_SCALE) - 100.0) * share(seed, k);
-    let settled = [
-        ("scaleH", scale("scaleH", h)),
-        ("scaleV", scale("scaleV", v)),
-        ("moveH", m.x * share(seed, 2)),
-        ("moveV", m.y * share(seed, 3)),
-        ("rotate", num(p, "rotate", 0.0) * share(seed, 4)),
-    ];
-    for (key, value) in settled {
-        if p.get(key).is_some() {
-            p[key] = value.into();
-        }
-    }
-    p["random"] = false.into();
-    p[RANDOM_SETTLED] = true.into();
 }
 
 /// The move of the Transform effect with params `p`, within the largest it takes, before its
