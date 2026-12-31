@@ -517,8 +517,15 @@ impl StrokeLayer {
     /// The farthest this stroke can paint from any path: its body, miter spikes up to the miter
     /// limit, projecting caps' corners and the arrowheads ([`Appearance::outset`]).
     pub fn reach(&self) -> f64 {
+        self.reach_with_spikes(self.join == LineJoin::Miter)
+    }
+    /// [`Self::reach`], without the miter spikes of a brushed stroke: its brush draws in place of its line.
+    pub(crate) fn reach_beside_brush_art(&self) -> f64 {
+        self.reach_with_spikes(self.join == LineJoin::Miter && self.brush.is_none())
+    }
+    fn reach_with_spikes(&self, spikes: bool) -> f64 {
         let side = self.side_reach(true).max(self.side_reach(false));
-        let miter = if self.join == LineJoin::Miter { self.miter_limit.max(1.0) } else { 1.0 };
+        let miter = if spikes { self.miter_limit.max(1.0) } else { 1.0 };
         let cap = if self.cap == LineCap::Square { std::f64::consts::SQRT_2 } else { 1.0 };
         (side * miter.max(cap)).max(self.arrow_reach()) + self.paint.contour_outset()
     }

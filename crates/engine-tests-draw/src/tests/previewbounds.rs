@@ -531,8 +531,10 @@ fn rasterize_with_a_mask_clips_to_symbol_instances_and_type_frames() {
     text.kind = TextKind::Area { frame: square(100.0, 100.0) };
     text.type_path_paint = Some(Box::new(look.clone()));
     let beside = vec![Arc::new(path(101, 100.0, 100.0)), Arc::new(instance(102, "Square", 300.0, 100.0))];
+    // The art is around the symbol's origin, so that it covers the surface of the envelope: the 20 pt square
+    // that stands for a symbol there, which is part of the bounds of the envelope.
     let bent = NodeKind::Envelope {
-        content: vec![Arc::new(instance(5, "Square", 200.0, 0.0))],
+        content: vec![Arc::new(instance(5, "Centered", 250.0, 50.0))],
         kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
         frame: Box::new(Affine::IDENTITY),
         options: Default::default(),
@@ -551,6 +553,7 @@ fn rasterize_with_a_mask_clips_to_symbol_instances_and_type_frames() {
         let mut d = Document::new(600.0, 400.0);
         d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(path(1, 0.0, 0.0)) });
         d.symbols.push(Symbol { dynamic: false, name: "Nested".into(), art: Arc::new(instance(2, "Square", 50.0, 50.0)) });
+        d.symbols.push(Symbol { dynamic: false, name: "Centered".into(), art: Arc::new(path(7, -50.0, -50.0)) });
         d.symbols.push(Symbol { dynamic: false, name: "Bent".into(), art: Arc::new(beside_bent.clone()) });
         let layer = d.layers[0].id;
         let id = object.id;
