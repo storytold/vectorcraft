@@ -398,6 +398,8 @@ pub struct CanvasCache {
     pub(crate) repeater_info: Option<(crate::panels::repeater::InfoKey, Option<serde_json::Value>)>,
     /// Whether Make Repeater can run or why it refuses, for the panel's key.
     pub(crate) repeater_make: Option<(crate::panels::repeater::MakeKey, Result<(), String>)>,
+    /// The source and symbol chosen in the Repeater panel, for the Repeater it shows.
+    pub(crate) repeater_sources: vectorcraft_ui_dialogs::panels::repeater::sources::SourceList,
     /// The Attributes panel's values and whether they apply, for the panel's key.
     pub(crate) attributes_info: Option<(crate::panels::attributes::AttrKey, (Arc<vectorcraft_engine::cmd::AttributesInfo>, bool))>,
     /// The SVG Interactivity panel's values, for the panel's key.

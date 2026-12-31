@@ -1,6 +1,9 @@
 use craft::ui::dialog::dialog_id;
 use serde_json::{Value, json};
-use vectorcraft_ui_egui::{VectorcraftApp, testing::steps::dialogs::repeater_style::adjustment::KEY};
+use vectorcraft_ui_egui::{
+    VectorcraftApp,
+    testing::steps::dialogs::repeater_options::{KEY, open},
+};
 
 mod tests {
     use craft::behavior::Mixed;
@@ -11,7 +14,7 @@ mod tests {
     use super::*;
     use crate::tests::panel_harness::Panel;
 
-    /// The window's dialogs over a Grid Repeater of a 20 × 10 source, with Adjustment open on it after `options`.
+    /// The window's dialogs over a Grid Repeater of a 20 × 10 source, with Repeat Options open on it after `options`.
     fn adjusting(options: Value) -> Panel {
         adjusting_shape("shape.rectangle", json!({"x": 150, "y": 0, "width": 20, "height": 10}), options)
     }
@@ -31,14 +34,13 @@ mod tests {
             }
             crate::dialogs::host::pump(app, ui.ctx());
         });
-        super::super::open(&mut panel.app()).unwrap();
-        panel.frame();
         reopen(&mut panel);
         panel
     }
 
     fn reopen(panel: &mut Panel) {
-        panel.click("Adjustment…");
+        open(&mut panel.app()).unwrap();
+        panel.frame();
         panel.frame();
         assert!(is_open(panel));
     }
@@ -403,6 +405,63 @@ mod tests {
         assert!(!is_open(&panel));
         assert_eq!(panel.app().session.active().unwrap().doc, before);
         assert_eq!(steps(&panel), undo);
+    }
+
+    /// The dialog edits one drawing: making another one the active drawing cancels it and takes its preview off.
+    #[test]
+    fn another_drawing_cancels_the_dialog_and_its_preview() {
+        let mut panel = adjusting(json!({}));
+        let (drawing, before) = {
+            let app = panel.app();
+            let state = app.session.active().unwrap();
+            (state.uid, state.doc.clone())
+        };
+        set(&mut panel, "spaceX", json!(40.0));
+        panel.app().run("file.new", json!({"width": 50, "height": 50})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert!(!is_open(&panel));
+        let app = panel.app();
+        let first = app.session.documents().iter().find(|state| state.uid == drawing).unwrap();
+        assert_eq!(first.doc, before);
+    }
+
+    /// Deleting the Repeater cancels the dialog that edits it.
+    #[test]
+    fn deleting_the_repeater_cancels_the_dialog() {
+        let mut panel = adjusting(json!({}));
+        panel.app().run("edit.clear", json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert!(!is_open(&panel));
+    }
+
+    /// Opening the dialog again rolls its preview back first, so the rows show the Repeater's own values.
+    #[test]
+    fn opening_it_again_shows_the_values_without_the_preview() {
+        let mut panel = adjusting(json!({ "spaceX": 5.0 }));
+        let undo = steps(&panel);
+        set(&mut panel, "spaceX", json!(40.0));
+        reopen(&mut panel);
+        assert_eq!(panel.value("Space X").as_deref(), Some("5 pt"));
+        assert_eq!(option(&panel, "spaceX"), json!(5.0));
+        ok(&mut panel);
+        assert_eq!(steps(&panel), undo);
+    }
+
+    /// An object that is not a Repeater is refused, and the open dialog goes on with its preview.
+    #[test]
+    fn opening_it_on_other_art_keeps_the_open_dialog() {
+        let mut panel = adjusting(json!({ "spaceX": 5.0 }));
+        set(&mut panel, "spaceX", json!(40.0));
+        let other = vectorcraft_doc::NodeId(u64::MAX);
+        let refused = vectorcraft_ui_egui::dialogs::repeater_options::open_on(&mut panel.app(), other);
+        assert_eq!(refused, Err("Select a Repeater.".to_owned()));
+        panel.frame();
+        assert!(is_open(&panel));
+        assert_eq!(option(&panel, "spaceX"), json!(40.0));
+        set(&mut panel, "spaceX", json!(30.0));
+        assert_eq!(option(&panel, "spaceX"), json!(30.0));
     }
 
     #[test]

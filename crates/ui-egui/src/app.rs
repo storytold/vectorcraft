@@ -253,6 +253,7 @@ impl VectorcraftApp {
                 attributes_info: None,
                 repeater_info: None,
                 repeater_make: None,
+                repeater_sources: Default::default(),
                 svg_info: None,
                 css_shown: None,
                 svg_code: None,

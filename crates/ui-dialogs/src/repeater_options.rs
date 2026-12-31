@@ -1,4 +1,5 @@
-//! Preview geometry adjustments on the drawing that opened Repeater Style.
+//! Repeat Options for a Repeater: a form with Preview, OK and Cancel, as Radial, Grid and Mirror have. The dialog edits
+//! the Repeater it opened on, in the drawing that opened it.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -15,25 +16,51 @@ use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 use crate::form::{fields_of, json_of, label};
 use crate::host::{HeldOptions, PreviewsOn, open_held_with, preview_canvas};
+use crate::panels::repeater::sources::repeated_art;
 use crate::panels::repeater::{FLIPS, MATCH_SHAPE, RESIZE_COUNT, hex_grids};
 use crate::preview::LivePreview;
 
-pub(super) const OPEN: &str = "ui.repeaterAdjustment";
-pub(crate) const KEY: &str = "repeaterAdjustment";
+/// The dialog's key in the window's dialogs.
+pub const KEY: &str = "repeaterOptions";
 const COMMAND: &str = "object.repeater.options";
+
+/// The open dialog, with the Repeater it edits and that Repeater's drawing (`uid` and `reverts`).
+pub struct Open {
+    id: DialogId,
+    drawing: (u64, u64),
+    node: NodeId,
+    preview: Preview,
+}
 
 /// The open dialog's live preview, with the values its fields opened with and what its Extent, Hex Grid and Gap rows
 /// last held.
 #[derive(Clone)]
-pub(super) struct Preview {
+struct Preview {
     opened: Arc<Map<String, Value>>,
     live: Arc<Mutex<LivePreview>>,
     extents: Arc<Mutex<Extents>>,
     hex_edits: Arc<Mutex<HexEdits>>,
 }
 
-pub(super) fn open(app: &mut VectorcraftApp, drawing: (u64, u64), node: NodeId, parent: DialogId) -> Result<Preview, String> {
+/// Opens the dialog on the first selected Repeater.
+pub fn open(app: &mut VectorcraftApp) -> Result<(), String> {
+    let info = app.session_mut().execute("object.repeater.info", &json!({})).map_err(|error| error.to_string())?;
+    let node = info["repeaters"][0]["id"].as_u64().map(NodeId).ok_or_else(|| tl!("Select a Repeater.").to_owned())?;
+    open_on(app, node)
+}
+
+/// Opens the dialog on the Repeater `node`. It replaces one that is already open, whose preview is rolled back before
+/// the values are read. That one stays as it is when `node` is not a Repeater of the active document.
+pub fn open_on(app: &mut VectorcraftApp, node: NodeId) -> Result<(), String> {
     let ctx = app.ui_ctx().ok_or_else(|| tl!("No window is open.").to_owned())?;
+    let active = app.session().active().ok_or_else(|| tl!("No document is open.").to_owned())?;
+    let drawing = (active.uid, active.reverts);
+    if repeated_art(&active.doc, node).is_none() {
+        return Err(tl!("Select a Repeater.").to_owned());
+    }
+    if let Some(open) = app.open_dialogs_mut().repeater.take() {
+        open.preview.roll_back(app);
+    }
     let info = app.session_mut().execute("object.repeater.info", &json!({ "ids": [node.0] })).map_err(|error| error.to_string())?;
     let row = info["repeaters"]
         .as_array()
@@ -45,12 +72,12 @@ pub(super) fn open(app: &mut VectorcraftApp, drawing: (u64, u64), node: NodeId, 
     let opened = Arc::new(json_of(&[], &initial));
     let canvas = preview_canvas(app);
     let dialog = HostedParamDialog::new(&ctx, KEY, initial, move |values| {
-        ParamDialog::new(KEY, tl!("Repeater Adjustment"), fields.clone()).previews_on(true, canvas).values(Bind::bound(values))
+        ParamDialog::new(KEY, tl!("Repeat Options"), fields.clone()).previews_on(true, canvas).values(Bind::bound(values))
     });
     let extents = Extents { seen: Extents::of(&opened), typed: [None, None] };
     let hex_edits = HexEdits { seen: HexEdits::of(&opened), since_off: false };
     let preview = Preview { opened, live: Arc::default(), extents: Arc::new(Mutex::new(extents)), hex_edits: Arc::new(Mutex::new(hex_edits)) };
-    let (apply, close) = (preview.clone(), preview.live.clone());
+    let (apply, close) = (preview.clone(), preview.clone());
     let commit = move |app: &mut VectorcraftApp, result: &ParamResult| {
         if !app.session().active().is_some_and(|doc| (doc.uid, doc.reverts) == drawing) {
             return Err(tl!("Return to the original drawing to apply the adjustment.").to_owned());
@@ -59,13 +86,11 @@ pub(super) fn open(app: &mut VectorcraftApp, drawing: (u64, u64), node: NodeId, 
         let live = std::mem::take(&mut *apply.live.lock().unwrap_or_else(PoisonError::into_inner));
         live.commit(app, COMMAND, params).map(|_| ())
     };
-    let cancel = Box::new(move |app: &mut VectorcraftApp| {
-        let preview = std::mem::take(&mut *close.lock().unwrap_or_else(PoisonError::into_inner));
-        preview.cancel(app);
-    });
-    open_held_with(app, dialog, commit, HeldOptions { parent: Some(parent), cancel: Some(cancel) })
+    let cancel: Box<dyn FnOnce(&mut VectorcraftApp)> = Box::new(move |app| close.roll_back(app));
+    let id = open_held_with(app, dialog, commit, HeldOptions { cancel: Some(cancel), ..Default::default() })
         .ok_or_else(|| tl!("No window is open.").to_owned())?;
-    Ok(preview)
+    app.open_dialogs_mut().repeater = Some(Open { id, drawing, node, preview });
+    Ok(())
 }
 
 /// The dialog's rows for the Repeater options `values`, with distances in `lengths`. The options only the Grid layout
@@ -200,6 +225,12 @@ fn kept_hex(app: &VectorcraftApp, node: NodeId) -> Option<HexLayout> {
 }
 
 impl Preview {
+    /// Takes the live preview off its drawing.
+    fn roll_back(&self, app: &mut VectorcraftApp) {
+        let live = std::mem::take(&mut *self.live.lock().unwrap_or_else(PoisonError::into_inner));
+        live.cancel(app);
+    }
+
     /// The params that give the Repeater `node` the dialog's values that differ from the opening ones. An option at its
     /// opening value stays out, so an edit a command makes to it while the dialog is open is kept. The values of the
     /// rows that the Hex Grid choice hides stay out too. An extent goes in as it was typed, and with a hex grid on also
@@ -285,32 +316,31 @@ impl Preview {
     }
 }
 
-pub(super) fn pump(app: &mut VectorcraftApp, node: NodeId, preview: Preview) {
-    let hex_kept = kept_hex(app, node);
-    let settings = app.dialogs().and_then(|host| {
-        host.with(|host| {
-            host.get_by_id::<HostedParamDialog>(dialog_id(KEY))
-                .map(|dialog| (dialog.is_previewing(), preview.params(node, dialog.fields(), hex_kept)))
-        })
-    });
-    if let Some((on, params)) = settings {
-        let mut live = std::mem::take(&mut *preview.live.lock().unwrap_or_else(PoisonError::into_inner));
-        if let Some(Ok(_)) = live.run(app, on, "Repeater Adjustment", COMMAND, &params) {
-            preview.show_cell(app, node);
-        } else if !on {
-            preview.show_typed(app);
-        }
-        live.keep_outside_edits(app);
-        *preview.live.lock().unwrap_or_else(PoisonError::into_inner) = live;
+/// Previews the open dialog's values, and cancels the dialog once its drawing is not the active one or its Repeater is
+/// gone.
+pub fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    let Some(open) = app.open_dialogs_mut().repeater.take() else { return };
+    let Some(host) = app.dialogs() else { return };
+    let (node, preview) = (open.node, &open.preview);
+    let there = app.session().active().is_some_and(|state| (state.uid, state.reverts) == open.drawing && repeated_art(&state.doc, node).is_some());
+    if !there {
+        host.with(|host| host.cancel_by_id(ctx, open.id));
+        return;
     }
-}
-
-/// What the interface's tests read of this module.
-#[cfg(any(test, feature = "testing"))]
-pub mod testing {
-
-    /// `KEY` of this module.
-    pub const KEY: &str = super::KEY;
+    let hex_kept = kept_hex(app, node);
+    let settings = host.with(|host| {
+        host.get_by_id::<HostedParamDialog>(open.id).map(|dialog| (dialog.is_previewing(), preview.params(node, dialog.fields(), hex_kept)))
+    });
+    let Some((on, params)) = settings else { return };
+    let mut live = std::mem::take(&mut *preview.live.lock().unwrap_or_else(PoisonError::into_inner));
+    if let Some(Ok(_)) = live.run(app, on, "Repeat Options", COMMAND, &params) {
+        preview.show_cell(app, node);
+    } else if !on {
+        preview.show_typed(app);
+    }
+    live.keep_outside_edits(app);
+    *preview.live.lock().unwrap_or_else(PoisonError::into_inner) = live;
+    app.open_dialogs_mut().repeater = Some(open);
 }
 
 #[cfg(test)]

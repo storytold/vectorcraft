@@ -5,9 +5,11 @@
 //! also sets Angle from the hexagon it repeats), Space, Shift,
 //! Content, Angle, Fixed Tile Count, Vertical First, Resize Changes Copy Count (a Repeater without this
 //! option shows the `repeaterResizeChangesCount` preference), the four buttons that flip every other row or
-//! column, Copy Rotation (every layout) and Clipped Content. The footer runs Make
+//! column, Copy Rotation (every layout), Clipped Content and Distorted. The Sources section lists the shapes the
+//! Repeater repeats, chooses which of them each copy shows (Selection), and adds, replaces, removes and moves them
+//! (`object.repeater.editSources`). The footer runs Make
 //! (`object.repeater.make`, on the selected shapes and a path, text object or image for them to fill), Release (`object.repeat.release`), Options…
-//! (the Repeater Style dialog), Expand (`object.repeat.expand`) and Convert to Symbol Set
+//! (Repeat Options, a dialog with a preview), Expand (`object.repeat.expand`) and Convert to Symbol Set
 //! (`object.repeater.toSymbolSet`): icon buttons that stay on the panel whether or not a Repeater
 //! is selected. All but Make act on the Repeater the panel shows. Make is dimmed when Make Repeater
 //! would refuse the selection. A Repeater that would go past the canvas range is refused after the
@@ -37,6 +39,7 @@ use craft::ui::menu::PanelRow;
 use craft::ui::pickers::Select;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::runtime::env::{Label, LengthUnits};
+use craft::ui::sections::Section;
 use craft::ui::text::{NumberField, link_toggle};
 use egui::Ui;
 use serde_json::{Value, json};
@@ -44,7 +47,7 @@ use vectorcraft_doc::repeater::{MIN_FIXED_SEGMENT_GAP, applied_turn};
 #[cfg(test)]
 pub(crate) use vectorcraft_ui_dialogs::panels::repeater::SHOWN_FLIP_ICONS;
 pub(crate) use vectorcraft_ui_dialogs::panels::repeater::{FLIPS, RESIZE_COUNT, dimmed_for, hex_grids, layout_option};
-use vectorcraft_ui_dialogs::panels::repeater::{row, row_unless};
+use vectorcraft_ui_dialogs::panels::repeater::{row, row_unless, sources::selection_option};
 
 use super::selection_len;
 use super::transform::{nearer_quarter_turn, turned_flip_icons};
@@ -534,6 +537,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // The fields belong to this Repeater, so an unfinished value is dropped when the panel shows another one. In another
     // document, or after File › Revert, Undo, Redo or a rollback, the same id can name another Repeater.
     let shown = app.session.active().map(|st| (st.uid, st.reverts, st.history_restores, st.rollbacks, r["id"].as_u64()));
+    let drawing = app.session.active().zip(r["id"].as_u64()).map(|(st, id)| {
+        let restores = [st.reverts, st.history_restores, st.rollbacks];
+        (st.doc.clone(), (st.uid, vectorcraft_doc::NodeId(id), restores))
+    });
+    let mut source_list = std::mem::take(&mut app.canvas.repeater_sources);
+    let mut source_edit = None;
     FieldGroup::new(tl!("Repeater")).id_salt(shown).show(ui, |ui, _| {
         let layout = r["geometry"].as_str().unwrap_or("grid");
         let has_template = r["templateAreas"].as_u64().is_some_and(|count| count > 0);
@@ -659,8 +668,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         row(ui, tl!("Copy Rotation:"), |ui, name| {
             edits.extend(number(ui, name, num("copyRotation"), "°", -360.0..=360.0).map(|v| json!({ "copyRotation": v })));
         });
-        let clip = Checkbox::new(Bind::given(flag("clipped"))).label(tl!("Clipped Content")).id_salt("clipped").show(ui);
-        edits.extend(clip.events.committed().map(|on| json!({ "clipped": on })));
+        for (key, label) in [("clipped", tl!("Clipped Content")), ("distorted", tl!("Distorted"))] {
+            let check = Checkbox::new(Bind::given(flag(key))).label(label).id_salt(key).show(ui);
+            edits.extend(check.events.committed().map(|on| json!({ key: on })));
+        }
         let modes = [Entry::new("none", tl!("None")), Entry::new("backdropContent", tl!("Backdrop Content"))];
         for (key, heading) in [("colorizer", tl!("Colorizer:")), ("scaling", tl!("Scaling:"))] {
             row(ui, heading, |ui, name| {
@@ -684,12 +695,25 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         });
         let copies = r["copies"].as_u64().unwrap_or(0);
         Text::new(if copies == 1 { tl!("1 copy").to_owned() } else { format!("{copies} {}", tl!("copies")) }).shade(Shade::Muted).show(ui);
+        // The group's id changes with the Repeater and with Undo, so the section keeps its open state outside it.
+        let mut open = !source_list.closed;
+        Section::new(tl!("Sources")).open(Bind::bound(&mut open)).show(ui, |ui, _| {
+            if let Some((doc, repeater)) = &drawing {
+                source_edit = source_list.show(ui, doc, *repeater);
+            }
+            edits.extend(selection_option(ui, &r));
+        });
+        source_list.closed = !open;
         Divider::horizontal().show(ui);
         run = action_row(ui, actions, make_reason.as_ref(), None);
     });
+    app.canvas.repeater_sources = source_list;
     for mut patch in edits {
         patch["ids"] = json!([r["id"]]);
         command(app, "object.repeater.options", patch);
+    }
+    if let Some(edit) = source_edit {
+        command(app, "object.repeater.editSources", edit);
     }
     if let Some(on) = link {
         super::transform::set_pref(app, "constrainProportions", on);
@@ -827,7 +851,7 @@ fn action_row(ui: &mut Ui, enabled: [bool; 5], make_reason: Option<&Label>, no_d
     clicked
 }
 
-/// Runs the footer button command `id`: Make on the selection; Options… (the Repeater Style dialog),
+/// Runs the footer button command `id`: Make on the selection; Options… (the Repeat Options dialog),
 /// Release, Expand and Convert to Symbol Set on the Repeater the panel shows, `shown`.
 fn run_action(app: &mut VectorcraftApp, id: &str, shown: Option<&Value>) {
     match (id, shown) {
@@ -1098,7 +1122,7 @@ mod tests {
     }
 
     /// With two Repeaters and no path selected, Make is dimmed, Expand expands the Repeater the panel shows and leaves
-    /// the other, and Options… opens Repeater Style.
+    /// the other, and Options… opens Repeat Options.
     #[test]
     fn the_footer_buttons_act_on_the_shown_repeater() {
         let mut panel = panel();
@@ -1116,8 +1140,146 @@ mod tests {
         panel.app().run("select.set", json!({ "ids": [other] })).unwrap();
         panel.frame();
         panel.click("Options…");
-        let style = craft::ui::dialog::dialog_id(crate::dialogs::repeater_style::KEY);
-        assert!(panel.app().dialogs().unwrap().with(|host| host.open_serial(style).is_some()), "Options… opens Repeater Style");
+        let options = craft::ui::dialog::dialog_id(crate::dialogs::repeater_options::KEY);
+        assert!(panel.app().dialogs().unwrap().with(|host| host.open_serial(options).is_some()), "Options… opens Repeat Options");
+    }
+
+    include!("../tests/support/panels/repeater/sources.rs");
+
+    /// The shown Repeater's sources, in order.
+    fn sources(panel: &Panel) -> Vec<NodeId> {
+        let app = panel.app();
+        let repeater = NodeId(shown_id(&app).unwrap());
+        let doc = &app.session.active().unwrap().doc;
+        vectorcraft_ui_dialogs::panels::repeater::sources::repeated_art(doc, repeater).unwrap().iter().map(|source| source.id).collect()
+    }
+
+    /// Distorted is a check box of the panel, next to Clipped Content.
+    #[test]
+    fn distorted_is_set_in_the_panel() {
+        let mut panel = panel();
+        panel.click("Distorted");
+        assert_eq!(option(&panel, "distorted"), json!(true));
+        panel.click("Distorted");
+        assert_eq!(option(&panel, "distorted"), json!(false));
+    }
+
+    /// The Sources section stays closed after Undo, which gives the panel's fields new ids.
+    #[test]
+    fn a_closed_sources_section_stays_closed() {
+        let mut panel = sources_panel();
+        assert!(panel.shows("Add Symbol"));
+        panel.click_role("Sources", Role::BUTTON);
+        panel.advance(1.0);
+        panel.frame();
+        assert!(!panel.shows("Add Symbol"), "the header closes it");
+        panel.app().run("object.repeater.options", json!({"clipped": false})).unwrap();
+        panel.app().run("edit.undo", json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert!(!panel.shows("Add Symbol"));
+    }
+
+    /// Each source button acts on the selected source, and changes nothing while it is dimmed.
+    #[test]
+    fn the_source_buttons_act_only_where_they_can() {
+        let mut panel = sources_panel();
+        let order = sources(&panel);
+        let reversed = [order[1], order[0]];
+        let press = |panel: &mut Panel, name: &str, on: bool| {
+            let undo = steps(panel);
+            assert_eq!(panel.enabled_role(name, Role::BUTTON), on, "{name}");
+            panel.click_role(name, Role::BUTTON);
+            panel.frame();
+            assert_eq!(steps(panel), undo + usize::from(on), "{name}");
+            sources(panel)
+        };
+        for name in ["Replace", "Remove", "Move Earlier", "Move Later"] {
+            assert_eq!(press(&mut panel, name, false), order, "no source is selected");
+        }
+        panel.click("First");
+        assert_eq!(press(&mut panel, "Replace", false), order);
+        assert_eq!(press(&mut panel, "Add Symbol", false), order);
+        assert_eq!(press(&mut panel, "Move Earlier", false), order);
+        assert_eq!(press(&mut panel, "Move Later", true), reversed);
+        assert_eq!(press(&mut panel, "Move Later", false), reversed);
+        assert_eq!(press(&mut panel, "Move Earlier", true), order);
+        assert_eq!(press(&mut panel, "Remove", true), [order[1]]);
+        panel.click("Second");
+        assert_eq!(press(&mut panel, "Remove", false), [order[1]], "a Repeater keeps its only source");
+    }
+
+    /// Add Symbol needs a symbol and puts it last. Replace needs a source too and puts the symbol where the source was.
+    #[test]
+    fn add_and_replace_use_the_chosen_symbol() {
+        /// Which of the Repeater's sources are instances of Dot.
+        fn dots(panel: &Panel) -> Vec<bool> {
+            let ids = sources(panel);
+            let app = panel.app();
+            let doc = &app.session.active().unwrap().doc;
+            ids.iter().map(|id| matches!(&doc.node(*id).unwrap().kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Dot")).collect()
+        }
+        let mut panel = sources_panel();
+        let repeater = shown_id(&panel.app()).unwrap();
+        let extra = panel.app().run("shape.rectangle", json!({"x": 185, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        panel.app().run("symbol.new", json!({"name": "Dot", "ids": [extra]})).unwrap();
+        panel.app().run("select.set", json!({"ids": [repeater]})).unwrap();
+        panel.frame();
+        assert!(!panel.enabled_role("Add Symbol", Role::BUTTON), "no symbol is chosen");
+        panel.click("Symbol");
+        panel.click("Dot");
+        assert_eq!(source_buttons(&panel), [false; 4], "a symbol alone");
+        panel.click("First");
+        assert_eq!(source_buttons(&panel), [true, true, false, true], "a symbol and the first source");
+        panel.click_role("Replace", Role::BUTTON);
+        panel.frame();
+        assert_eq!(dots(&panel), [true, false]);
+        panel.click_role("Add Symbol", Role::BUTTON);
+        panel.frame();
+        assert_eq!(dots(&panel), [true, false, true]);
+    }
+
+    /// The selected source and the chosen symbol belong to the Repeater they were chosen for.
+    #[test]
+    fn another_repeater_starts_with_no_source_selected() {
+        let mut panel = sources_panel();
+        panel.click("First");
+        assert_eq!(source_buttons(&panel), [false, true, false, true]);
+        panel.app().run("edit.duplicate", json!({"dx": 200})).unwrap();
+        panel.frame();
+        assert_eq!(source_buttons(&panel), [false; 4]);
+    }
+
+    /// After Undo an id can name another source, so none is selected, also when the section was closed meanwhile.
+    #[test]
+    fn undo_drops_the_selected_source() {
+        let mut panel = sources_panel();
+        panel.click("First");
+        panel.click_role("Move Later", Role::BUTTON);
+        panel.frame();
+        assert_eq!(source_buttons(&panel), [false, true, true, false]);
+        panel.app().run("edit.undo", json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert_eq!(source_buttons(&panel), [false; 4]);
+    }
+
+    /// Delete and Backspace in the list remove the selected source and never the Repeater.
+    #[test]
+    fn the_delete_keys_remove_the_selected_source() {
+        use egui::{Key, Modifiers};
+        for key in [Key::Delete, Key::Backspace] {
+            let mut panel = sources_panel();
+            let order = sources(&panel);
+            panel.click("First");
+            panel.key(key, Modifiers::NONE);
+            panel.frame();
+            assert_eq!(sources(&panel), [order[1]], "{key:?}");
+            panel.click("Second");
+            panel.key(key, Modifiers::NONE);
+            panel.frame();
+            assert_eq!(sources(&panel), [order[1]], "a Repeater keeps its only source");
+        }
     }
 
     /// Convert to Symbol Set in the footer and in the panel menu turns the Repeater the panel shows into a symbol set

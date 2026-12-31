@@ -15578,9 +15578,13 @@ During an interaction with something selected, the panel skips the check, so Mak
 or is dimmed with "Finish the active edit first." if there is no result.
 The panel lists the same options for every setting of the chosen geometry. A dimmed option's tooltip says what turns it
 on.
-The Repeater panel's Options button and a double-click on repeated artwork open Repeater Style.
-Its Replace, Remove, Move Earlier, Move Later, Randomize Sources and Minimum Separation controls are always shown and are
-dimmed while they cannot act. Its source list shows artwork thumbnails. `object.repeater.sources` reads the list in placement order.
+The Repeater panel's Options button, Object › Repeat › Options and a double-click on repeated artwork open Repeat Options for
+the Repeater, a dialog with Preview, OK and Cancel like the one of Radial, Grid and Mirror.
+The panel's Sources section shows thumbnails of the source artwork, with the Selection option under them. Its Add Symbol, Replace,
+Remove, Move Earlier, Move Later and Randomize Sources buttons are always shown and are dimmed while they cannot act. Delete or
+Backspace in the list removes the selected source. Clipped
+Content, Distorted and the options of the layouts other than Grid are in the panel alone, and the panel menu saves, applies,
+copies and pastes geometry. `object.repeater.sources` reads the source list in placement order.
 `object.repeater.editSources` adds or replaces a document symbol, removes a source, or moves it to a new position.
 Pass the Repeater's `id` to target it explicitly. Each edit that changes the list records one undo step. Replacing
 a source with the symbol it already shows, or moving it to the position it already has, records none.
@@ -15742,10 +15746,12 @@ effects. An export or a print job also
 gives it for a shown group outside the pages it writes, but not for one on a layer that a print job leaves out. A native
 file or template keeps the effects, so exporting or saving one does not give this warning, also when
 the PDF copy in the file lacks them.
-The Adjustment dialog previews edits before applying them in one step.
+Repeat Options for a Repeater previews edits before applying them in one step. It edits `scaling`, `colorizer`, `rotateByTone`,
+`angle`, `copyRotation`, `scaleMin`, `scaleMax` and `toneRotation`. It closes without a change when another document becomes the
+active one or the Repeater is deleted.
 For the Grid layout it also edits `hexGrid`, `hexGap` (shown with a hex grid on, in place of the spaces, the shifts and
 `fixedTileCount`; `matchShape` also hides the Rotation row), `extentW`, `extentH`, `spaceX`, `spaceY`, `shiftX`, `shiftY`, `content`,
-`fixedTileCount`, `verticalFirst`, `resizeChangesCount` (not for a Repeater that has a template) and the four flips. Clipped Content is in Repeater Style itself.
+`fixedTileCount`, `verticalFirst`, `resizeChangesCount` (not for a Repeater that has a template) and the four flips.
 Use `object.repeater.options` for scripted settings on a Repeater.
 
 With `pattern.options {moveTileWithArt: true}` (Move Tile with Art), a move of all of the tile art in pattern editing
