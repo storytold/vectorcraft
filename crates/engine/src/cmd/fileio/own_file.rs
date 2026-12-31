@@ -84,7 +84,7 @@ impl OwnFile {
     /// write: the writer refuses it, and no answer tells the state of the file.
     pub fn changed(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        if super::access::may_write(&self.path).is_err() {
+        if crate::file_access::check_write_unrecorded(&self.path).is_err() {
             return false;
         }
         let Some(now) = current(&self.path) else { return false };
@@ -200,6 +200,14 @@ pub(super) fn may_replace(path: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// An error when another program changed the file of [`over_own_file`], which is at `now`: its folder can
+/// have moved since [`may_replace`] was asked.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn unchanged_at(now: &str) -> Result<()> {
+    let file = WRITING.with_borrow(|writing| writing.as_ref().map(|writing| writing.file.clone()));
+    file.map_or(Ok(()), |file| OwnFile { path: now.to_string(), ..file }.check())
+}
+
 /// Records that the file at `path` was written, when it is the one of [`over_own_file`]: `metadata` is
 /// that of the file written and `digest` the SHA-256 of its bytes.
 #[cfg(not(target_arch = "wasm32"))]
@@ -259,6 +267,34 @@ mod tests {
         });
         assert!(matches!(r, Err(EngineError::ChangedOnDisk)), "{r:?}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "another program's version");
+    }
+
+    /// Another program moves the folder within the write folder and changes the file while the export is
+    /// encoded: its version stays.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_version_written_in_a_moved_folder_is_kept() {
+        let folder = vectorcraft_testkit::TempDir::new("own-file-moved");
+        let (inside, moved) = (folder.join("inside"), folder.join("moved"));
+        std::fs::create_dir(&inside).unwrap();
+        let path = inside.join("own.svg").to_string_lossy().into_owned();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        s.execute("document.save", &json!({"path": path})).unwrap();
+        let root: &std::path::Path = &folder;
+        let roots = crate::file_access::AutomationRoots::new(&[root], &[root]).unwrap();
+        let r = crate::file_access::confine(roots.as_ref(), || {
+            over_own_file(&mut s, |_| {
+                write_file_with(&path, &mut |w| {
+                    w.write_all(b"export")?;
+                    std::fs::rename(&inside, &moved)?;
+                    std::fs::write(moved.join("own.svg"), "another program's version")
+                })?;
+                Ok(Value::Null)
+            })
+        });
+        assert!(matches!(r, Err(EngineError::ChangedOnDisk)), "{r:?}");
+        assert_eq!(std::fs::read_to_string(moved.join("own.svg")).unwrap(), "another program's version");
     }
 
     /// The document knows the version a command wrote before it failed at a later file.
