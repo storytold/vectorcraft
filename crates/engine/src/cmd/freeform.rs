@@ -27,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Freeform Point",
             [],
             None,
-            "{at: [x,y] (document coordinates), color? (default: the gradient's colour there; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill), opacity?: 0..1 (or 0..100), spread?: 0..1 (or 0..100 %; the radius of pure colour around the point, a fraction of half the object's larger side; default 0), line?: true (join it to `from`, or the selected point: extends the line ending there, else starts one; without `from`, `fromAt` or a selected point this is an error), from?: point index to start the joined line from when `line` is true (default: the selected point), fromAt?: [x, y] (with `line: true`: the start point in document coordinates; each gradient finds its own point there, and a gradient without it gets the new point unjoined), lineIndex?: line index to extend when `line` is true (starts a new line when the start point is not an end of it; default: the line ending or starting at the start point), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} add a point to the freeform gradient (an unplaced one keeps its automatic points first) and select it. A saved step with `line: true`, no `lineIndex` and no selected point adds the point without joining a line. This and the other paint.freeform edits change only the characters selected by the Type tool when paint.editGradient does. On a path directly in a graph series, the graph also stores the edited gradient when it is on the topmost visible fill or stroke, as for the other paint.freeform edits (docs/mcp.md); on a graph label's row, or on a graph's axis line, tick mark or radar ring, the graph stores that object's topmost visible fill and stroke rows for every label or line of its kind (a line's gradient without its points); the points on a label's characters are not stored; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
+            "{at: [x,y] (document coordinates), color? (default: the gradient's colour there; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill), opacity?: 0..1 (or 0..100), spread?: 0..1 (or 0..100 %; the radius of pure colour around the point, a fraction of half the object's larger side; default 0), line?: true (join it to `from`, or the selected point: extends the line ending there, else starts one; without `from`, `fromAt` or a selected point this is an error), from?: point index to start the joined line from when `line` is true (default: the selected point), fromAt?: [x, y] (with `line: true`: the start point in document coordinates; each gradient finds its own point there, and a gradient without it gets the new point unjoined), prevAt?: [x, y] (with `line: true`: document coordinates of the neighbor of `from` on the active line so each gradient continues that line), lineIndex?: line index to extend when `line` is true (starts a new line when the start point is not an end of it; default: the line ending or starting at the start point), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} add a point to the freeform gradient (an unplaced one keeps its automatic points first) and select it. A saved step with `line: true`, no `lineIndex` and no selected point adds the point without joining a line. This and the other paint.freeform edits change only the characters selected by the Type tool when paint.editGradient does. On a path directly in a graph series, the graph also stores the edited gradient when it is on the topmost visible fill or stroke, as for the other paint.freeform edits (docs/mcp.md); on a graph label's row, or on a graph's axis line, tick mark or radar ring, the graph stores that object's topmost visible fill and stroke rows for every label or line of its kind (a line's gradient without its points); the points on a label's characters are not stored; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
             has_doc,
             add_point
         ),
@@ -63,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Connect Freeform Points",
             [],
             None,
-            "{from: point index, to: point index, fromAt?: [x, y] (the start point in document coordinates; must be given with `toAt`; each gradient finds its own point there, preferring the given `from` index when points share the place, and an error when no point matches), toAt?: [x, y] (the end point in document coordinates; must be given with `fromAt`; prefers `to` when points share the place, and an error when no point matches), line?: line index to extend at `from` (starts a new line when `from` is not an end of it; an error when the gradient has no such line; default: the line ending or starting at `from`), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} join point `to` to point `from` with a smooth line and select `to`: extend the line that ends or starts at `from`, else start a line from `from`; with `line`, extend that line at `from` (or start a new line when `from` is not an end of it) instead of another line there; lines are never merged, so a point on another line is shared and that line stays as it is; returns the index of a line a gradient actually changed, and changes nothing on an error; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {line}",
+            "{from?: point index (default: the selected point), to: point index, fromAt?: [x, y] (the start point in document coordinates; must be given with `toAt`; each gradient finds its own point there, preferring the given `from` index when points share the place, and a gradient without one of the two points is left unchanged), toAt?: [x, y] (the end point in document coordinates; must be given with `fromAt`; prefers `to` when points share the place, and an error is returned when no edited gradient has both), prevAt?: [x, y] (document coordinates of the neighbor of `from` on the active line so each gradient continues that line), line?: line index to extend at `from` (starts a new line when `from` is not an end of it; an error when the gradient has no such line; default: the line ending or starting at `from`), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} join point `to` to point `from` with a smooth line and select `to`: extend the line that ends or starts at `from`, else start a line from `from`; with `line`, extend that line at `from` (or start a new line when `from` is not an end of it) instead of another line there; lines are never merged, so a point on another line is shared and that line stays as it is; returns the index of a line a gradient actually changed, and changes nothing on an error; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {line}",
             has_doc,
             connect_points
         ),
@@ -609,6 +609,13 @@ fn point_near(f: &Freeform, at: Point, to_paint: Affine, prefer: Option<usize>) 
     best.map(|(i, _)| i)
 }
 
+fn line_from_prev(f: &Freeform, from: usize, prev_at: Point, to_paint: Affine) -> Option<usize> {
+    let prev = point_near(f, prev_at, to_paint, None)?;
+    f.lines.iter().position(|l| {
+        (l.len() >= 2 && l[0] == from && l[1] == prev) || (l.len() >= 2 && l[l.len() - 1] == from && l[l.len() - 2] == prev)
+    })
+}
+
 fn add_point(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.freeform.addPoint";
     let item = super::gradient::gradient_item_target(s, p, C)?;
@@ -630,6 +637,10 @@ fn add_point(s: &mut Session, p: &Value) -> Result<Value> {
     let from_at = p.get("fromAt").map(|_| point_param(p, "fromAt").ok_or_else(|| bad(C, "`fromAt` must be [x, y]"))).transpose()?;
     if from_at.is_some() && p.get("line") != Some(&Value::Bool(true)) {
         return Err(bad(C, "`fromAt` needs `line: true`"));
+    }
+    let prev_at = p.get("prevAt").map(|_| point_param(p, "prevAt").ok_or_else(|| bad(C, "`prevAt` must be [x, y]"))).transpose()?;
+    if prev_at.is_some() && p.get("line") != Some(&Value::Bool(true)) {
+        return Err(bad(C, "`prevAt` needs `line: true`"));
     }
     let join = match p.get("line") {
         None | Some(Value::Bool(false)) => None,
@@ -675,10 +686,11 @@ fn add_point(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let i = f.add_point(pt);
         paints += 1;
-        if let Some(from) = from
-            && f.connect_on(from, i, line_index).is_none()
-        {
-            return Err(format!("no point {from}"));
+        if let Some(from) = from {
+            let line_idx = line_index.or_else(|| prev_at.and_then(|pt| line_from_prev(f, from, pt, sp.to_paint)));
+            if f.connect_on(from, i, line_idx).is_none() {
+                return Err(format!("no point {from}"));
+            }
         }
         Ok(i)
     })?;
@@ -831,7 +843,11 @@ fn connect_points(s: &mut Session, p: &Value) -> Result<Value> {
     let item = super::gradient::gradient_item_target(s, p, C)?;
     let stroke = super::gradient::gradient_edits_stroke(s, p, item, C)?;
     let owner = point_owner(s, p, C, !stroke)?;
-    let from = index_param(p, "from", C)?;
+    let from_param = index_opt(p, "from", C)?;
+    let from_mark = match from_param {
+        Some(i) => Some(PointIndex::of(i, 0)),
+        None => mark_for_owner(s, owner).filter(|mark| mark.tag == 0 || !names_objects(p)),
+    };
     let to = index_param(p, "to", C)?;
     let line_index = index_opt(p, "line", C)?;
     let from_at = p.get("fromAt").map(|_| point_param(p, "fromAt").ok_or_else(|| bad(C, "`fromAt` must be [x, y]"))).transpose()?;
@@ -839,32 +855,50 @@ fn connect_points(s: &mut Session, p: &Value) -> Result<Value> {
     if from_at.is_some() != to_at.is_some() {
         return Err(bad(C, "`fromAt` and `toAt` must be given together"));
     }
-    let ((line, selected), shown) = edit_tracked(s, p, C, |f, sp| {
+    let prev_at = p.get("prevAt").map(|_| point_param(p, "prevAt").ok_or_else(|| bad(C, "`prevAt` must be [x, y]"))).transpose()?;
+    let mut matched = false;
+    let mut changed_any: Option<(usize, usize)> = None;
+    let mut matched_any: Option<(usize, usize)> = None;
+    let (_first, shown) = edit_tracked(s, p, C, |f, sp| {
         // The tool names its endpoints in document coordinates too, since each gradient a point
         // was added to can have it at another index: find the points of this gradient there,
-        // preferring the given index when points share the place.
+        // preferring the given index when points share the place. A gradient that lacks one of
+        // the two points is left as it is; an error is returned only when no gradient has both.
         let (from, to) = match (from_at, to_at) {
             (Some(from_at), Some(to_at)) => {
-                let from = point_near(f, from_at, sp.to_paint, Some(from))
-                    .ok_or_else(|| format!("no point of the gradient at ({}, {})", from_at.x, from_at.y))?;
-                let to =
-                    point_near(f, to_at, sp.to_paint, Some(to)).ok_or_else(|| format!("no point of the gradient at ({}, {})", to_at.x, to_at.y))?;
+                let Some(from) = point_near(f, from_at, sp.to_paint, from_param) else {
+                    return Ok((0, 0));
+                };
+                let Some(to) = point_near(f, to_at, sp.to_paint, Some(to)) else {
+                    return Ok((0, 0));
+                };
                 (from, to)
             }
             _ => {
-                check_index(f, from)?;
+                let from = from_mark.ok_or_else(|| "missing `from` (or select a point)".to_string())?.in_paint(f)?;
                 check_index(f, to)?;
                 (from, to)
             }
         };
+        matched = true;
         if let Some(l) = line_index
             && l >= f.lines.len()
         {
             return Err(format!("no line {l} (the gradient has {})", f.lines.len()));
         }
-        let line = f.connect_on(from, to, line_index).ok_or_else(|| "a line can't run from a point to itself".to_string())?;
+        let before = f.lines.clone();
+        let line_idx = line_index.or_else(|| prev_at.and_then(|pt| line_from_prev(f, from, pt, sp.to_paint)));
+        let line = f.connect_on(from, to, line_idx).ok_or_else(|| "a line can't run from a point to itself".to_string())?;
+        matched_any.get_or_insert((line, to));
+        if f.lines != before {
+            changed_any.get_or_insert((line, to));
+        }
         Ok((line, to))
     })?;
+    if !matched {
+        return Err(bad(C, "no edited gradient has both `fromAt` and `toAt`"));
+    }
+    let (line, selected) = changed_any.or(matched_any).ok_or_else(|| bad(C, "no edited gradient has both `fromAt` and `toAt`"))?;
     if shown {
         s.select_freeform_point(Some(selected), owner);
     }

@@ -5161,7 +5161,7 @@ CSS palette export skips contour swatches.
 object (coloured along the stops; `mode: "points"|"lines"` is the Draw toggle). `paint.freeform.get` lists the points
 (document coordinates), lines and the selected point; `paint.freeform.addPoint {at, color?, opacity?, spread?,
 line?, from?, fromAt?, lineIndex?}`, `setPoint {index?, …}`, `deletePoint {index?}`, `addLine {points}`,
-`connectPoints {from, to, fromAt?, toAt?, line?}`,
+`connectPoints {from?, to, fromAt?, toAt?, prevAt?, line?}`,
 `splitLine {line, segment, t?}` and `selectPoint {index|null}` edit them (`index` defaults to the selected
 point; each edit is one undo step). After adding a point to several gradients with different point counts, an
 edit without `index` takes each gradient's newly added point. An explicit numeric index keeps its literal meaning.
@@ -5170,9 +5170,11 @@ edit without `index` takes each gradient's newly added point. An explicit numeri
 another line at `from` stays as it is. `fromAt` and `toAt` give the endpoints of `connectPoints` in document
 coordinates, and must be given together: each edited gradient finds its own points there (so a type object with
 several runs, or a point added to several gradients, uses each gradient's own indices), preferring the given
-`from`/`to` index when points share the place. An error is returned when only one of them is given, when no point
-of a gradient lies at a given position, or when `line` is not a line of a gradient; a refused call changes no
-gradient and selects no point. The returned `line` is a line that changed. `addPoint` with `line: true` joins the
+`from`/`to` index when points share the place. A gradient that lacks one of the two points is left as it is; an
+error is returned when only one of them is given, when no edited gradient has both points, or when `line` is not a
+line of a gradient; a refused call changes no gradient and selects no point. `prevAt` gives the neighbor of `from`
+on the active line in document coordinates so each gradient can continue that line instead of another line at
+`from`. `from` defaults to the selected point. The returned `line` is a line that changed. `addPoint` with `line: true` joins the
 new point to `from`, or else to the selected point, on
 `lineIndex` when given, else on the line ending or starting there; without `from`, `fromAt` or a selected point,
 `line: true` is an error (a saved step recorded before this check, with no `lineIndex`, adds the point without
