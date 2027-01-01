@@ -383,12 +383,23 @@ fn form(code: Code, function: &Function) -> Option<Form> {
 }
 
 /// The names among `words` that a file can give a meaning, in their order: no member, no label in front of a
-/// `:`, and none of `bound`.
+/// `:`, and none of `bound`. The key `KEY` of `json!({KEY: 1})` is an expression and no label.
 fn free_names(words: &[String], bound: &HashSet<String>) -> Vec<String> {
     let mut free: Vec<String> = vec![];
+    // For each open bracket, whether it is the `{` of an object in a macro, which has no type in front of it.
+    let mut objects: Vec<bool> = vec![];
     for (i, word) in words.iter().enumerate() {
-        let member = i > 0 && matches!(words[i - 1].as_str(), "." | "::");
-        let label = words.get(i + 1).is_some_and(|after| after == ":");
+        let before = i.checked_sub(1).map_or("", |i| words[i].as_str());
+        match word.as_str() {
+            "(" | "[" | "{" => objects.push(word == "{" && matches!(before, "(" | "[" | "{" | "," | ":" | "!")),
+            ")" | "]" | "}" => {
+                objects.pop();
+            }
+            _ => {}
+        }
+        let member = matches!(before, "." | "::");
+        let is_key = objects.last() == Some(&true) && matches!(before, "{" | ",");
+        let label = !is_key && words.get(i + 1).is_some_and(|after| after == ":");
         if is_name(word) && !member && !label && !bound.contains(word) && !PRIMITIVES.contains(&word.as_str()) && !free.contains(word) {
             free.push(word.clone());
         }
@@ -954,6 +965,16 @@ mod tests {
         let field = |src: &str| src.replace("= 100;", "= Page { width: 10 }.width;");
         let unrelated = format!("{}\nfn width() {{}}\n", field(&copy));
         assert_eq!(notes(CALLS, &field(shared), UNIT, &unrelated).len(), 1, "a field with the name of a function");
+        for (object, is_key) in [
+            ("json!({KEY: 1, \"visible\": true, \"count\": 3})", true),
+            ("json!({\"visible\": true, \"all\": [{\"count\": 3}, {KEY: 1}]})", true),
+            ("json!({\"visible\": true, \"count\": {\"each\": 3, KEY: 1}})", true),
+            ("json!({\"visible\": true, \"page\": Page { KEY: 1, size: 3 }})", false),
+        ] {
+            let keyed = format!("const KEY: &str = \"left\";\n\npub fn keyed() -> Value {{\n    {object}\n}}\n");
+            assert_eq!(notes(CALLS, &keyed, UNIT, &keyed).len(), 1, "{object}");
+            assert_eq!(notes(CALLS, &keyed, UNIT, &keyed.replace("left", "right")).len(), usize::from(!is_key), "{object}, and another key");
+        }
         assert_eq!(notes(CALLS, shared, UNIT, &copy.replace("const SIZE: u32 = 100;", "use super::SIZE;")), [""; 0], "a size from elsewhere");
         let import = |path: &str| shared.replace("const SIZE: u32 = 100;", &format!("use {path};"));
         for (ours, theirs, same) in [
