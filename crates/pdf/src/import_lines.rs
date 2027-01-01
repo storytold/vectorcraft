@@ -1046,7 +1046,7 @@ fn block(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>, knocked_out: &
 /// How far a line's characters' tracking may stray (thousandths of an em) and still be one
 /// value: placing each glyph where the file put it (#722) tracks characters a little apart where
 /// the file's widths are rounded, or it moved a glyph a hair (`TJ`).
-const EVEN_TRACKING: f64 = 10.0;
+pub(crate) const EVEN_TRACKING: f64 = 10.0;
 
 /// How far the tracking of a wrapped line's spaces may stray (thousandths of an em, a fiftieth of
 /// an em) and still be one value: each space the file draws beside a wider gap is tracked apart.

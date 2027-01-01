@@ -2,7 +2,8 @@
 //! point text object of their Unicode text, a run per font, size and paint (a gap wider than a
 //! fifth of the smaller size beside it reads as a space; a glyph the file raised or lowered off the
 //! baseline, text rise, is baseline shift). Each glyph stays where the file drew it: the kerning
-//! and tracking the type takes put it there (#722). Fonts are named from the file's base font name (its
+//! and tracking the type takes put it there (#722). Where the font would join letters that the file draws
+//! with a glyph each, ligatures are off ([`letters_apart`]). Fonts are named from the file's base font name (its
 //! subset prefix dropped, the family matched against the fonts available); a font that isn't
 //! available keeps its name. Where the file carries that font, its glyphs make a font kept with the
 //! document ([`crate::import_fonts`]) that draws the type as the file did until its text is
@@ -22,10 +23,11 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::{
     CharStyle, Dash, FileFont, FileFonts, LineCap, LineJoin, Node, NodeId, NodeKind, OrientedBox, ParaDirection, TextKind, TextObject, TextRun,
 };
-use vectorcraft_text::TextLayout;
+use vectorcraft_text::{FontMatch, PositionedGlyph, TextLayout, ligatures_suppressed_by};
 
 use crate::import_fonts::FileProgram;
 use crate::import_forms::{DrawnForm, set_forms, unchecked_forms};
+use crate::import_lines::EVEN_TRACKING;
 use crate::import_reach::GlyphInk;
 use crate::import_syllables;
 
@@ -2994,7 +2996,7 @@ impl TextLine {
         gaps.sort_by_key(|&(b, _)| b);
         let after_spaces = Self::after_first_spaces(&self.slots, &self.baseline, self.at, &t);
         let order = if self.upright.is_none() {
-            to_logical(&mut t, &self.authored, self.file_font.then_some(&mut self.slots), &self.file_glyph_text)
+            line_to_logical(&mut t, &self.authored, &mut self.slots, self.file_font, &self.file_glyph_text)
         } else {
             None
         };
@@ -3336,30 +3338,49 @@ fn undrawn_end(t: &TextObject, end: usize, visible: usize) -> usize {
 /// line whose syllables are put in reading order); else tracking that makes the line as long as in
 /// the file (the PDF placed each glyph, the layout sets them by their advances), spread over the
 /// gaps between characters or shaped vertical clusters. A column that this doesn't draw as the file does
-/// gets spacing of its own where it needs some ([`place_in_column`]). Its bounds are laid out too.
+/// gets spacing of its own where it needs some ([`place_in_column`]). Its ligatures are the file's too:
+/// those of a font kept with the document ([`drawn_ligatures`]), and in horizontal type none of an installed
+/// font where the file draws each letter with a glyph of its own ([`letters_apart`]). Its bounds are laid
+/// out too.
 fn space_line(t: &mut TextObject, s: &Spacing) {
     let db = vectorcraft_text::FontDb::global();
     t.runs = s.runs.clone();
     let on_path = !matches!(t.kind, TextKind::Point);
     // Measured as point type: type on a path stops at the path's end, which tracking moves.
     let point = |t: &TextObject| TextObject { kind: TextKind::Point, ..t.clone() };
+    let glyphs = s.glyph_characters();
     // The glyphs also follow reordered text, even when its spacing is measured for the whole line.
     if t.file_fonts.is_some()
-        && let Some(runs) = drawn_ligatures(&point(t), &s.glyph_characters())
+        && let Some(runs) = drawn_ligatures(&point(t), &glyphs)
     {
         t.runs = runs;
+    }
+    let mut laid = vectorcraft_text::layout(db, &point(t));
+    let mut apart = None;
+    if !t.vertical
+        && let Some((runs, unjoined, letters)) = letters_apart(t, &glyphs, &laid)
+    {
+        t.runs = runs;
+        laid = unjoined;
+        apart = Some(letters);
     }
     let place = |along: &Vec<f64>| {
-        if s.syllables.is_some() { place_syllables(&point(t), s, along) } else { place_each(&point(t), &s.slots, along, s.slant, s.size) }
+        if s.syllables.is_some() {
+            place_syllables(&point(t), s, along, &laid)
+        } else {
+            place_each(&point(t), &s.slots, along, s.slant, s.size, &laid)
+        }
     };
     if !t.vertical
-        && let Some((runs, laid)) = s.along.as_ref().and_then(place)
+        && let Some((runs, placed)) = s.along.as_ref().and_then(place)
     {
-        t.runs = runs;
-        t.cached_bounds = Some(if on_path { vectorcraft_text::layout(db, t).bounds } else { laid.bounds });
+        t.runs = match apart {
+            Some(apart) => apart.left_to_tracking(runs),
+            None => runs,
+        };
+        t.cached_bounds = Some(if on_path { vectorcraft_text::layout(db, t).bounds } else { placed.bounds });
         return;
     }
-    let laid = vectorcraft_text::layout(db, &point(t));
     if t.vertical
         && t.file_fonts.is_some()
         && let Some((runs, placed)) = place_vertical_file_glyphs(t, s, &laid)
@@ -3394,6 +3415,9 @@ fn space_line(t: &mut TextObject, s: &Spacing) {
         spaced = Some(vectorcraft_text::layout(db, t));
     }
     t.cached_bounds = Some(spaced.unwrap_or(laid).bounds);
+    if let Some(apart) = apart {
+        t.runs = apart.left_to_tracking(std::mem::take(&mut t.runs));
+    }
 }
 
 /// The runs of column `t` that draw its glyphs where the file does, with spacing of its own after some of
@@ -3413,7 +3437,7 @@ fn place_in_column(t: &TextObject, s: &Spacing, laid: &TextLayout, spaced: &Text
     if s.slots.iter().zip(pens(spaced, &chars)).all(in_place) {
         return None;
     }
-    place_syllables(&unspaced, s, &along)
+    place_syllables(&unspaced, s, &along, laid)
 }
 
 /// Where the pen has to be for each glyph that the file placed in column `t`, down the column from where it
@@ -3447,10 +3471,9 @@ fn column_pens(t: &TextObject, s: &Spacing, laid: &TextLayout, chars: &[usize]) 
 }
 
 /// The runs of type `t` that put each shaped cluster with a slot at its first character where the file
-/// did, `along` the line or down the column, and their layout. The characters of a cluster share one
-/// tracking, so the cluster stays whole. `None` when the clusters can't be placed so.
-fn place_syllables(t: &TextObject, s: &Spacing, along: &[f64]) -> Option<(Vec<TextRun>, TextLayout)> {
-    let db = vectorcraft_text::FontDb::global();
+/// did, `along` the line or down the column, and their layout. `laid` is the layout of `t`. The characters
+/// of a cluster share one tracking, so the cluster stays whole. `None` when the clusters can't be placed so.
+fn place_syllables(t: &TextObject, s: &Spacing, along: &[f64], laid: &TextLayout) -> Option<(Vec<TextRun>, TextLayout)> {
     let chars: Vec<usize> = t.plain_text().char_indices().map(|(byte, _)| byte).collect();
     if chars.len() != s.slots.len() {
         return None;
@@ -3458,7 +3481,7 @@ fn place_syllables(t: &TextObject, s: &Spacing, along: &[f64]) -> Option<(Vec<Te
     let shifts: Vec<f64> = t.runs.iter().flat_map(|r| r.text.chars().map(|_| r.style.baseline_shift)).collect();
     // Each cluster's characters, advance, and place along the line if it has one.
     let mut clusters: Vec<(std::ops::Range<usize>, f64, Option<f64>)> = vec![];
-    for glyphs in vectorcraft_text::layout(db, t).glyphs.chunk_by(|a, b| a.byte == b.byte) {
+    for glyphs in laid.glyphs.chunk_by(|a, b| a.byte == b.byte) {
         let first = glyphs.first()?;
         let start = chars.binary_search(&first.byte).ok()?;
         let end = chars.partition_point(|&byte| byte < first.byte + first.len);
@@ -3488,7 +3511,7 @@ fn place_syllables(t: &TextObject, s: &Spacing, along: &[f64]) -> Option<(Vec<Te
         pen += advance + line;
     }
     let probe = TextObject { runs: restyled(t, None, &own), ..t.clone() };
-    let placed = vectorcraft_text::layout(db, &probe);
+    let placed = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &probe);
     let got = pens(&placed, &chars);
     let ok = clusters.iter().all(|(cluster, _, want)| {
         want.is_none_or(|want| got.get(cluster.start).copied().flatten().is_some_and(|(pen, _)| (pen - want).abs() <= s.size * 0.02))
@@ -3710,8 +3733,8 @@ fn restyled(t: &TextObject, kern: Option<f64>, own: &[f64]) -> Vec<TextRun> {
 /// rise did). `None` when the font laid out isn't the file's (its advances differ from the file's):
 /// spacing measured against a stand-in's widths would keep the stand-in's differences once the
 /// font is installed; or when the glyphs can't be placed so (the layout joins characters the file
-/// drew apart).
-fn place_each(t: &TextObject, slots: &[Option<Slot>], along: &[f64], slant: f64, size: f64) -> Option<(Vec<TextRun>, TextLayout)> {
+/// drew apart). `auto` is the layout of `t` as it is: untracked, with the font's kerning.
+fn place_each(t: &TextObject, slots: &[Option<Slot>], along: &[f64], slant: f64, size: f64, auto: &TextLayout) -> Option<(Vec<TextRun>, TextLayout)> {
     let chars: Vec<usize> = t
         .runs
         .iter()
@@ -3778,8 +3801,6 @@ fn place_each(t: &TextObject, slots: &[Option<Slot>], along: &[f64], slant: f64,
         own.iter().all(|e| (e - line).abs() <= size * 0.002).then(|| vec![line; own.len()])
     };
     let changes = |own: &[f64]| own.windows(2).filter(|w| (w[1] - w[0]).abs() > size * 1e-4).count();
-    // The type as it is: untracked, with the font's kerning.
-    let auto = vectorcraft_text::layout(db, t);
     // Each glyph's own advance (the font's, unkerned) tells whether the layout's font is the
     // file's, whether the font kerned any of the line's pairs, and where the glyphs go unkerned
     // (the same glyphs, each on its own advance: no layout needed to tell).
@@ -3835,7 +3856,7 @@ fn place_each(t: &TextObject, slots: &[Option<Slot>], along: &[f64], slant: f64,
     let by_file =
         |pens: &[Option<(f64, f64)>]| -> Vec<Option<(f64, f64)>> { pens.iter().zip(&drift).map(|(p, d)| p.map(|(x, a)| (x + d, a))).collect() };
     // The font's kerning when the file followed it (or there is none to follow), else none.
-    let kerned_pens = pens(&auto, &chars);
+    let kerned_pens = pens(auto, &chars);
     let kerned = spacing(&by_file(&kerned_pens))?;
     let (kern, own) = match even(&kerned) {
         Some(own) => (None, own),
@@ -3922,23 +3943,159 @@ fn drawn_ligatures(t: &TextObject, glyphs: &[usize]) -> Option<Vec<TextRun>> {
     if features.iter().all(Option::is_none) {
         return None;
     }
-    let mut runs: Vec<TextRun> = vec![];
-    let mut k = 0;
-    for r in &t.runs {
-        for c in r.text.chars() {
-            let mut style = r.style.clone();
-            if let Some(tag) = features[k] {
-                style.features.push(tag.to_owned());
-            }
-            k += 1;
+    Some(with_features(&t.runs, |i, list| list.extend(features.get(i).copied().flatten().map(str::to_owned))))
+}
+
+/// `runs`, which have no inline graphics, with the OpenType features of each character as `set` changes
+/// them, given the character's index in the line. Characters alike are in one run.
+fn with_features(runs: &[TextRun], set: impl Fn(usize, &mut Vec<String>)) -> Vec<TextRun> {
+    let mut out: Vec<TextRun> = Vec::with_capacity(runs.len());
+    let chars = runs.iter().flat_map(|r| r.text.chars().map(move |c| (c, &r.style)));
+    for (i, (c, style)) in chars.enumerate() {
+        let mut style = style.clone();
+        set(i, &mut style.features);
+        match out.last_mut() {
             // A glyph chosen for a character is for one character of its run.
-            match runs.last_mut() {
-                Some(last) if last.style == style && style.glyph_alternate.is_none() => last.text.push(c),
-                _ => runs.push(TextRun { text: c.to_string(), style, inline: None }),
-            }
+            Some(last) if last.style == style && style.glyph_alternate.is_none() => last.text.push(c),
+            _ => out.push(TextRun { text: c.to_string(), style, inline: None }),
         }
     }
-    Some(runs)
+    out
+}
+
+/// The feature tag that turns a character's ligatures off.
+const NO_LIGATURES: &str = "-liga";
+
+/// The letters of a line that the file draws one by one and the line's fonts join ([`letters_apart`]).
+struct LettersApart {
+    /// The characters of each ligature that the fonts make of them.
+    joined: Vec<std::ops::Range<usize>>,
+    /// Whether each character of the line has [`NO_LIGATURES`] for that.
+    off: Vec<bool>,
+}
+
+impl LettersApart {
+    /// `runs`, the line with its spacing, without the [`NO_LIGATURES`] that these letters gave it when their
+    /// letterspacing turns every one of the ligatures off, also if it changes by [`EVEN_TRACKING`].
+    fn left_to_tracking(&self, runs: Vec<TextRun>) -> Vec<TextRun> {
+        let tracking: Vec<f64> = runs.iter().flat_map(|r| r.text.chars().map(|_| r.style.tracking)).collect();
+        let turned_off =
+            |i: usize| tracking.get(i).is_some_and(|t| ligatures_suppressed_by(t - EVEN_TRACKING) && ligatures_suppressed_by(t + EVEN_TRACKING));
+        if !self.joined.iter().all(|letters| letters.clone().any(turned_off)) {
+            return runs;
+        }
+        with_features(&runs, |i, list| {
+            if self.off.get(i) == Some(&true) {
+                list.retain(|tag| tag != NO_LIGATURES);
+            }
+        })
+    }
+}
+
+/// The characters of each cluster of `laid` that shows several letters with fewer glyphs than the file
+/// draws them with. `chars` are the characters of the line, each with its byte offset, and the glyph that
+/// starts at each of them shows `glyphs` characters. A mark counts with its letter.
+fn joined_letters(chars: &[(usize, char)], glyphs: &[usize], laid: &TextLayout) -> Vec<std::ops::Range<usize>> {
+    let at = |byte: usize| chars.partition_point(|(start, _)| *start < byte);
+    let joined = |cluster: &[PositionedGlyph]| {
+        let first = cluster.first()?;
+        let letters = at(first.byte)..at(first.byte + first.len);
+        let drawn_by = chars.get(letters.clone())?.iter().zip(glyphs.get(letters.clone())?);
+        let drawn = drawn_by.filter(|((_, c), shown)| **shown > 0 && !vectorcraft_text::is_mark(*c)).count();
+        (drawn > cluster.len()).then_some(letters)
+    };
+    laid.glyphs.chunk_by(|a, b| a.byte == b.byte).filter_map(joined).collect()
+}
+
+/// Whether each character of a line is one of several letters that one glyph of the file shows, where the
+/// glyph that starts at each of `chars` shows `glyphs` characters. The glyph of an ActualText counts as one
+/// character's there, and the letters after it have none.
+fn letters_in_ligatures(chars: &[(usize, char)], glyphs: &[usize]) -> Vec<bool> {
+    let mut shared = vec![false; chars.len()];
+    // The character that the last glyph starts at.
+    let mut start = None;
+    for (i, (&(_, c), &shown)) in chars.iter().zip(glyphs).enumerate() {
+        if shown > 0 || c.is_whitespace() {
+            start = (shown > 0).then_some(i);
+        } else if let Some(start) = start
+            && !vectorcraft_text::is_mark(c)
+        {
+            shared[start] = true;
+            shared[i] = true;
+        }
+    }
+    shared
+}
+
+/// The runs of horizontal line `t` with its ligatures turned off where the file draws each letter with a
+/// glyph of its own and the font joins them, and their layout as point type. The glyph that starts at each
+/// character shows `glyphs` characters ([`Spacing::glyph_characters`]), and `laid` is the layout of `t` as
+/// point type. In a font that draws none of the line's ligatures in the file, ligatures are off for the whole
+/// line; else for the words that have such letters, except for the letters of the ligatures drawn. `None` when
+/// no letters are to be set apart, also where the font joins them in any case, as Arabic fonts do with some.
+/// Fonts kept with the document have features of their own for this ([`drawn_ligatures`]), and the ligatures of
+/// a font that is not installed are not known.
+fn letters_apart(t: &TextObject, glyphs: &[usize], laid: &TextLayout) -> Option<(Vec<TextRun>, TextLayout, LettersApart)> {
+    let chars: Vec<(usize, char)> = t.plain_text().char_indices().collect();
+    if chars.len() != glyphs.len() || t.runs.iter().any(|r| r.inline.is_some()) {
+        return None;
+    }
+    let all = joined_letters(&chars, glyphs, laid);
+    if all.is_empty() {
+        return None;
+    }
+    let db = vectorcraft_text::FontDb::global();
+    let installed = |(family, style): (&str, &str)| {
+        let kept = t.file_fonts.as_ref().is_some_and(|kept| kept.fonts.iter().any(|font| font.family == family && font.style == style));
+        !kept && db.resolve(family, style).is_some_and(|(_, found)| found != FontMatch::Missing)
+    };
+    // The font of each character, and whether it already has its ligatures off.
+    let fonts: Vec<((&str, &str), bool)> = t
+        .runs
+        .iter()
+        .flat_map(|r| {
+            let font = (r.style.font_family.as_str(), r.style.font_style.as_str());
+            let already = r.style.features.iter().any(|tag| tag == NO_LIGATURES);
+            r.text.chars().map(move |_| (font, already))
+        })
+        .collect();
+    // The fonts that join such letters: whether each is an installed one.
+    let mut joining: HashMap<(&str, &str), bool> = HashMap::new();
+    let mut in_word = vec![false; chars.len()];
+    let mut joined = vec![];
+    for letters in &all {
+        let font = fonts.get(letters.start)?.0;
+        if *joining.entry(font).or_insert_with(|| installed(font)) {
+            in_word.get_mut(letters.clone())?.fill(true);
+            joined.push(letters.clone());
+        }
+    }
+    // From the letters to the words they are in.
+    let mut start = 0;
+    for word in chars.chunk_by(|(_, a), (_, b)| a.is_whitespace() == b.is_whitespace()) {
+        let word = in_word.get_mut(start..start + word.len())?;
+        start += word.len();
+        let joins = word.contains(&true);
+        word.fill(joins);
+    }
+    let shared = letters_in_ligatures(&chars, glyphs);
+    let ligated: HashSet<(&str, &str)> = fonts.iter().zip(&shared).filter(|(_, shared)| **shared).map(|((font, _), _)| *font).collect();
+    let off: Vec<bool> = fonts
+        .iter()
+        .enumerate()
+        .map(|(i, (font, already))| !already && !shared[i] && joining.get(font) == Some(&true) && (in_word[i] || !ligated.contains(font)))
+        .collect();
+    if !off.contains(&true) {
+        return None;
+    }
+    let runs = with_features(&t.runs, |i, list| {
+        if off.get(i) == Some(&true) {
+            list.insert(0, NO_LIGATURES.to_owned());
+        }
+    });
+    let apart = TextObject { runs, kind: TextKind::Point, ..t.clone() };
+    let placed = vectorcraft_text::layout(db, &apart);
+    (joined_letters(&chars, glyphs, &placed).len() < all.len()).then_some((apart.runs, placed, LettersApart { joined, off }))
 }
 
 /// `own` (each character's spacing, points, measured from the file's widths) kept on course: laid
@@ -4271,6 +4428,46 @@ fn ordered_units(chars: &[(char, usize)], authored: &[bool]) -> Vec<std::ops::Ra
     units
 }
 
+/// Puts the text of line `t` in logical order ([`to_logical`]), and its `slots` with it. In a `file_font` the
+/// characters of each glyph stay as the font's map gives them.
+fn line_to_logical(
+    t: &mut TextObject,
+    authored: &[bool],
+    slots: &mut Vec<Option<Slot>>,
+    file_font: bool,
+    file_glyph_text: &HashMap<usize, String>,
+) -> Option<Vec<usize>> {
+    if file_font {
+        return to_logical(t, authored, Some(slots), file_glyph_text);
+    }
+    let order = to_logical(t, authored, None, file_glyph_text)?;
+    if order.len() == slots.len() {
+        *slots = slots_in_order(slots, &order);
+    }
+    Some(order)
+}
+
+/// The `slots` of a line's characters in the `order` they are read in, which has for each character the index
+/// it had as drawn. The slot of a glyph is at the character of it that is read first.
+fn slots_in_order(slots: &[Option<Slot>], order: &[usize]) -> Vec<Option<Slot>> {
+    let mut read_at = vec![usize::MAX; slots.len()];
+    for (read, &drawn) in order.iter().enumerate() {
+        if let Some(at) = read_at.get_mut(drawn) {
+            *at = read;
+        }
+    }
+    let mut ordered = vec![None; slots.len()];
+    for (drawn, slot) in slots.iter().enumerate() {
+        if let Some(slot) = slot
+            && let Some(first) = read_at.iter().skip(drawn).take(slot.characters).min()
+            && let Some(place) = ordered.get_mut(*first)
+        {
+            *place = Some(*slot);
+        }
+    }
+    ordered
+}
+
 /// Hebrew or Arabic comes from a PDF in visual order (each glyph where it is drawn): put `t`'s text
 /// back in logical order, with the paragraph direction that shows it as drawn and its brackets as they are
 /// typed. The replacement text of an ActualText span is `authored`: it moves whole. A bracket without a
@@ -4459,6 +4656,40 @@ mod tests {
         assert_eq!(text.plain_text(), "Aא1");
         assert_eq!(slots[1].map(|slot| (slot.glyph, slot.characters)), Some((1, 2)));
         assert!(slots[2].is_none());
+    }
+
+    /// The slot of a glyph with two letters is at the letter that is read first, whichever side they are read from.
+    #[test]
+    fn a_ligature_has_its_slot_at_the_letter_read_first() {
+        let slot = |glyph, characters| Some(Slot { glyph, advance: None, characters });
+        let drawn = [slot(0, 1), slot(1, 2), None, slot(2, 1)];
+        for (order, want) in [
+            ([0, 1, 2, 3], [Some(0), Some(1), None, Some(2)]),
+            ([3, 1, 2, 0], [Some(2), Some(1), None, Some(0)]),
+            ([3, 2, 1, 0], [Some(2), Some(1), None, Some(0)]),
+        ] {
+            let read: Vec<Option<usize>> = slots_in_order(&drawn, &order).iter().map(|slot| slot.map(|slot| slot.glyph)).collect();
+            assert_eq!(read, want, "{order:?}");
+        }
+    }
+
+    /// In a line that is read from the right, the letters that the file draws one by one stay apart and the
+    /// ligature that it draws stays whole, each at its place in reading order.
+    #[test]
+    fn letters_drawn_one_by_one_stay_apart_in_a_right_to_left_line() {
+        let style = CharStyle { font_family: "Source Serif 4".into(), ..CharStyle::default() };
+        // From the left: one glyph for each character, except for "fi", which is one glyph.
+        let mut line = TextObject::point(Point::ORIGIN, "office fit לודג םלוע םולש", style);
+        let mut slots = drawn(&line).slots;
+        let ligature = "office ".len();
+        slots[ligature] = Some(Slot { glyph: ligature, advance: None, characters: 2 });
+        slots[ligature + 1] = None;
+        line_to_logical(&mut line, &[false; 25], &mut slots, false, &HashMap::new()).expect("the line has right-to-left letters");
+        assert_eq!(line.plain_text(), "שלום עולם גדול office fit");
+        let spacing = Spacing { slots, ..drawn(&line) };
+        space_line(&mut line, &spacing);
+        let runs: Vec<(&str, String)> = line.runs.iter().map(|run| (run.text.as_str(), run.style.features.join(" "))).collect();
+        assert_eq!(runs, [("שלום עולם גדול ", String::new()), ("office", "-liga".into()), (" fit", String::new())]);
     }
 
     /// A glyph of two bars that cross is outlined by the bars, by their merged outline and by that

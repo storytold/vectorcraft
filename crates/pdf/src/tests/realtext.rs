@@ -732,6 +732,98 @@ fn opentype_forms_come_back_with_their_features() {
     }
 }
 
+/// Type at 24 pt in `family`, each of `runs` a text with its OpenType features.
+fn featured_type(family: &str, tracking: f64, runs: &[(&str, &str)]) -> TextObject {
+    let set = |features: &str| CharStyle {
+        font_family: family.into(),
+        tracking,
+        features: features.split_whitespace().map(str::to_string).collect(),
+        ..style(24.0)
+    };
+    let mut t = TextObject::point(Point::new(20.0, 80.0), "", set(""));
+    t.runs = runs.iter().map(|(text, features)| TextRun::new(*text, set(features))).collect();
+    t
+}
+
+/// Type with its standard ligatures turned off opens with them off and each letter where it was. The feature is
+/// on the whole line, or only on the words that need it where the file draws a ligature of the font in the line.
+#[test]
+fn letters_drawn_one_by_one_open_with_their_ligatures_off() {
+    const SANS: &str = "Source Sans 3";
+    const SERIF: &str = "Source Serif 4";
+    type Row = (&'static str, f64, &'static [(&'static str, &'static str)]);
+    let rows: [Row; _] = [
+        (SANS, 0.0, &[("office", "-liga")]),
+        (SERIF, 0.0, &[("office", "-liga")]),
+        (SERIF, 30.0, &[("office", "-liga")]),
+        (SERIF, 0.0, &[("An office is fit", "-liga")]),
+        (SERIF, 0.0, &[("office", "-liga"), (" fit", "")]),
+        (SERIF, 0.0, &[("fit a ", ""), ("stiff", "-liga"), (" one", "")]),
+        // A ligature and letters that the font would join in one word.
+        (SERIF, 0.0, &[("fi", ""), ("toffice", "-liga")]),
+        (SANS, 0.0, &[("office ", "-liga"), ("1984", "-liga onum")]),
+    ];
+    for (family, tracking, runs) in rows {
+        let what = format!("{runs:?} in {family}, tracked {tracking}");
+        let text: String = runs.iter().map(|(text, _)| *text).collect();
+        let d = doc(vec![featured_type(family, tracking, runs)]);
+        let joined = doc(vec![featured_type(family, tracking, &[(text.as_str(), "")])]);
+        assert!(drawn_glyphs(&joined).len() < drawn_glyphs(&d).len(), "{what}: the font joins letters of it");
+        let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+        assert_eq!(texts(&back), [text]);
+        let found = featured(&back);
+        let found: Vec<(&str, &str)> = found.iter().map(|(text, features)| (text.as_str(), features.as_str())).collect();
+        assert_eq!(found, runs, "{what}");
+        assert_same_glyphs(&d, &back, &what);
+    }
+}
+
+/// Letterspaced type has no ligatures, and it opens with its letterspacing alone. Only close to the smallest
+/// letterspacing that turns them off does the feature come with it.
+#[test]
+fn letterspaced_type_opens_without_a_feature_for_its_ligatures() {
+    for (tracking, features) in [(-60.0, ""), (60.0, "-liga"), (100.0, "")] {
+        let what = format!("tracked {tracking}");
+        let d = doc(vec![featured_type("Source Serif 4", tracking, &[("office", "")])]);
+        assert_eq!(drawn_glyphs(&d).len(), "office".len(), "{what}: a glyph for each letter");
+        let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+        assert_eq!(featured(&back), [("office".to_string(), features.to_string())], "{what}");
+        assert_same_glyphs(&d, &back, &what);
+    }
+}
+
+#[test]
+fn letters_drawn_one_by_one_on_a_path_open_with_their_ligatures_off() {
+    let text = "an office on a hill";
+    let kind = TextKind::OnPath { path: arc(), start: 0.0, end: None };
+    let d = doc(vec![TextObject { kind, xf: Affine::IDENTITY, ..featured_type("Source Serif 4", 0.0, &[(text, "-liga")]) }]);
+    assert_eq!(drawn_glyphs(&d).len(), text.len(), "a glyph for each character");
+    let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+    let mut on_path = vec![];
+    back.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            on_path.push(matches!(t.kind, TextKind::OnPath { .. }));
+        }
+    });
+    assert_eq!(on_path, [true]);
+    assert_eq!(featured(&back), [(text.to_string(), "-liga".to_string())]);
+    assert_glyphs_near(&drawn_glyphs(&back), &drawn_glyphs(&d), 0.5, text);
+}
+
+/// Type in a font that is not installed opens without the feature, also where the font that is shown in its
+/// place joins letters.
+#[test]
+fn letters_of_a_font_that_is_not_installed_open_without_a_ligature_feature() {
+    let shown = FontDb::global().face(FALLBACK_FAMILY, "Regular").unwrap();
+    // The letters are as wide as those of the font shown, so the line needs no letterspacing.
+    let widths: Vec<String> = ('c'..='o').map(|c| (shown.advance(shown.glyph_for(c)) * 1000.0 / shown.units_per_em()).to_string()).collect();
+    let widths = widths.join(" ");
+    let font = format!("<< /Type /Font /Subtype /Type1 /BaseFont /Vctestmissing-Regular /FirstChar 99 /LastChar 111 /Widths [{widths}] >>");
+    let back = import_as(&super::actual_text::custom_pdf("(office) Tj", font.as_bytes(), "", &[]), TextAs::Text);
+    assert!(drawn_glyphs(&back).len() < "office".len(), "the font shown joins letters");
+    assert_eq!(featured(&back), [("office".to_string(), String::new())]);
+}
+
 /// A discretionary ligature and the glyphs around it keep their positions when the ligature
 /// has its own tracking.
 #[test]
