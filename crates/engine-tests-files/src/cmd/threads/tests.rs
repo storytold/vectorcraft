@@ -385,6 +385,38 @@ fn type_on_a_path_threads_with_area_type() {
     assert_eq!(threads(&s), [[a, on_path, b]]);
 }
 
+/// The paragraph break added to type on a path when the middle frame leaves stays with it.
+#[test]
+fn a_paragraph_after_type_on_a_path_keeps_its_start_when_the_middle_frame_leaves() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let a = type_on_a_line(&mut s);
+    let story = "word word word word word word\nThree";
+    s.execute("text.editRange", &json!({"id": a, "start": 0, "end": 0, "insert": story})).unwrap();
+    let [b, c] = [(10, 20), (200, 100)].map(|(x, height)| {
+        new_id(s.execute("text.create", &json!({"x": x, "y": 10, "text": "", "area": {"width": 150, "height": height}})).unwrap())
+    });
+    s.execute("text.thread.add", &json!({"from": a, "to": b})).unwrap();
+    s.execute("text.thread.add", &json!({"from": b, "to": c})).unwrap();
+    let frames = [a, b, c];
+    s.execute("text.setFormat", &json!({"ids": frames, "list": "number"})).unwrap();
+    let before = frames.map(|id| text(&s, id));
+    let markers = marker_texts(&s, c);
+    assert!(!before[0].contains('\n'));
+    assert!(before[1].ends_with('\n'));
+    assert_eq!(before[2], "Three");
+    assert_eq!(markers, ["2."]);
+
+    s.execute("type.convertToPointType", &json!({"ids": [b]})).unwrap();
+    assert_eq!(threads(&s), [[a, c]]);
+    assert_eq!(text(&s, a), format!("{}\n", before[0]));
+    assert_eq!(text(&s, c), before[2]);
+    assert_eq!(marker_texts(&s, c), markers);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(frames.map(|id| text(&s, id)), before);
+}
+
 /// Type on a path released from its thread gives its text back to the frame before it.
 #[test]
 fn type_on_a_path_is_released_from_its_thread() {

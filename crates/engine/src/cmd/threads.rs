@@ -761,7 +761,7 @@ fn end_paragraph(t: &mut TextObject, next: ParaStyle) {
 /// The frames `story` of the thread `was`, in its order, are a story of their own from now on, each with the
 /// text it holds and still with the state it had in the thread: gives their paragraphs the attributes, and
 /// the breaks between them, that keep the look they have there ([`StoryEnd::pass`]), for [`reflow`] to count
-/// the story anew.
+/// the story anew. `was` may start with the frame that comes right before `story` in the thread.
 fn keep_look(d: &mut Document, was: &[NodeId], story: &[NodeId]) {
     let mut end = StoryEnd::default();
     let mut rest = was.iter();
@@ -1668,8 +1668,12 @@ pub(crate) fn set_threads(d: &mut Document, threads: &[Vec<NodeId>]) -> std::res
     let places: std::collections::HashMap<NodeId, (usize, usize)> =
         changed.iter().enumerate().flat_map(|(i, t)| t.iter().enumerate().map(move |(at, id)| (*id, (i, at)))).collect();
     let in_order = |w: &[NodeId]| matches!((places.get(&w[0]), places.get(&w[1])), (Some(a), Some(b)) if a.0 == b.0 && a.1 < b.1);
-    let thread_of = |t: &[NodeId]| changed.get(places.get(t.first()?)?.0);
-    let parts: Vec<(&Vec<NodeId>, Vec<NodeId>)> =
+    // The old thread from the frame before the part, or from its first frame if it starts the thread.
+    let thread_of = |t: &[NodeId]| {
+        let &(i, at) = places.get(t.first()?)?;
+        changed.get(i)?.get(at.saturating_sub(1)..)
+    };
+    let parts: Vec<(&[NodeId], Vec<NodeId>)> =
         d.text_threads.iter().filter(|t| t.windows(2).all(in_order)).filter_map(|t| Some((thread_of(t)?, t.clone()))).collect();
     for (was, part) in &parts {
         keep_look(d, was, part);

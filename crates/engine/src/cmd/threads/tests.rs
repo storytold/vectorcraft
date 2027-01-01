@@ -1055,9 +1055,13 @@ fn numbers_count_on_from_a_frame_that_the_same_patch_edits() {
 /// A frame that starts its own paragraph keeps it when the frame between it and an open paragraph leaves.
 #[test]
 fn a_frame_that_starts_a_paragraph_keeps_its_break_when_the_middle_frame_leaves() {
-    for (words, continues) in [(20, false), (24, true)] {
+    for (words, forced, continues) in [(20, false, false), (20, true, false), (24, false, true)] {
         // The first paragraph takes one line. The second takes five or six lines of four words each.
-        let story = format!("First\n{}\nThird\nFourth", vec!["word"; words].join(" "));
+        let mut second = vec!["word"; words].join(" ");
+        if forced {
+            second.replace_range(59..60, "\u{2028}");
+        }
+        let story = format!("First\n{second}\nThird\nFourth");
         let (mut s, frames @ [a, b, c]) = three_frames(&story, 200.0);
         s.execute("text.setFormat", &json!({"ids": frames, "list": "number"})).unwrap();
         if !continues {
@@ -1068,6 +1072,7 @@ fn a_frame_that_starts_a_paragraph_keeps_its_break_when_the_middle_frame_leaves(
         let lines = frames.map(|id| drawn_lines(&s, id));
         assert_eq!(lines.each_ref().map(Vec::len), [4, 2, if continues { 3 } else { 2 }]);
         assert!(!before[0].ends_with('\n'));
+        assert_eq!(before[0].ends_with('\u{2028}'), forced);
         assert_eq!(before[1].ends_with('\n'), !continues);
         assert!(type_object(&s, b).first_para_continues);
         assert_eq!(type_object(&s, c).first_para_continues, continues);
@@ -1086,19 +1091,21 @@ fn a_frame_that_starts_a_paragraph_keeps_its_break_when_the_middle_frame_leaves(
             s.execute("select.set", &json!({"ids": [b]})).unwrap();
             let params = if command == "document.patch" { based(&mut s, json!({"threads": [[b]]})) } else { json!({}) };
             s.execute(command, &params).unwrap();
-            assert_eq!(threads(&s), [[a, c]], "{command}, continues {continues}");
-            assert_eq!(text(&s, a), a_text, "{command}, continues {continues}");
+            let case = format!("{command}, forced {forced}, continues {continues}");
+            assert_eq!(threads(&s), [[a, c]], "{case}");
+            assert_eq!(text(&s, a), a_text, "{case}");
+            assert_eq!(drawn_lines(&s, a), lines[0], "{case}");
             if !continues {
-                assert_eq!(text(&s, c), before[2], "{command}");
-                assert_eq!(marker_texts(&s, c), markers[2], "{command}");
-                assert_eq!(drawn_lines(&s, c), lines[2], "{command}");
-                assert_eq!(styles(&s), c_styles, "{command}");
-                assert!(!type_object(&s, c).first_para_continues, "{command}");
+                assert_eq!(text(&s, c), before[2], "{case}");
+                assert_eq!(marker_texts(&s, c), markers[2], "{case}");
+                assert_eq!(drawn_lines(&s, c), lines[2], "{case}");
+                assert_eq!(styles(&s), c_styles, "{case}");
+                assert!(!type_object(&s, c).first_para_continues, "{case}");
             }
             s.execute("edit.undo", &json!({})).unwrap();
-            assert_eq!(threads(&s), [frames], "{command}, undo");
-            assert_eq!(frames.map(|id| text(&s, id)), before, "{command}, undo");
-            assert_eq!(frames.map(|id| marker_texts(&s, id)), markers, "{command}, undo");
+            assert_eq!(threads(&s), [frames], "{case}, undo");
+            assert_eq!(frames.map(|id| text(&s, id)), before, "{case}, undo");
+            assert_eq!(frames.map(|id| marker_texts(&s, id)), markers, "{case}, undo");
         }
     }
 }
