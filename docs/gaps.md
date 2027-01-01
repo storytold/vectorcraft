@@ -1196,7 +1196,8 @@ darker one (Reverse Traps: the other way, but not a rich black), with Thickness,
 Traps with Process Color, and in the effect Precision and Remove Redundant Points. The panel's Trap is one undo
 step and groups the traps above the topmost selected object, or inside the clip group or see-through group that holds
 the art they trap. Effect › Pathfinder is complete (13/13); the Live
-vector effects missing list names only Trap's freeform and contour gradients. Gradient and pattern fills trap too, by
+vector effects missing list names only Trap's freeform and contour gradients. Gradient and pattern fills trap too, and
+a trap has the opacity of the shape it spreads from, by
 VectorCraft's own rules (`docs/mcp.md`). Left: freeform and contour gradients don't trap, and
 the defaults (0.25 pt, 100%, 40%) are VectorCraft's own, the pages give none. Tests:
 `crates/engine-tests-files/src/tests/trap.rs`, `crates/effects/src/trap.rs`, craft-libs' `crates/pathops/src/trap.rs`.
