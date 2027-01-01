@@ -31,14 +31,21 @@ pub(super) struct InkSet(Vec<u64>);
 
 const WORD_BITS: usize = u64::BITS as usize;
 
-impl InkSet {
-    /// The set of ink `at` alone.
-    fn only(at: usize) -> Self {
-        let mut words = vec![0; at / WORD_BITS];
-        words.push(1 << (at % WORD_BITS));
+impl FromIterator<usize> for InkSet {
+    fn from_iter<I: IntoIterator<Item = usize>>(inks: I) -> Self {
+        let mut words = vec![];
+        for at in inks {
+            let word = at / WORD_BITS;
+            if words.len() <= word {
+                words.resize(word + 1, 0);
+            }
+            words[word] |= 1 << (at % WORD_BITS);
+        }
         Self(words)
     }
+}
 
+impl InkSet {
     /// Whether ink `at` is in the set.
     fn has(&self, at: usize) -> bool {
         self.0.get(at / WORD_BITS).is_some_and(|word| (word >> (at % WORD_BITS)) & 1 == 1)
@@ -115,18 +122,21 @@ impl SpotInks {
 
     /// The ink of swatch `name`, when it has a plate of its own.
     fn ink(&mut self, doc: &Document, name: &str) -> InkSet {
+        self.place(doc, name).into_iter().collect()
+    }
+
+    /// The place of the ink of swatch `name` among the inks found, when it has a plate of its own.
+    fn place(&mut self, doc: &Document, name: &str) -> Option<usize> {
         if !self.document(doc).contains(name) {
-            return InkSet::default();
+            return None;
         }
-        let at = if let Some(&at) = self.indices.get(name) {
-            at
-        } else {
-            let at = self.names.len();
-            self.names.push(name.to_owned());
-            self.indices.insert(name.to_owned(), at);
-            at
-        };
-        InkSet::only(at)
+        if let Some(&at) = self.indices.get(name) {
+            return Some(at);
+        }
+        let at = self.names.len();
+        self.names.push(name.to_owned());
+        self.indices.insert(name.to_owned(), at);
+        Some(at)
     }
 
     /// Every spot ink of `doc`: Registration prints them all, and art past the limits can.
@@ -135,7 +145,7 @@ impl SpotInks {
             return inks.clone();
         }
         let names = self.document(doc).clone();
-        let inks = names.iter().fold(InkSet::default(), |inks, name| inks | self.ink(doc, name));
+        let inks: InkSet = names.iter().filter_map(|name| self.place(doc, name)).collect();
         self.all = Some(inks.clone());
         inks
     }

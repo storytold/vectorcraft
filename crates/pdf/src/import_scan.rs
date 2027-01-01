@@ -170,8 +170,10 @@ impl Ocgs {
             }
         }
         let locked: HashSet<_> = refs(&config, b"Locked").into_iter().collect();
-        for id in all.into_iter().take(MAX_GROUPS) {
-            if let Some(d) = xref.get::<Dict<'_>>(id) {
+        for id in all {
+            if !o.index.contains_key(&id)
+                && let Some(d) = xref.get::<Dict<'_>>(id)
+            {
                 o.add(id, &d, locked.contains(&id));
             }
         }
@@ -314,6 +316,8 @@ impl Ocgs {
             let known = self.shared.get(&(on, print)).copied();
             let layer = known.unwrap_or_else(|| self.push(String::new(), on, print, false));
             self.shared.insert((on, print), layer);
+            // The layer order doesn't nest it: it can list the groups under different ones.
+            self.placed.insert(layer);
             Some(layer)
         };
         self.index.insert(id, layer);
@@ -376,10 +380,15 @@ impl Ocgs {
         }
     }
 
-    /// The index of group `id` if it is noted and on.
+    /// The index of group `id` if it is noted and on, and has a layer.
     fn noted_on(&self, id: ObjectIdentifier) -> Option<usize> {
         let g = (*self.index.get(&id)?)?;
         self.is_on(g).then_some(g)
+    }
+
+    /// Whether group `id` is noted and on. One without a layer is on.
+    fn is_noted_on(&self, id: &ObjectIdentifier) -> bool {
+        self.index.get(id).is_some_and(|layer| layer.is_none_or(|g| self.is_on(g)))
     }
 
     fn is_on(&self, g: usize) -> bool {
@@ -1964,7 +1973,7 @@ impl<'p> Walker<'_, 'p> {
         if !shown || !is_membership(d, id) {
             return first;
         }
-        let on = |id: &ObjectIdentifier| self.ocgs.noted_on(*id).is_some();
+        let on = |id: &ObjectIdentifier| self.ocgs.is_noted_on(id);
         if let Some(expr) = d.get::<Array<'_>>(b"VE").filter(|expr| self.visibility_expression(expr, &on, 0).is_some()) {
             return self.group_that_shows(&expr, false);
         }
@@ -1984,7 +1993,7 @@ impl<'p> Walker<'_, 'p> {
     /// `negated`: an odd number of `/Not` operators is round `expr`. A part deeper than
     /// [`Self::visibility_expression`] reads has no value.
     fn group_that_shows(&self, expr: &Array<'_>, negated: bool) -> Option<usize> {
-        let on = self.visibility_expression(expr, &|id| self.ocgs.noted_on(*id).is_some(), 0)?;
+        let on = self.visibility_expression(expr, &|id| self.ocgs.is_noted_on(id), 0)?;
         if on == negated {
             return None;
         }

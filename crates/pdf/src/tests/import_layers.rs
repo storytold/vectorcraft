@@ -1606,18 +1606,52 @@ fn hidden_art_of_a_hidden_group_past_the_limit_opens_on_a_hidden_layer() {
     assert!(!report.warnings.iter().any(|w| w.contains("hidden layers")), "{:?}", report.warnings);
 }
 
-/// A group past the limit is hidden when the file's configuration turns it off, by the state that all groups
-/// begin with or in a list that is longer than the limit.
+/// The layer that groups past the limit share is in no other layer, also when the layer order lists one of
+/// them under a group with a layer of its own.
+#[test]
+fn the_shared_layer_of_groups_past_the_limit_is_a_top_level_layer() {
+    let unprinted = ocg("Late", "/Usage << /Print << /PrintState /OFF >> >>");
+    let bytes = three_groups([&ocg("Own", ""), &unprinted, &unprinted], &[], "/Order [{0} [{1}] {2}]");
+    let d = import_with_max_groups(&bytes, 1).document;
+    assert_eq!(names(&d), ["Own", "Layer 2"]);
+    assert_eq!(d.layers.iter().map(|l| (colors(l).len(), printable(l))).collect::<Vec<_>>(), [(1, true), (2, false)]);
+}
+
+/// Art in a visibility expression does not print where a member of it does not, with a member past the limit
+/// that shows and prints.
+#[test]
+fn an_expression_with_a_group_past_the_limit_prints_as_its_members_do() {
+    let object = |n: usize| format!("{} 0 R", first_extra(1) + n);
+    let unprinted = ocg("Unprinted", "/Usage << /Print << /PrintState /OFF >> >>");
+    let all = format!("<< /Type /OCMD /VE [/And {} {}] >>", object(1), object(2));
+    let objs = [&ocg("First", ""), &ocg("Late", ""), &unprinted, &all];
+    let catalog = format!("/OCProperties << /OCGs [{} {} {}] /D << >> >> ", object(0), object(1), object(2));
+    let page = PdfPage {
+        resources: format!("/Properties << /All {} >>", object(3)),
+        ..PdfPage::new(100.0, 100.0, "1 0 0 rg 10 10 20 20 re f /OC /All BDC 0 0 1 rg 40 40 20 20 re f EMC")
+    };
+    let d = import_with_max_groups(&pdf_with_catalog(&[page], &objs.map(String::as_str), &catalog, None), 1).document;
+    let [red, blue] = [Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0)];
+    assert_eq!([red, blue].map(|c| shows_and_prints(&d, c)), [(true, true), (true, false)]);
+}
+
+/// A group past the limit is hidden when the file's configuration turns it off: by the state that all groups
+/// begin with, in a list that is longer than the limit, or alone. Its art is still there.
 #[test]
 fn a_group_past_the_limit_has_the_state_that_the_configuration_gives_it() {
     const GROUPS: usize = 10_002;
     let refs: Vec<String> = (0..GROUPS).map(|i| format!("{} 0 R", first_extra(1) + i)).collect();
     let (first, others) = refs.split_first().unwrap();
+    let last = others.last().unwrap();
     let group = ocg("Group", "");
-    for (case, states) in [("all off but one", format!("/BaseState /OFF /ON [{first}]")), ("a list", format!("/OFF [{}]", others.join(" ")))] {
+    for (case, states) in [
+        ("all off but the first", format!("/BaseState /OFF /ON [{first}]")),
+        ("a list of all but the first", format!("/OFF [{}]", others.join(" "))),
+        ("the last one off", format!("/OFF [{last}]")),
+    ] {
         let catalog = format!("/OCProperties << /OCGs [{}] /D << {states} >> >> ", refs.join(" "));
         let page = PdfPage {
-            resources: format!("/Properties << /First {first} /Last {} >>", others.last().unwrap()),
+            resources: format!("/Properties << /First {first} /Last {last} >>"),
             ..PdfPage::new(100.0, 100.0, "/OC /First BDC 1 0 0 rg 10 10 20 20 re f EMC /OC /Last BDC 0 0 1 rg 40 40 20 20 re f EMC")
         };
         let d = import(&pdf_with_catalog(&[page], &vec![group.as_str(); GROUPS], &catalog, None)).unwrap();
