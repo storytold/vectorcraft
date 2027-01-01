@@ -2499,8 +2499,8 @@ type Pasted = (Vec<NodeId>, super::clipboard::resources::Imported, Vec<usize>, O
 /// them and they are at most half a point off on each axis. The second paste is kept when it is closer, measured on the
 /// axis where each of them is further off ([`max_axis_offset`]). When it is not, or is refused (it can reach past the
 /// coordinate limit), the first one is made again. When the first one is refused because it reaches past that limit, it is
-/// made again at the nearest place where the objects fit ([`fitting_move`]). Any other error of the first one is returned.
-/// What is pasted in the end is reported with [`PASTE_NOT_CENTERED`] unless it counts as centered ([`is_centered`]).
+/// made again next to there, where the objects fit ([`fitting_move`]). Any other error of the first one is returned. What
+/// is pasted in the end is reported with [`PASTE_NOT_CENTERED`] unless it counts as centered ([`is_centered`]).
 fn run_paste(
     s: &mut Session,
     mode: PasteMode,
@@ -2574,7 +2574,8 @@ fn run_paste(
 /// too large to fit anywhere.
 fn fitting_move(d: &Document, ids: &[NodeId], guides: &[NodeId], off: Vec2) -> Option<Vec2> {
     let limit = d.coord_limit();
-    // What the pixel grid moves can end up to a point further on after another move. The rest is room for rounding.
+    // What the pixel grid moves can end up to a point further on after another move, so it is kept that far from the edge
+    // where there is room. The rest is for rounding.
     let margin = if grid_moves(d, ids) == GridMoves::Nothing { ON_POINT } else { 1.0 + ON_POINT };
     // The move nearest to `by` along one direction that takes what reaches from `from` to `to` there between the limits.
     let fit = |from: f64, to: f64, by: f64| {
@@ -2586,7 +2587,8 @@ fn fitting_move(d: &Document, ids: &[NodeId], guides: &[NodeId], off: Vec2) -> O
     let guides: Vec<_> = guides.iter().filter_map(|id| d.ruler_guide(*id)).collect();
     let mut by = off;
     // The guides move with the objects. One at an angle moves them along both axes, which can take them past the limit
-    // again, and each turn gets closer to where all of them fit.
+    // again, and each turn gets closer to where all of them fit. A guide almost along an edge and far from the objects can
+    // need more turns than these. The paste is refused then, as it is when they fit nowhere.
     for _ in 0..1000 {
         let was = by;
         by = Vec2::new(fit(b.x0, b.x1, by.x)?, fit(b.y0, b.y1, by.y)?);
