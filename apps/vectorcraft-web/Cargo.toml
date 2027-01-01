@@ -23,7 +23,7 @@ egui = { workspace = true }
 log = { workspace = true }
 serde_json = { workspace = true }
 # The fetched font files are checked against their SHA-256.
-sha2 = { version = "0.10", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # `wgpu` pulls egui-wgpu's defaults: WebGPU plus the WebGL2 fallback.
