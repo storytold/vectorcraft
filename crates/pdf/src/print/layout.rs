@@ -169,13 +169,10 @@ impl<'a> Measure<'a> {
         reach
     }
 
-    /// The glyphs of unprojected text can draw past the box of its frame or path.
+    /// The glyphs of unprojected text can draw past the box of its frame or path, and those in a placed file past
+    /// the box of the file.
     fn glyphs(&self, n: &Node) -> Option<Rect> {
-        let NodeKind::Text(t) = &n.kind else { return None };
-        if n.projection().is_some() {
-            return None;
-        }
-        vectorcraft_effects::glyphs_box(&self.symbols, t, n.appearance.outset())
+        vectorcraft_effects::letters_box(&self.symbols, n)
     }
 }
 

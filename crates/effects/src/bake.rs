@@ -708,6 +708,43 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
 /// [`holds_distorted_repeater`]. `in_blend`: `n` is in a blend, whose steps can show it when it is
 /// hidden or at 0% opacity.
 fn holds_repeater(doc: &Document, n: &Node, in_blend: bool, written: WrittenArt) -> bool {
+    expansion_shows(doc, n, in_blend, written, Sought::Repeaters)
+}
+
+/// Whether a writer that expands `n`, a live object, expands a placed file with it that has no baked art now
+/// and holds effects for baking to apply besides those of distorted Repeaters ([`has_other_effects`]). The
+/// same art counts as for [`holds_distorted_repeater`]. `false` while an export bakes, which then applies
+/// those effects to the art that it gets.
+pub(crate) fn shows_unbaked_file(doc: &Document, n: &Node, written: WrittenArt) -> bool {
+    !COUNTING.get() && expansion_shows(doc, n, false, written, Sought::UnbakedFiles)
+}
+
+/// Does `n`, art that names the symbols of `doc`, show effects for baking to apply besides those of distorted
+/// Repeaters, in the art of its symbols too? Each symbol in `seen` was looked into before.
+fn has_other_effects<'a>(doc: &'a Document, n: &'a Node, seen: &mut HashSet<&'a str>) -> bool {
+    // The boundary of a Repeater is none of the art that it repeats.
+    let members = if let NodeKind::Repeat(r) = &n.kind { r.repeated() } else { n.children().map_or(&[][..], Vec::as_slice) };
+    (!is_distorted_repeater(n) && needs_own_bake(n))
+        || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && has_other_effects(doc, &m.art, seen))
+        || members.iter().any(|c| c.visible && !c.is_template() && has_other_effects(doc, c, seen))
+        || shown_symbols(n).any(|name| {
+            let symbol = doc.symbols.iter().find(|s| s.name == name).filter(|_| seen.insert(name));
+            symbol.is_some_and(|s| has_other_effects(doc, &s.art, seen))
+        })
+}
+
+/// What [`expansion_shows`] looks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sought {
+    /// A distorted Repeater ([`holds_distorted_repeater`]).
+    Repeaters,
+    /// A placed file without the art that baking made of it ([`shows_unbaked_file`]).
+    UnbakedFiles,
+}
+
+/// Whether a writer that expands `n`, a live object, expands `sought` with it, as [`holds_distorted_repeater`]
+/// tells. `in_blend`: as for [`holds_repeater`].
+fn expansion_shows(doc: &Document, n: &Node, in_blend: bool, written: WrittenArt, sought: Sought) -> bool {
     /// The placed document whose art is looked through, and what it was read as.
     type Within<'a> = Option<(&'a PlacedDocument, &'a Document)>;
     /// What the envelopes around an object take into their art. Outside an envelope, nothing.
@@ -817,6 +854,7 @@ fn holds_repeater(doc: &Document, n: &Node, in_blend: bool, written: WrittenArt)
     struct Walk<'a> {
         doc: &'a Document,
         written: WrittenArt,
+        sought: Sought,
         /// The keys of the placed documents whose art was looked through already, and in which envelopes.
         files: HashSet<(String, Bent)>,
         /// The symbols and patterns whose art was, each with the key of the placed document it is in,
@@ -832,6 +870,12 @@ fn holds_repeater(doc: &Document, n: &Node, in_blend: bool, written: WrittenArt)
         fn placed(&self, bent: Bent, xf: Affine) -> Bent {
             let placed = bent.placed(xf);
             if self.symbols.len() + self.files.len() < Self::TRANSFORMS { placed } else { placed.settled() }
+        }
+
+        /// Whether the walk looks for a placed file that shows `art`, which baking has not changed.
+        fn seeks_file(&self, art: &Node, within: Within) -> bool {
+            let names = within.map_or(self.doc, |(_, read)| read);
+            self.sought == Sought::UnbakedFiles && has_other_effects(names, art, &mut HashSet::new())
         }
 
         /// The art of the symbol named `name` as instance `n` paints it.
@@ -872,7 +916,7 @@ fn holds_repeater(doc: &Document, n: &Node, in_blend: bool, written: WrittenArt)
             if matches!(n.kind, NodeKind::Repeat(_)) && !bent.makes_copies(n, doc) {
                 return false;
             }
-            let distorted = is_distorted_repeater(n);
+            let distorted = self.sought == Sought::Repeaters && is_distorted_repeater(n);
             // Only an envelope evaluates the live objects in it as it is expanded itself.
             if !self.written.nested && !bent.bends() && !matches!(n.kind, NodeKind::Envelope { .. }) {
                 return distorted;
@@ -882,12 +926,14 @@ fn holds_repeater(doc: &Document, n: &Node, in_blend: bool, written: WrittenArt)
                     let p = within.map_or_else(|| (**p).clone(), |(outer, _)| p.within(outer, Some(self.doc)));
                     p.art_read(Some(self.doc)).0.is_some_and(|read| {
                         let bent = p.art_xf(read.frame).map_or(bent, |xf| self.placed(bent, xf));
+                        let baked = self.doc.baked_placed_art(&p.key);
                         // Art made for the document, by baking too, names the resources that it holds.
-                        let (art, within) = match self.doc.baked_placed_art(&p.key).or_else(|| read.replaced_art()) {
+                        let (art, within) = match baked.or_else(|| read.replaced_art()) {
                             Some(art) => (&**art, None),
                             None => (&*read.art, Some((&p, &*read.doc))),
                         };
-                        self.files.insert((p.key.clone(), bent)) && self.holds(art, false, bent, within)
+                        self.files.insert((p.key.clone(), bent))
+                            && ((baked.is_none() && self.seeks_file(art, within)) || self.holds(art, false, bent, within))
                     })
                 }
                 NodeKind::SymbolInstance { symbol, xf } => self.symbol(symbol, n, self.placed(bent, *xf), within),
@@ -941,7 +987,7 @@ fn holds_repeater(doc: &Document, n: &Node, in_blend: bool, written: WrittenArt)
                 || (bent.bends() && self.written.masks && masks.any(|m| self.holds(&m.art, false, in_mask, within)))
         }
     }
-    let walk = &mut Walk { doc, written, files: HashSet::new(), symbols: HashSet::new(), patterns: HashSet::new() };
+    let walk = &mut Walk { doc, written, sought, files: HashSet::new(), symbols: HashSet::new(), patterns: HashSet::new() };
     walk.holds(n, in_blend, Bent::default(), None)
 }
 
@@ -1520,7 +1566,7 @@ fn with_repeaters_charged(
     if IN_REPEATER.with(|c| c.get()) || omitted {
         return Ok(evaluate());
     }
-    let evaluate = || crate::live::files_that_fit(|| crate::live::shows_undistorted(Some(d), art), &evaluate, |_| true);
+    let evaluate = || crate::live::files_that_fit(|| crate::live::shown_unbaked(Some(d), art), &evaluate, |_| true);
     if !(holds_repeater(d, art, in_blend, written) || shows_repeater_symbol(art, in_blend) || reaches_repeater(d, art, in_blend)) {
         return Ok(evaluate());
     }
@@ -3114,11 +3160,11 @@ fn has_empty_frame(d: &Document, p: &PlacedDocument) -> bool {
 /// past [`vectorcraft_doc::pattern::MAX_TILE_DEPTH`] are written as one color and not used. What objects
 /// at 0% opacity use is not drawn and does not count, except in a blend. A pattern in a symbol's art
 /// counts as used also when its instances replace the paint, and a placed document with a frame that is not
-/// empty uses what its art in `files` does. `masks`: whether the art of enabled opacity masks is written. The
-/// art of brushes is stored outside the document's trees, as `brushes` in [`Document::unknown`], where any text
-/// can be the name of a symbol or pattern or the key of a placed file: those count as used
-/// [`vectorcraft_doc::depth::MAX_DEPTH`] deep. So do those that the brushes of `files` name, which leave out
-/// what the names start with in `d` ([`Document::placed_prefix`]).
+/// empty uses what its art in `files` does, unless it is a clipping path. `masks`: whether the art of
+/// enabled opacity masks is written. The art of brushes is stored outside the document's trees, as `brushes`
+/// in [`Document::unknown`], where any text can be the name of a symbol or pattern or the key of a placed
+/// file: those count as used [`vectorcraft_doc::depth::MAX_DEPTH`] deep. So do those that the brushes of
+/// `files` name, which leave out what the names start with in `d` ([`Document::placed_prefix`]).
 fn drawn_levels<'a>(d: &'a Document, files: &'a FilesArt, masks: bool) -> HashMap<(bool, &'a str), usize> {
     drawn_levels_in(d, files, d.layers.iter().collect(), masks)
 }
@@ -3230,7 +3276,10 @@ fn drawn_levels_in<'a>(d: &'a Document, files: &'a FilesArt, layers: Vec<&'a Arc
             }
             _ => (n.children().map_or(&[][..], Vec::as_slice), None),
         };
-        stack.extend(children.iter().map(|c| (&**c, at.deeper(1), members)));
+        // A placed file that clips paints nothing.
+        let clips_at = n.clipping_path_index();
+        let draws = |(i, c): &(usize, &Arc<Node>)| Some(*i) != clips_at || !matches!(c.kind, NodeKind::PlacedDocument(_));
+        stack.extend(children.iter().enumerate().filter(draws).map(|(_, c)| (&**c, at.deeper(1), members)));
         // Objects can share a mask, also inside one they share.
         for (n, at) in std::iter::once((n, at.deeper(1))).chain(clip.map(|c| (&**c, at.deeper(2)))) {
             let Some(m) = n.extras().mask.as_ref().filter(|m| masks && !m.disabled) else { continue };

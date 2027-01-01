@@ -462,7 +462,7 @@ pub fn files_shown_unbaked() -> u64 {
 
 /// Counts those of [`files_shown_unbaked`] that show a distorted Repeater without its boundary's effects
 /// ([`crate::REPEATER_UNDISTORTED`]) where none would show that way with all the baked art. The others count
-/// as art left out ([`crate::art_left_out`]).
+/// as art left out ([`crate::art_left_out`]), and so do those that lose other effects of files with it.
 pub fn files_shown_undistorted() -> u64 {
     UNBAKED.get().undistorted
 }
@@ -477,24 +477,36 @@ pub(crate) fn set_unbaked_files(files: UnbakedFiles) {
     UNBAKED.set(files);
 }
 
-/// Count a kept retry, which shows less of what baking made of placed files. `source`: its limit, which ends
-/// here. `undistorted`: whether a distorted Repeater shows without its boundary's effects.
-fn note_unbaked_files(source: Option<SourceArt>, undistorted: impl Fn() -> bool) {
-    let shows = undistorted();
-    drop(source);
-    // One can show that way without the limit too.
-    let by_retry = shows && !undistorted();
-    let UnbakedFiles { all, undistorted: before } = UNBAKED.get();
-    UNBAKED.set(UnbakedFiles { all: all + 1, undistorted: before + u64::from(by_retry) });
-    if !by_retry {
-        crate::bake::count_left_out_art();
-    }
+/// What art expanded from a live object shows without the effects that baking applies ([`shown_unbaked`]).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ShownUnbaked {
+    /// A distorted Repeater that its boundary's effects do not reach.
+    repeater: bool,
+    /// A placed file with other effects in it.
+    file: bool,
 }
 
-/// Whether art expanded from `n` holds a distorted Repeater that its boundary's effects do not reach,
-/// with the baked art of placed files that shows now ([`SourceArt`]).
-pub(crate) fn shows_undistorted(doc: Option<&Document>, n: &Node) -> bool {
-    doc.is_some_and(|d| crate::bake::holds_distorted_repeater(d, n, crate::WrittenArt::default()))
+/// What the art expanded from `n` shows without its effects, with the baked art of placed files that shows now
+/// ([`SourceArt`]).
+pub(crate) fn shown_unbaked(doc: Option<&Document>, n: &Node) -> ShownUnbaked {
+    let shows = |sought: fn(&Document, &Node, crate::WrittenArt) -> bool| doc.is_some_and(|d| sought(d, n, crate::WrittenArt::default()));
+    ShownUnbaked { repeater: shows(crate::bake::holds_distorted_repeater), file: shows(crate::bake::shows_unbaked_file) }
+}
+
+/// Count a kept retry, which shows less of what baking made of placed files. `source`: its limit, which ends
+/// here. `shown`: what shows without its effects, which is asked with that limit and without it.
+fn note_unbaked_files(source: Option<SourceArt>, shown: impl Fn() -> ShownUnbaked) {
+    let by_retry = shown();
+    drop(source);
+    // Some of it can show that way without the limit too.
+    let without_retry = shown();
+    let repeater = by_retry.repeater && !without_retry.repeater;
+    let file = by_retry.file && !without_retry.file;
+    let UnbakedFiles { all, undistorted } = UNBAKED.get();
+    UNBAKED.set(UnbakedFiles { all: all + 1, undistorted: undistorted + u64::from(repeater) });
+    if file || !repeater {
+        crate::bake::count_left_out_art();
+    }
 }
 
 /// The result of `attempt`. When it fails, what it spent of the limits around it, and the warnings it
@@ -534,9 +546,9 @@ pub(crate) const MAX_BAKED_LIMITS: usize = 8;
 /// it used no baked art. Otherwise prefer results that fit, then those that leave out fewer objects
 /// ([`live::counting_left_out`]), then the earliest attempt. Expand again with the winning limit.
 /// Only the kept result spends the budget and reports warnings. With nothing left in the budget at
-/// the start, expand only once. `undistorted` ([`shows_undistorted`]) is asked with and without a kept
-/// retry's limit to choose its warning.
-pub(crate) fn files_that_fit<T>(undistorted: impl Fn() -> bool, expand: impl Fn() -> T, fits: impl Fn(&T) -> bool) -> T {
+/// the start, expand only once. `shown` ([`shown_unbaked`]) is asked with and without a kept retry's
+/// limit to choose its warnings.
+pub(crate) fn files_that_fit<T>(shown: impl Fn() -> ShownUnbaked, expand: impl Fn() -> T, fits: impl Fn(&T) -> bool) -> T {
     if live::generation_left() == Some(0) {
         return expand();
     }
@@ -552,7 +564,7 @@ pub(crate) fn files_that_fit<T>(undistorted: impl Fn() -> bool, expand: impl Fn(
         match attempt {
             Ok(art) => {
                 if i != 0 {
-                    note_unbaked_files(source, &undistorted);
+                    note_unbaked_files(source, &shown);
                 }
                 return art;
             }
@@ -569,14 +581,14 @@ pub(crate) fn files_that_fit<T>(undistorted: impl Fn() -> bool, expand: impl Fn(
     let source = best_limit.map(SourceArt::past);
     let art = expand();
     if best_limit.is_some() {
-        note_unbaked_files(source, &undistorted);
+        note_unbaked_files(source, &shown);
     }
     art
 }
 
 /// One level of evaluation of live object `n` ([`live::expand_live_hooks`]).
 pub fn expand_live(doc: Option<&Document>, n: &Node) -> Vec<Node> {
-    files_that_fit(|| shows_undistorted(doc, n), || with_hooks(doc, Vec2::ZERO, |h| live::expand_live_hooks(n, h)), |_| true)
+    files_that_fit(|| shown_unbaked(doc, n), || with_hooks(doc, Vec2::ZERO, |h| live::expand_live_hooks(n, h)), |_| true)
 }
 
 /// [`expand_live`] for a writer that takes at most `most` objects of the art, with how many it has.
@@ -588,7 +600,7 @@ pub fn expand_live_counted(doc: &Document, n: &Node, most: u64) -> (Vec<Node>, u
         let count = art.iter().map(|c| c.count() as u64).sum::<u64>();
         (art, count)
     };
-    files_that_fit(|| shows_undistorted(Some(doc), n), expand, |(_, count)| *count <= most)
+    files_that_fit(|| shown_unbaked(Some(doc), n), expand, |(_, count)| *count <= most)
 }
 
 /// [`expand_live_for_drawing`] making at most `left` objects, opacity masks included, which it takes
@@ -745,7 +757,7 @@ pub fn painted_live_group_charged(doc: &Document, n: &Node, left: &mut usize, ta
         (painted, left)
     };
     let made = undoing(|| {
-        let (group, rest) = files_that_fit(|| shows_undistorted(Some(doc), n), expand, |(group, _)| group.is_some());
+        let (group, rest) = files_that_fit(|| shown_unbaked(Some(doc), n), expand, |(group, _)| group.is_some());
         *left = rest;
         group.ok_or(())
     });
@@ -777,14 +789,14 @@ pub fn expanded_live_group_for_drawing(doc: Option<&Document>, n: &Node) -> Node
 /// budget, they show their own art ([`files_shown_unbaked`]), as in [`expand_live_deep_placed`] and
 /// [`expand_live_deep_mounted`].
 pub fn expand_live_deep(doc: Option<&Document>, n: &Node) -> Node {
-    files_that_fit(|| shows_undistorted(doc, n), || with_hooks(doc, Vec2::ZERO, |h| live::expand_deep_hooks(n, h)), |_| true)
+    files_that_fit(|| shown_unbaked(doc, n), || with_hooks(doc, Vec2::ZERO, |h| live::expand_deep_hooks(n, h)), |_| true)
 }
 
 /// The art of [`expand_live_deep`] for a writer that looks at it and does not write it, so making it
 /// gives no warnings. Its objects and anchors come off `left`, copies and the objects of placed files
 /// before they are made. `None` when they do not fit.
 pub fn expand_live_deep_to_check(doc: &Document, n: &Node, left: &mut usize) -> Option<Node> {
-    expand_apart(doc, n, left, false, |expand| files_that_fit(|| shows_undistorted(Some(doc), n), expand, |_| true))
+    expand_apart(doc, n, left, false, |expand| files_that_fit(|| shown_unbaked(Some(doc), n), expand, |_| true))
 }
 
 /// [`expand_live_deep_to_check`] for a caller that measures the art: `None` also where it is not complete, as
@@ -883,7 +895,7 @@ pub(crate) fn expand_live_deep_marked(doc: &Document, n: &Node, placed: Affine) 
 /// [`live::generation_refusals`]. Placed files show their own art where their baked art does not
 /// fit ([`files_that_fit`]).
 fn for_page(doc: &Document, n: &Node, placed: Affine, share: usize, expand: impl Fn(Option<Density>) -> Node) -> Node {
-    files_that_fit(|| shows_undistorted(Some(doc), n), || cut_for_page(placed, share, &expand), |_| true)
+    files_that_fit(|| shown_unbaked(Some(doc), n), || cut_for_page(placed, share, &expand), |_| true)
 }
 
 /// [`for_page`] with the placed files as they are shown now.

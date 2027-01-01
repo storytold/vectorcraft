@@ -16096,9 +16096,9 @@ and once however often the file is placed, also when the file is only in an opac
 brush of the document. The Repeaters of
 a file that does not draw count after the document's own: one placed only at 0% opacity, only with an empty frame,
 only among the original shapes of a Shaper group, only in a Repeater without copies or among the sources of a Template
-Repeater that no area draws, only in the art of brushes whose strokes do not paint, or only in opacity masks or pattern tiles that the export leaves out. SVG Tiny 1.2, EPS, DXF, EMF,
-WMF, PICT, HP-GL and legacy `.ai` leave out the masks, DXF, WMF, PICT and HP-GL leave out the tiles, and every export
-leaves out a tile inside four others. A file at 0% opacity that a visible blend
+Repeater that no area draws, only in the art of brushes whose strokes do not paint, or only in opacity masks or pattern tiles that the export leaves out. SVG Tiny 1.2, EPS, DXF, DWG, EMF,
+WMF, PICT, CMX, HP-GL and legacy `.ai` leave out the masks, DXF, DWG, WMF, PICT, CMX and HP-GL leave out the tiles, and
+every export leaves out a tile inside four others. A file at 0% opacity that a visible blend
 of two or more keys can show in its steps counts as one that draws. So does one in an inline graphic that fits in its type,
 also where the export leaves the graphic out, as HP-GL does in type without geometry effects and PDF does for graphics
 more than four deep in one another. The Repeaters in a pattern tile of the placed art, and those of a file that has them
@@ -17461,8 +17461,11 @@ brushed strokes, and warns when the page may cut off live effects in brush art t
 artboard also keeps an object whose effects paint onto the artboard, and an object that holds an instance when the effects in the symbol's art, or the instance's own, paint onto it.
 Exports and printing also count the art that an effect in the file of a linked placed document moves past the document's box. For
 such a document, Skip Blank Artboards looks at where the art is and not at the box, and the page of Ignore Artboards holds both.
-An export also draws copies of a pattern tile whose placed files paint into the filled area or the next tile. It leaves
-out the copies that only such art reaches from when they would take the fill past 250,000 tile positions.
+Both also count the letters in a linked placed document that reach past its box.
+Printing and the exports that write pattern tiles also draw copies of a tile whose placed files paint into the filled area or the
+next tile. They leave out the copies that only such art reaches from when those would take the fill past 250,000 tile
+positions. The canvas, image exports, Print as Bitmap and envelopes with Distort Pattern Fills leave out all the copies that only
+such art reaches from.
 
 ## Expand
 

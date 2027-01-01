@@ -8,6 +8,9 @@ const PAGE: Rect = Rect::new(0.0, 0.0, 100.0, 100.0);
 /// What shows a placed document in a document, given that document.
 type Hold = fn(&mut Document, Node) -> Node;
 
+/// What makes an object that holds the art it is given.
+type Holder = fn(Node) -> Node;
+
 fn as_it_is(_: &mut Document, n: Node) -> Node {
     n
 }
@@ -42,6 +45,12 @@ fn with_an_empty_frame(_: &mut Document, mut n: Node) -> Node {
     let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("a placed document") };
     p.width = 0.0;
     n
+}
+
+/// A square as large as [`PAGE`], clipped by `n`.
+fn as_a_clipping_path(_: &mut Document, n: Node) -> Node {
+    let clipped = Node::path(NodeId(707), shapes::rectangle(PAGE), Appearance::default_art());
+    Node::new(NodeId(706), NodeKind::Group { children: vec![Arc::new(n), Arc::new(clipped)], clip: true })
 }
 
 /// A document whose layer starts with what `hold` makes of the file `key` placed by `xf`, and the placed
@@ -299,21 +308,22 @@ fn only_a_drawn_file_counts_for_the_incomplete_bake_warning() {
 }
 
 /// The patterns that only a placed file paints with are among those that the document draws once its files
-/// are mounted, unless the frame that the file is placed by is empty.
+/// are mounted, unless the frame that the file is placed by is empty or the file is a clipping path.
 #[test]
 fn the_patterns_of_placed_files_are_drawn() {
     const KEY: &str = "patterns-drawn";
-    let holds: [(&str, Hold, bool); _] = [("its frame", as_it_is, true), ("an empty frame", with_an_empty_frame, false)];
-    for (placed_by, hold, drawn) in holds {
+    let holds: [(&str, Hold, bool); _] =
+        [("a file", as_it_is, true), ("a file with an empty frame", with_an_empty_frame, false), ("a clipping path", as_a_clipping_path, false)];
+    for (what, hold, drawn) in holds {
         let mut file = Document::new(100.0, 100.0);
         file.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(moved_square(902))]));
         let (d, _) = showing(KEY, Affine::IDENTITY, (file, patterned(903, "Tile")), hold);
-        assert_eq!(drawn_patterns(&d, true), HashSet::new(), "placed by {placed_by}, without its art");
+        assert_eq!(drawn_patterns(&d, true), HashSet::new(), "{what} without its art");
         let mounted = d.with_placed_art();
         let art = mounted.placed_art_of(KEY).unwrap();
         let Paint::Pattern { pattern, .. } = find(&art, 903).unwrap().appearance.fill_paint() else { panic!("a pattern") };
         let names = HashSet::from_iter(drawn.then_some(pattern));
-        assert_eq!(drawn_patterns(&mounted, true), names, "placed by {placed_by}");
+        assert_eq!(drawn_patterns(&mounted, true), names, "{what}");
     }
 }
 
@@ -380,7 +390,7 @@ fn written_mask_boxes(d: &Document) -> Vec<Rect> {
 #[test]
 fn effects_in_a_mask_apply_when_the_canvas_applies_them_in_a_live_object() {
     // With whether the effects apply after the object places or bends the mask.
-    let cases: [(&str, fn(Node) -> Node, bool); _] = [
+    let cases: [(&str, Holder, bool); _] = [
         ("a Repeat", |n| Node::new(NodeId(800), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::radial(vec![Arc::new(n)], 4, Some(40.0)))), true),
         ("an envelope", |n| bent(n, false), true),
         ("an envelope with Distort Appearance", |n| bent(n, true), false),
@@ -419,14 +429,28 @@ fn an_envelope_bends_masks_with_placed_files_as_it_bends_other_masks() {
 
 /// A writer that puts a group in the place of an envelope gets the files in it baked when the group fits,
 /// and with their own art within less room or where it can't take the baked ones. It pays for the group that it
-/// gets, and the warning is that of the art that is left out. Where neither will do, it gets no group and no
-/// warning.
+/// gets, and the warnings are those of the effects that are left out: of distorted Repeaters, others, or both.
+/// While an export bakes, it applies the others to the group later, so only the Repeaters count. Where neither
+/// art will do, the writer gets no group and no warning.
 #[test]
 fn a_group_in_place_of_an_envelope_shows_placed_files_as_far_as_they_fit() {
     const KEY: &str = "group-in-room";
     const ALL_ROOM: usize = 1_000_000;
-    for (art, distorted, live_in_document) in [(moved_square(900), 0, false), (distorted_repeater(900), 1, false), (moved_square(900), 0, true)] {
-        let (d, _) = showing(KEY, Affine::IDENTITY, file_of(art), |_, n| {
+    let beside_a_repeater = |n: Node| Node::group(NodeId(899), vec![Arc::new(n), Arc::new(distorted_repeater(900))]);
+    let mut with_symbol = Document::new(100.0, 100.0);
+    add_symbol(&mut with_symbol, "Moved", moved_square(950));
+    let in_symbol = (with_symbol, beside_a_repeater(instance(960, "Moved", Affine::IDENTITY)));
+    // With whether the envelope holds a distorted Repeater of the document too, and whether the own art of the
+    // file loses the effects of a distorted Repeater, and others.
+    let cases = [
+        ("an effect", file_of(moved_square(900)), false, [false, true]),
+        ("a Repeater", file_of(distorted_repeater(900)), false, [true, false]),
+        ("an effect beside a Repeater", file_of(beside_a_repeater(moved_square(950))), false, [true, true]),
+        ("an effect in a symbol beside a Repeater", in_symbol, false, [true, true]),
+        ("an effect in a file beside a Repeater", file_of(moved_square(900)), true, [false, true]),
+    ];
+    for (what, read, live_in_document, [repeater, others]) in cases {
+        let (d, _) = showing(KEY, Affine::IDENTITY, read, |_, n| {
             let n = if live_in_document { Node::group(NodeId(703), vec![Arc::new(n), Arc::new(distorted_repeater(910))]) } else { n };
             envelope(n, false)
         });
@@ -448,15 +472,21 @@ fn a_group_in_place_of_an_envelope_shows_placed_files_as_far_as_they_fit() {
             let _source = SourceArt::show();
             make(ALL_ROOM, usize::MAX)
         };
-        assert!(own < baked && plain < whole && plain.is_some(), "{plain:?} objects for {own}, {whole:?} for {baked}");
-        assert_eq!(none, [0; 3]);
-        assert_eq!(make(baked, usize::MAX), (whole, baked, [0; 3]));
-        let with_own_art = (plain, own, [1, distorted, 1 - distorted]);
-        assert_eq!(make(baked - 1, usize::MAX), with_own_art);
-        assert_eq!(make(ALL_ROOM, whole.unwrap() - 1), with_own_art, "a writer that can't take the baked art");
+        assert!(own < baked && plain < whole && plain.is_some(), "{what}: {plain:?} objects for {own}, {whole:?} for {baked}");
+        assert_eq!(none, [0; 3], "{what}");
+        assert_eq!(make(baked, usize::MAX), (whole, baked, [0; 3]), "{what}");
+        let with_own_art = (plain, own, [1, u64::from(repeater), u64::from(others)]);
+        assert_eq!(make(baked - 1, usize::MAX), with_own_art, "{what}");
+        assert_eq!(make(ALL_ROOM, whole.unwrap() - 1), with_own_art, "{what}, for a writer that can't take the baked art");
+        if repeater {
+            let counting = COUNTING.replace(true);
+            let (_, _, in_a_bake) = make(baked - 1, usize::MAX);
+            COUNTING.set(counting);
+            assert_eq!(in_a_bake, [1, 1, 0], "{what}, in a bake");
+        }
         for (room, most) in [(own - 1, usize::MAX), (ALL_ROOM, plain.unwrap() - 1)] {
             let (group, _, counted) = make(room, most);
-            assert_eq!((group, counted), (None, [0; 3]), "room for {room}, groups of {most}");
+            assert_eq!((group, counted), (None, [0; 3]), "{what}: room for {room}, groups of {most}");
         }
     }
 }

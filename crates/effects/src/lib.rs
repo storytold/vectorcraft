@@ -135,7 +135,7 @@ pub use distort::{
     same_reference_maps, transform_growth, transform_move, valid_placement_map,
 };
 pub use drawn::{BrushArt, MAX_LOOKED_AT, any_blend_step, art_draws};
-pub use file_reach::{file_art_box, with_outlying_files_as_art};
+pub use file_reach::{file_art_box, letters_box, with_outlying_files_as_art};
 pub use group::{
     OutlineHook, OwnPaintShapes, PATHFINDER_AFTER_PAINT, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_MAX_SEGMENTS,
     PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PaintRows, PathfinderEffectOptions, SharedSymbolArt, SymbolArtBudget, after_paint_matters,

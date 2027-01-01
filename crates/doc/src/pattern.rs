@@ -279,7 +279,8 @@ pub struct PatternDef {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub show_swatch_bounds: bool,
     /// Where the files placed in the tile paint, in the art's coordinates, when their art passes the boxes that
-    /// they are placed by. An export measures it in the document that it writes. It is not saved.
+    /// they are placed by. An export measures it in the document that it writes. It is not saved. A box that is
+    /// not finite, or that reaches over more positions than a fill places, adds no instances.
     #[serde(skip)]
     pub file_art: Option<Rect>,
 }
@@ -455,8 +456,7 @@ impl PatternDef {
     }
     /// The boxes (pattern space, relative to an instance's offset) [`Self::offsets_covering`]
     /// tests against `region`, with the index ranges `(i0, i1, j0, j1)` it walks for each, or
-    /// `None` where it places nothing. Art of placed files ([`Self::file_art`]) that reaches over more
-    /// positions than a fill places adds none.
+    /// `None` where it places nothing. A [`Self::file_art`] that it can't walk the positions of is left out.
     fn covering_ranges(&self, region: Rect) -> Option<(Vec<Rect>, Vec<IndexRange>)> {
         let with_files = self.file_art.and_then(|art| self.ranges_reaching(region, Some(art)));
         with_files.or_else(|| self.ranges_reaching(region, None))
@@ -8092,13 +8092,15 @@ mod tests {
     }
 
     /// Art of a placed file past the tile brings in the instances that it reaches from, in paint order. When it
-    /// reaches over too many positions, the fill keeps the instances that it has without it.
+    /// reaches over too many positions or its box is not finite, the fill keeps the instances that it has
+    /// without it.
     #[test]
     fn covering_offsets_include_outlying_file_art_in_paint_order() {
         let mut def = PatternDef::new("p", vec![sq(40.0, 30.0, 10.0)]);
         let cell = Rect::new(0.0, 0.0, 10.0, 10.0);
         let (next, far) = (Rect::new(60.0, 30.0, 70.0, 40.0), Rect::new(-1e5, -1e5, 1e5, 1e5));
-        for (file_art, before) in [(None, None), (Some(next), Some(Vec2::new(-20.0, 0.0))), (Some(far), None)] {
+        let endless = Rect::new(f64::NAN, 30.0, f64::INFINITY, 40.0);
+        for (file_art, before) in [(None, None), (Some(next), Some(Vec2::new(-20.0, 0.0))), (Some(far), None), (Some(endless), None)] {
             def.file_art = file_art;
             let want: Vec<Vec2> = std::iter::once(Vec2::ZERO).chain(before).collect();
             assert_eq!(def.offsets_covering(cell), want, "{file_art:?}");

@@ -6335,13 +6335,13 @@ fn only_the_kept_file_attempt_reports_incomplete_effects() {
         art
     };
     let before = group_effects_left_out();
-    let (art, fallback) =
-        with_lobe_fallback(|| crate::try_whole_effects(|| crate::live::files_that_fit(|| false, expand, |art| paths_as_wide_as(art, 3.0) == 1)));
+    let fitting = |fits: &dyn Fn(&Node) -> bool| crate::live::files_that_fit(crate::live::ShownUnbaked::default, expand, fits);
+    let (art, fallback) = with_lobe_fallback(|| crate::try_whole_effects(|| fitting(&|art| paths_as_wide_as(art, 3.0) == 1)));
     assert_eq!(paths_as_wide_as(&art.unwrap(), 3.0), 1);
     assert!(!fallback);
     assert_eq!(group_effects_left_out(), before);
     for (kept, fits) in [true, false].into_iter().enumerate() {
-        let (art, fallback) = with_lobe_fallback(|| crate::try_whole_effects(|| crate::live::files_that_fit(|| false, expand, |_| fits)));
+        let (art, fallback) = with_lobe_fallback(|| crate::try_whole_effects(|| fitting(&|_| fits)));
         assert!(art.is_err());
         assert!(fallback);
         assert_eq!(group_effects_left_out(), before + kept as u64 + 1);
@@ -6368,7 +6368,7 @@ fn a_retry_that_fits_wins_even_with_a_refusal() {
     };
 
     let before = generation_refusals();
-    let art = with_generation_budget(room, || crate::live::files_that_fit(|| false, expand, fits));
+    let art = with_generation_budget(room, || crate::live::files_that_fit(crate::live::ShownUnbaked::default, expand, fits));
     assert_eq!(paths_as_wide_as(&art, 3.0), 1);
     assert_eq!(generation_refusals().wrapping_sub(before), 1);
 }

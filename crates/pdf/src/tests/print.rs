@@ -627,25 +627,33 @@ fn art_moved_off_the_box_of_a_placed_file_prints() {
     }
 }
 
+/// The letters of area type print where they reach past its frame, and so they do in a group of a placed file whose
+/// box is that frame.
 #[test]
 fn print_includes_glyph_ink_that_reaches_past_an_area_text_frame() {
     use vectorcraft_doc::{CharStyle, TextKind, TextObject};
 
     let blank = settings(json!({"skipBlank": true}));
     let ignore = settings(json!({"artboards": "ignore"}));
-    for (ink_left, prints) in [(96.0, true), (102.0, false)] {
-        let mut d = doc(100.0, 100.0, &[]);
-        let frame = Rect::new(102.0, 10.0, 150.0, 70.0);
+    let frame = Rect::new(102.0, 10.0, 150.0, 70.0);
+    for (ink_left, prints, key) in [(96.0, true, "print-letters-past-the-box"), (102.0, false, "print-letters-in-the-box")] {
         let mut text = TextObject::point(craft_geom::Point::ZERO, "j", CharStyle::default());
         text.kind = TextKind::Area { frame: shapes::rectangle(frame) };
         // Use measured ink that is independent of which fonts the test machine has installed.
         text.cached_bounds = Some(Rect::new(ink_left, 30.0, 110.0, 50.0));
-        let id = d.alloc_id();
-        d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+        for in_a_file in [false, true] {
+            let mut d = doc(100.0, 100.0, &[]);
+            let mut shown = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text.clone())));
+            if in_a_file {
+                let art = Node::group(d.alloc_id(), vec![Arc::new(shown)]);
+                shown = super::placed_file(&mut d, key, art, frame, craft_geom::Affine::translate((frame.x0, frame.y0)));
+            }
+            d.insert(d.default_layer(), 0, shown).unwrap();
 
-        assert_eq!(crate::print::print_regions(&d, &blank).is_ok(), prints);
-        let all = crate::print::print_regions(&d, &ignore).unwrap();
-        assert_eq!(all, [(None, Rect::new(ink_left, frame.y0, frame.x1, frame.y1))]);
+            assert_eq!(crate::print::print_regions(&d, &blank).is_ok(), prints, "ink from {ink_left}, in a file: {in_a_file}");
+            let all = crate::print::print_regions(&d, &ignore).unwrap();
+            assert_eq!(all, [(None, Rect::new(ink_left, frame.y0, frame.x1, frame.y1))], "in a file: {in_a_file}");
+        }
     }
 }
 

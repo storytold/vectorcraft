@@ -20,6 +20,10 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeKind, PlacedDocument, Symb
 /// [`with_outlying_files_as_art`] makes the art of.
 const MAX_NESTED_ART: usize = 8;
 
+/// Most objects and anchors made to measure the files in all the pattern tiles of a document
+/// ([`measure_tiles`]). One object that shows files takes at most [`crate::MAX_LOOKED_AT`] of them.
+const MAX_TILE_ART: usize = 8 * crate::MAX_LOOKED_AT;
+
 /// What the art of a file paints, in the coordinates of the file.
 #[derive(Clone, Copy)]
 struct FileArt {
@@ -30,10 +34,6 @@ struct FileArt {
     /// The farthest that a stroke in the art reaches past its path ([`farthest_stroke`]).
     strokes: f64,
 }
-
-/// The art measured so far, by the key of its file. `None` for a file without art to measure, and while its
-/// art is measured.
-type Measured = RefCell<HashMap<String, Option<FileArt>>>;
 
 /// What [`FileArt::painted`] holds.
 #[derive(Clone, Copy, PartialEq)]
@@ -89,14 +89,39 @@ pub fn with_outlying_files_as_art(doc: &Document, mut left: usize) -> Cow<'_, Do
     shown
 }
 
+/// The box of the letters of `n`, which can paint past the box of its frame or path ([`crate::glyphs_box`]). Of a
+/// placed file that the document has mounted, it is the box of the letters that show in its art, without those
+/// in clip groups, symbols and live objects. `None` for type in perspective and for any other object.
+pub fn letters_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    match &n.kind {
+        NodeKind::Text(t) if n.projection().is_none() => crate::glyphs_box(symbols, t, n.appearance.outset()),
+        NodeKind::PlacedDocument(p) => {
+            let doc = symbols.document();
+            let xf = p.art_xf(doc.mounted_placement(p)?.frame)?;
+            let in_file = || doc.placed_art_of(&p.key).and_then(|art| letters_in(symbols, &art));
+            kept_by_file(symbols, "placed file letters", &p.key, in_file).map(|b| xf.transform_rect_bbox(b))
+        }
+        _ => None,
+    }
+}
+
+/// The box of the letters that show in `n`, in the coordinates of `n` ([`letters_box`]).
+fn letters_in(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    if !n.visible || n.is_template() || n.clips() {
+        return None;
+    }
+    let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else { return letters_box(symbols, n) };
+    children.iter().fold(None, |letters, c| union_opt(letters, letters_in(symbols, c)))
+}
+
 /// Sets where the placed files in the pattern tiles of `doc` paint past the boxes that they are placed by
 /// ([`vectorcraft_doc::PatternDef::file_art`]), which the copies of a tile are chosen by. At most
-/// [`crate::MAX_LOOKED_AT`] objects and anchors are made for all the patterns. A file whose art does not fit in
+/// [`MAX_TILE_ART`] objects and anchors are made for all the patterns. An object whose art does not fit in
 /// that counts in its [`file_art_box`].
 pub(crate) fn measure_tiles(doc: &mut Document) {
     let measured: Vec<Option<Rect>> = {
         let symbols = doc.symbol_boxes();
-        let mut left = crate::MAX_LOOKED_AT;
+        let mut left = MAX_TILE_ART;
         doc.patterns.iter().map(|p| tile_file_art(&symbols, &p.art, &mut left)).collect()
     };
     for (pattern, art) in doc.patterns.iter_mut().zip(measured) {
@@ -240,16 +265,22 @@ fn file_box(symbols: &SymbolBoxes, p: &PlacedDocument, room: Room) -> Option<Rec
 /// The art of the file placed by `p`, measured once for `symbols` and the boxes made from them.
 fn file_art(symbols: &SymbolBoxes, p: &PlacedDocument, room: Room) -> Option<FileArt> {
     let kind = if room == Room::Most { "placed file reach" } else { "placed file art" };
-    let measured = symbols.kept(kind, "", Measured::default);
-    let known = measured.borrow().get(&p.key).copied();
+    kept_by_file(symbols, kind, &p.key, || measure(symbols, p, room))
+}
+
+/// What `measure` gives for the file `key`, made once for `symbols` and the boxes made from them for each `kind`,
+/// which names what `measure` makes. `None` also for `key` in `measure` itself.
+fn kept_by_file<T: Copy + 'static>(symbols: &SymbolBoxes, kind: &'static str, key: &str, measure: impl FnOnce() -> Option<T>) -> Option<T> {
+    let measured = symbols.kept(kind, "", RefCell::<HashMap<String, Option<T>>>::default);
+    let known = measured.borrow().get(key).copied();
     if let Some(known) = known {
         return known;
     }
     // Kept from here on, so that a file that is placed in itself is not measured without end.
-    measured.borrow_mut().insert(p.key.clone(), None);
-    let art = measure(symbols, p, room);
-    measured.borrow_mut().insert(p.key.clone(), art);
-    art
+    measured.borrow_mut().insert(key.to_owned(), None);
+    let value = measure();
+    measured.borrow_mut().insert(key.to_owned(), value);
+    value
 }
 
 fn measure(symbols: &SymbolBoxes, p: &PlacedDocument, room: Room) -> Option<FileArt> {

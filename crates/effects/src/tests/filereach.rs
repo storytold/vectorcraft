@@ -33,14 +33,24 @@ fn placed(key: &str, frame: Rect, xf: Affine) -> PlacedDocument {
     }
 }
 
-/// A document prepared for export with the file of `p`, which holds `read`: its definitions, its art and the
-/// box that it is placed by.
-fn mounted(p: &PlacedDocument, read: (Document, Node, Rect)) -> Document {
-    let file = super::empty_file();
-    vectorcraft_doc::placed_document::prime(p, file.bytes.clone(), read);
+/// What a file holds: its definitions, its art and the box that it is placed by.
+type Read = (Document, Node, Rect);
+
+/// A document prepared for export with the file of `p`, which holds `read`.
+fn mounted(p: &PlacedDocument, read: Read) -> Document {
+    mounted_all(vec![(p, read)])
+}
+
+/// [`mounted`] with each of `files`.
+fn mounted_all(files: Vec<(&PlacedDocument, Read)>) -> Document {
     let mut d = Document::new(200.0, 200.0);
-    d.images.insert(p.key.clone(), file);
-    d.mount_placed_resources([p.clone()]);
+    let placed: Vec<PlacedDocument> = files.iter().map(|(p, _)| (*p).clone()).collect();
+    for (p, read) in files {
+        let file = super::empty_file();
+        vectorcraft_doc::placed_document::prime(p, file.bytes.clone(), read);
+        d.images.insert(p.key.clone(), file);
+    }
+    d.mount_placed_resources(placed);
     d
 }
 
@@ -182,7 +192,8 @@ fn art_with_more_anchors_than_print_makes_counts_in_its_room() {
     assert!(exact.is_some() && past_box(held, exact) > 0.0, "{exact:?} is not smaller than {held:?}");
 
     // The first of three instances takes most of what print makes for all of them.
-    let group = Node::group(NodeId(713), vec![Arc::new(instance); 3]);
+    let instance = Arc::new(instance);
+    let group = Node::group(NodeId(713), vec![instance; 3]);
     let shown = shown_as_art(&d, &group, 400).unwrap();
     let boxes = shown.symbol_boxes();
     let copies = shown.layers[0].children().unwrap();
@@ -293,4 +304,63 @@ fn letters_in_a_placed_file_leave_the_room_that_they_leave_outside_one() {
     let (reach, held) = room(&d, &node(&p));
     assert!((reach - outside).abs() < 1e-6, "{reach} pt of room in the file, {outside} outside");
     assert_eq!(held, None);
+}
+
+/// The letters in a placed file count where the file is placed, also in the groups of the file and in a file that
+/// it shows. Those that do not show, and those in a clip group or in perspective, do not count.
+#[test]
+fn letters_in_a_placed_file_count_where_it_places_them() {
+    let letters = super::typereach::wedge(Point::new(40.0, 100.0), true);
+    let plain = Document::new(200.0, 200.0);
+    let xf = Affine::translate((30.0, 0.0)) * Affine::scale(2.0);
+    let want = letters_box(&plain.symbol_boxes(), &letters).map(|b| xf.transform_rect_bbox(b));
+    assert!(want.is_some());
+    let group =
+        |letters: &Arc<Node>, clip: bool| Node::new(NodeId(730), NodeKind::Group { children: vec![Arc::new(square(40.0)), letters.clone()], clip });
+    let mut hidden = group(&letters, false);
+    hidden.visible = false;
+    let mut tilted = (*letters).clone();
+    let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
+    tilted.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment { projection, ..Default::default() }));
+    let cases = [
+        ("a group", group(&letters, false), want),
+        ("hidden art", hidden, None),
+        ("a clip group", group(&letters, true), None),
+        ("type in perspective", group(&Arc::new(tilted), false), None),
+    ];
+    for (what, art, want) in cases {
+        let p = placed("reach-letters-in-art", PAGE, xf);
+        let d = mounted(&p, (Document::new(100.0, 100.0), art, PAGE));
+        assert_eq!(letters_box(&d.symbol_boxes(), &node(&p)), want, "{what}");
+    }
+    let (outer, inner) = (placed("reach-letters-outer", PAGE, xf), placed("reach-letters-inner", PAGE, Affine::IDENTITY));
+    let d = mounted_in_file(&outer, &inner, (*letters).clone());
+    assert_eq!(letters_box(&d.symbol_boxes(), &node(&outer)), want, "a file in a file");
+    assert_eq!(letters_box(&plain.symbol_boxes(), &node(&outer)), None, "a document that has not read the file");
+}
+
+/// The files in the tiles of all the patterns are measured with one allowance. A file whose art takes more than an
+/// object may take counts in its room, and the files in the patterns after it still count where their art is.
+#[test]
+fn a_large_file_in_one_pattern_leaves_room_to_measure_those_in_others() {
+    use vectorcraft_doc::PatternDef;
+
+    let (large, small) = (placed("reach-tile-large", PAGE, Affine::IDENTITY), placed("reach-tile-small", PAGE, Affine::IDENTITY));
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let star = Node::path(NodeId(740), shapes::star(Point::new(150.0, 50.0), 20.0, 10.0, 1000, 0.0), look);
+    let star = Arc::new(star);
+    let stars = Node::group(NodeId(742), vec![star; 60]);
+    assert!(vectorcraft_doc::pattern::art_size(&stars) > MAX_LOOKED_AT);
+    let page = || Document::new(100.0, 100.0);
+    let mut d = mounted_all(vec![(&large, (page(), stars, PAGE)), (&small, (page(), square(120.0), PAGE))]);
+    d.symbols.push(Symbol { name: "Small".into(), dynamic: false, art: Arc::new(node(&small)) });
+    let instance = Node::new(NodeId(741), NodeKind::SymbolInstance { symbol: "Small".into(), xf: Affine::IDENTITY });
+    d.patterns = vec![PatternDef::new("Large", vec![Arc::new(node(&large))]), PatternDef::new("Small", vec![Arc::new(instance.clone())])];
+    crate::file_reach::measure_tiles(&mut d);
+    let (_, room_of_large) = room(&d, &node(&large));
+    assert_eq!(d.patterns[0].file_art, room_of_large);
+    let (_, room_of_small) = room(&d, &instance);
+    let art = Some(Rect::new(120.0, 40.0, 140.0, 60.0));
+    assert!(past_box(room_of_small, art) > 0.0, "{room_of_small:?} is no larger than the art");
+    assert_eq!(d.patterns[1].file_art, art);
 }
