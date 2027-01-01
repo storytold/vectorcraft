@@ -419,6 +419,12 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   miss menu rows with computed command IDs and effects with IDs it cannot read. The test
   `a_button_without_an_icon_is_listed_as_text` in `crates/ui-egui` checks palette results, including every built-in
   effect in the Effect menu, and menu buttons.
+- `cargo xtask script-tests`, a step of `cargo xtask ci`, runs the tests of the Python scripts in `.github/scripts`
+  with Python 3.10 or newer. `cargo xtask ci` leaves the step out on a computer without it. One of the tests fails on
+  a regular expression in which an anchor belongs to one alternative only, as in `^a|b`: the daily analysis of `main`
+  counts that as a fault, and the nightly build is not signed while it finds one. Write `^(?:a|b)`, or search for each
+  alternative by itself. The test reads every string literal in the scripts, so it does not check an expression
+  assembled from several strings at runtime as a whole.
 - Translations are clean-room: written from the meaning of the English text in ordinary vocabulary, never
   from another product's localisation resources. Product and technology names stay in Latin letters.
 - Status-bar messages and errors stay English where they are made (`app.ui.status`, `EngineError`: the
@@ -1252,6 +1258,10 @@ The other builds and the full tests start when a person with triage access to th
 |---|---|
 | `run-ci` | The tests of the crates that the changes reach, and the platform workflows whose files the pull request changes |
 | `full-ci` | The tests of every crate, the same platform workflows, and the macOS nightly build |
+
+For a pull request from a branch named `group/…`, which joins several pull requests, both labels also start the
+workspace's tests on Windows (`windows-tests.yml`). They take the place of `windows-paths.yml`, which tests the engine's
+file paths on Windows for the other pull requests.
 
 1. The author answers the review, and every review thread is resolved. An outdated thread also has to be resolved.
 2. The person adds the label. The check `start / review threads` fails when a thread is unresolved or the threads
