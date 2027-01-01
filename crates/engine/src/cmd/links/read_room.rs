@@ -6,7 +6,7 @@ use std::path::Path;
 use vectorcraft_doc::source::need_memory;
 use vectorcraft_doc::{Document, ImageBlob, MAX_RASTER_ALLOC};
 
-use super::{Found, Group, LinkPlace, ReadAs, Resolved, anchor_links, link_place, previewing, read_blob};
+use super::{Found, Group, LinkPlace, ReadAs, Resolved, link_place, previewing, read_blob, set_link_paths};
 
 /// Bytes that the linked files of a document may take in memory together as it is read, a limit of
 /// VectorCraft's own. A file past it is read only when the free memory is known and has room for it. The
@@ -56,8 +56,8 @@ pub(super) struct ReadRoom {
     images: BTreeSet<ReadAs>,
     /// The paths of the files left unread.
     left: BTreeSet<String>,
-    /// Where the file of each link left unread was found, for the links that name another path.
-    found: BTreeMap<LinkPlace, String>,
+    /// The path found for each link left unread and its stored relative path, for links that name another path.
+    found: BTreeMap<LinkPlace, LinkPlace>,
 }
 
 impl ReadRoom {
@@ -88,7 +88,7 @@ impl ReadRoom {
     pub(super) fn leave(&mut self, g: &Group, f: &Found) {
         self.left.insert(f.path.clone());
         let moved = g.links().filter(|link| link.path != f.path);
-        self.found.extend(moved.map(|link| (link_place(&link), f.path.clone())));
+        self.found.extend(moved.map(|link| (link_place(&link), (f.path.clone(), link.relative))));
     }
 
     /// Points the links left unread of `d` at the files found for them, so that they can be updated once
@@ -97,7 +97,7 @@ impl ReadRoom {
         if self.left.is_empty() {
             return;
         }
-        anchor_links(d, &self.found);
+        set_link_paths(d, &self.found);
         out.warn(vec![left_note(&self.left)]);
         out.left = self.left;
     }

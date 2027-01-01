@@ -17,7 +17,7 @@ use super::{
 };
 use crate::import::ai::mesh::{name_bytes, settle_links, show_tints};
 use crate::import::ai::no_memory;
-use vectorcraft_doc::links::{hash_bytes, missing_placeholder};
+use vectorcraft_doc::links::{hash_bytes, missing_placeholder, relative_stored_path};
 use vectorcraft_doc::overprint::is_white;
 use vectorcraft_doc::placed_document::key_for;
 use vectorcraft_doc::source::{Chunks, Room, SPARE_MEMORY, free_memory};
@@ -1325,7 +1325,7 @@ impl<'a> Reader<'a> {
         // A 1-bit image mask (ImageMask 1) keeps the color that colorizes it once its file is relinked.
         let image_mask = bits == 1.0 && n.get(7) == Some(&1.0) && n.get(11) == Some(&1.0);
         let colorize = image_mask.then(|| self.mask_paint());
-        if self.add_placeholder(LinkInfo::new(path), (w, h), xf, colorize, hidden)? {
+        if self.add_placeholder(linked_file(path, None), (w, h), xf, colorize, hidden)? {
             self.mask_tail = image_mask;
         } else {
             self.image_left_out(IMAGE_UNREAD);
@@ -1633,9 +1633,7 @@ impl<'a> Reader<'a> {
             Some(Place { matrix: Some(m), bounds: Some(b), path, document: None, named: true, raster, folder, .. })
                 if self.legacy_program && !path.is_empty() && sane(b) && b.width() > 0.0 && b.height() > 0.0 =>
             {
-                let mut link = LinkInfo::new(path);
-                link.relative = folder.and_then(|f| relative_path(&f, link.name()));
-                return self.place_legacy_placeholder(m, b, raster, link, hidden, included);
+                return self.place_legacy_placeholder(m, b, raster, linked_file(path, folder.as_deref()), hidden, included);
             }
             other => {
                 let boxed = other.as_ref().and_then(|p| Some((p.matrix?, p.bounds?))).filter(|(_, b)| sane(*b) && b.area() > 0.0);
@@ -1709,8 +1707,7 @@ impl<'a> Reader<'a> {
         let shift = elsewhere.filter(|_| self.placed_elsewhere.len() < MAX_PLACED_ELSEWHERE);
         self.placed_elsewhere.extend(shift.map(|shift| (id, shift)));
         self.wait_for_page(&key, None, (b.width(), b.height()), fresh);
-        let mut link = LinkInfo::new(path);
-        link.relative = folder.and_then(|f| relative_path(&f, link.name()));
+        let link = linked_file(path, folder.as_deref());
         self.add_image(ImageObject { key, width: w, height: h, xf, link: Some(link), placement: Default::default(), pixels: None }, hidden)?;
         if shift.is_some() || deferred.is_some() {
             self.mark_placed(id);
@@ -1816,8 +1813,7 @@ impl<'a> Reader<'a> {
         }
         let hash = hash_bytes(&eps);
         let key = key_for(&hash, 1, false, PageBox::Crop);
-        let mut link = LinkInfo::new(path);
-        link.relative = folder.and_then(|f| relative_path(&f, link.name()));
+        let mut link = linked_file(path, folder.as_deref());
         (link.page, link.size, link.hash) = (Some(1), u64::try_from(eps.len()).ok(), Some(hash));
         let blob = ImageBlob { mime: EPS_MIME.into(), bytes: Arc::new(eps), proxy: None, file_font: Default::default() };
         let placed = PlacedDocument {
@@ -2054,6 +2050,14 @@ pub(super) fn relative_path(folder: &str, name: &str) -> Option<String> {
     Some(format!("{}/{name}", folder.trim_end_matches('/')))
 }
 
+/// The link to the file at `path`, as the data stores it. Its path relative to the document's folder is
+/// the one that `folder` gives ([`relative_path`]), else `path` itself when that is relative.
+fn linked_file(path: String, folder: Option<&str>) -> LinkInfo {
+    let mut link = LinkInfo::new(path);
+    link.relative = folder.and_then(|folder| relative_path(folder, link.name())).or_else(|| relative_stored_path(&link.path));
+    link
+}
+
 /// The image key of a linked image of the file at `path` that shows `blob` (its preview or a
 /// placeholder): the blob's own key and the path's. Images of other files that show the same pixels
 /// have keys of their own, and reading one file's pixels in changes that file's images only.
@@ -2063,7 +2067,7 @@ fn linked_key(blob: &ImageBlob, path: &str) -> String {
 
 /// [`linked_key`] of a blob whose own key is `content`.
 pub(crate) fn linked_content_key(content: &str, path: &str) -> String {
-    format!("{content}-{}", vectorcraft_doc::links::hash_bytes(path.as_bytes()))
+    vectorcraft_doc::links::unread_key(content, path)
 }
 
 /// Does a gradient in `doc`, the art of opacity masks and pattern tiles included, mix a spot ink with

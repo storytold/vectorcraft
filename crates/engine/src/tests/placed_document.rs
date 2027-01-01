@@ -596,6 +596,29 @@ fn placed_eps_files_included_open_work_is_bounded() {
     assert!(drawings > 0 && checks > 0, "both read paths were exercised");
 }
 
+/// A placed file that was never found has no known folder, so embedding it leaves the links in it as its file has them.
+#[test]
+fn embedding_a_file_that_was_never_found_keeps_the_links_in_it() {
+    let dir = Folder::new("placed-eps-embed-unfound");
+    let path = dir.file("outer.eps");
+    write(&path, vectorcraft_testkit::ai::nested_included_eps(2).as_bytes());
+    let mut s = session();
+    open(&mut s, &path);
+    let placed_files = |s: &Session| {
+        let mut files = vec![];
+        s.doc().unwrap().doc.visit_placed(|n, p| files.push((n.id, p.key.clone(), p.link.path.clone())));
+        files
+    };
+    let outer = placed_files(&s);
+    assert_eq!(outer.iter().map(|(.., path)| path.as_str()).collect::<Vec<_>>(), ["art.eps"]);
+
+    s.execute("links.embed", &json!({"ids": [outer[0].0.0]})).unwrap();
+
+    let inner = placed_files(&s);
+    assert_eq!(inner.iter().map(|(.., path)| path.as_str()).collect::<Vec<_>>(), ["art.eps"]);
+    assert_ne!(inner[0].1, outer[0].1, "the file that was placed in the embedded one");
+}
+
 /// A 300×20 TIFF of the CMYK color `inks`, half transparent.
 fn see_through_inks([c, m, y, k]: [u8; 4]) -> Vec<u8> {
     use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write as tiff};

@@ -446,3 +446,57 @@ fn placing_a_drawing_keeps_missing_links_anchored_to_its_folder() {
     assert!(missing[0].is_absolute());
     assert!(!missing[0].starts_with(&destination.0));
 }
+
+/// A drawing is opened without its images and saved in another folder. The open document and the saved one
+/// find the images once they are in the drawing's folder, at the paths the drawing names.
+#[test]
+fn a_drawing_saved_in_another_folder_finds_its_missing_images_beside_the_drawing() {
+    let dir = Linked::new("saved-elsewhere");
+    let (photo, gone) = (dir.0.join("img").join("photo.png"), dir.0.join("gone.png"));
+    let png = std::fs::read(&photo).unwrap();
+    std::fs::remove_file(&photo).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": dir.drawing()})).unwrap();
+    assert_eq!(images(&s), [("photo.png".to_string(), (30, 20), false), ("gone.png".to_string(), (30, 20), false)]);
+    std::fs::create_dir(dir.0.join("jobs")).unwrap();
+    let saved = dir.0.join("jobs").join("plan.vectorcraft").to_string_lossy().into_owned();
+    s.execute("document.save", &json!({"path": saved})).unwrap();
+
+    for file in [&photo, &gone] {
+        std::fs::write(file, &png).unwrap();
+    }
+    let r = s.execute("links.check", &json!({})).unwrap();
+    let found = |name: &str| {
+        let row = r["links"].as_array().unwrap().iter().find(|row| row["name"] == name).unwrap();
+        row["found"].as_str().map(std::path::PathBuf::from)
+    };
+    assert_eq!((r["missing"].as_u64(), found("photo.png"), found("gone.png")), (Some(0), Some(photo), Some(gone)), "{r}");
+
+    let mut s = Session::new();
+    let r = s.execute("document.open", &json!({"path": saved})).unwrap();
+    assert_eq!(r["missingLinks"], json!([]), "{r}");
+    assert_eq!(images(&s), [("photo.png".to_string(), (30, 20), true), ("gone.png".to_string(), (30, 20), true)]);
+}
+
+/// The relative paths of a placed drawing's missing images lead from the document to the drawing's folder,
+/// also in a document that was opened from a folder of its own.
+#[test]
+fn the_missing_images_of_a_placed_drawing_are_saved_relative_to_the_document() {
+    let (source, destination) = (Linked::new("placed-saved-source"), Linked::new("placed-saved-destination"));
+    for folder in [&source, &destination] {
+        std::fs::remove_file(folder.0.join("img").join("photo.png")).unwrap();
+    }
+    let path = destination.0.join("art.vectorcraft").to_string_lossy().into_owned();
+    page().execute("document.save", &json!({"path": path})).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": path})).unwrap();
+    s.execute("file.place", &json!({"path": source.drawing(), "dxf": {"unit": "pt", "scale": 1}})).unwrap();
+    s.execute("document.save", &json!({"path": path})).unwrap();
+
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": path})).unwrap();
+    let mut relative = vec![];
+    s.doc().unwrap().doc.visit_images(|_, im| relative.extend(im.link.as_ref().and_then(|link| link.relative.clone())));
+    let folder = source.0.file_name().unwrap().to_string_lossy();
+    assert_eq!(relative, [format!("../{folder}/img/photo.png"), format!("../{folder}/gone.png")]);
+}

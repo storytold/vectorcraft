@@ -256,6 +256,40 @@ fn a_link_left_unread_in_placed_art_updates_in_the_document_it_was_placed_in() {
     assert_eq!(linked_images(&s.doc().unwrap().doc), found(false));
 }
 
+/// A document and a drawing placed without Link show an image from a folder beside them, read or left
+/// unread. Once that image is gone its link is missing, also when there is a file at the same place beside
+/// the document that they were placed in.
+#[test]
+fn the_link_of_placed_art_does_not_lead_to_a_file_beside_the_document_it_was_placed_in() {
+    let dir = Folder::new("link-limit-place-relative");
+    let (art, drawing) = (dir.file("made/art.vectorcraft"), dir.file("made/plan.dxf"));
+    // The last three folders of a stored path are looked for beside the document, and here there are four.
+    let (photo, bytes) = (dir.file("made/a/b/c/d/photo.png"), png(300, 20, RED));
+    write(&dir.file("jobs/a/b/c/d/photo.png"), &png(300, 20, BLUE));
+    save_linking(&art, &[(photo.clone(), bytes.clone())]);
+    let mut pairs = vec![(0, "SECTION"), (2, "HEADER"), (9, "$ACADVER"), (1, "AC1015"), (0, "ENDSEC"), (0, "SECTION"), (2, "ENTITIES")];
+    pairs.extend([(0, "IMAGE"), (8, "0"), (10, "0"), (20, "0"), (11, "1"), (21, "0"), (12, "0"), (22, "1"), (13, "300"), (23, "20"), (340, "1F")]);
+    pairs.extend([(0, "ENDSEC"), (0, "SECTION"), (2, "OBJECTS"), (0, "IMAGEDEF"), (5, "1F"), (1, "a/b/c/d/photo.png"), (10, "300"), (20, "20")]);
+    pairs.extend([(0, "ENDSEC"), (0, "EOF")]);
+    let text: String = pairs.iter().map(|(code, value)| format!("{code:>3}\n{value}\n")).collect();
+    write(&drawing, text.as_bytes());
+    let doc = dir.file("jobs/doc.vectorcraft");
+    save(&mut session(), &doc);
+
+    for (file, unread) in [(&art, false), (&art, true), (&drawing, false), (&drawing, true)] {
+        write(&photo, &bytes);
+        let mut s = Session::new();
+        open(&mut s, &doc);
+        let mut placed = || s.execute("file.place", &json!({"path": file, "link": false})).unwrap();
+        let r = if unread { with_limit(0, placed) } else { placed() };
+        assert_eq!(linked_images(&s.doc().unwrap().doc), [(PathBuf::from(&photo), unread)], "{file}: {r}");
+
+        std::fs::remove_file(&photo).unwrap();
+        let r = s.execute("links.check", &json!({})).unwrap();
+        assert_eq!((&r["missing"], &r["modified"]), (&json!(1), &json!(0)), "{file}, unread: {unread}: {r}");
+    }
+}
+
 /// Such a file is listed as missing, so that the document takes back what the earlier read showed.
 #[test]
 fn a_file_that_an_earlier_read_had_is_listed_when_there_is_no_room_to_read_it_again() {

@@ -11,6 +11,7 @@ use craft_dxf::model::EntityRecord;
 use craft_geom::{Affine, FillRule, PathData, Point, Rect};
 use kurbo::{BezPath, PathEl};
 use vectorcraft_color::{Color, Gradient, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::links::{PROXY_MIME, hash_bytes, missing_placeholder, relative_stored_path, unread_key};
 use vectorcraft_doc::node::SAVE_LIMITS;
 use vectorcraft_doc::source::{Chunks, need_memory};
 use vectorcraft_doc::{
@@ -95,9 +96,6 @@ const FAR_CLIPS: &str = "images whose clip boundaries reach out of range are lef
 const IMAGE_SIZE: &str = "images with no size in pixels, or more than 1,048,576 pixels a side, are left out";
 /// The most pixels an image may have a side.
 const MAX_IMAGE_SIDE: f64 = 1_048_576.0;
-/// The key of the image data of the images showing the file at a path: the placeholder, until
-/// the file is read.
-const IMAGE_KEY: &str = "dxf-image-";
 
 /// An object, with the number of the entity it is a part of ([`Item::entity`]). Every object of a
 /// drawing goes through a list of these, so they hold it by reference.
@@ -322,6 +320,8 @@ pub(crate) struct Build<'d, 'a> {
     failed: Option<String>,
     conv: Converter,
     doc: Document,
+    /// What an image shows until its file is read, with the hash of its bytes.
+    placeholder: Option<(Arc<Vec<u8>>, String)>,
     /// A little more than the distance (drawing units) that the DXF export flattens the curves of a
     /// hatch to.
     flatness: f64,
@@ -448,6 +448,7 @@ impl<'d, 'a> Build<'d, 'a> {
             failed: None,
             conv: Converter::new(d.refs.clone(), d.hidden_layers(), d.referenced_blocks()),
             doc: Document::new(1.0, 1.0),
+            placeholder: None,
             blocks: HashMap::new(),
             held_cost: Cost::default(),
             short_cost: Cost::default(),
@@ -1776,9 +1777,11 @@ impl<'d, 'a> Build<'d, 'a> {
             self.warn(FAR_CLIPS);
             return None;
         }
-        // Each image keeps its own copy of the path.
+        // A relative path starts at the drawing's folder, which the link keeps when the document is saved
+        // in another one. Each image keeps its own copies of the paths.
+        let relative = relative_stored_path(&path);
         let before = self.text_bytes;
-        if !self.charge_text(path.len()) {
+        if !self.charge_text(path.len().saturating_add(relative.as_ref().map_or(0, String::len))) {
             return None;
         }
         // It can have found the memory short, which leaves the limits of one chunk. Nothing of the image is
@@ -1787,19 +1790,10 @@ impl<'d, 'a> Build<'d, 'a> {
             self.text_bytes = before;
             return None;
         }
-        let key = format!("{IMAGE_KEY}{}", vectorcraft_doc::links::hash_bytes(path.as_bytes()));
-        if !self.doc.images.contains_key(&key) {
-            let bytes = Arc::new(vectorcraft_doc::links::missing_placeholder()?);
-            let blob = ImageBlob {
-                mime: vectorcraft_doc::links::PROXY_MIME.into(),
-                bytes: bytes.clone(),
-                proxy: Some(bytes),
-                file_font: Default::default(),
-            };
-            self.doc.images.insert(key.clone(), blob);
-        }
+        let key = self.placeholder_key(&path)?;
         let (w_px, h_px) = (w as u32, h as u32);
-        let image = ImageObject { key, width: w_px, height: h_px, xf, link: Some(LinkInfo::new(path)), placement: Default::default(), pixels: None };
+        let link = Some(LinkInfo { relative, ..LinkInfo::new(path) });
+        let image = ImageObject { key, width: w_px, height: h_px, xf, link, placement: Default::default(), pixels: None };
         let image = Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(image)));
         let Some(clip) = clip else { return Some(image) };
         // A symbol's clips are checked where each of its instances places them.
@@ -1816,6 +1810,25 @@ impl<'d, 'a> Build<'d, 'a> {
         let path = PathData::from_bezpath(&bp);
         let clip = Node::new(self.doc.alloc_id(), NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: true, guide: false });
         Some(Node::new(self.doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(image)], clip: true }))
+    }
+
+    /// The key of the image data that the images showing the file at `path` share: a placeholder, until
+    /// the file is read. `None` when no placeholder can be made.
+    fn placeholder_key(&mut self, path: &str) -> Option<String> {
+        let (bytes, hash) = match &self.placeholder {
+            Some(made) => made.clone(),
+            None => {
+                let bytes = missing_placeholder()?;
+                let hash = hash_bytes(&bytes);
+                self.placeholder.insert((Arc::new(bytes), hash)).clone()
+            }
+        };
+        let key = unread_key(&hash, path);
+        if !self.doc.images.contains_key(&key) {
+            let blob = ImageBlob { mime: PROXY_MIME.into(), bytes: bytes.clone(), proxy: Some(bytes), file_font: Default::default() };
+            self.doc.images.insert(key.clone(), blob);
+        }
+        Some(key)
     }
 
     /// An insert: a symbol instance per copy (anonymous blocks: a group of their art), grouped
@@ -2631,7 +2644,8 @@ mod tests {
         let kept = (true, MAX_NODES + 2, 1, Vec::<String>::new());
         assert_eq!(made(u64::MAX), [kept.clone(), kept]);
 
-        // A clipped image is a group of two objects. One that isn't drawn doesn't widen its symbol's clips.
+        // A clipped image is a group of two objects, and a relative path is kept twice. One that isn't drawn
+        // doesn't widen its symbol's clips.
         let image = ImageItem {
             def: None,
             insert: Point::ORIGIN,
@@ -2651,7 +2665,34 @@ mod tests {
             (drawn, b.nodes, b.text_bytes / text.len(), b.clip_reach.is_some(), b.warnings)
         };
         assert_eq!(clipped(0), (false, MAX_NODES - 2, 0, false, vec![TOO_MANY.to_string()]));
-        assert_eq!(clipped(u64::MAX), (true, MAX_NODES + 1, 1, true, vec![]));
+        assert_eq!(clipped(u64::MAX), (true, MAX_NODES + 1, 2, true, vec![]));
+    }
+
+    /// An image whose relative path fits in the text limit once, and not twice, is left out with its
+    /// placeholder. An absolute path is kept once.
+    #[test]
+    fn an_image_needs_room_for_both_copies_of_its_relative_path() {
+        let tags = craft_dxf::parse(EMPTY).unwrap();
+        let d = Drawing::read(craft_dxf::model::Document::read(&tags));
+        let o = ImportOptions::default();
+        let import = |path: String| {
+            let image = ImageItem {
+                def: None,
+                insert: Point::ORIGIN,
+                u: craft_geom::Vec2::new(1.0, 0.0),
+                v: craft_geom::Vec2::new(0.0, 1.0),
+                size: [4.0; 2],
+                clip: None,
+                file: Some(Rc::new(reader::ImageFile { path, size: [4.0; 2] })),
+            };
+            let mut b = Build::new(&d, &o);
+            let drawn = b.item(&Item::new(&props(), Geom::Image(image)), Affine::IDENTITY, &Inherit::default(), 0).is_some();
+            (drawn, b.text_bytes, b.doc.images.len(), b.warnings)
+        };
+        let half = MAX_TEXT_BYTES / 2;
+        assert_eq!(import("x".repeat(half)), (true, MAX_TEXT_BYTES, 1, vec![]));
+        assert_eq!(import("x".repeat(half + 1)), (false, 0, 0, vec![TOO_MUCH_TEXT.to_string()]));
+        assert_eq!(import(format!("/{}", "x".repeat(half))), (true, half + 1, 1, vec![]));
     }
 
     /// A block stops keeping items once memory is short and it has more than the limits of one chunk leave

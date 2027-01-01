@@ -616,7 +616,7 @@ fn image_node(doc: &mut Document, im: import::OutImage, source: Option<&str>, wa
     let mut blob = stored.blob;
     let key = if let Some(link) = &link {
         blob.proxy = Some(Arc::clone(&blob.bytes));
-        format!("{}-{}", stored.key, vectorcraft_doc::links::hash_bytes(link.path.as_bytes()))
+        vectorcraft_doc::links::unread_key(&stored.key, &link.path)
     } else {
         stored.key
     };
