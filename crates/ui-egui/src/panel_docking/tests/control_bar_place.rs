@@ -141,7 +141,7 @@ fn a_system_exit_from_full_screen_redraws_the_floating_control_bar() {
 
     // An empty pass reads the exit frame's repaint causes without drawing the app again.
     let mut causes = Vec::new();
-    let _ = h.ctx.run_ui(input, |ui| causes = ui.ctx().repaint_causes());
+    h.ctx.run_ui(input, |ui| causes = ui.ctx().repaint_causes()).drop_without_applying_deltas();
     assert!(
         causes.iter().any(|cause| std::path::Path::new(cause.file).ends_with("control_bar.rs")),
         "the floating Control bar asks for a redraw on exit: {causes:?}"

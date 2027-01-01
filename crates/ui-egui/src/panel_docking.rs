@@ -1925,9 +1925,9 @@ fn reveal_now(app: &mut VectorcraftApp, panel: String) {
     if layout_of(&app.ui).opens_in_flyout(&panel) {
         app.ui.open_panel = Some(panel);
     } else {
-        // An open flyout is a popup layer of the main window, and palette windows stay hidden while one shows: a
-        // floating window revealed with a flyout open (a built-in workspace opens its panel's flyout) would open
-        // hidden, so the flyout closes.
+        // An open flyout is a popup layer of the main window, and a palette window stays hidden while one lies over it:
+        // a floating window revealed under a flyout (a built-in workspace opens its panel's flyout) would not show, so
+        // the flyout closes.
         if floating_window(layout_of(&app.ui), &panel).is_some() {
             app.ui.open_panel = None;
         }

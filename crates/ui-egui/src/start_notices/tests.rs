@@ -1,5 +1,9 @@
+use std::sync::Arc;
+
 use serde_json::json;
 use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::recovery::RecoveryStore;
+use vectorcraft_engine::plugin_events::Notice;
 
 use super::*;
 use crate::Services;
@@ -13,7 +17,12 @@ const NOTICES: [&str; 2] = ["fonts not copied: Example Sans", "Sent to Office"];
 
 /// An app that shows and keeps the start's [`NOTICES`], whose files read as `file`.
 fn started(file: Result<Vec<u8>, String>) -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    started_with(file, Services::default())
+}
+
+/// [`started`] with the host's other `services`.
+fn started_with(file: Result<Vec<u8>, String>, services: Services) -> VectorcraftApp {
+    let mut app = VectorcraftApp::new(Session::new(), services);
     app.services.read = Some(Box::new(move |_: &str| file.clone()));
     for notice in NOTICES.iter().rev() {
         app.status_first(*notice);
@@ -98,6 +107,78 @@ fn a_warning_the_app_gives_by_itself_goes_after_the_notices() {
         assert_eq!(status_message(&app), "Later", "{message:?}, ended {ended}");
         warn(&mut app, "A warning");
         assert_eq!(status_message(&app), "A warning", "{message:?}, ended {ended}");
+    }
+}
+
+/// A store of recovery copies that can't be listed, so no round of copies can start.
+struct Unlistable;
+
+impl RecoveryStore for Unlistable {
+    fn list(&self) -> Result<Vec<String>, String> {
+        Err("the store can't be listed".into())
+    }
+    fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+        Err(format!("no entry {name}"))
+    }
+    fn write(&self, _name: &str, _bytes: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+    fn remove(&self, _name: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn location(&self) -> String {
+        "a store".into()
+    }
+}
+
+/// A warning of Data Recovery's or the automatic saves' timer, or of a plug-in that reacts to a change, goes after the
+/// notices once the start has ended, with a changed document open. The next message replaces them.
+#[test]
+fn warnings_of_timers_and_plugin_handlers_go_after_the_notices() {
+    fn recovery_round(app: &mut VectorcraftApp) {
+        for now in [0.0, 120.0] {
+            crate::recovery::tick(app, now);
+        }
+    }
+    fn automatic_save(app: &mut VectorcraftApp) {
+        app.session.prefs.save_to_file_automatically = true;
+        app.session.prefs.save_to_file_interval = 1;
+        app.ui.answering_control = true;
+        for now in [0.0, 60.0] {
+            crate::autosave::frame(app, now);
+        }
+        app.ui.answering_control = false;
+    }
+    fn plugin_handler(app: &mut VectorcraftApp) {
+        let notice = Notice {
+            plugin: "test.example".into(),
+            name: "Example".into(),
+            event: "document.changed",
+            level: vectorcraft_plugins::LogLevel::Warn,
+            text: "nothing to measure".into(),
+            failure: None,
+        };
+        assert!(app.show_event_notices(vec![notice]));
+    }
+    let cases: [(&str, fn(&mut VectorcraftApp)); 3] = [
+        ("Couldn't save recovery data: the store can't be listed", recovery_round),
+        ("Saving changes to the file automatically waits until the agent's request ends.", automatic_save),
+        ("Example: nothing to measure", plugin_handler),
+    ];
+    for (warning, give) in cases {
+        let mut app = started_with(Ok(document()), Services { recovery_store: Some(Arc::new(Unlistable)), ..Services::default() });
+        crate::io::open_reporting(&mut app, "/art/first.vectorcraft").unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+        files_asked(&mut app);
+        poll(&mut app);
+        assert!(app.ui.start_notices.as_ref().is_some_and(|kept| kept.settled.is_some()), "{warning}: the start has ended");
+
+        give(&mut app);
+        assert_eq!(status_message(&app), before(warning));
+        poll(&mut app);
+        assert_eq!(status_message(&app), before(warning), "a frame later");
+        app.status("Later");
+        assert_eq!(status_message(&app), "Later", "{warning}");
     }
 }
 

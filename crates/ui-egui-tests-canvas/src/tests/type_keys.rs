@@ -1,5 +1,5 @@
 //! Letters that are tool shortcuts, typed while the Type tool edits text: they go into the text, unless a field, a popup
-//! or a control the keyboard reached has the keys.
+//! or a control the keyboard reached has the keys. Enter is the tool's only while no popup or dialog is open.
 
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, vec2};
@@ -300,6 +300,39 @@ fn a_held_tool_key_returns_while_a_panel_shows_in_its_flyout() {
     w.settle();
     assert_eq!(w.app.session.tool_id(), "rectangle", "V is up");
     assert_eq!(w.app.ui.open_panel.as_deref(), Some("character"), "the panel stays open");
+}
+
+/// With the Selection tool and selected art Enter opens the Move dialog, but not under a popup or a dialog in which
+/// nothing has the focus.
+#[test]
+fn enter_opens_no_tool_dialog_under_a_popup_or_a_dialog() {
+    for over in ["nothing", "a popup", "a dialog"] {
+        let mut w = Win::new();
+        w.app.session.execute("shape.rectangle", &json!({"x": 260, "y": 200, "width": 120, "height": 80})).unwrap();
+        w.app.select_tool("selection");
+        w.settle();
+        match over {
+            "a popup" => {
+                w.click_control(Role::Link, "Stroke");
+                // This Escape leaves the field that the popup opened on.
+                w.tap(Key::Escape);
+            }
+            "a dialog" => {
+                crate::dialogs::confirm::tell(&mut w.app, "Test", "");
+                w.settle();
+                w.ctx.memory_mut(|memory| {
+                    if let Some(focused) = memory.focused() {
+                        memory.surrender_focus(focused);
+                    }
+                });
+            }
+            _ => {}
+        }
+        assert_eq!(w.app.dialog_has_keys(), over != "nothing", "{over} is open");
+        w.tap(Key::Enter);
+        let opened = crate::tests::picks::open_dialogs(&w.app).iter().any(|dialog| dialog.key.as_deref() == Some("object.move"));
+        assert_eq!(opened, over == "nothing", "Enter under {over}");
+    }
 }
 
 /// A list opened in a panel's flyout and closed with Escape gives the letters back while the panel stays open.

@@ -1367,6 +1367,63 @@ fn a_press_after_a_preview_that_selected_its_own_art_keeps_the_selection_before_
     check_press_during_preview(&mut s, "addon.pathtools.cornerSet", &json!({"radius": 5, "kind": "chamfer"}));
 }
 
+/// A press that takes off a dialog's preview also leaves the selection as Cancel does when the preview took art or points
+/// out of it: it removed, hid or locked all of the selected art, removed some of it or a selected guide, or dropped the
+/// selected point of a path as it gave the path other points.
+#[test]
+fn a_press_after_a_preview_that_removed_selected_art_keeps_the_selection_before_it() {
+    for command in ["edit.clear", "object.hide", "object.lock"] {
+        let (mut s, target, _) = two_squares(true);
+        check_press_during_preview(&mut s, command, &json!({}));
+        assert_eq!(s.doc().unwrap().selection.objects, [target], "{command}");
+    }
+
+    let (mut s, target, other) = two_squares(true);
+    s.execute("select.set", &json!({"ids": [target.0, other.0]})).unwrap();
+    check_press_during_preview(&mut s, "edit.clear", &json!({"ids": [target.0]}));
+
+    let (mut s, _, _) = two_squares(true);
+    s.execute("view.guides.lock", &json!({"locked": false})).unwrap();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 200})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    check_press_during_preview(&mut s, "view.guides.clear", &json!({}));
+    assert_eq!(s.doc().unwrap().selection.guides.len(), 1, "the guide is selected");
+
+    let (mut s, target, _) = two_squares(true);
+    s.execute("select.anchors", &json!({"id": target.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    check_press_during_preview(&mut s, "object.path.addAnchorPoints", &json!({}));
+    assert_eq!(s.doc().unwrap().selection.anchors[&target].len(), 1, "the point is selected");
+}
+
+/// What a command selected or deselected while a dialog's preview showed stays after the press that takes the preview
+/// off, also when the preview removed other selected art.
+#[test]
+fn a_press_after_a_preview_keeps_what_a_command_selected_during_it() {
+    let (mut s, _, _) = two_squares(true);
+    s.select_tool("rectangle", view()).unwrap();
+    s.begin_interaction("Move").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("object.move", &json!({"dx": 50, "dy": 0})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    pointer(&mut s, PointerKind::Down, 300.0, 300.0);
+    assert!(s.doc().unwrap().selection.is_empty(), "nothing is selected");
+
+    let (mut s, target, other) = two_squares(true);
+    s.execute("select.set", &json!({"ids": [target.0, other.0]})).unwrap();
+    s.select_tool("rectangle", view()).unwrap();
+    s.begin_interaction("Preview").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    let cleared_and_picked = json!({"commands": [
+        {"command": "edit.clear", "params": {"ids": [target.0]}},
+        {"command": "select.anchors", "params": {"id": other.0, "anchors": [[0, 1]], "mode": "set"}}
+    ]});
+    s.preview("command.batch", &cleared_and_picked).unwrap();
+    pointer(&mut s, PointerKind::Down, 300.0, 300.0);
+    let selection = &s.doc().unwrap().selection;
+    assert_eq!(selection.objects, [other], "the other square alone");
+    assert_eq!(selection.anchors[&other], std::collections::BTreeSet::from([(0, 1)]), "with its point");
+}
+
 /// An edit of the text at the Type tool's caret, made while a dialog's preview shows and with no press before it.
 type TextEdit = fn(&mut Session);
 

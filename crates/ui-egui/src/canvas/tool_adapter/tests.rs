@@ -418,16 +418,11 @@ fn a_finger_has_one_brush_circle() {
     assert!(!tip_on_canvas(&mut app, info, Point::new(200.0, 150.0)).is_empty(), "the canvas has it");
 }
 
-/// A plug-in's hover guides follow the pointer over the canvas except during Presentation Mode, a held button or a popup.
-#[test]
-fn a_plugin_tool_hovers_until_the_pointer_leaves_or_a_popup_opens() {
-    use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
-    use craft::ui::display::Text;
-    use craft::ui::popover::Popover;
-
+/// An app with a document and the tool of the plug-in `id` in use, which answers each hover with one dashed guide.
+fn app_with_a_hovering_tool(id: &str) -> VectorcraftApp {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
-    let (id, permissions) = ("test.ui.tool.hovers", serde_json::json!(["ui.tool", "ui.hover"]));
+    let permissions = serde_json::json!(["ui.tool", "ui.hover"]);
     let manifest = serde_json::json!({
         "id": id, "name": "Ray", "version": "1.0.0", "abi": 1, "api": 10, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
     });
@@ -437,7 +432,66 @@ fn a_plugin_tool_hovers_until_the_pointer_leaves_or_a_popup_opens() {
     let data = vectorcraft_format::base64_encode(&module);
     app.run("plugin.install", serde_json::json!({"dataBase64": data, "grant": permissions, "replace": true})).unwrap();
     app.run("tool.select", serde_json::json!({"tool": format!("plugin.{id}")})).unwrap();
+    app
+}
 
+/// How many dashed guides the tool in use shows.
+fn dashed_guides(app: &mut VectorcraftApp) -> usize {
+    let view = app.view_info();
+    app.session.overlays(view).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Path { dashed: true, .. })).count()
+}
+
+/// A plug-in's hover guides follow the pointer while a panel shows in its icon column's flyout, as beside a docked
+/// panel, but not while a popup is open too, drawn before the flyout or after it.
+#[test]
+fn a_plugin_tool_hovers_while_a_panel_shows_in_its_flyout() {
+    use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
+    use craft::ui::display::Text;
+    use craft::ui::popover::Popover;
+
+    let id = "test.ui.tool.hovers.flyout";
+    let (mut app, _frame) = crate::opening::tests::panel_in_flyout(app_with_a_hovering_tool(id));
+    let ctx = app.ui_ctx().clone().expect("the app has a window");
+    let at = app.canvas_view().expect("the canvas is laid out").to_screen(Point::new(100.0, 100.0));
+    let popup = |ui: &mut egui::Ui| {
+        Popover::new("Options", Bind::given(true)).at_point(at + egui::vec2(0.0, 300.0)).show(ui, |ui, _| {
+            Text::new("Elsewhere").show(ui);
+        });
+    };
+    let mut time = 1.0;
+    for (before, after) in [(false, false), (true, false), (false, false), (false, true)] {
+        for by in [0.0, 1.0, 2.0] {
+            time += 0.05;
+            let events = vec![egui::Event::PointerMoved(at + egui::vec2(by, 0.0))];
+            crate::testing::part_frame(&mut app, &ctx, egui::RawInput { time: Some(time), events, ..Default::default() }, |app, ui| {
+                if before {
+                    popup(ui);
+                }
+                app.tick(ui.ctx());
+                app.ui(ui);
+                if after {
+                    popup(ui);
+                }
+            });
+        }
+        let alone = !before && !after;
+        if alone {
+            crate::opening::tests::assert_only_the_flyout(&app);
+        }
+        assert_eq!(dashed_guides(&mut app), usize::from(alone), "a popup before the flyout: {before}, after it: {after}");
+    }
+    app.run("plugin.remove", serde_json::json!({"id": id})).unwrap();
+}
+
+/// A plug-in's hover guides follow the pointer over the canvas except during Presentation Mode, a held button or a popup.
+#[test]
+fn a_plugin_tool_hovers_until_the_pointer_leaves_or_a_popup_opens() {
+    use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
+    use craft::ui::display::Text;
+    use craft::ui::popover::Popover;
+
+    let id = "test.ui.tool.hovers";
+    let mut app = app_with_a_hovering_tool(id);
     let ctx = crate::testing::ui_context();
     let step = |app: &mut VectorcraftApp, popup: bool, events: Vec<egui::Event>| {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
@@ -453,10 +507,7 @@ fn a_plugin_tool_hovers_until_the_pointer_leaves_or_a_popup_opens() {
         });
         control.unwrap()
     };
-    let guides = |app: &mut VectorcraftApp| {
-        let view = app.view_info();
-        app.session.overlays(view).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Path { dashed: true, .. })).count()
-    };
+    let guides = dashed_guides;
     for _ in 0..3 {
         step(&mut app, false, vec![]);
     }
@@ -581,10 +632,7 @@ fn a_plugin_tool_hovers_at_the_last_move_and_again_when_shift_changes() {
     app.session.allow_plugin_grants_from_requests();
     app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&bytes), "grant": permissions, "replace": true})).unwrap();
     app.run("tool.select", json!({"tool": format!("plugin.{id}")})).unwrap();
-    let guides = |app: &mut VectorcraftApp| {
-        let view = app.view_info();
-        app.session.overlays(view).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Path { dashed: true, .. })).count()
-    };
+    let guides = dashed_guides;
     let moves = [20.0, 10.0, 0.0].map(|dx| egui::Event::PointerMoved(at - egui::vec2(dx, 0.0))).to_vec();
     step(&mut app, moves);
     assert_eq!(guides(&mut app), 1, "only the last position was sent");

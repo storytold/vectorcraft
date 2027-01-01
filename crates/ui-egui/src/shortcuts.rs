@@ -466,9 +466,9 @@ fn window_escape(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Op
 
 /// In a floating panel's OS window, the keys none of its controls took, which production's palette windows passed
 /// on to the main window: Escape ends one thing as there ([`escape`]), Enter goes to the canvas tool unless
-/// Presentation Mode is on or Home covers the document, and a Copy or Cut that the window's labels leave unused
-/// can run on the art ([`leave_to_labels`]). The keys the Layers panel holds after a click in its rows, and an arrow
-/// pressed then, run first ([`crate::panels::layers::keys`]).
+/// Presentation Mode is on, Home covers the document, or a dialog or a popup is open, and a Copy or Cut that the
+/// window's labels leave unused can run on the art ([`leave_to_labels`]). The keys the Layers panel holds after a click
+/// in its rows, and an arrow pressed then, run first ([`crate::panels::layers::keys`]).
 pub(crate) fn palette_window_keys(app: &mut VectorcraftApp, ctx: &egui::Context) {
     leave_to_labels(app, ctx);
     crate::panels::layers::keys(app, ctx);
@@ -476,6 +476,7 @@ pub(crate) fn palette_window_keys(app: &mut VectorcraftApp, ctx: &egui::Context)
     if keys::with_window_intents(ctx, false, |window| window.take(Intent::Submit))
         && app.ui.screen_mode != 3
         && !crate::menus::home_covers_document(app)
+        && !app.dialog_has_keys()
     {
         let view = app.view_info();
         crate::canvas::tool_enter(app, vectorcraft_tools::Mods::default(), view);
