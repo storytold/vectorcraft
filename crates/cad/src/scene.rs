@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, Point, Rect, Shape, SubPath, Vec2};
 use craft_pathops::addons::pathtools;
-use kurbo::{ParamCurveArclen, PathEl, PathSeg};
+use kurbo::{Line, ParamCurveArclen, PathEl, PathSeg};
 use vectorcraft_color::{GradientPaint, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::inks::shown_rgb8;
@@ -456,13 +456,87 @@ fn non_zero_area(bp: &BezPath) -> Result<f64, craft_pathops::PathOpsError> {
     craft_pathops::try_area(&PathData::from_bezpath(bp), FillRule::NonZero)
 }
 
+/// How far from the outline of a fill a point still counts as on it.
+const ON_OUTLINE: f64 = craft_pathops::DEFAULT_PRECISION;
+/// The most times that [`thin_subpaths`] measures a line of a subpath from a line of the outline.
+const MAX_MEASURED: usize = 50_000_000;
+
+/// The lines of `segments` that have a length, with the curves flattened. `None` for more than `most`.
+fn straight_lines(segments: impl Iterator<Item = PathSeg>, most: usize) -> Option<Vec<Line>> {
+    let mut lines = vec![];
+    for seg in segments {
+        let mut from = seg.start();
+        craft_geom::flatten([PathEl::MoveTo(from), seg.as_path_el()], ON_OUTLINE / 8.0, |el| {
+            if let PathEl::LineTo(to) = el
+                && from.distance_squared(to) > 0.0
+            {
+                lines.push(Line::new(from, to));
+                from = to;
+            }
+        });
+        if lines.len() > most {
+            return None;
+        }
+    }
+    Some(lines)
+}
+
+/// The stretch of `line` within [`ON_OUTLINE`] of `edge`, from 0 at the start of `line` to 1 at its end.
+fn stretch_beside(line: Line, edge: Line) -> Option<(f64, f64)> {
+    let (step, side) = (line.p1 - line.p0, edge.p1 - edge.p0);
+    // Where a number that is `from` at the start of the line and grows by `by` along it goes from `low` to `high`.
+    let between = |from: f64, by: f64, low: f64, high: f64| {
+        if by == 0.0 {
+            return (low <= from && from <= high).then_some((0.0, 1.0));
+        }
+        let (a, b) = ((low - from) / by, (high - from) / by);
+        Some((a.min(b), a.max(b)))
+    };
+    // The points within a distance of the edge are a strip along it and a disk around each of its ends.
+    let strip = || {
+        let (start, length) = (line.p0 - edge.p0, side.hypot());
+        let along = between(start.dot(side), step.dot(side), 0.0, length * length)?;
+        let across = between(start.cross(side), step.cross(side), -ON_OUTLINE * length, ON_OUTLINE * length)?;
+        Some((along.0.max(across.0), along.1.min(across.1)))
+    };
+    let disk = |center: Point| {
+        let start = line.p0 - center;
+        let (a, b, c) = (step.hypot2(), step.dot(start), start.hypot2() - ON_OUTLINE * ON_OUTLINE);
+        let inside = b * b - a * c;
+        (a > 0.0 && inside >= 0.0).then(|| ((-b - inside.sqrt()) / a, (-b + inside.sqrt()) / a))
+    };
+    let parts = [strip(), disk(edge.p0), disk(edge.p1)].into_iter().flatten();
+    let on_line = parts.map(|(from, to)| (from.max(0.0), to.min(1.0))).filter(|(from, to)| from <= to);
+    on_line.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+}
+
+/// The first point of `piece` at which more than [`ON_OUTLINE`] of its length is not on `edges`, the lines of the
+/// outline around it. `None` for a piece that is on them all along but for that much.
+fn off_outline(piece: &[Line], edges: &[Line]) -> Option<Point> {
+    let mut off = 0.0;
+    for line in piece {
+        let mut beside: Vec<(f64, f64)> = edges.iter().filter_map(|edge| stretch_beside(*line, *edge)).collect();
+        beside.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut reached = 0.0;
+        for (from, to) in beside.into_iter().chain([(1.0, 1.0)]) {
+            if from > reached {
+                off += (from - reached) * line.length();
+                if off > ON_OUTLINE {
+                    return Some(line.eval(f64::midpoint(reached, from)));
+                }
+            }
+            reached = f64::max(reached, to);
+        }
+    }
+    None
+}
+
 /// What the subpaths of `bp` with no area, or an area too thin to survive cleanup, draw outside the
 /// united `outline`, closed as [`closed_fill`] closes them. Each is cut where it crosses the outline, and
-/// the first point of a piece that is not on the outline tells whether the piece lies outside. A piece on
-/// the outline is left out. A subpath too complex to find its crossings is one piece, and the flag beside
-/// the result is then false.
+/// the first stretch of a piece that is not on the outline tells whether the piece lies outside. A piece on
+/// the outline is left out. A subpath too complex to find its crossings is one piece, and a piece too complex
+/// to compare with the outline is kept. The flag beside the result is then false.
 fn thin_subpaths(bp: &BezPath, outline: &BezPath) -> (BezPath, bool) {
-    const ON_OUTLINE: f64 = craft_pathops::DEFAULT_PRECISION;
     let contours: Vec<(BezPath, PathData, Rect)> = outline
         .elements()
         .chunk_by(|_, next| !matches!(next, PathEl::MoveTo(_)))
@@ -476,15 +550,18 @@ fn thin_subpaths(bp: &BezPath, outline: &BezPath) -> (BezPath, bool) {
         let around = contours.iter().filter(|(_, _, b)| b.x0 <= p.x && p.x <= b.x1 && b.y0 <= p.y && p.y <= b.y1);
         around.map(|(contour, ..)| contour.winding(p)).sum::<i32>()
     };
-    let on_outline = |p: Point| {
-        let mut around = contours.iter().filter(|(_, _, b)| b.inflate(ON_OUTLINE, ON_OUTLINE).contains(p));
-        around.any(|(contour, ..)| craft_geom::hit::stroke_contains(contour, 0.0, ON_OUTLINE, p))
-    };
     let has_length = |seg: &PathSeg| seg.arclen(1e-3) > 0.0;
-    let is_outside = |piece: SubPath| {
-        let piece = PathData::single(piece).to_bezpath();
-        let mut points = piece.segments().filter(has_length).flat_map(|seg| [0.5, 0.25, 0.75].map(|t| seg.eval(t)));
-        points.find(|p| !on_outline(*p)).is_some_and(|p| winding(p) == 0)
+    let mut left = MAX_MEASURED;
+    // `None` for a piece that is too complex to compare with the outline.
+    let mut is_outside = |piece: SubPath| {
+        let piece = straight_lines(PathData::single(piece).to_bezpath().segments(), MAX_POINTS)?;
+        let Some(bounds) = piece.iter().map(Shape::bounding_box).reduce(|a, b| a.union(b)) else { return Some(false) };
+        let around = bounds.inflate(ON_OUTLINE, ON_OUTLINE);
+        let near = contours.iter().filter(|(_, _, b)| around.overlaps(*b)).flat_map(|(contour, ..)| contour.segments());
+        let near = near.filter(|seg| around.overlaps(Shape::bounding_box(seg)));
+        let edges = straight_lines(near, (left / piece.len()).min(MAX_POINTS))?;
+        left -= piece.len() * edges.len();
+        Some(off_outline(&piece, &edges).is_some_and(|p| winding(p) == 0))
     };
     let (mut work, mut all_cut) = (pathtools::Work::default(), true);
     let mut outside = |path: BezPath| {
@@ -498,7 +575,9 @@ fn thin_subpaths(bp: &BezPath, outline: &BezPath) -> (BezPath, bool) {
         all_cut &= places.is_some();
         let places: Vec<_> = places.into_iter().flatten().map(|(_, segment, t)| (segment, t)).collect();
         let stretches = pathtools::spans(sp, &places);
-        let inside: Vec<bool> = stretches.iter().map(|&stretch| !is_outside(pathtools::slice(sp, stretch))).collect();
+        let found: Vec<Option<bool>> = stretches.iter().map(|&stretch| is_outside(pathtools::slice(sp, stretch))).collect();
+        all_cut &= found.iter().all(Option::is_some);
+        let inside: Vec<bool> = found.iter().map(|outside| *outside == Some(false)).collect();
         pathtools::without_spans(sp, &stretches, &inside).map_or(path, |pieces| PathData::new(pieces).to_bezpath())
     };
     let mut out = BezPath::new();
@@ -2166,10 +2245,53 @@ fn testing_a_clip_against_the_region_reports_no_lobes() {
     }
 }
 
+/// The stretch of a line beside an edge holds just the points of the line within reach of the edge.
+#[cfg(test)]
+#[test]
+fn the_stretch_beside_an_edge_ends_where_the_line_leaves_its_reach() {
+    use kurbo::ParamCurveNearest as _;
+
+    let edge = Line::new((3.0, 2.0), (3.1, 2.05));
+    let mut beside = 0;
+    for turn in 0..24 {
+        let step = 0.06 * Vec2::from_angle(f64::from(turn) * std::f64::consts::TAU / 24.0);
+        // Both ends and the middle of the edge, a point 0.0107 pt beside the middle, and a point far past the end.
+        for middle in [(3.0, 2.0), (3.1, 2.05), (3.05, 2.025), (3.05, 2.037), (3.2, 2.0)] {
+            let line = Line::new(Point::from(middle) - step, Point::from(middle) + step);
+            let stretch = stretch_beside(line, edge);
+            for t in (0..=200).map(|i| f64::from(i) / 200.0) {
+                let distance = edge.nearest(line.eval(t), 1e-9).distance_sq.sqrt();
+                let held = stretch.is_some_and(|(from, to)| from <= t && t <= to);
+                beside += usize::from(held);
+                let at_limit = (distance - ON_OUTLINE).abs() < 1e-9;
+                assert!(at_limit || held == (distance < ON_OUTLINE), "{line:?} at {t} is {distance} away, {stretch:?}");
+            }
+        }
+    }
+    assert!(beside > 1000, "{beside} points beside the edge");
+}
+
 #[cfg(test)]
 mod budget_tests {
     use super::*;
     use vectorcraft_doc::{CharStyle, NodeId, RepeatSpec};
+
+    /// A line near more edges than a piece is compared with is kept whole and counts as not cut.
+    #[test]
+    fn a_thin_subpath_beside_too_many_edges_is_kept() {
+        for (edges, all_cut) in [(100, true), (MAX_POINTS as u32 + 1, false)] {
+            let mut outline = BezPath::new();
+            outline.move_to((10.0, 10.0));
+            (1..=edges).for_each(|i| outline.line_to((10.0 + 50.0 * f64::from(i) / f64::from(edges), 10.0)));
+            outline.line_to((60.0, 60.0));
+            outline.line_to((10.0, 60.0));
+            outline.close_path();
+            let mut line = BezPath::new();
+            line.move_to((0.0, 0.0));
+            line.line_to((70.0, 9.99));
+            assert_eq!(thin_subpaths(&line, &outline), (line, all_cut), "{edges} edges");
+        }
+    }
 
     /// The copies of type in brush art past the nesting limit come off the work limit of the check with
     /// their bytes. Copies that do not fit are not made, and leave nothing for later strokes.

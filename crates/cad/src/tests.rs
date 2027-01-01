@@ -1282,6 +1282,61 @@ fn r12_cuts_a_thin_subpath_where_it_crosses_the_united_fill() {
     }
 }
 
+/// Each quarter of this line is 0.005 pt from the edge of a rectangle, which counts as on its outline. Between them it
+/// lies outside the fill.
+#[test]
+fn r12_writes_a_thin_subpath_that_passes_close_to_the_united_fill() {
+    let mut bp = craft_geom::BezPath::new();
+    for x in [25.0, 50.0, 75.0] {
+        bp.extend(shapes::rectangle(Rect::new(x - 1.0, 0.005, x + 1.0, 10.0)).to_bezpath());
+    }
+    bp.move_to((0.0, 0.0));
+    bp.line_to((100.0, 0.0));
+    let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
+    let out = export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap();
+    let e = entities(&out);
+    let lines: Vec<_> = e.iter().filter(|entity| kind(entity) == "LINE").map(|line| (all(line, 10), all(line, 11))).collect();
+    assert_eq!(lines, [(vec![0.0], vec![100.0])]);
+    assert!(!art_warnings(&out).contains(&crate::scene::UNCUT_LINES));
+}
+
+/// R12 leaves out a thin subpath that goes out and back along a curve of the outline, and writes one that goes on from
+/// there.
+#[test]
+fn r12_omits_a_thin_subpath_along_a_curve_of_the_united_fill() {
+    let circle = shapes::ellipse(Rect::new(10.0, 10.0, 90.0, 90.0)).to_bezpath();
+    let curve = circle.segments().next().unwrap();
+    let (start, end) = (curve.start(), curve.end());
+    for (past, parts) in [(None, 1), (Some(end + 20.0 * (end - Point::new(50.0, 50.0)).normalize()), 2)] {
+        let mut bp = circle.clone();
+        bp.move_to(start);
+        bp.push(curve.as_path_el());
+        if let Some(past) = past {
+            bp.line_to(past);
+            bp.line_to(end);
+        }
+        bp.push(curve.reverse().as_path_el());
+        bp.close_path();
+        let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
+        let out = export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap();
+        let drawn = kinds(&out);
+        assert_eq!(drawn.iter().filter(|k| ["POLYLINE", "LINE", "CIRCLE"].contains(&k.as_str())).count(), parts, "{past:?}: {drawn:?}");
+    }
+}
+
+/// An even-odd fill is not united, so R12 writes its lines whole.
+#[test]
+fn r12_writes_a_thin_subpath_of_an_even_odd_fill_whole() {
+    let mut bp = shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)).to_bezpath();
+    bp.move_to((0.0, 30.0));
+    bp.line_to((100.0, 30.0));
+    let d = filled_doc(&bp, craft_geom::FillRule::EvenOdd);
+    let out = export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap();
+    let e = entities(&out);
+    let line = e.iter().find(|entity| kind(entity) == "LINE").unwrap();
+    assert_eq!((all(line, 10), all(line, 11)), (vec![0.0], vec![100.0]));
+}
+
 /// A line with more points than the search for its crossings takes is not cut, and a warning says so. A line
 /// apart from the square needs no cut.
 #[test]
