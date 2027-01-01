@@ -1,0 +1,491 @@
+//! The `untyped-empty` rule: an assertion that compares a list with an empty one whose items have no type.
+//!
+//! In `assert_eq!(lines, [])` the compiler takes the type of the items of `[]` from the types that an item of `lines`
+//! compares with, and it has to find exactly one. A `usize` compares with a `usize` and, where `serde_json` is in the
+//! build, with its `Value`. A text, a path and a list compare with several types of the standard library. The build of
+//! the tests then fails with "type annotations needed".
+//!
+//! The rule reads the type of the other list in the same file: from the type of a function, a closure, a parameter or a
+//! `let`, through `clone`, `to_vec`, `unwrap` and `expect`, and through a chain of iterator methods that ends with
+//! `collect`, in which `map` takes the item or a field of a tuple. It does not report a list whose type the file does not
+//! write, such as a field of a struct or the result of a function in another file.
+//!
+//! <https://docs.rs/serde_json/latest/serde_json/enum.Value.html> lists the types that a `Value` compares with.
+
+use super::flow::{Callable, Source, Span, arguments, bare, binding, callables, called, closure_body, receiver, unborrowed, whole_call};
+use super::loops::is_word;
+use super::missing_param::imports_at;
+use super::random_source::last_method;
+use super::reach::param_spans;
+use super::thread_spawn::parameter_list;
+use super::undeclared_read::Manifests;
+use super::{
+    File, Hit, Rule, annotation_start, block_tail, closure_body_start, closure_params_end, conditional_let, ident_char, is_assert_macro,
+    let_pattern_end, macro_calls, name_byte, norm, norm_words, skip_turbofish, skip_ws, statement_end, tuple_elements, words,
+};
+
+/// How many expressions a type is followed through.
+const STEPS: usize = 16;
+
+/// The types that compare with several types of the standard library. A slice and an array do too.
+const TEXTS_AND_LISTS: [&str; 7] = ["Cow", "OsString", "PathBuf", "String", "Vec", "VecDeque", "str"];
+
+/// The types that compare with themselves and with a `Value` of `serde_json`.
+const WITH_JSON: [&str; 13] = ["bool", "f32", "f64", "i16", "i32", "i64", "i8", "isize", "u16", "u32", "u64", "u8", "usize"];
+
+pub(super) fn hits(file: &File, manifests: &Manifests) -> Vec<Hit> {
+    let m = &file.m;
+    let compares = |name: &str| is_assert_macro(name) && (name.ends_with("_eq") || name.ends_with("_ne"));
+    let mut lists = vec![];
+    for call in macro_calls(m, 0, m.len()).into_iter().filter(|call| compares(&call.name)) {
+        let [left, right, ..] = call.args[..] else { continue };
+        if is_untyped(m, right) {
+            lists.push((call.at, right.1, left));
+        } else if is_untyped(m, left) {
+            lists.push((call.at, right.1, right));
+        }
+    }
+    if lists.is_empty() {
+        return vec![];
+    }
+    let all = callables(m);
+    let json = manifests.has_package(file.path, "serde_json");
+    let hit = |(at, end, other): (usize, usize, Span)| {
+        let mut reader = Reader { file, all: &all, read: vec![] };
+        let ty = reader.ty(other, STEPS)?;
+        let item = item_of(&ty).filter(|item| is_open(m, item, json))?;
+        let note = format!("the other list holds `{item}`, and nothing says what the empty list holds");
+        let mut hit = file.hit(at, Rule::UntypedEmpty, file.test_at(at), note);
+        hit.last = file.lines.of(end);
+        hit.gates = reader.read.iter().flat_map(|&(from, to)| file.lines.of(from)..=file.lines.of(to)).collect();
+        Some(hit)
+    };
+    lists.into_iter().filter_map(hit).collect()
+}
+
+/// Whether the expression is an empty list whose items have no type: `[]`, `&[]`, `vec![]` and `Vec::new()`.
+fn is_untyped(m: &[u8], span: Span) -> bool {
+    let (from, to) = bare(m, span);
+    matches!(norm(&m[from..to]).as_str(), "[]" | "vec![]" | "Vec::new()")
+}
+
+/// Whether an item of the type `item` compares with more than one type. `json` tells whether `serde_json` is in the build.
+fn is_open(m: &[u8], item: &str, json: bool) -> bool {
+    let item = referred(item);
+    let path = item.split('<').next().unwrap_or_default();
+    let name = path.rsplit("::").next().unwrap_or_default();
+    let is_value = || path == "serde_json::Value" || path == "Value" && imports_at(m).any(|(_, import)| import == "serde_json::Value");
+    item.starts_with('[') || TEXTS_AND_LISTS.contains(&name) || json && (WITH_JSON.contains(&name) || is_value())
+}
+
+/// Reads the type of an expression where the file writes it. A `_` stands for a part that it does not write.
+struct Reader<'a> {
+    file: &'a File<'a>,
+    all: &'a [Callable],
+    /// The code that the types come from: the heads of functions, parameters and `let`s.
+    read: Vec<Span>,
+}
+
+impl Reader<'_> {
+    /// The type of the expression in `span`.
+    fn ty(&mut self, span: Span, steps: usize) -> Option<String> {
+        let steps = steps.checked_sub(1)?;
+        let m = &self.file.m;
+        let (from, to) = value(m, span);
+        let text = &m[from..to];
+        if from < to && text.iter().all(|&c| name_byte(c)) {
+            return self.local(&String::from_utf8_lossy(text), from, steps);
+        }
+        if let Some((at, name)) = whole_call(m, (from, to)) {
+            return self.call(&name, at, steps);
+        }
+        let (at, name, before) = method(m, (from, to))?;
+        match name {
+            b"as_slice" | b"clone" | b"to_owned" | b"to_vec" => self.ty(before, steps),
+            b"expect" | b"unwrap" => first_argument(&self.ty(before, steps)?, &["Option", "Result"]).map(str::to_owned),
+            b"collect" => {
+                let open = skip_ws(m, at + name.len());
+                let list = norm_words(&m[open..skip_turbofish(m, open)]);
+                let list = list.strip_prefix("::<").and_then(|ty| ty.strip_suffix('>')).unwrap_or("Vec<_>");
+                let is_written = item_of(list) != Some("_");
+                if is_written { Some(list.to_owned()) } else { Some(format!("Vec<{}>", self.item(before, steps)?)) }
+            }
+            _ => None,
+        }
+    }
+
+    /// The type of what the iterator in `span` gives.
+    fn item(&mut self, span: Span, steps: usize) -> Option<String> {
+        let steps = steps.checked_sub(1)?;
+        let m = &self.file.m;
+        let (at, name, before) = method(m, value(m, span))?;
+        match name {
+            b"into_iter" | b"iter" | b"iter_mut" => item_of(&self.ty(before, steps)?).map(str::to_owned),
+            b"enumerate" => Some(format!("(usize,{})", self.item(before, steps).unwrap_or_else(|| "_".to_owned()))),
+            b"map" => {
+                let closure = *arguments(m, at).first()?;
+                mapped(m, closure, &self.item(before, steps)?)
+            }
+            b"chain" | b"cloned" | b"copied" | b"filter" | b"inspect" | b"rev" | b"skip" | b"skip_while" | b"take" | b"take_while" => {
+                self.item(before, steps)
+            }
+            _ => None,
+        }
+    }
+
+    /// The type of the local or the parameter that `name` at `at` stands for.
+    fn local(&mut self, name: &str, at: usize, steps: usize) -> Option<String> {
+        let m = &self.file.m;
+        let (start, source) = binding(m, self.all, name, at)?;
+        if let Some(Source::Param(own, index)) = source {
+            let (from, to) = param_spans(m, parameter_list(m, &self.all[own])?).get(index).copied()?;
+            self.read.push((from, to));
+            return m.get(annotation_start(m, from, to) + 1..to).map(norm_words);
+        }
+        if !is_word(m, start, b"let") || conditional_let(m, start) {
+            return None;
+        }
+        let pattern = start + "let".len();
+        let equals = let_pattern_end(m, pattern);
+        let colon = annotation_start(m, pattern, equals);
+        let end = statement_end(m, equals);
+        self.read.push((start, end));
+        let written = m.get(colon + 1..equals).map(norm_words).filter(|ty| item_of(ty) != Some("_"));
+        let ty = match written {
+            Some(ty) => ty,
+            None => self.ty((equals + 1, end), steps)?,
+        };
+        bound(m, (pattern, colon), name, &ty)
+    }
+
+    /// The type that the call of `name` at `at` gives. Functions that a `cfg` tells apart have to give the same one.
+    fn call(&mut self, name: &str, at: usize, steps: usize) -> Option<String> {
+        let own = called(self.file, self.all, name, at);
+        let (&first, others) = own.split_first()?;
+        let ty = self.given(first, steps)?;
+        others.iter().all(|&other| self.given(other, steps).as_ref() == Some(&ty)).then_some(ty)
+    }
+
+    /// The type that the function or the closure with the index `own` gives.
+    fn given(&mut self, own: usize, steps: usize) -> Option<String> {
+        let m = &self.file.m;
+        let callable = &self.all[own];
+        let (start, end) = callable.body;
+        let is_closure = callable.scope.is_some();
+        // The code between the parameters and the body.
+        let head = if is_closure { (start + 1, closure_body_start(m, start, end + 1)) } else { (parameter_list(m, callable)?.1 + 1, start) };
+        let written = m.get(head.0..head.1).and_then(|head| head.trim_ascii().strip_prefix(b"->"));
+        self.read.push((callable.span.0, head.1));
+        if let Some(ty) = written {
+            let end = words(ty, b"where", 0, ty.len()).first().copied().unwrap_or(ty.len());
+            return Some(norm_words(&ty[..end]));
+        }
+        if !is_closure {
+            return None;
+        }
+        self.read.push((head.1, end));
+        self.ty((head.1, end + 1), steps)
+    }
+}
+
+/// The expression without the block, the parentheses, the `&` and the `*` around it.
+fn value(m: &[u8], mut span: Span) -> Span {
+    loop {
+        let (from, to) = unborrowed(m, block_tail(m, span.0, span.1));
+        let inner = (from + usize::from(m[from..to].starts_with(b"*")), to);
+        if inner == span {
+            return span;
+        }
+        span = inner;
+    }
+}
+
+/// The method that the expression in `span` ends with a call of: where its name starts, the name, and what it is called on.
+fn method(m: &[u8], span: Span) -> Option<(usize, &[u8], Span)> {
+    let at = last_method(m, span)?;
+    let name = m[at..].iter().take_while(|&&c| name_byte(c)).count();
+    let before = receiver(m, at);
+    (before.0 == span.0).then_some((at, &m[at..at + name], before))
+}
+
+/// The type that the closure in `span` makes of an item of the type `ty`: the item or a field of a tuple in it, also with a
+/// number added to it (`line + 1`).
+fn mapped(m: &[u8], span: Span, ty: &str) -> Option<String> {
+    let body = closure_body(m, span)?;
+    let pipe = (span.0..body).find(|&at| m[at] == b'|')?;
+    let params = (pipe + 1, closure_params_end(m, pipe, span.1)?);
+    let (from, to) = value(m, (body, span.1));
+    let end = from + m[from..to].iter().take_while(|&&c| name_byte(c)).count();
+    let name = std::str::from_utf8(&m[from..end]).ok().filter(|name| !name.is_empty())?;
+    let ty = bound(m, params, name, ty)?;
+    let rest = norm(&m[end..to]);
+    let mut fields = rest.split('+').next().unwrap_or_default().split('.');
+    if fields.next() != Some("") {
+        return None;
+    }
+    fields.try_fold(ty, |ty, field| tuple(&ty).get(field.parse::<usize>().ok()?).map(|&part| part.to_owned()))
+}
+
+/// The type of `name` in the pattern in `span`, which takes a value of the type `ty`.
+fn bound(m: &[u8], span: Span, name: &str, ty: &str) -> Option<String> {
+    let (from, to) = unborrowed(m, span);
+    let to = annotation_start(m, from, to);
+    let pattern = norm_words(&m[from..to]);
+    if pattern.trim_start_matches("ref ").trim_start_matches("mut ") == name {
+        return Some(ty.to_owned());
+    }
+    let parts = tuple_elements(m, from, to);
+    let index = parts.iter().position(|&(from, to)| !words(m, name.as_bytes(), from, to).is_empty())?;
+    let has_rest = parts[..index].iter().any(|&(from, to)| m[from..to].trim_ascii() == b"..");
+    let inner = tuple(ty).get(index).copied().filter(|_| !has_rest)?;
+    bound(m, parts[index], name, inner)
+}
+
+/// The types in the list `list`, which commas separate.
+fn types(list: &str) -> Vec<&str> {
+    param_spans(list.as_bytes(), (0, list.len())).into_iter().map(|(from, to)| list[from..to].trim()).collect()
+}
+
+/// The types in the tuple type `ty`.
+fn tuple(ty: &str) -> Vec<&str> {
+    referred(ty).strip_prefix('(').and_then(|ty| ty.strip_suffix(')')).map_or(vec![], types)
+}
+
+/// The first generic argument of `ty` when it is one of the types `names`.
+fn first_argument<'t>(ty: &'t str, names: &[&str]) -> Option<&'t str> {
+    let (path, list) = referred(ty).strip_suffix('>')?.split_once('<')?;
+    let name = path.rsplit("::").next().unwrap_or_default();
+    types(list).into_iter().next().filter(|_| names.contains(&name))
+}
+
+/// What a list of the type `ty` holds: `usize` for `Vec<usize>`, `&[usize]` and `[usize; 3]`. `None` for a type that is no
+/// list.
+fn item_of(ty: &str) -> Option<&str> {
+    let ty = referred(ty);
+    match ty.strip_prefix('[').and_then(|ty| ty.strip_suffix(']')) {
+        Some(inner) => Some(inner[..statement_end(inner.as_bytes(), 0)].trim_end()),
+        None => first_argument(ty, &["Vec", "VecDeque"]),
+    }
+}
+
+/// The type without the `&`, the lifetime and the `mut` in front of it.
+fn referred(mut ty: &str) -> &str {
+    while let Some(inner) = ty.strip_prefix('&') {
+        let inner = inner.strip_prefix('\'').map_or(inner, |lifetime| lifetime.trim_start_matches(ident_char)).trim_start();
+        ty = inner.strip_prefix("mut").filter(|after| !after.starts_with(ident_char)).map_or(inner, str::trim_start);
+    }
+    ty
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Ctx, finish, lint_file, touches};
+    use super::*;
+
+    const PATH: &str = "crates/x/src/tests.rs";
+
+    /// What the tests call, on 15 lines.
+    const MADE: &str = "\
+fn found(rule: &str) -> Vec<(usize, String)> {
+    make(rule)
+}
+fn lines(rule: &str) -> Vec<usize> {
+    make(rule)
+}
+fn read(rule: &str) -> Result<Vec<usize>, String> {
+    make(rule)
+}
+fn sized<F>(size: F) -> (Vec<char>, Vec<usize>)
+where
+    F: Fn(u8) -> usize,
+{
+    make(size)
+}
+";
+
+    /// The crate around [`PATH`] with a dependency on `package`.
+    fn with(package: &str) -> Ctx {
+        let manifest = format!("[package]\nname = \"x\"\n[dependencies]\n{package} = {{ workspace = true }}\n");
+        Ctx { manifests: Manifests::of(&[PATH.to_owned()], &|_: &str| Some(manifest.clone())), ..Ctx::default() }
+    }
+
+    fn reported(src: &str, ctx: &Ctx) -> Vec<Hit> {
+        lint_file(PATH, src, ctx).into_iter().filter(|hit| hit.rule == Rule::UntypedEmpty).collect()
+    }
+
+    /// The line of each hit in a test that starts on line 16 and has the statements `body`.
+    fn lines_of(body: &str) -> Vec<usize> {
+        reported(&format!("{MADE}#[test]\nfn t() {{\n{body}\n}}\n"), &with("serde_json")).iter().map(|hit| hit.line).collect()
+    }
+
+    #[test]
+    fn a_list_of_numbers_compared_with_an_empty_one_is_reported() {
+        // As it was in the tests of this lint.
+        let src = "fn found(rule: &str, body: &str) -> Vec<(usize, String)> {\n    make(rule, body)\n}\n#[test]\nfn t() {\n    \
+                   let lines = |body: &str| found(\"all-unguarded\", body).into_iter().map(|(line, _)| line).collect::<Vec<_>>();\n    \
+                   assert_eq!(lines(\"a\"), []);\n    assert_eq!(\n        lines(\"b\"),\n        [],\n        \"{a} message\"\n    );\n    \
+                   assert_ne!(lines(\"c\"), [], \"c\");\n}\n";
+        let hits = reported(src, &with("serde_json"));
+        let note = "the other list holds `usize`, and nothing says what the empty list holds";
+        let shown: Vec<_> = hits.iter().map(|hit| (hit.line, hit.last, hit.test.as_str(), hit.note.as_str())).collect();
+        assert_eq!(shown, [(7, 7, "t", note), (8, 10, "t", note), (13, 13, "t", note)]);
+        assert_eq!(reported(src, &with("serde")).len(), 0, "a number compares with a number alone");
+        let failed = finish(&hits, 0, 1, "main").unwrap_err();
+        assert!(failed.contains("untyped-empty: write what the empty list holds, such as `[0; 0]`"), "{failed}");
+    }
+
+    #[test]
+    fn the_items_tell_whether_the_empty_list_gets_a_type() {
+        let holds = |item: &str, package: &str| {
+            let src = format!("use serde_json::Value;\nfn made() -> Vec<{item}> {{\n    make()\n}}\nfn t() {{\n    assert_eq!(made(), []);\n}}\n");
+            reported(&src, &with(package)).len()
+        };
+        for item in [
+            "String",
+            "&'static str",
+            "std::path::PathBuf",
+            "&OsString",
+            "Cow<'static, str>",
+            "Vec<char>",
+            "VecDeque<Row>",
+            "[char; 4]",
+            "&'static mut [char]",
+        ] {
+            assert_eq!((holds(item, "serde_json"), holds(item, "serde")), (1, 1), "{item}");
+        }
+        for item in ["usize", "i8", "&f64", "bool", "Value", "&'static serde_json::Value"] {
+            assert_eq!((holds(item, "serde_json"), holds(item, "serde")), (1, 0), "{item}");
+        }
+        for item in ["char", "u128", "()", "(usize, String)", "Option<usize>", "Row", "Strings", "row::Value", "fn() -> Vec<usize>"] {
+            assert_eq!((holds(item, "serde_json"), holds(item, "serde")), (0, 0), "{item}");
+        }
+        // Another type can have the name `Value` too.
+        for (import, count) in [
+            ("use serde_json::Value;", 1),
+            ("use serde_json::{Map, Value, json};", 1),
+            ("use serde_json::{Value as Json, json};", 0),
+            ("use super::adapter::Value;", 0),
+            ("", 0),
+        ] {
+            let src = format!("{import}\nfn t(values: &[Value]) {{\n    assert_eq!(values, []);\n}}\n");
+            assert_eq!(reported(&src, &with("serde_json")).len(), count, "{import}");
+        }
+    }
+
+    #[test]
+    fn an_empty_list_with_a_type_is_not_reported() {
+        for (list, lines) in [
+            ("[]", vec![18]),
+            ("&[]", vec![18]),
+            ("([ ])", vec![18]),
+            ("vec![]", vec![18]),
+            ("Vec::new()", vec![18]),
+            ("[0; 0]", vec![]),
+            ("[\"\"; 0]", vec![]),
+            ("Vec::<usize>::new()", vec![]),
+            ("[] as [usize; 0]", vec![]),
+            ("vec![0; 0]", vec![]),
+            ("[3]", vec![]),
+            ("[[]]", vec![]),
+            ("none()", vec![]),
+        ] {
+            assert_eq!(lines_of(&format!("    assert_eq!(lines(\"a\"), {list});")), lines, "{list}");
+            assert_eq!(lines_of(&format!("    debug_assert_ne!({list}, lines(\"a\"), \"{{list}}\");")), lines, "{list} on the left");
+        }
+        for other in [
+            "assert!(lines(\"a\").is_empty());",
+            "check_eq!(lines(\"a\"), []);",
+            "assert_eq!(lines(\"a\"), [0; 0], \"[]\");",
+            "// assert_eq!(lines(\"a\"), []);",
+        ] {
+            assert_eq!(lines_of(other), [0; 0], "{other}");
+        }
+    }
+
+    #[test]
+    fn the_type_is_read_where_the_file_writes_it() {
+        for (case, before, list) in [
+            ("a function", "", "lines(\"a\")"),
+            ("a path, parentheses and a block", "", "{ check(); (self::lines(\"a\")) }"),
+            ("the list in a `Result`", "", "read(\"a\").unwrap()"),
+            ("the list in an `Option`", "let first: Option<&[usize]> = make();", "first.expect(\"a list\")"),
+            ("a local with the name of the function", "let lines = lines(\"a\");", "lines"),
+            ("a local that gets another value", "let mut all = lines(\"a\");\nall = more();", "all"),
+            ("the type of a local", "let all: std::collections::VecDeque<usize> = make();", "all"),
+            ("a part of the type of a local", "let all: Vec<_> = found(\"a\").iter().map(|hit| hit.0).collect();", "all"),
+            ("a tuple in a `let`", "let (_, all) = sized(size);", "all"),
+            ("a tuple with its types", "let (mut first, ref all): (Vec<char>, Vec<usize>) = make();", "*all"),
+            ("a closure", "let all = |rule: &str| lines(rule);", "all(\"a\")"),
+            ("a closure with its type", "let all = |rule: &str| -> Vec<usize> { make(rule) };", "all(\"a\")"),
+            (
+                "a closure with a block",
+                "let all = move |rule| {\n    let hits = found(rule);\n    hits.iter().map(|&(line, _)| line).collect::<Vec<_>>()\n};",
+                "all(\"a\")",
+            ),
+            ("a parameter of a closure", "let check = |all: &mut Vec<usize>| all.to_vec();", "check(&mut all)"),
+            ("a copy", "let all = &mut lines(\"a\").clone();", "(*all).as_slice().to_owned()"),
+            (
+                "the numbers of the lines",
+                "let all: Vec<_> = text.lines().enumerate().filter(|(_, line)| line.is_empty()).map(|(n, _)| n + 1).collect();",
+                "all",
+            ),
+            ("a tuple in a tuple", "let all = found(\"a\").into_iter().enumerate().skip(1).rev().map(|(_, hit)| hit.0).collect::<Vec<_>>();", "all"),
+            (
+                "a chain over several lines",
+                "let all = found(\"a\")\n    .into_iter()\n    .map(|(line, _): (usize, String)| line)\n    .collect::<Vec<_>>();",
+                "all",
+            ),
+            ("the type at `collect`", "", "text.split(' ').map(size).collect::<Vec<usize>>()"),
+        ] {
+            let body = format!("{before}\nassert_eq!({list}, []);");
+            assert_eq!(lines_of(&body), [18 + before.split('\n').count()], "{case}");
+        }
+        let src = "fn t(first: &[char], all: &'static [usize]) {\n    assert_eq!(all, []);\n    assert_eq!(first, []);\n}\n";
+        assert_eq!(reported(src, &with("serde_json")).iter().map(|hit| hit.line).collect::<Vec<_>>(), [2], "the parameters of a function");
+        // Each copy is one more expression, and the call is the last of them.
+        for (copies, lines) in [(STEPS - 2, vec![18]), (STEPS - 1, vec![18]), (STEPS, vec![])] {
+            assert_eq!(lines_of(&format!("assert_eq!(lines(\"a\"){}, []);", ".clone()".repeat(copies))), lines, "{copies} copies");
+        }
+    }
+
+    #[test]
+    fn a_type_that_the_file_does_not_write_is_not_reported() {
+        for (case, before, list) in [
+            ("a field", "", "row.lines"),
+            ("a method", "", "row.lines()"),
+            ("a function of another file", "", "other(\"a\")"),
+            ("a local from another file", "let lines = other(\"a\");", "lines"),
+            ("a closure with the name of the function", "let lines = |rule: &str| other(rule);", "lines(\"a\")"),
+            ("a method of a list", "", "lines(\"a\").split_off(1)"),
+            ("a part of an expression", "", "first + lines(\"a\").to_vec()"),
+            ("the error of a `Result`", "", "read(\"a\").unwrap_err()"),
+            ("a local without a value", "let lines;\nlines = other();", "lines"),
+            ("a parameter without a type", "let all = |lines| lines.to_vec();", "all(other())"),
+            ("a tuple after a rest", "let (.., all) = sized(size);", "all"),
+            ("another part of a tuple", "let (all, _) = sized(size);", "all"),
+            ("the texts of the hits", "", "found(\"a\").into_iter().map(|hit| hit.1.len()).collect::<Vec<_>>()"),
+            ("a part that no tuple has", "", "found(\"a\").into_iter().map(|hit| hit.2).collect::<Vec<_>>()"),
+            ("a closure that calls a function", "", "found(\"a\").into_iter().map(|hit| count(hit)).collect::<Vec<_>>()"),
+            ("a function in place of a closure", "", "found(\"a\").into_iter().map(count).collect::<Vec<_>>()"),
+            ("a set", "", "lines(\"a\").into_iter().collect::<HashSet<_>>()"),
+            ("a local that is its own value", "let all = all.clone();", "all"),
+        ] {
+            assert_eq!(lines_of(&format!("{before}\nassert_eq!({list}, []);")), [0; 0], "{case}");
+        }
+        assert_eq!(lines_of("if let Some(lines) = other() {\n    assert_eq!(lines, []);\n}"), [0; 0], "a part of a pattern");
+        assert_eq!(lines_of("for lines in other() {\n    assert_eq!(lines, []);\n}"), [0; 0], "the pattern of a loop");
+    }
+
+    #[test]
+    fn a_change_of_the_type_counts() {
+        let src = "fn lines(rule: &str) -> Vec<usize> {\n    make(rule)\n}\n#[test]\nfn t() {\n    let all = lines(\"a\");\n    check(&all);\n    \
+                   assert_eq!(\n        all,\n        [],\n        \"a\"\n    );\n}\n";
+        let hits = reported(src, &with("serde_json"));
+        assert_eq!(hits.len(), 1);
+        let counts: Vec<usize> = (1..=13).filter(|&line| touches(&hits[0], Some(&[line].into()))).collect();
+        assert_eq!(counts, [1, 6, 8, 9, 10], "the function, the local and the comparison");
+        let allowed = src.replace("    assert_eq!(", "    // test-lint: allow untyped-empty the macro of this crate gives the type\n    assert_eq!(");
+        assert_ne!(allowed, src);
+        assert_eq!(reported(&allowed, &with("serde_json")).len(), 0);
+    }
+}

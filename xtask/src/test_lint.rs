@@ -435,6 +435,8 @@
 //!
 //! These rules find code that the compiler or Clippy refuses in a build that is not made before a push:
 //! - `complex-type`: a type that Clippy's `type_complexity` refuses ([`complex_type`]).
+//! - `untyped-empty`: a list compared in a test with an empty one, when the compiler cannot tell what the empty one
+//!   holds ([`untyped_empty`]).
 //! - `fixed-chunks`: `chunks_exact(4)`, which Clippy's `chunks_exact_to_as_chunks` refuses
 //!   ([`fixed_chunks`]).
 //! - `plain-appearance`: an `Appearance` assigned to the `appearance` of a node, which holds a `Shared` one
@@ -652,6 +654,7 @@ mod unseeded_random;
 mod unseen_move;
 mod unsettled;
 mod untargeted_field;
+mod untyped_empty;
 mod unwalked_chunk;
 mod value_skip;
 mod whole_file;
@@ -840,6 +843,7 @@ pub enum Rule {
     UnmarkedClipPaint,
     LostSymbolSize,
     ComplexType,
+    UntypedEmpty,
     FixedChunks,
     PlainAppearance,
     TestOnlyFn,
@@ -998,6 +1002,7 @@ impl Rule {
         Rule::UnmarkedClipPaint,
         Rule::LostSymbolSize,
         Rule::ComplexType,
+        Rule::UntypedEmpty,
         Rule::FixedChunks,
         Rule::PlainAppearance,
         Rule::TestOnlyFn,
@@ -1156,6 +1161,7 @@ impl Rule {
             Rule::UnmarkedClipPaint => "unmarked-clip-paint",
             Rule::LostSymbolSize => "lost-symbol-size",
             Rule::ComplexType => "complex-type",
+            Rule::UntypedEmpty => "untyped-empty",
             Rule::FixedChunks => "fixed-chunks",
             Rule::PlainAppearance => "plain-appearance",
             Rule::TestOnlyFn => "test-only-fn",
@@ -1539,6 +1545,9 @@ impl Rule {
             Rule::ComplexType => {
                 "give a part of the type a name, with a `type` alias or a struct: Clippy fails the build on a type this complex (`type_complexity`)"
             }
+            Rule::UntypedEmpty => {
+                "write what the empty list holds, such as `[0; 0]` for numbers, `[\"\"; 0]` for texts or `Vec::<usize>::new()`: the items of the other list compare with more than one type, so the tests do not compile (`type annotations needed`)"
+            }
             Rule::FixedChunks => {
                 "take the chunks as arrays, and the rest of the slice from `.1` of `as_chunks` where the code reads `remainder()`: Clippy fails the build on a fixed size (`chunks_exact_to_as_chunks`)"
             }
@@ -1632,6 +1641,12 @@ impl Hit {
         let test = if self.test.is_empty() { String::new() } else { format!(" `{}`", self.test) };
         format!("{}:{}: [{}]{test}: {}", self.path, self.line, self.rule.id(), self.note)
     }
+}
+
+/// The file and the line of each hit.
+#[cfg(test)]
+fn places(hits: &[Hit]) -> Vec<(&str, usize)> {
+    hits.iter().map(|hit| (hit.path.as_str(), hit.line)).collect()
 }
 
 /// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, the
@@ -4607,6 +4622,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(unmarked_paint::hits(&file, inherited_cfgs));
     hits.extend(symbol_size::hits(&file, inherited_cfgs));
     hits.extend(complex_type::hits(&file, &ctx.lints_off));
+    hits.extend(untyped_empty::hits(&file, &ctx.manifests));
     hits.extend(fixed_chunks::hits(&file));
     hits.extend(name_clash::hits(&file));
     hits.extend(plain_appearance::hits(&file));

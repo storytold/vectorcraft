@@ -558,7 +558,7 @@ fn method_before(m: &[u8], open: usize) -> Option<usize> {
 }
 
 /// The method that the expression in `span` ends with a call of: `ok` in `now.elapsed().ok()`.
-fn last_method(m: &[u8], (from, to): Span) -> Option<usize> {
+pub(super) fn last_method(m: &[u8], (from, to): Span) -> Option<usize> {
     let close = to.checked_sub(1).filter(|&close| from < close && m[close] == b')')?;
     method_before(m, enclosing_open(m, close)?).filter(|&at| from < at)
 }

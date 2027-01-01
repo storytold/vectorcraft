@@ -282,7 +282,7 @@ fn shared_start(a: &str, b: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{finish, git, is_scanned};
+    use super::super::{finish, git, is_scanned, places};
     use super::*;
 
     const TESTS: &str = "crates/ui-egui/src/panels/tests.rs";
@@ -323,10 +323,6 @@ impl Panel {
     /// A test on line 30 that has the statements `before` and a loop over `list`.
     fn table(before: &str, list: &str) -> String {
         format!("{MADE}#[test]\nfn every_case() {{\n{before}    for case in {list} {{\n        check(case);\n    }}\n}}\n")
-    }
-
-    fn places(hits: &[Hit]) -> Vec<(&str, usize)> {
-        hits.iter().map(|hit| (hit.path.as_str(), hit.line)).collect()
     }
 
     fn found(files: &[(&str, &str)]) -> Vec<Hit> {
@@ -408,6 +404,18 @@ impl Panel {
         {
             assert_eq!(reported(ty), 0, "{ty}");
         }
+    }
+
+    #[test]
+    fn a_row_is_followed_through_a_number_of_steps() {
+        // Each tuple is a step, and the call of `app` takes two.
+        for (tuples, count) in [(STEPS - 3, 1), (STEPS - 2, 1), (STEPS - 1, 0)] {
+            let row = format!("{}app(){}", "(".repeat(tuples), ",)".repeat(tuples));
+            assert_eq!(notes(&table("", &format!("[{row}, {row}, {row}]"))).len(), count, "{tuples} tuples");
+        }
+        let types = "struct Linked {\n    next: other::Linked,\n}\nfn linked() -> Linked {\n    make()\n}\n";
+        let linked = format!("{types}fn t() {{\n    check([linked(), linked(), linked()]);\n}}\n");
+        assert_eq!(notes(&linked), [""; 0], "the name of the type leads back to the type");
     }
 
     #[test]
