@@ -1801,10 +1801,12 @@ mod prefix_tests {
 mod kept_tests {
     use super::*;
 
+    /// The numbers added, and the runs they make.
+    type Case = (&'static [u64], &'static [(u64, u64)]);
+
     #[test]
     fn kept_steps_hold_exactly_the_numbers_added_in_as_few_runs_as_follow_one_another() {
-        // The numbers added, and the runs they make.
-        let cases: &[(&[u64], &[(u64, u64)])] = &[
+        let cases: &[Case] = &[
             (&[], &[]),
             (&[4], &[(4, 4)]),
             (&[1, 2, 3, 4], &[(1, 4)]),

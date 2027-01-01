@@ -286,9 +286,12 @@ fn canceling_a_scope_in_an_undo_group_copies_only_the_groups_step() {
     assert_eq!(first_x(&s), x);
 }
 
+/// What a command does to the undo steps, and the change.
+type Change = (&'static str, fn(&mut Session));
+
 #[test]
 fn a_panic_gives_back_the_steps_a_command_added_changed_or_took_out() {
-    let changes: &[(&str, fn(&mut Session))] = &[
+    let changes: &[Change] = &[
         ("adds one", |s| moves(s, 1)),
         ("undoes one", |s| {
             s.execute("edit.undo", &json!({})).unwrap();
