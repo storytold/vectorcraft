@@ -2766,10 +2766,11 @@ fn frames_that_come_back_take_their_old_places_in_their_thread() {
     }
 }
 
-/// A frame that comes back takes no text from the frames that stayed when they hold other text than they
-/// did: text of a frame that left later, or type under a new id, which keeps its paint.
+/// A frame that comes back has its old place in the story also when words went on to other frames since, or
+/// left with a frame that became other art later. No word is in the thread twice, and type that is in its
+/// thread under a new id keeps its paint.
 #[test]
-fn a_frame_that_comes_back_leaves_the_others_the_text_they_hold() {
+fn a_frame_that_comes_back_keeps_the_story_in_order() {
     let (s, [a, b, c]) = three_frames(&TEXT.repeat(4), 20.0);
     let before = (*s.doc().unwrap().doc).clone();
     let [first, middle, last] = [a, b, c].map(|id| text(&s, id));
@@ -2778,16 +2779,27 @@ fn a_frame_that_comes_back_leaves_the_others_the_text_they_hold() {
         t.runs = vec![TextRun { text: text.into(), ..t.runs[0].clone() }];
         refresh_bounds(t);
     };
-    // The last frame's first word moved on to the first frame.
-    let (word, rest) = last.split_at(last.find(' ').unwrap() + 1);
+    // The last frame's first word, which can move on to the first frame, and the text that it has no room for
+    // without the first word of that, which the middle frame can show.
+    let after_word = |text: &str| text.find(' ').unwrap() + 1;
+    let (word, rest) = last.split_at(after_word(&last));
     let grown = format!("{first}{word}");
+    let shown = vectorcraft_text::thread::shown_bytes(vectorcraft_text::FontDb::global(), text_of(&before, NodeId(c)).unwrap());
+    let overset = &last[shown + after_word(&last[shown..])..];
 
-    let mut d = before.clone();
-    make_art(&mut d, &[b, c]);
-    hold(&mut d, a, &grown);
-    give_back(&mut d, &before, &[b]);
-    assert_eq!(d.text_threads, [[a, b].map(NodeId)]);
-    assert_eq!(held_text(&d, a) + &held_text(&d, b), format!("{grown}{middle}"), "the last frame left without the word");
+    // What the first frame holds after the others became other art, the one that comes back, and its text then.
+    for (what, holds, back, want) in [
+        ("the last frame left later, without its first word", &grown, b, format!("{middle}{word}")),
+        ("the middle frame left later, with an overset word", &format!("{first}{overset}"), c, last.clone()),
+        ("the last frame passed on its overset text", &format!("{first}{overset}"), b, format!("{middle}{overset}")),
+    ] {
+        let mut d = before.clone();
+        make_art(&mut d, &[b, c]);
+        hold(&mut d, a, holds);
+        give_back(&mut d, &before, &[back]);
+        assert_eq!(d.text_threads, [[a, back].map(NodeId)], "{what}");
+        assert_eq!(held_text(&d, a) + &held_text(&d, back), format!("{first}{want}"), "{what}");
+    }
 
     for moved in [false, true] {
         let mut d = before.clone();
@@ -2807,8 +2819,7 @@ fn a_frame_that_comes_back_leaves_the_others_the_text_they_hold() {
         hold(&mut d, c, parts[1]);
         give_back(&mut d, &before, &[b]);
         assert_eq!(d.text_threads, [[renamed, b, c].map(NodeId)], "moved: {moved}");
-        let story = [renamed, b, c].map(|id| held_text(&d, id)).concat();
-        assert_eq!(story, format!("{}{middle}{}", parts[0], parts[1]), "moved: {moved}");
+        assert_eq!([renamed, b, c].map(|id| held_text(&d, id)).concat(), [first.as_str(), &middle, &last].concat(), "moved: {moved}");
         assert_eq!(text_of(&d, NodeId(renamed)).unwrap().runs[0].style.fill, red, "moved: {moved}: the new type keeps its paint");
     }
 }
