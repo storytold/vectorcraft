@@ -1316,12 +1316,17 @@ impl Texts {
         let Some(defaults) = self.para_defaults.get("32") else { return };
         let normal = self.para_sheets.first_mut().and_then(|sheet| sheet.get_mut("5")).and_then(|features| features.get_mut("32"));
         if let Some(Val::Dict(given)) = normal {
-            let omit_groups = GROUPS.map(|group| group.iter().all(|&key| given.get(key).is_none_or(|value| defaults.get(key) == Some(value))));
+            let is_default = |key: &str, value: &Val| match key {
+                // Overprint is off where the defaults don't have it, and a value that isn't a Boolean sets nothing.
+                "59" | "60" => value.flag().is_none_or(|on| on == defaults.get(key).and_then(Val::flag).unwrap_or(false)),
+                _ => defaults.get(key) == Some(value),
+            };
+            let omit_groups = GROUPS.map(|group| group.iter().all(|&key| given.get(key).is_none_or(|value| is_default(key, value))));
             given.retain(|key, value| {
                 if let Some(index) = GROUPS.iter().position(|group| group.contains(&key.as_str())) {
                     !omit_groups[index]
                 } else {
-                    defaults.get(key) != Some(&*value)
+                    !is_default(key, &*value)
                 }
             });
         }
@@ -4867,12 +4872,14 @@ mod tests {
     }
 
     /// A paragraph sheet gives type Overprint Fill (key 59), on or off. The Normal style's goes with its
-    /// fill: both are left out where both are the document's.
+    /// fill: both are left out where both are the document's, whose overprint is off where it isn't set.
+    /// An overprint that isn't a Boolean counts as not set, also that of a stroke (key 60).
     #[test]
     fn paragraph_sheets_give_overprint_fill() {
         use serde_json::json;
         let fill = |r: f64| format!("/53 << /0 << /0 1 /1 [ 1.0 {r:.1} 0.0 0.0 ] >> >> /56 true");
         let (red, dark) = (fill(1.0), fill(0.5));
+        let line = "/54 << /0 << /0 1 /1 [ 1.0 1.0 0.0 0.0 ] >> >> /57 true";
         let color = json!(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
         for (normal, defaults, given) in [
             (String::new(), "/38 0".to_string(), json!({})),
@@ -4880,6 +4887,11 @@ mod tests {
             (format!("{red} /59 false"), format!("{red} /59 false"), json!({})),
             (format!("{red} /59 true"), format!("{red} /59 false"), json!({"fill": color, "overprint_fill": true})),
             (format!("{red} /59 false"), format!("{dark} /59 false"), json!({"fill": color, "overprint_fill": false})),
+            (format!("{red} /59 (off)"), format!("{red} /59 false"), json!({})),
+            (format!("{red} /59 (off)"), format!("{dark} /59 false"), json!({"fill": color})),
+            (format!("{red} /59 false"), red.clone(), json!({})),
+            (format!("{line} /60 (off)"), format!("{line} /60 false"), json!({})),
+            (format!("{line} /60 false"), line.to_string(), json!({})),
         ] {
             let under = format!("/5 << /32 << {normal} >> >>");
             let sheets = [("Normal", under.as_str()), ("On", "/5 << /32 << /59 true >> >> /6 0"), ("Off", "/5 << /32 << /59 false >> >> /6 0")];
