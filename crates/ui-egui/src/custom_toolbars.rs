@@ -1123,8 +1123,9 @@ fn footer_buttons(
     plus
 }
 
-/// The rows of Add Menu Item under one menu: the items of the menu bar in their submenus, where a
-/// click adds the item at the end of the toolbar named `bar` (dimmed: on the toolbar already).
+/// The rows of Add Menu Item under one menu: the items of the menu bar in their submenus, with the menu bar's dividers
+/// between their groups, where a click adds the item at the end of the toolbar named `bar` (dimmed: on the toolbar
+/// already).
 fn menu_item_rows(ui: &mut egui::Ui, rows: &[items::Row], all: &items::MenuBarItems, held: &BTreeSet<&str>, bar: &str) {
     let lang = crate::i18n::current();
     for row in rows {
@@ -1137,6 +1138,12 @@ fn menu_item_rows(ui: &mut egui::Ui, rows: &[items::Row], all: &items::MenuBarIt
                 let shown = if *label == item.label { item.shown_label(lang) } else { crate::i18n::tr(lang, label).to_string() };
                 let added = CommandRef::with_params("toolbar.addCommand", json!({ "command": item.id, "toolbar": bar }));
                 MenuItem::command(added).label(shown).enabled(!held.contains(item.id.as_str())).show(ui);
+            }
+            items::Row::Divider => {
+                Divider::horizontal().show(ui);
+            }
+            items::Row::Heading(label) => {
+                MenuItem::heading(crate::i18n::tr(lang, label).to_string()).show(ui);
             }
         }
     }
