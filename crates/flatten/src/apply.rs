@@ -35,6 +35,7 @@ use super::compose::{
 use super::fades::Fades;
 use super::files::{Files, Holds, unread_warning};
 use super::gradient_inks::{InkNotes, in_one_set, meshes_lose_inks, noting_inks};
+use super::kept_regions::kept_regions;
 use super::options::FlattenOptions;
 use super::place::{Below, Carried, Fit, Places};
 use super::reach::{ClipReach, MAX_LINES, beside};
@@ -3580,11 +3581,10 @@ fn flatten_group(
     let whole = o.balance <= 0.0 && !o.clip_complex_regions;
     // Nor does one that splits into more regions than the balance allows: the build stops at the
     // first region past the limit.
-    let (regions, over) = match o.region_limit().filter(|_| !every_region()) {
-        _ if whole => (vec![], false),
-        Some(limit) => po::regions_within(&b.shapes, limit).map_or((vec![], true), |r| (r, false)),
-        None => (po::regions(&b.shapes), false),
-    };
+    let limit = o.region_limit().filter(|_| !every_region());
+    let made = if whole { Some(Arc::default()) } else { kept_regions(&b.shapes, limit) };
+    let over = made.is_none();
+    let regions = made.unwrap_or_default();
     // An arrangement that failed (degenerate or too complex geometry) leaves only rasterizing. An
     // opaque image, or one `clip_art` clips, is then clipped to the art's outlines, and art without
     // an area paints nothing. The art that stays is not in the image.
