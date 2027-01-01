@@ -8080,7 +8080,8 @@ mod tests {
         assert_eq!(reader.nodes, 4);
         assert_eq!(mixed.children().unwrap()[0].appearance.effects, effects);
         let (parts, whole) = reader.ungrouped_members(vec![Node::clone(&mixed.children().unwrap()[0])]);
-        assert_eq!((parts.len(), whole.as_slice()), (2, &effects[..]));
+        assert_eq!(whole, effects);
+        assert_eq!(parts.len(), 2);
         assert!(parts.iter().all(|part| part.appearance.effects.is_empty()), "{parts:?}");
         assert!(reader.warnings.is_empty());
         // With another path beside that group, each of its paths has both itself, up to the limit of objects read: past it the

@@ -1430,9 +1430,13 @@ fn a_brushs_art_keeps_a_spot_ink_and_a_process_color_of_one_name() {
     assert_eq!(got, [("Brand".to_string(), 1.0, BRAND_SPOT.1, true), ("Brand 2".to_string(), 1.0, BRAND_PROCESS.1, false)]);
 }
 
-/// "Brand" as a spot ink and as a process color at 100%, each with what gives its operator a tint that shows
-/// none of it: 0%, and for two light RGB colors the lowest tint that the operand can have.
-const BRAND_AT_NO_TINT: [(&str, &str, fn(&str) -> String); 2] = [
+/// A spot ink and a process color of one name at 100%, and what gives the operator of either a tint that shows
+/// none of it.
+type AtNoTint = (&'static str, &'static str, fn(&str) -> String);
+
+/// "Brand" as both colors, for a tint of 0%, and for two light RGB colors for the lowest tint that the operand
+/// can have.
+const BRAND_AT_NO_TINT: [AtNoTint; 2] = [
     (BRAND_SPOT.0, BRAND_PROCESS.0, |op| op.replace(" 0 0 X", " 1 0 X")),
     ("1 0.9 0.9 (Brand) 0 1 Xx\n", "0.9 0.9 1 (Brand) 0 1 Xk\n", |op| op.replace(" 0 1 X", " 0.99999994 1 X")),
 ];
