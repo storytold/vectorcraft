@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn a_question_after_a_wait_or_without_a_move_passes() {
         let waits = "fn after_move(app: &mut App, at: Point) -> Option<Rect> {\nvectorcraft_text::FontDb::global().wait_for_installed();\nsend(app, &[PointerKind::Move], at);\noutline_box(app, at)\n}\n";
-        assert_eq!(hovered(CANVAS, "assert!(after_move(&mut app, at).is_some());", waits), []);
+        assert!(hovered(CANVAS, "assert!(after_move(&mut app, at).is_some());", waits).is_empty());
         for body in [
             "FontDb::global().wait_for_installed();\nsend(&mut app, &[PointerKind::Move], at);\nassert!(outline_box(&mut app, at).is_some());",
             "use vectorcraft_tools::PointerKind::{Down, Move};\nFontDb::global().wait_for_installed();\nsend(&mut app, &[Move], at);\nassert!(outline_box(&mut app, at).is_some());",
@@ -410,10 +410,10 @@ mod tests {
             "send(&mut app, &[PointerKind::Move], at);\nassert!(app.session.active().is_some());",
             "app.run_tool(Tool::Move);\nassert!(outline_box(&mut app, at).is_some());",
         ] {
-            assert_eq!(hovered(CANVAS, body, ""), [], "{body}");
+            assert!(hovered(CANVAS, body, "").is_empty(), "{body}");
         }
         let sent = "send(&mut app, &[PointerKind::Move], at);\nassert!(outline_box(&mut app, at).is_some());";
-        assert_eq!(hovered("crates/tools/src/circle/tests.rs", sent, ""), [], "a tool without an app");
+        assert!(hovered("crates/tools/src/circle/tests.rs", sent, "").is_empty(), "a tool without an app");
     }
 
     #[test]
