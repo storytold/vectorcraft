@@ -1199,15 +1199,15 @@ pub fn full_bytes(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<Vec<u8>>> 
     Some(b)
 }
 
-/// Remove the files read longest ago from `files` until they take at most `most` bytes, but not the last
-/// one. Whether one of them is in [`UNREADABLE`]: placements that link it by a path where it could not be
-/// read showed these bytes.
+/// Remove the files read longest ago from `files` until their buffers take at most `most` bytes, but not the
+/// last one. Whether one of them is in [`UNREADABLE`]: placements that link it by a path where it could not
+/// be read showed these bytes.
 fn trim_full(files: &mut FullFiles, most: usize) -> bool {
-    let mut total: usize = files.iter().map(|(_, _, b)| b.len()).sum();
+    let mut total: usize = files.iter().map(|(_, _, b)| b.capacity()).sum();
     let mut unread = false;
     while total > most && files.len() > 1 {
         let (key, _, bytes) = files.remove(0);
-        total = total.saturating_sub(bytes.len());
+        total = total.saturating_sub(bytes.capacity());
         unread |= unreadable().may_hold_file(file_key(&key));
     }
     unread
@@ -1448,11 +1448,11 @@ pub fn note_path_hash_for_output(path: &str, size: u64, hash: impl FnOnce() -> S
 }
 
 /// The linked file at `path` as [`keep_file_for_output`] was given it for the output being made on this
-/// thread ([`OutputReads`]). The caller that read it gets it, also when the path is refused by now, such as
-/// a link that leads nowhere. Another caller gets it when it may read the path.
+/// thread ([`OutputReads`]). Only the caller that read it gets it, also when the path is refused by now, such
+/// as a link that leads nowhere. Any other caller has to read the file that the path leads to now.
 pub fn file_read_for_output(path: &str) -> Option<LinkedFile> {
     let (file, reader) = OUTPUT.with_borrow(|output| output.as_ref()?.read.files.get(path).cloned())?;
-    (reader.is_here() || may_read(path)).then_some(file)
+    reader.is_here().then_some(file)
 }
 
 /// Keeps the file at `path`, which a placed document links to, as `file` gives it for the output being
@@ -6736,6 +6736,17 @@ pub(crate) mod tests {
         assert_eq!(files, [entry("trim-last")]);
     }
 
+    /// The files read again are limited by what their buffers take, with the spare room.
+    #[test]
+    fn the_files_read_again_are_limited_with_the_spare_room_of_their_buffers() {
+        let entry = |key: &str, bytes: Vec<u8>| (key.to_owned(), "/art/logo.vectorcraft".to_owned(), Arc::new(bytes));
+        let newer = || ["room-newer", "room-newest"].map(|key| entry(key, vec![0; 4]));
+        let mut files = vec![entry("room-oldest", Vec::with_capacity(9))];
+        files.extend(newer());
+        trim_full(&mut files, 12);
+        assert_eq!(files, newer());
+    }
+
     /// A file that can't be read is tried once for an output, and again for the next one.
     #[test]
     fn a_missing_file_is_tried_once_for_each_output() {
@@ -6765,8 +6776,8 @@ pub(crate) mod tests {
     }
 
     /// A linked file stays as it was first read for its output, also on another thread, until the output
-    /// ends. The caller that read it gets it even when its path is refused by now. Another caller gets it
-    /// when it may read the path.
+    /// ends. The caller that read it gets it even when its path is refused by now. Another caller does not get
+    /// it, even when it may read the path.
     #[test]
     fn a_linked_file_stays_as_it_was_read_for_one_output() {
         stand_for(1);
@@ -6789,7 +6800,8 @@ pub(crate) mod tests {
             assert!(!may_read("/guarded/b"));
             assert_eq!([read("/kept/a"), read("/guarded/b"), read("/kept/c")], [first.clone(), first.clone(), None]);
             stand_for(2);
-            assert_eq!([read("/kept/a"), read("/guarded/b"), read("/kept/c")], [first.clone(), None, None]);
+            assert!(may_read("/kept/a"));
+            assert_eq!([read("/kept/a"), read("/guarded/b"), read("/kept/c")], [None, None, None]);
             ReadForOutput::so_far()
         };
         assert_eq!(read("/kept/a"), None, "the output has ended");
@@ -6798,9 +6810,9 @@ pub(crate) mod tests {
             let _output = OutputReads::go_on(&so_far);
             (read("/kept/a"), read("/guarded/b"), path_failed_for_output("/kept/c"))
         };
-        for (caller, guarded) in [(1, first.clone()), (2, None)] {
+        for (caller, kept) in [(1, first), (2, None)] {
             let files = std::thread::scope(|threads| threads.spawn(|| there(caller)).join()).unwrap();
-            assert_eq!(files, (first.clone(), guarded, Some(7)));
+            assert_eq!(files, (kept.clone(), kept, Some(7)));
         }
         stand_for(0);
     }

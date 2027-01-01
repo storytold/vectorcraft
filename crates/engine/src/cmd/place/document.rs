@@ -2851,6 +2851,20 @@ mod tests {
         assert_eq!(search(b"first"), (0, 1), "the next output reads it");
     }
 
+    /// A placed document that links to the file at `path` and stores no fingerprint of it.
+    fn linked_to(path: &str) -> PlacedDocument {
+        PlacedDocument {
+            link: LinkInfo::new(path),
+            key: path.into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: PlacementOptions::default(),
+        }
+    }
+
     /// Writes `bytes` to the file at `path`, and gives it the time `seconds` after the Unix epoch.
     fn write_at(path: &str, bytes: &[u8], seconds: u64) {
         std::fs::write(path, bytes).unwrap();
@@ -2918,16 +2932,7 @@ mod tests {
         let _clock = crate::cmd::links::test_clock::at(1_000_000_100_000);
         let dir = Folder::new("kept-file-time");
         let path = dir.file("card.pdf");
-        let placed = PlacedDocument {
-            link: LinkInfo::new(path.as_str()),
-            key: "kept-file-time".into(),
-            bounding: false,
-            page_box: PageBox::Crop,
-            width: 40.0,
-            height: 20.0,
-            xf: Affine::IDENTITY,
-            placement: PlacementOptions::default(),
-        };
+        let placed = linked_to(&path);
         let wanted = Arc::new(b"shown".to_vec());
         let (remaining, limited) = (Cell::new(100), Cell::new(false));
         let as_copy = || {
@@ -2965,16 +2970,7 @@ mod tests {
         let path = dir.file("shown/card.pdf");
         write_at(&path, b"shown", 1_000_000_000);
         write_at(&dir.file("other/card.pdf"), b"other", 1_000_000_010);
-        let placed = PlacedDocument {
-            link: LinkInfo::new(path.as_str()),
-            key: "there-only-during-read".into(),
-            bounding: false,
-            page_box: PageBox::Crop,
-            width: 40.0,
-            height: 20.0,
-            xf: Affine::IDENTITY,
-            placement: PlacementOptions::default(),
-        };
+        let placed = linked_to(&path);
 
         // The folders are renamed, which leaves the change time of the files as it is on Unix.
         let rename = |moves: [(&str, &str); 2]| -> Box<dyn FnOnce()> {
@@ -3021,16 +3017,7 @@ mod tests {
         let path = dir.file("card.pdf");
         std::fs::write(&target, b"shown").unwrap();
         std::os::unix::fs::symlink(&target, &path).unwrap();
-        let placed = PlacedDocument {
-            link: LinkInfo::new(path.as_str()),
-            key: "kept-through-link".into(),
-            bounding: false,
-            page_box: PageBox::Crop,
-            width: 40.0,
-            height: 20.0,
-            xf: Affine::IDENTITY,
-            placement: PlacementOptions::default(),
-        };
+        let placed = linked_to(&path);
         let roots = crate::file_access::AutomationRoots::new(&[dir.0.as_path()], &[]).unwrap();
         crate::file_access::confine(roots.as_ref(), || {
             let output = OutputReads::begin();
@@ -3044,6 +3031,34 @@ mod tests {
         });
     }
 
+    /// A symbolic link that an output read a file through can lead to another file later. A caller that may
+    /// read the same folders still gets the first file. One that may read another folder gets the file that the
+    /// link leads to then.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_read_through_a_link_stays_only_for_the_caller_that_read_it() {
+        let _session = crate::Session::new();
+        let dir = Folder::new("kept-for-its-caller");
+        let open = dir.0.join("open");
+        std::fs::create_dir(&open).unwrap();
+        let (first, other, path) = (dir.file("first.pdf"), dir.file("open/other.pdf"), dir.file("open/card.pdf"));
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        std::os::unix::fs::symlink(&first, &path).unwrap();
+        let placed = linked_to(&path);
+        let read_in = |folder: &std::path::Path| {
+            let roots = crate::file_access::AutomationRoots::new(&[folder], &[]).unwrap();
+            crate::file_access::confine(roots.as_ref(), || super::read_file_again(&placed)).map(|bytes| bytes.to_vec())
+        };
+
+        let _output = OutputReads::begin();
+        let before = read_in(&dir.0);
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        let shown = [before, read_in(&open), read_in(&dir.0)];
+        assert_eq!(shown, [b"first", b"other", b"first"].map(|bytes| Some(bytes.to_vec())));
+    }
+
     /// Objects that show different pages of one linked file show one read of it in an output, also when the
     /// file is removed in between and when the links store no fingerprint. The next output looks for the file.
     #[test]
@@ -3055,12 +3070,7 @@ mod tests {
             let page = |page: u32| PlacedDocument {
                 link: LinkInfo { page: Some(page), hash: hash.clone(), ..LinkInfo::new(path.as_str()) },
                 key: format!("pages-of-one-read-{page}"),
-                bounding: false,
-                page_box: PageBox::Crop,
-                width: 40.0,
-                height: 20.0,
-                xf: Affine::IDENTITY,
-                placement: PlacementOptions::default(),
+                ..linked_to(&path)
             };
             std::fs::write(&path, bytes.as_slice()).unwrap();
             let output = OutputReads::begin();
