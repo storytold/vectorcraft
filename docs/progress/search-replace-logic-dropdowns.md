@@ -1,0 +1,1 @@
+The Advanced Search & Replace panel shows its `and` and `or` dropdowns as light-tinted pills with coloured borders. An `and` pill sits between its two conditions on a `#41a650` rail through the pill's centre, with arms only at the first and last rows; an `or` pill sits centred in the gap of the divider between groups, with both divider segments using the pill's border colour.
