@@ -82,7 +82,8 @@ pub(crate) struct Open {
     read: Option<ReadEffects>,
     /// The item the command names: the edited effect's, or the one the caller gave.
     item: Option<Value>,
-    /// A shared row of a mixed selection: OK edits each object's own copy.
+    /// The caller named a row that the selected objects share: OK edits each object's own copy of it, or adds a new
+    /// effect to it there.
     aligned: bool,
     /// The values the command's absent keys stand for, as the rows show them: the stored ones for
     /// an edit, the effect's defaults for a new effect.
@@ -291,7 +292,6 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
                     if super::warp_effect::is_warp(id) {
                         keep_warps_at(app, &mut open.edit_target, k);
                     } else {
-                        open.aligned = true;
                         open.edit_target["aligned"] = json!(true);
                         if open.edit_target["item"].is_u64() {
                             open.edit_target["itemFallback"] = json!(true);
@@ -857,8 +857,8 @@ pub(crate) fn take_warp_style(id: &str, fields: &DialogFields, params: &mut Map<
 }
 
 /// The command an effect dialog's OK runs with `params`: `effect.setParams` on the applied effect `index` (found by
-/// `edit_target`; `aligned` edits each object's own copy of a shared row), else `effect.apply` of `effect` to `item`.
-/// `style` is the Warp style the user chose.
+/// `edit_target`), else `effect.apply` of `effect` to `item`. With `aligned`, it takes each object's own copy of a
+/// shared row. `style` is the Warp style the user chose.
 pub(super) fn command_for(
     effect: &str,
     item: Option<&Value>,
@@ -888,6 +888,9 @@ pub(super) fn command_for(
     let mut p = json!({"effect": effect, "params": params});
     if let Some(item) = item {
         p["item"] = item.clone();
+    }
+    if aligned {
+        p["aligned"] = json!(true);
     }
     ("effect.apply", p)
 }

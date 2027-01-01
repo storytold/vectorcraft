@@ -13357,7 +13357,8 @@ that index with named targets and the `item` and `aligned` its caller gave. When
 it sends the captured row edit above instead (`aligned: true` and `itemFallback: true`), whatever `aligned` its caller
 gave. Apply SVG Filter, which `effect: "svg.filter"` opens, is the exception: it keeps no row, and its OK runs
 `svgFilter.apply` on the selection with the filter's name and the `index`, `item` and `aligned` its caller gave. With
-no `index`, that adds the filter. With no `item`, `svgFilter.apply` reads the active row at OK. In an edit with
+no `index`, that adds the filter. With no `item`, `svgFilter.apply` reads the active row at OK. A dialog that adds an
+effect runs `effect.apply` with the `item` and `aligned` its caller gave. In an edit with
 `itemFallback: true`, a captured row's or a named row's, the
 matching effect can also be the effect with the same ID
 at the original index if that position fits between exact matches. The fallback only picks the row: a target whose

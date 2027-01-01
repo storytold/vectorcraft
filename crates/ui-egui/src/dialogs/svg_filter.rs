@@ -778,6 +778,36 @@ mod tests {
         }
     }
 
+    /// A new filter goes to the fill that `item` names in each selected object, and with `aligned: true` only to that
+    /// fill of the first object and to those equal to it.
+    #[test]
+    fn a_new_filter_leaves_an_unequal_row_alone_only_with_aligned() {
+        for (command, opening) in [("ui.svgFilterDialog", json!({})), ("effect.dialog", json!({"effect": "svg.filter"}))] {
+            for aligned in [false, true] {
+                let mut app = app();
+                app.run("svgFilter.define", json!({"xml": SHIFT})).unwrap();
+                let [other, first] = [(); 2].map(|()| rect(&mut app));
+                for (node, color) in [(other, "#336699"), (first, "#ffffff")] {
+                    app.run("paint.setFill", json!({"ids": [node], "color": color})).unwrap();
+                }
+                app.run("select.set", json!({"ids": [first, other]})).unwrap();
+
+                let mut params = opening.clone();
+                params["item"] = json!(0);
+                params["aligned"] = json!(aligned);
+                app.run(command, params).unwrap();
+                answer_dialog(&mut app, dialog_id(KIND), &[(SELECTED, json!("Shift"))], true);
+
+                let doc = &app.session.doc().unwrap().doc;
+                let filters = [first, other].map(|node| {
+                    let node = doc.node(vectorcraft_doc::NodeId(node)).unwrap();
+                    node.appearance.effects_at(Some(0)).unwrap().len()
+                });
+                assert_eq!(filters, [1, usize::from(!aligned)], "{command}: aligned {aligned}");
+            }
+        }
+    }
+
     #[test]
     fn the_submenu_lists_the_documents_filters_below_its_commands() {
         let plain = menu_items(&[]);
