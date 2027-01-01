@@ -188,9 +188,9 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// Keeps the edit in progress, such as a drag, as its own undo step before isolation mode or symbol, pattern or opacity
-/// mask editing is entered or left ([`super::settle_interaction`]). A batch goes on with its own step instead when the
-/// command can make an edit (`edits`) or the batch has made one, so that the whole batch is one undo step.
+/// Keeps the edit in progress, such as a drag, as its own undo step ([`super::settle_interaction`]) before isolation mode
+/// or symbol editing is entered or left, and before pattern or opacity mask editing is left. A batch goes on with its own
+/// step instead when the command can make an edit (`edits`) or the batch has made one: the whole batch is one undo step.
 pub(crate) fn settle(s: &mut Session, edits: bool) -> Result<()> {
     let st = s.doc()?;
     let goes_on = |it: &crate::Interaction| edits || !it.swatch_edits.is_empty() || st.edited_apart_from_modes(&it.doc, &st.doc);
