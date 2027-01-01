@@ -3938,17 +3938,6 @@ fn joins_resources(d: &Document, n: &Node) -> bool {
     own && effects::shows_placed_document(&d.symbol_boxes(), n)
 }
 
-/// The art of symbol instance `n` when it has a color adjustment: the instance's fill, in the color that the
-/// adjustments of that fill give it, tints its art before the adjustment, as the canvas draws it.
-fn adjusted_symbol_art(d: &Document, n: &Node) -> Option<Node> {
-    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
-    if !effects::has_adjustment(n) {
-        return None;
-    }
-    let symbol = d.symbols.iter().find(|s| s.name == *symbol)?;
-    Some(effects::stained_art(d, &symbol.art, n))
-}
-
 /// `n`, an object that is no group, layer or type, without its visible Pathfinder effects, which draw
 /// nothing on it: what is left when none of its other effects makes art. `None` when it has none.
 fn without_idle_pathfinder(n: &Node) -> Option<Node> {
@@ -3964,12 +3953,11 @@ fn without_idle_pathfinder(n: &Node) -> Option<Node> {
 /// Give `n` the colors that its color adjustments make, without those adjustments, and list it in `out`.
 /// Returns whether it changed, or `None` when the result does not fit in the budget.
 fn adjust_first(d: &mut Document, n: &mut Node, out: &mut Vec<Listed>, raster: &mut RasterBudget) -> Option<bool> {
-    let symbol_art = adjusted_symbol_art(d, n);
     let before = n.count_with_masks();
     let adjusted = raster
         .try_render(|| {
             vectorcraft_doc::live::charging_unreserved(
-                || effects::adjust_in_document(d, n, symbol_art),
+                || effects::adjust_in_document(d, n, None),
                 |art| art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(before)),
             )
         })
