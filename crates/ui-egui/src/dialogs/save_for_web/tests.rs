@@ -20,7 +20,7 @@ include!("../../tests/support/dialogs/save_for_web/tests.rs");
 #[test]
 fn the_dialog_gives_every_engine_setting() {
     let engine = WebSettings { include_artboard_fill: false, ..WebSettings::default() };
-    let given = settings_of(&options_of(&engine, None), &serde_json::to_value(&engine.color_table).unwrap(), None);
+    let given = settings_of(None, &options_of(&engine, None), &serde_json::to_value(&engine.color_table).unwrap(), None);
     let settings = engine.to_json();
     let missing: Vec<&String> = settings.as_object().unwrap().keys().filter(|key| given.get(key.as_str()).is_none()).collect();
     assert_eq!(missing, ["outputSettings"], "missing from {given}");
@@ -682,8 +682,9 @@ fn optimize_to_file_size_takes_the_settings_that_fit() {
     app.run("file.saveForWeb", json!({})).unwrap();
     set(&mut app, "format", json!("jpeg"));
     set(&mut app, "quality", json!(100));
+    set(&mut app, "matte", json!([0x12, 0x34, 0x56]));
     settle(&mut app);
-    let full = encoded_bytes(&mut app, json!({"format": "jpg", "quality": 100}));
+    let full = encoded_bytes(&mut app, json!({"format": "jpg", "quality": 100, "matte": "#123456"}));
     set(&mut app, "optimizeOpen", json!(true));
     settle(&mut app);
     // A size of 0 is refused: the settings and the rows stay.
@@ -704,6 +705,7 @@ fn optimize_to_file_size_takes_the_settings_that_fit() {
     assert_eq!(found["achieved"], json!(true), "{found}");
     let quality = fields(&app)["quality"].as_u64().unwrap();
     assert!(quality < 100, "{found}");
+    assert_eq!(app.web_export.matte.as_deref(), Some("#123456"), "the matte of the settings found");
     assert!(fields(&app).get("optimizeK").is_none(), "the rows closed");
     assert!(optimized_result(&app.web_export.optimized, &art_key(&app)).is_some());
     // Save writes the size found.

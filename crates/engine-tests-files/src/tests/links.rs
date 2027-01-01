@@ -1276,7 +1276,9 @@ fn row_id_owned(s: &mut Session, name: &str, kind: &str) -> u64 {
 }
 
 /// A document saved with links in its stored brushes opens with them reported by the ids the list
-/// gives them, and a library entry that does not read as a brush is kept as it was.
+/// gives them, and a library entry that does not read as a brush is kept as it was. So are the fields of
+/// the other entries that their brushes do not have, in an entry whose art gets ids on opening and in one
+/// whose link changes.
 #[test]
 fn links_in_stored_brush_art_open_by_id_and_unreadable_entries_stay() {
     let dir = Folder::new("brush-open");
@@ -1284,6 +1286,10 @@ fn links_in_stored_brush_art_open_by_id_and_unreadable_entries_stay() {
     let odd = json!({"name": "Odd", "type": "unknown", "art": {"id": 3}});
     s.edit("Odd brush", |d, _| {
         if let Some(list) = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(Value::as_array_mut) {
+            for entry in list.iter_mut().filter(|entry| entry["name"] == "Specks" || entry["name"] == "Band") {
+                entry["later"] = json!(1);
+                entry["art"]["later"] = json!(2);
+            }
             list.push(odd.clone());
         }
         Ok(())
@@ -1301,6 +1307,10 @@ fn links_in_stored_brush_art_open_by_id_and_unreadable_entries_stay() {
     let doc = &s.doc().unwrap().doc;
     let stored = doc.unknown[vectorcraft_brush::DOC_KEY].as_array().unwrap();
     assert_eq!(stored.last(), Some(&odd), "the unreadable entry is left as it was");
+    for name in ["Specks", "Band"] {
+        let entry = stored.iter().find(|entry| entry["name"] == name).unwrap();
+        assert_eq!([&entry["later"], &entry["art"]["later"]], [&json!(1), &json!(2)], "{name}");
+    }
     assert!(doc.mounted_art.is_empty());
 }
 

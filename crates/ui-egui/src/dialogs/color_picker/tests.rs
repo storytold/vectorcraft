@@ -602,6 +602,78 @@ fn a_cmyk_color_opens_with_its_inks_and_a_typed_ink_keeps_the_others() {
     }
 }
 
+/// The CMYK fields show a picked CMYK swatch in its own inks, in an RGB and in a CMYK document, and a value typed into
+/// one field changes that ink alone: the others are not worked out again from the swatch's RGB. The picker of the fill
+/// and the one over a dialog's color row both do this.
+#[test]
+fn a_picked_cmyk_swatch_shows_its_inks_and_a_typed_ink_keeps_the_others() {
+    use craft::color_ui::ui::ColorChoice;
+    use craft::ui::contract::Role;
+
+    use crate::dialogs::layer_options;
+    use crate::tests::panel_harness::Panel;
+
+    for (mode, fill) in [("rgb", true), ("cmyk", true), ("rgb", false)] {
+        let case = format!("{mode}, fill {fill}");
+        let (app, _) = app();
+        let mut panel = Panel::new(crate::testing::windowed(app), crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        panel.app().run("file.documentColorMode", json!({"mode": mode})).unwrap();
+        let swatch = color_json(&Color::cmyk(0.1, 0.85, 0.35, 0.05));
+        panel.app().run("swatch.new", json!({"name": "Own", "color": swatch})).unwrap();
+        if fill {
+            panel.app().run("ui.colorPicker", json!({"stroke": false})).unwrap();
+        } else {
+            let mut app = panel.app();
+            let layer = app.session.doc().unwrap().doc.layers[0].id;
+            app.run(layer_options::KEY, json!({"id": layer.0})).unwrap();
+            let request = ColorRequest::new(ColorChoice::CUSTOM_KEY, srgba(&Color::WHITE));
+            app.dialogs().unwrap().with(|h| h.get_mut::<layer_options::LayerOptionsDialog>().unwrap().color_request = Some(request));
+        }
+        panel.frame();
+        panel.frame();
+        let index = panel.app().color_dialogs.pickers.last().unwrap().view[0].2.iter().position(|swatch| swatch.name == "Own").unwrap();
+        let (ctx, picker) = (panel.ctx().clone(), id(&panel.app()));
+        let dialogs = panel.app().dialogs().unwrap();
+        for (field, value) in [("swatch", json!([0, index])), ("swatches", json!(false))] {
+            dialogs.with(|h| h.set_json_field(&ctx, picker, field, value)).unwrap();
+        }
+        panel.frame();
+        panel.frame();
+        let fields = |panel: &Panel| ["Cyan", "Magenta", "Yellow", "Black"].map(|name| panel.value_role(name, Role::SPIN_BUTTON).unwrap_or_default());
+        assert_eq!(fields(&panel), ["10", "85", "35", "5"], "{case}: the fields show the swatch's inks");
+        panel.click_role("Yellow", Role::SPIN_BUTTON);
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text("20");
+        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+        assert_eq!(fields(&panel), ["10", "85", "20", "5"], "{case}: the typed ink changes alone");
+        if fill {
+            assert!(dialogs.with(|h| h.confirm_by_id(&ctx, picker)));
+            panel.frame();
+            let (painted, _) = crate::panels::current_paints(&panel.app());
+            assert_eq!(painted.color(), Some(Color::cmyk(0.1, 0.85, 0.2, 0.05)), "{case}: OK paints the inks that the fields show");
+        }
+    }
+}
+
+/// The picker holds a picked CMYK or Lab swatch in the swatch's own values.
+#[test]
+fn a_picked_swatch_fills_the_fields_in_its_own_model() {
+    let (mut app, ctx) = app();
+    let colors = [("Ink", Color::cmyk(0.1, 0.85, 0.35, 0.05)), ("Measured", Color::lab(55.0, 60.0, 35.0))];
+    for (name, color) in &colors {
+        app.run("swatch.new", json!({"name": name, "color": color_json(color), "keepModel": true})).unwrap();
+    }
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    let picker = id(&app);
+    for (name, color) in &colors {
+        pick_swatch_named(&mut app, &ctx, name);
+        let held = app.dialogs().unwrap().with(|h| h.get_by_id::<ColorPickerDialog>(picker).and_then(ColorPickerDialog::current));
+        assert_eq!(held.expect("the picker holds a color").model, Some(model_values(color)), "{name}");
+    }
+}
+
 /// The picker `open` opens, showing its Color Swatches view over a document in `mode` that holds [`VIVID`] as the swatch
 /// "Vivid".
 fn swatch_view_panel(mode: &str, open: impl FnOnce(&mut VectorcraftApp)) -> crate::tests::panel_harness::Panel {

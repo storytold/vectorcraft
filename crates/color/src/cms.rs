@@ -648,6 +648,16 @@ fn register_parsed_icc(p: IccProfile, working: Option<&ColorSettings>) -> Result
     Ok(info)
 }
 
+/// The SHA-256 of `bytes` as 64 lower-case hexadecimal digits.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut digits = String::with_capacity(64);
+    for b in Sha256::digest(bytes) {
+        let _ = write!(digits, "{b:02x}");
+    }
+    digits
+}
+
 /// Register a native document's carried bytes without shadowing an installed profile.
 /// Built-ins and explicitly registered names retain precedence. Carried bytes use a deterministic
 /// document identity so later OS installations cannot collide with their names.
@@ -656,7 +666,7 @@ pub fn register_document_icc(bytes: &[u8], name: &str) -> Result<(ProfileInfo, O
     if registered_or_builtin(name) {
         return profile(name).map(|info| (info, None)).ok_or_else(|| CmsError::UnknownProfile(name.into()));
     }
-    let digest = format!("{:x}", Sha256::digest(bytes));
+    let digest = sha256_hex(bytes);
     let saved = document_profile_identity(name);
     if let Some((label, recorded)) = saved
         && recorded != digest
