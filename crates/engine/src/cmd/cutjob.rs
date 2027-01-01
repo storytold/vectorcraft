@@ -720,34 +720,51 @@ pub(crate) fn file_extension(doc: &Document, p: &Value) -> &'static str {
 
 /// The program `cut.export` writes for `p` (the keys of cut.preview), and its plan with the
 /// encoding's warnings added: what the Cut dialog's Send sends. Not a command, so automation can
-/// preview and export a cut job but not send one to a machine. When the job goes to `file`, an
-/// error if that is the file the document was read from and reading it left things out, or a link to
-/// the document's own file, which is in another format.
-pub fn program(s: &Session, p: &Value, file: Option<&str>) -> Result<(Plan, Program)> {
+/// preview and export a cut job but not send one to a machine. [`check_send`] checks a file that the
+/// job goes to.
+pub fn program(s: &Session, p: &Value) -> Result<(Plan, Program)> {
     const C: &str = "cut.export";
-    if let Some(losses) = file.and_then(|file| super::fileio::overwrite_losses(s.doc().ok()?, file, &json!({}))) {
-        return Err(match super::fileio::listed_losses(losses) {
-            (what, 0) => bad(
-                C,
-                format!(
-                    "this is the file the document was read from, and reading it left things out ({what}): sending the job there would lose them for good. Choose another file"
-                ),
-            ),
-            (what, n) => bad(
-                C,
-                format!(
-                    "this is the file the document was read from, and reading it left things out ({what}; {n} more): sending the job there would lose them for good. Choose another file"
-                ),
-            ),
-        });
-    }
     let (mut plan, _) = planned(s, p, C)?;
-    if let Some(file) = file {
-        check_kept(s, file, &json!({}), &plan)?;
-    }
     let (program, warnings) = vectorcraft_cut::program(&plan).map_err(|e| bad(C, e.to_string()))?;
     add_warnings(&mut plan, warnings);
     Ok((plan, program))
+}
+
+/// Refuses to send a job to `file` when that is a file the document was read from and reading it left
+/// things out, or a link to the document's own file, which is in another format. `source` is the
+/// document's [`super::fileio::lossy_source`] for a write in the job's language. Finds `file` and the
+/// document's files, which can wait for a folder that does not answer, so a sender runs it within its
+/// time limit.
+pub fn check_send(source: &super::fileio::LossySource, file: &str) -> Result<()> {
+    if let Some(losses) = source.losses(file) {
+        return Err(send_loses(losses));
+    }
+    source.check_drawing(file).map_err(|refusal| bad("cut.export", refusal))
+}
+
+/// The part of [`check_send`] that looks at no file, for the thread of the interface: refuses `file`
+/// when it is spelled as a file the document was read from and reading it left things out.
+pub fn check_send_name(source: &super::fileio::LossySource, file: &str) -> Result<()> {
+    source.named_losses(file).map_or(Ok(()), |losses| Err(send_loses(losses)))
+}
+
+/// The refusal to send a job to a file the document was read from, when reading it left out `losses`.
+fn send_loses(losses: &[String]) -> crate::EngineError {
+    const C: &str = "cut.export";
+    match super::fileio::listed_losses(losses) {
+        (what, 0) => bad(
+            C,
+            format!(
+                "this is the file the document was read from, and reading it left things out ({what}): sending the job there would lose them for good. Choose another file"
+            ),
+        ),
+        (what, n) => bad(
+            C,
+            format!(
+                "this is the file the document was read from, and reading it left things out ({what}; {n} more): sending the job there would lose them for good. Choose another file"
+            ),
+        ),
+    }
 }
 
 /// Adds the encoding's warnings that the plan does not already have.

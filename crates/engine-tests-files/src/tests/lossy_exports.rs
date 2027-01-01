@@ -476,7 +476,7 @@ fn a_link_with_the_drawings_extension_does_not_hide_the_written_format() {
         assert!(e.contains(REPLACES_DRAWING), "{id}: {e}");
         assert_eq!(std::fs::read(&drawing).unwrap(), before, "{id}");
         if id == "cut.export" {
-            let e = crate::cmd::cutjob::program(&s, &json!({}), Some(&link.to_string_lossy())).unwrap_err().to_string();
+            let e = super::cutjob::check_send(&s, &json!({}), &link).unwrap_err();
             assert!(e.contains(REPLACES_DRAWING), "{e}");
         }
     }
@@ -695,7 +695,7 @@ fn a_refusal_names_three_losses_and_counts_the_rest() {
         s.doc_mut().unwrap().import_losses = ["a", "b", "c", "d", "e"].into_iter().take(losses).map(String::from).collect();
         let export = s.execute("document.export", &json!({"path": path})).unwrap_err().to_string();
         assert!(export.contains(listed) && export.contains("acknowledgeLoss"), "{export}");
-        let job = crate::cmd::cutjob::program(&s, &json!({}), Some(&path)).unwrap_err().to_string();
+        let job = super::cutjob::check_send(&s, &json!({}), &source).unwrap_err();
         assert!(job.contains(listed) && job.contains("sending the job there"), "{job}");
     }
 }

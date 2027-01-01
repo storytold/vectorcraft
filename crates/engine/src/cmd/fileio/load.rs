@@ -5024,7 +5024,7 @@ fn file_id(path: &std::path::Path) -> Option<(u64, u64)> {
 }
 
 /// The [`file_id`] of the file at `path` and how many names it has.
-fn file_identity(path: &std::path::Path) -> Option<((u64, u64), u64)> {
+pub(super) fn file_identity(path: &std::path::Path) -> Option<((u64, u64), u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

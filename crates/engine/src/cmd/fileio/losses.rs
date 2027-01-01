@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::load::{KnownFiles, ResolvedFile};
+use super::load::{KnownFiles, ResolvedFile, file_identity};
 use super::{absolute_path, format, format_for_name};
 use crate::DocState;
 use crate::cmd::{Result, bad, is_reading_saved_step};
@@ -118,11 +118,15 @@ struct OpenDrawing {
     file: String,
     /// The format used to save or import the file, when known.
     format: Option<&'static str>,
+    /// The files that reading left something out of. `acknowledgeLoss` decides about the drawing when
+    /// it is one of them.
+    lossy: Vec<String>,
 }
 
 impl OpenDrawing {
-    /// The own file of `st`, else the one it was read from. None when reading that file left things
-    /// out: `acknowledgeLoss` decides about it.
+    /// The own file of `st`, else the one it was read from. None when that file is listed as one that
+    /// reading left something out of. Only the text of the paths is compared: a folder that does not
+    /// answer must not hold up the thread that takes this, so [`Self::is_replaced_by`] finds the files.
     fn of(st: &DocState) -> Option<Self> {
         let own = st.path.as_deref().map(|path| (path, Some(st.format)));
         let converted =
@@ -131,17 +135,14 @@ impl OpenDrawing {
         // A template and an import with options of its own leave only the file its links are named from.
         let links = || st.links_from.as_deref().map(|path| (path, st.links_format));
         let (file, format) = own.or_else(converted).or_else(imported).or_else(links)?;
-        let resolved = ResolvedFile::new(file);
-        if lossy_files(st).any(|(lossy, _)| resolved.is(lossy)) {
-            return None;
-        }
-        Some(Self { file: file.to_string(), format })
+        let lossy: Vec<String> = lossy_files(st).map(|(lossy, _)| lossy.to_string()).collect();
+        (!lossy.iter().any(|lossy| lossy == file)).then(|| Self { file: file.to_string(), format, lossy })
     }
 
     /// Whether writing `target` would replace the drawing with another format: `target` leads to the
     /// drawing, and its name or `written`, the id of the format the write has when that is known,
     /// gives another file format ([`file_format`]) than the drawing's. The drawing's own path is
-    /// never refused.
+    /// never refused, and neither is a drawing that reading left something out of.
     fn is_replaced_by(&self, target: &str, written: Option<&str>) -> bool {
         let named = format_for_name(target).map(|f| f.id);
         let own = self.format.map(file_format);
@@ -149,16 +150,31 @@ impl OpenDrawing {
             return false;
         }
         let resolved = ResolvedFile::new(target);
-        resolved.real().is_some() && resolved.is(&self.file) && !self.is_own_path(target)
+        resolved.real().is_some() && resolved.is(&self.file) && !self.is_own_path(target) && !self.lossy.iter().any(|lossy| resolved.is(lossy))
     }
 
-    /// Whether `target` is the path of the drawing itself: the same name in the same folder.
+    /// Whether `target`, which leads to the drawing, is the path of the drawing itself: the same name
+    /// in the same folder, also in other letter case where the folder has one entry for both
+    /// ([`is_one_entry`]).
     fn is_own_path(&self, target: &str) -> bool {
         let (own, target) = (absolute_path(&self.file), absolute_path(target));
         let (own, target) = (Path::new(&own), Path::new(&target));
         let folder = |path: &Path| path.parent().map(|folder| real_path(&folder.to_string_lossy()));
-        own.file_name() == target.file_name() && folder(own) == folder(target)
+        if folder(own) != folder(target) {
+            return false;
+        }
+        own.file_name() == target.file_name() || is_one_entry(own, target)
     }
+}
+
+/// Whether `a` and `b`, two paths in one folder that lead to one file, are one entry of that folder
+/// under two spellings: their names differ in letter case alone, neither is a symbolic link, and the
+/// file has one name. A file with more names (hard links) counts as two entries, since the system does
+/// not tell which of them a path uses.
+fn is_one_entry(a: &Path, b: &Path) -> bool {
+    let folded = |path: &Path| path.file_name().map(|name| name.to_string_lossy().to_lowercase());
+    let is_no_link = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink());
+    folded(a) == folded(b) && is_no_link(a) && is_no_link(b) && file_identity(a).is_some_and(|(_, names)| names == 1)
 }
 
 /// The files a document was read from that hold something it lacks, and its own file, for a write
@@ -252,6 +268,13 @@ impl LossySource {
     /// What writing the file `target` would lose ([`lost_in`]).
     pub(crate) fn losses(&self, target: &str) -> Option<&[String]> {
         self.lost_in(target).map(|(_, losses)| losses)
+    }
+
+    /// What writing `target` would lose when it is spelled as one of [`Self::files`]. Looks at no file,
+    /// unlike [`Self::losses`], which also finds another name of one of them and heeds the
+    /// acknowledged files.
+    pub(crate) fn named_losses(&self, target: &str) -> Option<&[String]> {
+        self.files.iter().find(|f| f.file == target).map(|f| f.losses.as_slice())
     }
 
     /// The file that writing `target` would replace, and what the write would lose.
@@ -523,6 +546,67 @@ mod tests {
         assert!(source.lost(second.to_str().unwrap()).is_some());
         let fresh_answer = json!({"acknowledgeLoss": [fresh.file]});
         assert_eq!(document_losses(st, path, &fresh_answer), None);
+    }
+
+    /// Taking the protected files of a document looks at none of them: whether its own file is also one
+    /// that reading left something out of is found when a write is checked.
+    #[test]
+    fn the_files_are_compared_when_a_write_is_checked() {
+        let dir = TempDir::new("losses-compared-late");
+        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        std::fs::write(path("own.svg"), b"art").unwrap();
+        for link in ["read.svg", "link.png"] {
+            std::fs::hard_link(path("own.svg"), path(link)).unwrap();
+        }
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let st = s.doc_mut().unwrap();
+        st.path = Some(path("own.svg"));
+        st.format = "svg";
+        st.other_losses.read(&path("read.svg"), vec!["hidden layers".into()]);
+
+        let source = crate::cmd::fileio::lossy_source(st, &json!({"acknowledgeLoss": true})).unwrap();
+        assert_eq!(source.check_drawing(&path("link.png")), Ok(()), "acknowledged as the file that was read");
+        std::fs::remove_file(path("read.svg")).unwrap();
+        std::fs::write(path("read.svg"), b"another file").unwrap();
+        assert!(source.check_drawing(&path("link.png")).unwrap_err().starts_with(&path("link.png")));
+    }
+
+    /// The drawing's own name in other letter case is its own path where the folder has one entry for
+    /// both, and a link where it has two.
+    #[test]
+    fn another_letter_case_of_the_drawings_name_is_its_own_path_unless_it_is_a_link() {
+        let dir = TempDir::new("losses-letter-case");
+        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        std::fs::write(path("Drawing.svg"), b"art").unwrap();
+        let drawing = OpenDrawing { file: path("Drawing.svg"), format: Some("svg"), lossy: vec![] };
+        let one_entry = |name: &str| is_one_entry(&dir.join("Drawing.svg"), &dir.join(name));
+        assert!(!drawing.is_replaced_by(&path("Drawing.svg"), Some("png")));
+        assert!(one_entry("Drawing.svg"));
+        // Where case counts, no file has the other spelling yet.
+        assert!(!drawing.is_replaced_by(&path("drawing.svg"), Some("png")), "the drawing's own entry, or no file");
+        assert_eq!(one_entry("drawing.svg"), dir.join("drawing.svg").exists());
+
+        // Where case does not count, the name is taken and no link is made.
+        let linked = std::fs::hard_link(path("Drawing.svg"), path("drawing.svg")).is_ok();
+        assert_eq!(drawing.is_replaced_by(&path("drawing.svg"), Some("png")), linked);
+        assert_eq!(one_entry("drawing.svg"), !linked);
+        std::fs::hard_link(path("Drawing.svg"), path("other.svg")).unwrap();
+        assert!(drawing.is_replaced_by(&path("other.svg"), Some("png")));
+    }
+
+    /// A symbolic link named as the drawing in other letter case is a link, though the file has one name.
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_in_another_letter_case_is_not_the_drawings_own_path() {
+        let dir = TempDir::new("losses-letter-case-symlink");
+        let (own, link) = (dir.join("Drawing.svg"), dir.join("drawing.svg"));
+        std::fs::write(&own, b"art").unwrap();
+        let drawing = OpenDrawing { file: own.to_string_lossy().into_owned(), format: Some("svg"), lossy: vec![] };
+        // Where case does not count, the name is taken and no link is made.
+        let linked = std::os::unix::fs::symlink(&own, &link).is_ok();
+        assert_eq!(drawing.is_replaced_by(&link.to_string_lossy(), Some("png")), linked);
+        assert_eq!(is_one_entry(&own, &link), !linked);
     }
 
     /// The files of one save all count as replaced, the document's own among them.

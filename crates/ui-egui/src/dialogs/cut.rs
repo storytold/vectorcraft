@@ -962,9 +962,13 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
     if let Some(file) = &file {
         vectorcraft_engine::file_access::check_write(file)?;
     }
-    let made = app.session.with_layout_now(|s| vectorcraft_engine::cmd::cutjob::program(s, &p, file.as_deref()));
+    let made = app.session.with_layout_now(|s| vectorcraft_engine::cmd::cutjob::program(s, &p));
     let (plan, program) = made.map_err(|e| e.to_string())?;
     let source = file.as_ref().and_then(|_| fileio::lossy_source(app.session.doc().ok()?, &json!({})));
+    // Only the path's text is compared here. The send's own thread finds the files, within the time limit of a write.
+    if let (Some(source), Some(file)) = (&source, &file) {
+        vectorcraft_engine::cmd::cutjob::check_send_name(source, file).map_err(|e| e.to_string())?;
+    }
     let (before_registration_wait, _) = program.split_at_registration();
     if file.is_some() && !before_registration_wait.is_empty() {
         return Err(vectorcraft_cut::send::SendError::NoReplies.to_string());
@@ -996,8 +1000,8 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks the file destination again before the worker opens the connection. A folder that does not answer within the
-/// time limit of a write fails the send.
+/// Checks the file destination against the document's files before the worker opens the connection. A folder that does
+/// not answer within the time limit of a write fails the send.
 #[cfg(not(target_arch = "wasm32"))]
 fn open_send_connection(
     connection: &vectorcraft_cut::device::Connection,
@@ -1007,7 +1011,9 @@ fn open_send_connection(
     if let (vectorcraft_cut::device::Connection::File { path }, Some(source)) = (connection, source) {
         let source = source.writing(Some(language.id()));
         let path = path.to_string_lossy().into_owned();
-        vectorcraft_cut::device::within_write_timeout(move || io::save::check_source_overwrite(Some(&source), &path).map_err(std::io::Error::other))?;
+        vectorcraft_cut::device::within_write_timeout(move || {
+            vectorcraft_engine::cmd::cutjob::check_send(&source, &path).map_err(|e| std::io::Error::other(e.to_string()))
+        })?;
     }
     connection.open()
 }
