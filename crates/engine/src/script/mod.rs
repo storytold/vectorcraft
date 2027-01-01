@@ -771,6 +771,8 @@ struct Job {
     name: String,
     /// The file-access scope `script.run` came in, which every slice runs in, narrowed by each answer ([`Job::answered`]).
     scope: crate::file_access::ScopeHandle,
+    /// The scope that `script.run` came in held automation roots ([`Session::script_started_confined`]).
+    started_confined: bool,
     /// The script has ended, and the run waits for the person's growth answer before it is kept.
     finished: bool,
     /// The slice that ended the script gave the host its engine's palettes as the script left them.
@@ -1315,6 +1317,16 @@ impl Session {
         self.script_key.is_some() || !self.script_queue.is_empty()
     }
 
+    /// Did the running script start under automation roots ([`crate::file_access::confine`])? Between two runs that
+    /// `script.startup.run` queued, did that command come under them? A script started without roots stays one when a
+    /// caller under them answers its dialog. False with none running.
+    pub fn script_started_confined(&self) -> bool {
+        match &self.script_key {
+            Some(key) => with_job(key, |job| job.started_confined).unwrap_or(false),
+            None => !self.script_queue.is_empty() && self.script_queue_scope.as_ref().is_some_and(crate::file_access::ScopeHandle::is_confined),
+        }
+    }
+
     /// How many runs started in this session, which is the number of the run that started last. A
     /// caller that waits for the run it started compares it, since another run replaces that run's
     /// report ([`Self::script_report`]).
@@ -1724,6 +1736,9 @@ impl Session {
         // The Artboard tool's selection, which the fresh tool state below drops.
         let picks = cmd::artboard_tool_picks(self);
         let artboard_picks = self.active().filter(|_| !picks.is_empty()).map(|d| (d.uid, picks));
+        // A lent selection tool can hide the Type tool's selection.
+        let _ = self.give_back_tool(self.last_view);
+        self.measure_type_for_script();
         // The text the person has selected, which the script reads and the tool gets back.
         let user_text = self.user_text();
         self.restart_tool();
@@ -1985,6 +2000,7 @@ impl Session {
             world: World::working(self),
             start_uids: open,
             name: name.clone(),
+            started_confined: scope.is_confined(),
             scope,
             finished: false,
             palettes_shown: false,
@@ -2242,6 +2258,7 @@ impl Session {
             let changed = script_changed_document(st, b, trimmed_new_art || !swatch_edits.is_empty(), save_dates);
             // Only retained edits count: a row edit the script undid must not restore a row.
             let row_remaps = st.history.undo.iter().fold(0u64, |n, e| n.saturating_add(e.appearance_item_remaps));
+            let entered = st.history.state_after_entry(&st.doc);
             let symbol_edit_return = std::mem::take(&mut st.history.symbol_edit_return);
             st.history = std::mem::take(&mut b.history);
             st.history.symbol_edit_return = symbol_edit_return;
@@ -2251,7 +2268,8 @@ impl Session {
                 if let Some(text) = self.script_user_text.as_mut().filter(|text| text.uid == st.uid) {
                     text.run_step = Some(before.clone());
                 }
-                // When the run only entered symbol editing, the run's step is the entering step from now on.
+                // When the run entered symbol editing from the state it began in, the run's step is the
+                // entering step from now on, with the edits the run made after entering.
                 let back = &mut st.history.symbol_edit_return;
                 if back.before.as_ref().is_some_and(|d| Arc::ptr_eq(d, &before)) {
                     back.entry = None;
@@ -2259,7 +2277,8 @@ impl Session {
                 // A step of the run's own goes back to what Transform Again repeated before the run.
                 let repeat = crate::history::TransformAgain::at(b);
                 let after = st.history_transform_again.replace(repeat);
-                st.push_undo(STEP_LABEL.to_string(), before, Arc::new(b.selection.clone()), Some(gradient_marks), false);
+                st.push_undo(STEP_LABEL.to_string(), before.clone(), Arc::new(b.selection.clone()), Some(gradient_marks), false);
+                st.note_edit_after_entry(entered.as_ref().unwrap_or(&before));
                 st.history_transform_again = after;
                 if let Some(e) = st.history.undo.last_mut() {
                     e.swatch_edits.extend(swatch_edits);
@@ -2287,7 +2306,8 @@ impl Session {
         let others = std::mem::take(&mut job.world.concept_jobs);
         self.merge_concept_jobs(others, job.world.concept_from);
         // A document the script closed is gone now, with its recovery copy.
-        for b in start.iter().filter(|b| job.start_uids.contains(&b.uid) && !self.docs.iter().any(|d| d.uid == b.uid)) {
+        let open: std::collections::BTreeSet<u64> = self.docs.iter().map(|d| d.uid).collect();
+        for b in start.iter().filter(|b| job.start_uids.contains(&b.uid) && !open.contains(&b.uid)) {
             cmd::recovery::forget_closed(self, b);
         }
         // A document the script saved has nothing left to recover.

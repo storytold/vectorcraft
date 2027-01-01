@@ -2759,6 +2759,57 @@ fn exporting_a_compound_clipping_path_gives_each_copy_its_own_gradient_and_keeps
     assert_eq!((names, ids, wraps), (vec!["Frame".to_string()], vec!["frame".to_string()], 1));
 }
 
+/// A black compound path, with id 50, of a 20 pt square at the origin and another 40 pt to its right, which
+/// `change` changes.
+fn two_squares(change: impl Fn(&mut Node)) -> Node {
+    let square = |id, x: f64| Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default_art());
+    let mut second = square(52, 40.0);
+    change(&mut second);
+    let children = vec![Arc::new(square(51, 0.0)), Arc::new(second)];
+    let mut n = Node::new(NodeId(50), NodeKind::Compound { children, rule: FillRule::NonZero });
+    n.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    n
+}
+
+/// A compound path draws the outlines of its paths as they are stored, whatever effects a path or its fill
+/// has. An export holds them all, also that of a path that the effect would make a group.
+#[test]
+fn a_compound_path_keeps_the_outlines_of_paths_that_have_effects() {
+    for (id, params) in [
+        (crate::CROP_MARKS, json!({})),
+        ("distort.transform", json!({"moveH": 30, "copies": 2})),
+        ("threeD.rotate", json!({"rotateX": 30})),
+        ("distort.zigZag", json!({"size": 5, "ridges": 4})),
+    ] {
+        for on_fill in [false, true] {
+            let n = two_squares(|path| {
+                let effects = if on_fill { path.appearance.items[0].effects_mut() } else { &mut path.appearance.effects };
+                effects.push(fx(id, params.clone()));
+            });
+            let stored = n.stroke_path();
+            let d = doc_with(n);
+            let exported = bake_document(&d).unwrap_or(d);
+            assert_eq!(exported.node(NodeId(50)).unwrap().stroke_path(), stored, "{id}, on a fill: {on_fill}");
+        }
+    }
+}
+
+/// The fill and stroke of a clipping compound path go around all its paths, one with Crop Marks included.
+#[test]
+fn a_clipping_compound_path_paints_the_outlines_of_paths_that_have_effects() {
+    let mut clip = two_squares(|path| path.appearance.effects.push(fx(crate::CROP_MARKS, json!({}))));
+    clip.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::WHITE), 2.0).into();
+    let stored = clip.stroke_path();
+    let art = Node::path(NodeId(53), shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 20.0)), Appearance::default_art());
+    let d = doc_with(Node::new(NodeId(60), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true }));
+
+    let baked = bake_document(&d).unwrap();
+    let outer = baked.node(NodeId(60)).unwrap();
+    let [inner, stroke] = outer.children().unwrap().as_slice() else { panic!("a clip group under the stroke: {outer:?}") };
+    let [_, fill, _] = inner.children().unwrap().as_slice() else { panic!("the region, the fill and the art: {inner:?}") };
+    assert_eq!((fill.stroke_path(), stroke.stroke_path()), (stored.clone(), stored));
+}
+
 /// A 10 × 10 square at (10, 40), with id `id`, that a Transform effect moves 100 pt right.
 fn moved_square(id: u64) -> Node {
     let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(10.0, 40.0, 20.0, 50.0)), Appearance::default_art());
@@ -12768,6 +12819,38 @@ fn measuring_the_reach_of_many_strokes_makes_no_more_than_the_limit() {
     assert_eq!(past_paths, [past_paths[0], UNMEASURED_REACH, past_paths[0]]);
     assert!(baked > 50, "measuring takes nothing from what is written: {baked}");
     assert_eq!(lost, 0, "measuring leaves nothing out");
+}
+
+/// The strokes looked at for an incomplete effect share a limit on what the effects in their brush art make,
+/// apart from that of the strokes written. The copies of one that no longer fits are the last made, and the
+/// strokes past the limit count without a look at where they show.
+#[test]
+fn looking_for_incomplete_effects_in_many_strokes_makes_no_more_than_the_limit() {
+    const COPIES: usize = 50;
+    let d = doc_with(copied_square(900, 1));
+    let stroke = |x: f64| {
+        let mut n = copied_square(0, COPIES);
+        n.transform(Affine::translate((x, 0.0)), false);
+        n
+    };
+    let before = made::LIMIT.replace(80);
+    let baker = BrushArtBaker::default();
+    let (lost, counted, mut asked) = (art_left_out(), crate::incomplete_brush_art(), 0);
+    crate::distort::COPIES_MADE.set(0);
+    for x in 0..20 {
+        baker.note_incomplete(&d, &stroke(20.0 * f64::from(x)), || {
+            asked += 1;
+            false
+        });
+    }
+    let made = crate::distort::COPIES_MADE.get();
+    let (lost, counted) = (art_left_out() - lost, crate::incomplete_brush_art() - counted);
+    let baked = baker.bake(&d, vec![stroke(0.0)])[0].count();
+    made::LIMIT.set(before);
+    assert!((COPIES..=2 * COPIES).contains(&made), "only the first stroke fits in the limit: {made} copies");
+    assert_eq!((counted, asked), (19, 0), "strokes past the limit, and how many were asked where they show");
+    assert!(baked > COPIES, "looking takes nothing from what is written: {baked}");
+    assert_eq!(lost, 0, "looking leaves nothing out");
 }
 
 /// Brush art is looked for in a symbol that shows itself, in its own art or through another symbol, as in

@@ -858,6 +858,12 @@ fn a_wrap_or_a_run_between_arabic_letters_splits_a_joined_word() {
     }
 }
 
+/// Whether the fonts embedded for `t`, laid out as `lay`, draw it as bidirectional type, in a file that may
+/// hold them whole.
+fn drawn_alike(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> bool {
+    embedded_fonts_draw_bidi(t, lay, &FontsWithLayout::of(t, lay, |_| false, |_| false))
+}
+
 /// An embedded subset draws right-to-left characters that are set as their own glyphs at their own
 /// widths, and not kerned, moved or replaced ones.
 #[test]
@@ -869,25 +875,25 @@ fn embedded_fonts_draw_only_plain_right_to_left_glyphs() {
     let t = TextObject::point(Point::new(20.0, 20.0), "\u{5D0}\u{5D1}", style);
     let lay = vectorcraft_text::layout(db, &t);
     assert!(lay.glyphs.len() == 2 && lay.glyphs.iter().all(|g| g.rtl));
-    assert!(embedded_fonts_draw_bidi(&t, &lay));
+    assert!(drawn_alike(&t, &lay));
     for (name, advance, placement, gid) in [("kerned", -0.5, 0.0, 0), ("placed", 0.0, 0.5, 0), ("replaced", 0.0, 0.0, 1)] {
         let mut lay = lay.clone();
         let g = &mut lay.glyphs[0];
         g.advance += advance;
         g.width_start += placement;
         g.gid += gid;
-        assert!(!embedded_fonts_draw_bidi(&t, &lay), "{name}");
+        assert!(!drawn_alike(&t, &lay), "{name}");
     }
     // A mark that the font moves up or down alone: its advance and its place along the line stay.
     let mut raised = lay.clone();
     raised.glyphs[0].pivot.y += 100.0;
-    assert!(!embedded_fonts_draw_bidi(&t, &raised), "raised");
+    assert!(!drawn_alike(&t, &raised), "raised");
     // A character the font has no glyph for (gimel), drawn as the font's glyph 0.
     let mut other = t.clone();
     other.runs[0].text = "\u{5D0}\u{5D2}".into();
     let mut missing = lay.clone();
     missing.glyphs.iter_mut().find(|g| g.byte == 2).unwrap().gid = 0;
-    assert!(!embedded_fonts_draw_bidi(&other, &missing), "missing");
+    assert!(!drawn_alike(&other, &missing), "missing");
 }
 
 /// An embedded subset doesn't draw left-to-right characters the font kerns, whose other width would
@@ -909,7 +915,7 @@ fn embedded_fonts_draw_only_unkerned_left_to_right_glyphs() {
         t.runs.push(TextRun::new(".", plain));
         let lay = vectorcraft_text::layout(db, &t);
         assert!(lay.glyphs.iter().any(|g| g.rtl), "{text}");
-        embedded_fonts_draw_bidi(&t, &lay)
+        drawn_alike(&t, &lay)
     };
     // The font kerns A followed by V and no other of these pairs.
     assert!(!drawn("AV", |_| {}));
@@ -935,7 +941,7 @@ fn embedded_fonts_draw_only_unkerned_left_to_right_glyphs() {
     t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, advance * 0.75, 100.0)) };
     let lay = vectorcraft_text::layout(db, &t);
     assert!(lay.lines.len() == 2 && lay.glyphs.iter().any(|g| g.line == 0 && g.rtl), "{:?}", lay.lines);
-    assert!(embedded_fonts_draw_bidi(&t, &lay));
+    assert!(drawn_alike(&t, &lay));
     // A run after the kerned pair on its line has no position of its own: the pair moves it.
     for (pair, live) in [("AV", false), ("VA", true)] {
         let mut t = TextObject::point(Point::new(20.0, 20.0), pair, style.clone());
@@ -944,7 +950,31 @@ fn embedded_fonts_draw_only_unkerned_left_to_right_glyphs() {
         let lay = vectorcraft_text::layout(db, &t);
         // Only the full stop on the second line is drawn right to left.
         assert!(lay.glyphs.iter().any(|g| g.rtl) && lay.glyphs.iter().filter(|g| g.byte < 3).all(|g| !g.rtl), "{pair}");
-        assert_eq!(embedded_fonts_draw_bidi(&t, &lay), live, "{pair}");
+        assert_eq!(drawn_alike(&t, &lay), live, "{pair}");
+    }
+}
+
+/// A font that the file holds whole for the marks of one run draws every run that names it with its layout
+/// features, a kerned pair beside right-to-left type included. It doesn't where the file may not hold it
+/// whole.
+#[test]
+fn a_font_embedded_whole_draws_every_run_that_names_it() {
+    use vectorcraft_text::test_fonts::{RIGHT_TO_LEFT_OPTICAL_FAMILY, THAI_MARK_FAMILY, right_to_left_optical_font, thai_mark_font};
+    let db = FontDb::global();
+    db.add_font(thai_mark_font().unwrap());
+    db.add_font(right_to_left_optical_font().unwrap());
+    let thai = CharStyle { font_family: THAI_MARK_FAMILY.into(), ..CharStyle::default() };
+    let hebrew = CharStyle { font_family: RIGHT_TO_LEFT_OPTICAL_FAMILY.into(), ..CharStyle::default() };
+    // The Thai type of the first run, and whether the fonts draw the whole line.
+    for (first, refused, alike) in [("\u{E01}\u{E49}", false, true), ("\u{E01}\u{E49}", true, false), ("\u{E01}", false, false)] {
+        let mut t = TextObject::point(Point::new(20.0, 20.0), first, thai.clone());
+        t.runs.push(TextRun::new("AV ", CharStyle { size: thai.size * 2.0, ..thai.clone() }));
+        t.runs.push(TextRun::new("\u{5D0}\u{5D1}", hebrew.clone()));
+        let lay = vectorcraft_text::layout(db, &t);
+        let pair = lay.glyphs.iter().find(|g| g.run == 1).unwrap();
+        assert!(pair.advance < pair.width - 0.1 && lay.glyphs.iter().any(|g| g.rtl), "the font kerns the pair");
+        let fonts = FontsWithLayout::of(&t, &lay, |_| refused, |_| false);
+        assert_eq!(embedded_fonts_draw_bidi(&t, &lay, &fonts), alike, "{first}, {refused}");
     }
 }
 

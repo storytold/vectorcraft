@@ -23,6 +23,7 @@ pub mod cancel;
 pub mod canvas;
 pub mod clipnest;
 pub mod cmyk;
+pub mod coarse_images;
 pub mod color_mask;
 pub mod compound_shape;
 pub mod connector;
@@ -47,6 +48,7 @@ pub mod ink_names;
 pub mod inks;
 mod inline;
 pub mod intertwine;
+pub mod kept_results;
 pub mod shared;
 mod symbol_export_type;
 mod symbol_nine_slice;
@@ -80,6 +82,7 @@ pub use mem::{appearance_heap_bytes, paint_heap_bytes};
 pub mod metadata;
 pub mod mockup;
 mod mojikumi_names;
+pub mod named_space;
 mod nearest;
 pub use nearest::NearestFinder;
 pub mod node;
@@ -217,8 +220,8 @@ pub use text::WarichuAlign;
 pub use text::{
     AreaFit, AreaOptions, Burasagari, CharAlign, CharPosition, CharStyle, Composer, Digits, FILE_FONT_MIME, FileFont, FileFontFace, FileFonts,
     FirstBaseline, HyphenationOptions, InlineArt, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LeadingModel, Mojikumi, ParaDirection,
-    ParaStyle, PathAlign, PathEffect, PolytonicEnds, RubyAlign, RubyPosition, RubySpan, ScriptMetrics, SingleWordJustify, SourceLines, SourceSpacing,
-    TabAlign, TabStop, TextFlow, TextKind, TextObject, TextRun, TextStyleDef, TextWrap, TypeFragment, VerticalAlign, WrapShape,
+    ParaStyle, PathAlign, PathEffect, PolytonicEnds, RubyAlign, RubyPosition, RubySpan, ScriptMetrics, ShownText, SingleWordJustify, SourceLines,
+    SourceSpacing, TabAlign, TabStop, TextFlow, TextKind, TextObject, TextRun, TextStyleDef, TextWrap, TypeFragment, VerticalAlign, WrapShape,
 };
 pub use text::{
     CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet, MojikumiClass, MojikumiSet, MojikumiSpacing,
@@ -253,6 +256,7 @@ pub use artboard::{ARTBOARD_GAP, Artboard, ArtboardSide, LockedArtboards, Retire
 pub use canvas::{CanvasKind, MAX_COORD_INFINITE};
 pub use canvas_range::BeyondCanvas;
 pub use clipping_paths::{ClippingPathAt, ClippingPathCache, child_index_after_move};
+pub use document_ext::edit_branches_where;
 #[cfg(test)]
 use document_ext::free_id;
 pub use document_guides::{AngledGuides, GuideTransform, SYMBOL_SET, is_symbol_set, with_settled_symbol_sets};
@@ -666,6 +670,12 @@ pub struct Document {
     /// Units › General (#5820). Native files do not keep it: they always keep their units.
     #[serde(skip)]
     pub units_from_file: bool,
+    /// How much of its text each area type object showed in the file this document was read from (a
+    /// `.ai` or EPS file's text document), by its id here: whoever takes the document in compares it
+    /// with what shows in the fonts available then, and says which objects hide text (#6332). Empty
+    /// once a file is open. Never saved.
+    #[serde(skip)]
+    pub text_shown: BTreeMap<NodeId, ShownText>,
     /// Some object is a dimension (the Dimension tool): edits refresh dimensions only while this
     /// is set, so documents without any pay nothing for them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

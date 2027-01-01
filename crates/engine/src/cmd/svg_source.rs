@@ -368,7 +368,7 @@ fn apply_changes(
             EditValidation::GlobalEditOutline { peer, replacement } if recorded_peers.is_none() => {
                 check_global_edit_outline(peer, replacement, &explicit_paths)
             }
-            EditValidation::GlobalEditOutline { .. } => Ok(()),
+            EditValidation::GlobalEditOutline { .. } | EditValidation::OutOfRange { .. } => Ok(()),
             EditValidation::BeforeCommit { before, doc, refresh_explicit, commit } => {
                 let expected = match explicit_edit.get() {
                     Some((explicit_doc, selection)) => Some(refresh_explicit(explicit_doc.clone(), selection.clone())?),

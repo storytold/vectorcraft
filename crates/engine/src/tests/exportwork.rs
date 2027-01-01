@@ -122,3 +122,37 @@ fn a_png_export_measures_only_objects_that_can_hold_type() {
     let with_brush = MEASURED.get();
     assert!((with_type + 1..12).contains(&with_brush), "a brushed path as well: {with_brush}");
 }
+
+/// A group, clip group or live object of paths holds no type, so its effects do not run again to measure it.
+/// One with type in it is measured at most once for the warnings about fonts and once for the other ones.
+#[test]
+fn a_png_export_measures_no_group_or_live_object_of_paths() {
+    let png = json!({"format": "png"});
+    let makers = [
+        ("object.group", json!({})),
+        ("object.clippingMask.make", json!({})),
+        ("object.envelope.makeWithWarp", json!({"style": "arc", "bend": 30})),
+        ("object.blend.make", json!({})),
+    ];
+    for (command, params) in makers {
+        for with_type in [false, true] {
+            let mut s = session();
+            let back = if with_type {
+                let text = json!({"x": 20, "y": 30, "text": "Type", "font": "Nonexistent Sans Probe", "size": 12});
+                s.execute("text.create", &text).unwrap()["id"].clone()
+            } else {
+                square(&mut s, 20.0)
+            };
+            let front = square(&mut s, 25.0);
+            let mut params = params.clone();
+            params["ids"] = json!([back, front]);
+            s.execute(command, &params).unwrap();
+            s.execute("effect.apply", &json!({"effect": "distort.zigZag", "params": {"size": 3, "ridges": 2}})).unwrap();
+            MEASURED.set(0);
+            let found = warnings(&mut s, &png);
+            let (measured, most) = (MEASURED.get(), if with_type { 2 } else { 0 });
+            assert!(measured <= most, "{command}, with type: {with_type}, measured {measured} times");
+            assert_eq!(found.iter().any(|w| w.contains("Nonexistent Sans Probe")), with_type, "{command}: {found:?}");
+        }
+    }
+}

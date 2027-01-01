@@ -103,14 +103,22 @@ fn can_whiten(n: &Node) -> bool {
         && n.appearance.items.iter().all(|i| !matches!(i.paint(), Paint::Pattern { .. }))
 }
 
-/// Finds clip groups with effects of their own and filters wrapped around translucent children.
-/// The search stops at clip groups.
-fn has_retained_filter(n: &Node) -> bool {
-    let NodeKind::Group { children, clip } = &n.kind else { return false };
-    if *clip {
-        return !n.appearance.effects.is_empty();
+/// Does an object in group `n`, or in the art of the symbol that `n` shows, have effects of its own? They can paint
+/// past its visual box. The search stops at clip groups, which cut off what the objects in them paint.
+fn holds_effects(n: &Node, symbols: &SymbolBoxes) -> bool {
+    match &n.kind {
+        NodeKind::Group { children, clip: false } => children.iter().any(|c| !c.appearance.effects.is_empty() || holds_effects(c, symbols)),
+        NodeKind::SymbolInstance { symbol, .. } => symbols.has_effects(symbol),
+        _ => false,
     }
-    (!n.appearance.effects.is_empty() && matches!(children.as_slice(), [c] if c.opacity != 1.0)) || children.iter().any(|c| has_retained_filter(c))
+}
+
+/// Is `cp` one of the file's clip paths, rather than one that usvg made to cut art off at a viewport or at
+/// the edges of an image? Their ids don't tell: usvg names copies of the file's clip paths like its own. It
+/// measures only the file's. One of those without a size leaves nothing of the art it clips.
+fn is_of_file(cp: &usvg::ClipPath) -> bool {
+    let bounds = cp.root().bounding_box();
+    bounds.width() > 0.0 || bounds.height() > 0.0
 }
 
 /// The region of a filter or a mask, in its user space.
@@ -134,14 +142,21 @@ fn fits_region(painted: Rect, region: usvg::NonZeroRect, ts: Affine) -> bool {
     })
 }
 
-/// Bounds for a filter or mask region check. When measuring a retained translucent branch,
-/// grow the children's paint before applying the reach of the effects on their parent.
+/// Bounds for a check against a clip path or the region of a filter or mask. With `include_descendants`, the paint
+/// of the objects in a group, or in the art of a symbol that `n` shows, grows by the reach of their own effects
+/// before the effects of `n` apply to it.
 fn region_painted_bounds(n: &Node, symbols: &SymbolBoxes, glow_grow: f64, include_descendants: bool) -> Option<Rect> {
-    let bounds = if include_descendants && matches!(n.kind, NodeKind::Group { clip: false, .. }) {
-        let members = n.editing_children().iter().map(|c| (c.as_ref(), region_painted_bounds(c, symbols, glow_grow, true)));
-        n.visual_of_measured_members(members, Some(symbols))
-    } else {
-        n.visual_bounds_with(symbols)
+    let bounds = match &n.kind {
+        NodeKind::Group { clip: false, .. } if include_descendants => {
+            let members = n.editing_children().iter().map(|c| (c.as_ref(), region_painted_bounds(c, symbols, glow_grow, true)));
+            n.visual_of_measured_members(members, Some(symbols))
+        }
+        NodeKind::SymbolInstance { symbol, xf } if include_descendants && symbols.has_effects(symbol) => {
+            let paint = || symbols.measure_art(symbol, |art| region_painted_bounds(art, symbols, glow_grow, true)).flatten();
+            let painted = symbols.kept("SVG paint", symbol, paint).map(|art| xf.transform_rect_bbox(art));
+            n.visual_bounds_with(symbols).map(|b| painted.map_or(b, |painted| b.union(painted)))
+        }
+        _ => n.visual_bounds_with(symbols),
     }?;
     Some(effects_painted_bounds(&n.appearance.effects, bounds, glow_grow))
 }
@@ -392,9 +407,9 @@ impl Importer {
     /// A gradient of `kind` with the stops of `g`, midpoints restored. One that asks to be mixed in
     /// linear light is mixed between all the stops it has, so its midpoints stay stops.
     fn gradient(&self, kind: GradientKind, g: &usvg::BaseGradient) -> Gradient {
-        let linear = self.linear_rgb.contains(g.id());
-        let marks = self.midpoints.get(g.id()).filter(|_| !linear);
-        let (stops, midpoints) = gradient_stops(g, marks.map(Vec::as_slice));
+        let linear = self.gradients.is_linear(g);
+        let marks = self.gradients.midpoints(g).filter(|_| !linear);
+        let (stops, midpoints) = gradient_stops(g, marks);
         let stops = if linear { super::linear_rgb::bake(stops) } else { stops };
         Gradient { midpoints, ..Gradient::new(kind, stops) }
     }
@@ -558,20 +573,14 @@ impl Importer {
 
     /// Does SVG isolate group `g` for another reason than its `isolation` property
     /// (<https://www.w3.org/TR/compositing-1/#isolation>)? A transform doesn't, nor does the clip path
-    /// usvg makes for the viewport of an `<svg>`, `<symbol>` or `<marker>`: its id, `clipPath` and a
-    /// number, isn't the file's. usvg gives such an id to a clip path in units of the object's box
-    /// used again, too, but that one has a transform. A part of a knockout group says itself whether it
-    /// is isolated ([`Self::marked_isolation`]).
+    /// usvg makes for the viewport of an `<svg>`, `<symbol>` or `<marker>` ([`is_of_file`]). A part of a
+    /// knockout group says itself whether it is isolated ([`Self::marked_isolation`]).
     fn isolates(&self, g: &usvg::Group) -> bool {
         if let Some(isolate) = self.marked_isolation(g) {
             return isolate;
         }
-        let is_own = |cp: &usvg::ClipPath| {
-            let made = cp.id().strip_prefix("clipPath").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
-            !made || self.clip_paths.contains(cp.id()) || !cp.transform().is_identity()
-        };
         let is_marked = g.clip_path().is_some_and(|cp| self.mixing.contains(cp.id()));
-        !is_marked && (!self.only_clips(g) || self.clip(g).is_some_and(is_own))
+        !is_marked && (!self.only_clips(g) || self.clip(g).is_some_and(is_of_file))
     }
 
     /// Does something in `g` blend with the art below `g`, unless `g` is isolated?
@@ -820,8 +829,11 @@ impl Importer {
             1 => Arc::unwrap_or_clone(kids.pop()?),
             _ => self.named("", NodeKind::Group { children: kids, clip: false })?,
         };
-        // usvg clips a `<use>` of a symbol to its viewport: that only counts when it cuts the art.
-        let whole = self.clip(g).is_none_or(|cp| uncut(cp, ts, &art, xf, &|p, m| self.clip_text(p, m), &|cp| self.clips(cp)));
+        // usvg clips a `<use>` of a symbol to its viewport: that only counts when it cuts what the art paints.
+        let whole = self.clip(g).is_none_or(|cp| {
+            let painted = region_painted_bounds(&art, &self.doc.symbol_boxes(), self.glow_grow(), true);
+            painted.is_some_and(|b| uncut(cp, ts, b, xf, &|p, m| self.clip_text(p, m), &|cp| self.clips(cp)))
+        });
         let name = match self.symbols.get(sym) {
             Some(made) if whole && made.art == without_ids(&art) && made.reuse.allows(xf) => made.name.clone(),
             Some(_) => return None,
@@ -1244,8 +1256,10 @@ impl Importer {
     /// the document), unless all it paints (its visual bounds, grown by the reach of its effects)
     /// lies inside the region. `None` only past the object limit.
     fn region_clipped(&mut self, n: Node, region: usvg::NonZeroRect, ts: Affine) -> Option<Node> {
-        // Effects on a separate child can reach beyond its visual box.
-        let painted = region_painted_bounds(&n, &self.doc.symbol_boxes(), self.glow_grow(), has_retained_filter(&n));
+        let painted = {
+            let symbols = self.doc.symbol_boxes();
+            region_painted_bounds(&n, &symbols, self.glow_grow(), holds_effects(&n, &symbols))
+        };
         if painted.is_none_or(|b| fits_region(b, region, ts)) {
             return Some(n);
         }
@@ -1826,19 +1840,19 @@ impl Importer {
             std::mem::take(&mut self.ellipses),
             std::mem::take(&mut self.unpainted),
             std::mem::take(&mut self.mixing),
-            std::mem::take(&mut self.clip_paths),
+            std::mem::take(&mut self.gradients),
             std::mem::take(&mut self.filter_metadata),
             std::mem::take(&mut self.filter_sources),
             std::mem::take(&mut self.mask_flags),
             std::mem::take(&mut self.knockouts),
             std::mem::take(&mut self.empty_layer_clip),
+            std::mem::take(&mut self.sublayers),
+            std::mem::take(&mut self.guide_layers),
+            std::mem::take(&mut self.guide_marks),
+            std::mem::take(&mut self.wanted),
         );
-        super::files::Groups {
-            mixing: self.mixing,
-            clip_paths: self.clip_paths,
-            filters: self.filter_metadata,
-            filter_sources: self.filter_sources,
-        } = self.files.groups(tree);
+        super::files::Groups { mixing: self.mixing, gradients: self.gradients, filters: self.filter_metadata, filter_sources: self.filter_sources } =
+            self.files.groups(tree);
         let art = self.group_node(tree.root(), acc, true);
         (
             self.links,
@@ -1853,12 +1867,16 @@ impl Importer {
             self.ellipses,
             self.unpainted,
             self.mixing,
-            self.clip_paths,
+            self.gradients,
             self.filter_metadata,
             self.filter_sources,
             self.mask_flags,
             self.knockouts,
             self.empty_layer_clip,
+            self.sublayers,
+            self.guide_layers,
+            self.guide_marks,
+            self.wanted,
         ) = outer;
         art
     }
@@ -1882,8 +1900,7 @@ mod tests {
             links: HashMap::new(),
             slots: TextSlots::default(),
             patterns: HashMap::new(),
-            midpoints: HashMap::new(),
-            linear_rgb: HashSet::new(),
+            gradients: Arc::default(),
             labels: HashMap::new(),
             hidden: HashSet::new(),
             uses: HashMap::new(),
@@ -1915,7 +1932,6 @@ mod tests {
             knockouts: HashMap::new(),
             ellipses: HashSet::new(),
             mixing: HashSet::new(),
-            clip_paths: HashSet::new(),
             unpainted: HashSet::new(),
             blending: HashMap::new(),
             screen: 1.0,

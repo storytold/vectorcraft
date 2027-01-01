@@ -52,7 +52,8 @@ pub(super) struct Canvas {
     alpha: f32,
     /// What the colours are: light, or some of a CMYK object's inks, which are painted apart.
     channels: Channels,
-    /// How many pixels of the object's bounds show the paper: it counts as white among its tones.
+    /// How many pixels of the object's painted bounds show the paper: it counts as white among its
+    /// tones.
     paper: u64,
 }
 
@@ -67,12 +68,13 @@ impl Canvas {
         let colours: Vec<[u8; 3]> = px.iter().map(|p| straight(*p).map(|v| (v * 255.0).round() as u8)).collect();
         let colour = [0, 1, 2].map(|c| colours.iter().map(|p| p[c]).collect());
         let alpha: Plane = px.iter().map(|p| p[3]).collect();
-        // Count paper within the document bounds. Without finite bounds or a usable placement,
+        // Count paper within the painted bounds. Without finite bounds or a usable placement,
         // count no paper.
-        let paper = Place::new(space, w, h).filter(|_| space.size.is_finite()).map_or(0, |place| {
-            let inside = (space.size.x / space.px * (space.size.y / space.px)).abs();
+        let sheet = space.on_paint();
+        let paper = Place::new(&sheet, w, h).filter(|_| sheet.size.is_finite()).map_or(0, |place| {
+            let inside = (sheet.size.x / space.px * (sheet.size.y / space.px)).abs();
             // A pixel counts as far as it lies inside the bounds, and a faint one no more than it covers.
-            let (half, reach) = (0.5 * space.size, 0.5 * space.px);
+            let (half, reach) = (0.5 * sheet.size, 0.5 * space.px);
             let overlap = |at: f64, half: f64| (((at + reach).min(half) - (at - reach).max(-half)) / space.px).clamp(0.0, 1.0);
             let within = |k: usize| {
                 let q = place.at(k % w, k / w);

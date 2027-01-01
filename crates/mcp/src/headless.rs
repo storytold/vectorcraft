@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use craft::platform::open::same_file;
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::fileio::{SaveMode, check_data_file, gives_import_options, saves_library_graphic};
+use vectorcraft_engine::cmd::fileio::{SaveMode, check_data_file, gives_import_options, saves_library_graphic, write_file_with};
 use vectorcraft_engine::cmd::links::LinkBase;
 use vectorcraft_engine::cmd::rasterfx::{checking_type_edges, png_export_render_options, with_png_export_warnings};
 use vectorcraft_engine::file_access::{self, AutomationRoots};
@@ -428,7 +428,7 @@ impl Headless {
             Some(path) => {
                 file_access::check_write(path)?;
                 check_data_file(&self.session, path)?;
-                vectorcraft_format::write_atomic(std::path::Path::new(path), &png).map_err(|e| format!("write {path}: {e}"))?;
+                write_file_with(path, &mut |file| file.write_all(&png)).map_err(|e| e.to_string())?;
                 out["path"] = json!(path);
                 // `data: true` asks for the image as well as the file.
                 if data {

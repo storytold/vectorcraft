@@ -248,6 +248,16 @@ pub enum RubyAlign {
     End,
 }
 
+/// How much of its text an area type object showed in the file it was read from
+/// ([`crate::Document::text_shown`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShownText {
+    /// The characters up to this count, paragraph breaks included.
+    Characters(usize),
+    /// This many lines, in a file that doesn't count their characters.
+    Lines(usize),
+}
+
 /// Ruby (furigana, phonetic guide): a reading set over a range of the text.
 ///
 /// `start`/`end` are byte offsets into [`TextObject::plain_text`] (the same space as

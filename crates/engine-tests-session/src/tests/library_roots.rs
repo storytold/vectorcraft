@@ -283,3 +283,27 @@ fn a_concealed_library_keeps_its_id_after_another_with_its_file_name_loads() {
     assert_eq!((&got["id"], &got["swatches"]), (&json!(shown), &theirs["swatches"]), "the first library: {got}");
     let _ = std::fs::remove_dir_all(base);
 }
+
+/// A readable `com¹-.gpl` titled `COM¹` is listed, and that case variant does not make the unreadable
+/// `COM¹-.gpl` beside it the library's own file: saving `COM¹` leaves the unreadable file as it is.
+/// On a case-insensitive file system the two names are one file, so there is nothing to keep and the
+/// test returns early.
+#[test]
+fn an_unreadable_file_at_the_exact_name_is_kept_beside_a_listed_case_variant() {
+    let base = folder("device-case-variant");
+    std::fs::write(base.join("CaseProbe.txt"), b"x").unwrap();
+    if base.join("caseprobe.txt").exists() {
+        let _ = std::fs::remove_dir_all(base);
+        return;
+    }
+    let user = base.join("user");
+    let damaged = b"not a library".to_vec();
+    std::fs::write(user.join("com¹-.gpl"), "GIMP Palette\nName: COM¹\n#\n255 0 0\tRed\n").unwrap();
+    std::fs::write(user.join("COM¹-.gpl"), &damaged).unwrap();
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    s.swatch_libraries.set_user_dir(Some(text(&user)));
+    let saved = run(&mut s, "swatch.library.save", json!({"user": true, "name": "COM¹", "format": "gpl"}));
+    assert_eq!(std::fs::read(user.join("COM¹-.gpl")).unwrap(), damaged, "the unreadable file is not written over: {saved}");
+    let _ = std::fs::remove_dir_all(base);
+}
