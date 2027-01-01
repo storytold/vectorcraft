@@ -186,7 +186,8 @@ fn fills_that_mix_have_the_colors_of_the_canvas_in_a_metafile() {
 }
 
 /// A black shadow has one color over art with its blend mode and without it, also in black ink. The shadow of a fill
-/// that hides the rest of the object shows on none of that, whatever its color.
+/// that hides the rest of the object shows on none of that, whatever its color. A fill at 0% opacity, on top in each
+/// of these objects, paints nothing.
 #[test]
 fn fills_that_do_not_mix_stay_paths_in_a_metafile() {
     let (fill, stroke) = (json!({"color": "#2060d0"}), json!({"color": "#2060d0", "weight": 12}));
@@ -197,6 +198,8 @@ fn fills_that_do_not_mix_stay_paths_in_a_metafile() {
     {
         for mode in ["rgb", "cmyk"] {
             let mut s = mixed(mode, kind, settings, ("stylize.dropShadow", params));
+            s.execute("appearance.addFill", &json!({})).unwrap();
+            s.execute("appearance.setItem", &json!({"index": if kind == "stroke" { 2 } else { 3 }, "opacity": 0})).unwrap();
             for format in formats {
                 let d = opened_again(&mut s, format);
                 let paths = art_nodes(&d).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. }) && !n.is_clipping_path()).count();
