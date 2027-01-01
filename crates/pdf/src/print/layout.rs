@@ -203,6 +203,7 @@ fn printed(n: &Node, measure: &Measure, f: &mut impl FnMut(&Node, Rect, Rect)) {
 
 /// `b`, the box of `n`, with the room that brush art can paint past it, and `effects` more.
 fn brush_room(n: &Node, b: Rect, effects: f64, measure: &Measure) -> Rect {
+    // test-lint: allow brush-reach `effects` holds the live effects in the brush art
     let reach = vectorcraft_brush::reach_within(&measure.roomy, n) + effects;
     let room = n.visual_bounds_with(&measure.roomy).unwrap_or(b);
     if reach > 0.0 { room.inflate(reach, reach) } else { room }
@@ -368,6 +369,7 @@ impl<'a> Blanks<'a> {
                 // The brush art of the paint follows the shapes, whose lengths and corners set its room.
                 let mut styled = n.clone();
                 styled.appearance = container.appearance.clone();
+                // test-lint: allow brush-reach `kept_reach` adds the live effects in the brush art
                 let own = vectorcraft_brush::reach(&self.measure.roomy, &styled);
                 let reach = if own > 0.0 { own + self.measure.kept_reach((n, Some(at)), &styled) } else { own };
                 shapes.iter().any(|c| self.member_paint_reaches(c, &container.appearance, reach, r)) && self.art_draws(&container)
