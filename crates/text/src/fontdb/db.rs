@@ -2,6 +2,7 @@ use craft::font_catalog::{Catalog, FontEnv, FontFileError, Os, Source};
 
 use super::build::make_face;
 use super::cache::{CanonicalNames, GlyphCache};
+use super::demand::DemandFaces;
 #[cfg(not(target_arch = "wasm32"))]
 use super::dirs::confined_font_dirs;
 use super::dirs::system_catalog;
@@ -94,6 +95,7 @@ impl FontDb {
         Self {
             faces: RwLock::new(Vec::new()),
             bundled: std::sync::OnceLock::new(),
+            demand: DemandFaces::of_this_build(),
             #[cfg(test)]
             test_craft_fonts: None,
             outlines: Mutex::new(HashMap::new()),
