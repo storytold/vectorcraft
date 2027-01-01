@@ -6,9 +6,11 @@ use super::entry::{
     OVERPRINT_ZERO_MODE, SHAPE_HIDES_BELOW, SPAN_LETTERS_SHOW_BELOW, SPAN_OUTLINES_OVER_LETTERS, SPAN_STROKES_OVER_FILLS, SPAN_TEXT_ON_FIRST_LINES,
     STROKES_KNOCK_OUT, TOO_MANY_OBJECTS, TYPE_STROKES_SHOW_FILLS,
 };
+use super::links::LINKS_LEFT_OUT;
 use super::turns::is_layer_order_note;
 use crate::import_image::{EXTERNAL_DATA, INCOMPLETE_INDEXED};
 use crate::import_transfer::TRANSFER_NOTE;
+use vectorcraft_doc::coarse_images::NEAREST_SIZE;
 use vectorcraft_doc::stroke_geometry::stretched::{MEAN_WEIGHTS, MEAN_WEIGHTS_MEMORY};
 
 /// Warning: an image is missing from the document.
@@ -72,6 +74,8 @@ const LOSSES: &[&str] = &[
     GROUP_SHOWS_BELOW,
     MASKS_SHOW_BELOW,
     MASK_SHARED,
+    LINKS_LEFT_OUT,
+    NEAREST_SIZE,
 ];
 
 /// Does `note` report missing content or an import approximation that changes the page's appearance?
@@ -116,6 +120,8 @@ mod tests {
             UNSORTED_ART_HIDDEN,
             MEAN_WEIGHTS,
             MEAN_WEIGHTS_MEMORY,
+            LINKS_LEFT_OUT,
+            NEAREST_SIZE,
         ] {
             assert!(is_loss(note), "{note}");
         }
