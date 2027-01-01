@@ -2,8 +2,8 @@
 //! `crates/text/web-fonts.txt`. Type asks for a face when no loaded face draws and shapes a letter with
 //! its marks ([`FontDb::ask_for_cluster`]), and when it names the face as its font
 //! ([`FontDb::style_face`]). The app takes the faces asked for ([`FontDb::take_demand_faces`]), fetches
-//! them and gives them to [`FontDb::add_font`]. Until then the type is drawn in the loaded faces. The
-//! other builds serve no faces, so nothing is asked for there.
+//! them and gives them to [`FontDb::add_served_font`]. Until then the type is drawn in the loaded faces.
+//! The other builds serve no faces, so nothing is asked for there.
 
 use craft_fonts_build::ServedFace;
 use unicode_script::{Script, UnicodeScript};
@@ -76,8 +76,8 @@ fn is_named(face: &ServedFace, name: &str) -> bool {
 
 impl FontDb {
     /// The served faces that type has asked for since the last call, for the app to fetch and give to
-    /// [`FontDb::add_font`], which lays the type out again. Each face is given once, so the app tries
-    /// again itself when a fetch fails. There are none outside the web.
+    /// [`FontDb::add_served_font`], which lays the type out again. Each face is given once, so the app
+    /// tries again itself when a fetch fails. There are none outside the web.
     pub fn take_demand_faces(&self) -> Vec<ServedFace> {
         let Some(demand) = &self.demand else { return Vec::new() };
         let demand = &mut *demand.lock().unwrap_or_else(|e| e.into_inner());
