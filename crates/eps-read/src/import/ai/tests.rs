@@ -1550,6 +1550,46 @@ fn a_tint_that_two_colors_of_one_name_show_alike_keeps_the_name() {
     }
 }
 
+/// Two colors of one name that differ at 100% can round to one at a low tint. Art in the second one is then linked to
+/// the swatch of the name, and a warning tells of it, wherever in the file the tint is. Art in the first one keeps its
+/// own swatch, as does art at a tint where they differ.
+#[test]
+fn a_low_tint_that_two_colors_of_one_name_round_to_warns() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let (first, second) = ("0.5 0 0 (Brand)", "0.500001 0 0 (Brand)");
+    let art_in = |ink: &str, left: &str, op: &str| format!("{ink} {left} 1 {op}\n{square}f\n");
+    let both = art_in(first, "0", "Xx") + &art_in(second, "0", "Xk");
+    let mesh = |tint: &str| mesh_in("[0.500001 0 0 /DeviceRGB (Brand) /Process]", tint);
+    let brush = |left: &str| {
+        let low = art_in(second, left, "Xk");
+        format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\nu\n{both}{low}U\n%AI8_EndBrushPattern\n{}", plugin_object(SCATTER, "Spray", SPRAY))
+    };
+    let stop = |left: &str| {
+        let ends = format!("%_1 0 1 6 50 100 Bs\n%_0 1 1 0 0.500001 0 0 (Brand) {left} 1 4 1 6 50 0 Bs\n");
+        format!("%AI5_BeginGradient: (Fade)\n(Fade) 0 2 Bd\n[\n{ends}BD\n%AI5_EndGradient\n")
+    };
+    let none = String::new;
+    for (what, before, body, link, told) in [
+        ("the second color", none(), art_in(second, "0.99", "Xk"), Some("Brand"), true),
+        ("the second color at 50%", none(), art_in(second, "0.5", "Xk"), Some("Brand 2"), false),
+        ("the first color", none(), art_in(first, "0.99", "Xx"), Some("Brand"), false),
+        ("a mesh", none(), mesh("0.01"), None, true),
+        ("a mesh at 50%", none(), mesh("0.5"), None, false),
+        ("a brush's art", brush("0.99"), none(), None, true),
+        ("a brush's art at 50%", brush("0.5"), none(), None, false),
+        ("a gradient stop", stop("0.99"), none(), None, true),
+        ("a gradient stop at 50%", stop("0.5"), none(), None, false),
+    ] {
+        let r = read_ok(&format!("{before}{}", layer(&format!("{both}{body}"))));
+        let is_spot = |name: &str| r.doc.swatch(name).map(|s| s.spot);
+        assert_eq!((is_spot("Brand"), is_spot("Brand 2")), (Some(true), Some(false)), "{what}");
+        if let Some(link) = link {
+            assert_eq!(linked(&r.doc, &fill(&art(&r.doc)[2])).0, link, "{what}");
+        }
+        assert_eq!(r.warnings.iter().any(|w| w.contains("share one swatch")), told, "{what}: {:?}", r.warnings);
+    }
+}
+
 /// The corners of a mesh in the spot ink and the process color of one name at a tint so low that it shows
 /// neither are linked to the swatch of the name, as at a 0% tint, with the warning on that.
 #[test]
@@ -31942,6 +31982,63 @@ fn a_version_8_brushed_path_keeps_the_name_and_tags_of_its_group() {
             assert_eq!(tags, expected, "{what}");
             assert_eq!(r.warnings.iter().any(|w| w == read::GROUP_TAGS), kept < 2, "{what}: {:?}", r.warnings);
         }
+    }
+}
+
+/// A tag after the opacity mask of a version 8 brushed path pushes out the last tag of the path's group, also where
+/// the mask has a brushed path of its own.
+#[test]
+fn a_version_8_brushed_path_in_a_mask_leaves_the_tags_of_the_masked_one() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let good = calligraphic_record("Six D", [(6.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6]);
+    let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let inner = version_8_brushed(CALLIGRAPHIC, &look, &good);
+    let mask = format!("/ArtDictionary :\n/Mask :\nX=\n{inner}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n");
+    for (what, record, live) in [("live", good, true), ("its drawn look", vec![], false)] {
+        let path = version_8_brushed(CALLIGRAPHIC, &look, &record)
+            .replace("%_S\n", &format!("%_S\n{}", "%_/Role (path) XT\n".repeat(62)))
+            .replace("%_U\n", "%_U\n%_/Role (group) XT\n%_/Source (original) XT\n");
+        let a = art(&read_ok(&format!("{def}{}", layer(&format!("{path}{mask}/Role (after) XT\n")))).doc);
+        let [object] = a.as_slice() else { panic!("{what}: {a:#?}") };
+        assert_eq!(matches!(object.kind, NodeKind::Path { .. }), live, "{what}: {a:#?}");
+        let in_mask = object.extras().mask.as_ref().expect("the mask").art.clone();
+        let mut brushed = 0;
+        in_mask.walk(&mut |n| brushed += usize::from(n.appearance.stroke().is_some_and(|s| s.brush.is_some())));
+        assert_eq!(brushed, 1, "{what}: {in_mask:#?}");
+        let mut expected = vec![tag("Role", "path"); 62];
+        expected.extend([tag("Role", "after"), tag("Role", "group")]);
+        assert_eq!(tags(object).1, expected, "{what}");
+    }
+}
+
+/// The drawn look of a version 8 brushed path keeps its own tags and takes those of the path's group that it has room
+/// for. A tag after it takes the place of one of the group's, and never of one of its own. A note tells of the tags
+/// that don't fit.
+#[test]
+fn a_version_8_brushs_drawn_look_takes_the_tags_it_has_room_for() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let path = version_8_brushed(CALLIGRAPHIC, &look, &[]).replace("%_U\n", "%_U\n%_/Role (group) XT\n%_/Source (original) XT\n");
+    let (group, source, after) = (tag("Role", "group"), tag("Source", "original"), tag("Role", "after"));
+    let cases: [(usize, &str, &[(String, String)], bool); _] = [
+        (62, "", &[group.clone(), source], false),
+        (63, "", std::slice::from_ref(&group), true),
+        (64, "", &[], true),
+        (62, "/Role (after) XT\n", &[after.clone(), group.clone()], true),
+        (63, "/Role (after) XT\n", &[after], true),
+        (64, "/Role (after) XT\n", &[], true),
+    ];
+    for (drawn, later, rest, told) in cases {
+        let what = format!("{drawn} tags, then {later:?}");
+        let body = path.replace("U\n(", &format!("U\n{}(", "/Role (drawn) XT\n".repeat(drawn))) + later;
+        let r = read_ok(&format!("{def}{}", layer(&body)));
+        let a = art(&r.doc);
+        let [object] = a.as_slice() else { panic!("{what}: {a:#?}") };
+        assert!(matches!(object.kind, NodeKind::Group { .. }), "{what}: {a:#?}");
+        let mut expected = vec![tag("Role", "drawn"); drawn];
+        expected.extend_from_slice(rest);
+        assert_eq!(tags(object).1, expected, "{what}");
+        assert_eq!(r.warnings.iter().any(|w| w == read::GROUP_TAGS), told, "{what}: {:?}", r.warnings);
     }
 }
 

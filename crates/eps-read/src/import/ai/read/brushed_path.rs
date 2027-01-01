@@ -150,6 +150,7 @@ impl Reader<'_> {
             object.walk(&mut |n| partly_read |= self.partly_read.contains(&n.id));
             !partly_read
         });
+        self.group_tags = Some((object.id, of_group));
         match style {
             Some(style) => self.brush_source(object, style, hidden),
             None => {
@@ -160,8 +161,19 @@ impl Reader<'_> {
         }
         // The tags and the state block that follow are the brushed path's.
         self.plugin_group = self.frames.last().and_then(|f| f.children.last()).map(|n| n.id);
-        self.group_tags = self.plugin_group.map(|id| (id, of_group));
         self.set_after_object(true);
+    }
+
+    /// The drawn look `look` took the place of `object` and its object tags without the last `left_out` of them
+    /// ([`stand_for`]). The tags of the group whose place the object took ([`Reader::group_tags`]) are now the look's
+    /// last ones, as many of them as it took, and a note tells when it has no room for some.
+    pub(super) fn pass_group_tags(&mut self, object: NodeId, look: NodeId, left_out: usize) {
+        let Some((_, tags)) = self.group_tags.filter(|(of, _)| *of == object) else { return };
+        let kept = tags.saturating_sub(left_out);
+        self.group_tags = Some((look, kept));
+        if kept < tags {
+            self.warn(GROUP_TAGS);
+        }
     }
 
     /// The surviving drawn group takes the source object's state and attributes.
@@ -172,7 +184,9 @@ impl Reader<'_> {
             remove_inherited_look_locks(look, &self.lock_origins);
         }
         self.lock_origins.replace(look.id, object);
-        stand_for(look, object);
+        let left_out = stand_for(look, object);
+        let look = look.id;
+        self.pass_group_tags(object.id, look, left_out);
     }
 
     /// Take out the path on `%_` lines before what its brush drew, the last object, which is on `%_`

@@ -1149,7 +1149,8 @@ struct Reader<'a> {
     pending_stroke: Option<Result<Paint, ()>>,
     /// The named colors defined by color operators and image separation inks.
     spots: Vec<Named>,
-    /// The named colors used by mesh corners, after color operators and image inks.
+    /// The named colors used by mesh corners, each with the tints that the meshes' points have it at, after
+    /// color operators and image inks.
     mesh_spots: Vec<Named>,
     /// The colors gradient stops name. A stop doesn't say whether its color is a spot or global
     /// process color, so these follow color operators, image inks, and mesh corner colors.

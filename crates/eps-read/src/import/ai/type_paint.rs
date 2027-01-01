@@ -15,7 +15,7 @@ use kurbo::Affine;
 use vectorcraft_color::gradient::{Gradient, GradientPaint, GradientStop};
 use vectorcraft_color::{Color, Paint};
 
-use super::paint::{Instance, ShownNames};
+use super::paint::{Instance, Named, ShownNames};
 use crate::ai_ops::keep_read_flat;
 use crate::import::ate::pattern_places;
 
@@ -71,10 +71,15 @@ pub(super) struct Tints {
 }
 
 impl Tints {
+    /// The colors that art in this one can have at `tint`.
+    fn at(&self, tint: f32) -> impl Iterator<Item = Color> {
+        let mixed = self.rgb.filter(|_| tint < 1.0);
+        [Some(self.color), mixed].into_iter().flatten().map(move |c| c.tinted(tint))
+    }
+
     /// Is `color` this one at `tint`? Every color is alike at no tint.
     fn is(&self, color: &Color, tint: f32) -> bool {
-        let mixed = self.rgb.filter(|_| tint < 1.0);
-        tint > 0.0 && (self.color.tinted(tint) == *color || mixed.is_some_and(|c| c.tinted(tint) == *color))
+        tint > 0.0 && self.at(tint).any(|c| c == *color)
     }
 }
 
@@ -96,6 +101,13 @@ impl OneOfTwo {
     pub(super) fn alike(&self) -> bool {
         let colors = |t: Tints| [Some(t.color), t.rgb];
         colors(self.own).iter().flatten().any(|c| colors(self.other).contains(&Some(*c)))
+    }
+
+    /// Does `n`, a use of a color with the name, have this one's full color and a tint that shows the other one alike?
+    /// Two colors that differ can round to the same one at a low tint. A tint that shows nothing of `n` isn't one
+    /// ([`Named::is_blank`]).
+    pub(super) fn is_alike_in(&self, n: &Named) -> bool {
+        n.color == self.own.color && !n.is_blank() && self.own.at(n.tint).any(|c| self.other.is(&c, n.tint))
     }
 }
 

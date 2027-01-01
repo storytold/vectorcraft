@@ -24,6 +24,7 @@
 //! `%AI3_TemplateBox` ([`type_center`]). A story without a layout has its point type's anchor at its
 //! frame's point. See [`Story::place`].
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -1135,50 +1136,99 @@ impl Texts {
     /// The named character sheets with the attributes ([`CHAR_STYLE_ATTRS`]) that each and the
     /// sheets it is based on set ([`set_by`]), at the values type in the style has and the scales
     /// [`Self::paragraph_style_defs`] takes, in data that VectorCraft wrote or not (`own_data`). In
-    /// other data, a style with a stroke whose weight comes from a style of another scale has that
-    /// weight at its own scale.
+    /// other data, a style that gives a stroke without a weight sets the weight that type in it has in
+    /// a paragraph of the Normal style, at the own scale of the style. It leaves the weight to the
+    /// definitions under it where they give that one ([`Self::weights_under`]), and to the paragraphs
+    /// where its type is in some that give a weight. `paragraph_scales` has the own scales of the
+    /// paragraph styles.
     pub(super) fn character_style_defs(
         &self,
         scale: f64,
         own_scales: &HashMap<String, f64>,
+        paragraph_scales: &HashMap<String, f64>,
         unlinked: f64,
         own_data: bool,
         notes: &mut Vec<String>,
     ) -> Vec<TextStyleDef> {
-        let weights: Vec<_> = self.para_sheets.iter().map(|sheet| ParaWeight::of(&self.para_characters(Some(sheet)))).collect();
-        let [turned_off, given] = [ParaWeight::TurnedOff, ParaWeight::Given].map(|weight| weights.contains(&Some(weight)));
+        let under = if own_data { WeightsUnder::default() } else { self.weights_under(own_scales, paragraph_scales, unlinked) };
+        let says = |run: Option<&Val>| {
+            if own_data { ParaWeight::of(&self.para_characters(run)) } else { self.weight_over_normal(run, &under.rescaled) }
+        };
+        let weights: Vec<_> = self.para_sheets.iter().map(|sheet| says(Some(sheet))).collect();
+        let given = weights.contains(&Some(ParaWeight::Given));
+        let hidden = weights.contains(&Some(ParaWeight::Hidden)) || !under.rescaled.is_empty();
         // Any paragraph style can be under a character style. Where some give a weight, a style that sets one itself
-        // would hide it, so only the styles of type over a stroke turned off do.
-        let over_off = if turned_off && given { self.char_sheets_over(ParaWeight::TurnedOff) } else { HashSet::new() };
-        let inherits = [false, true].map(|turned_off| self.styles_inherit_weights(own_data, turned_off));
-        let scale_of = |name: &str| style_scale(name, NORMAL_CHAR_STYLE, own_scales, unlinked);
-        let normal_scale = scale_of(NORMAL_CHAR_STYLE);
+        // would hide it, so only the styles of type over a hidden weight do.
+        let over_hidden = LazyCell::new(|| self.char_sheets_over(|run| says(run) == Some(ParaWeight::Hidden)));
         // A paragraph can also give a weight that no paragraph style has.
-        let scales_differ = self.char_style_names.iter().flatten().any(|name| !same_scale(scale_of(name), normal_scale));
-        let over_given = if scales_differ && !own_data { self.char_sheets_over(ParaWeight::Given) } else { HashSet::new() };
+        let over_given = LazyCell::new(|| self.char_sheets_over(|run| says(run) == Some(ParaWeight::Given)));
+        let normal_paragraph = self.para_characters(None);
         self.char_sheets
             .iter()
             .zip(&self.char_style_names)
             .enumerate()
             .filter_map(|(index, (sheet, name))| {
                 let name = name.as_ref()?;
-                let own_scale = scale_of(name);
-                // The Normal style's weight is at the scale of that style. One that a paragraph gives is at that of its type.
-                let at_scale = own_data || same_scale(own_scale, normal_scale) || over_given.contains(&index);
-                let inherits_weight = at_scale && inherits[usize::from(turned_off && (!given || over_off.contains(&index)))];
+                let own_scale = style_scale(name, NORMAL_CHAR_STYLE, own_scales, unlinked);
                 let set = set_by(sheet, &self.char_sheets, MAX_SHEETS_BASED_ON, "6", |s| sheet_index(based_on_char(s), &self.char_sheets));
-                let style = self.character_style(Some(sheet), MAX_SHEETS_BASED_ON, &[]);
+                let mut style = self.character_style(Some(sheet), MAX_SHEETS_BASED_ON, &[]);
                 let normal = name == NORMAL_CHAR_STYLE;
+                if !normal {
+                    style.stroke_width = self.character_style(Some(sheet), MAX_SHEETS_BASED_ON, &normal_paragraph).stroke_width;
+                }
+                let over_hidden = hidden && (!given || over_hidden.contains(&index));
+                let inherits_weight = if own_data {
+                    self.own_style_leaves_weight(over_hidden)
+                } else {
+                    // A weight that a paragraph gives is at the scale of its type.
+                    let own = style.stroke_width * own_scale;
+                    !over_hidden && under.normal.is_some_and(|weight| same_scale(weight, own) || over_given.contains(&index))
+                };
                 let attrs = set_char_attrs(style, &set, scale * own_scale, scale, normal, inherits_weight && !normal, notes)?;
                 (!attrs.is_empty() || !normal).then(|| TextStyleDef::new(name, attrs))
             })
             .collect()
     }
 
-    /// The places of the character sheets that type has in paragraphs whose character attributes say `weight` of the
-    /// weight of a stroke, in any story.
-    fn char_sheets_over(&self, weight: ParaWeight) -> HashSet<usize> {
-        let says = |run: Option<&Val>| ParaWeight::of(&self.para_characters(run)) == Some(weight);
+    /// The weights of a stroke in the definitions that other styles are over, in data that VectorCraft
+    /// didn't write. `character_scales` and `paragraph_scales` have the own scales of the styles, and
+    /// `unlinked` is that of the others ([`style_scale`]). The sheets of other apps' files can give type
+    /// in the Normal style a weight that its definition lacks ([`Self::normal_style_has_weight`]).
+    fn weights_under(&self, character_scales: &HashMap<String, f64>, paragraph_scales: &HashMap<String, f64>, unlinked: f64) -> WeightsUnder {
+        let character = self
+            .normal_style_has_weight()
+            .then(|| self.style(None).stroke_width * style_scale(NORMAL_CHAR_STYLE, NORMAL_CHAR_STYLE, character_scales, unlinked));
+        // The weight in the definition of a paragraph style whose sheets set `set`, over definitions that give `under`.
+        let weight_of = |sheet: &Val, name: &Option<String>, set: &[&Val], under: Option<f64>| {
+            let style = self.character_style(None, 0, &self.para_characters(Some(sheet)));
+            let own = style.stroke_width * style_scale(name.as_ref()?, NORMAL_PARA_STYLE, paragraph_scales, unlinked);
+            let inherits = under.is_some_and(|under| same_scale(under, own));
+            let has_one = set.iter().any(|given| given.get("63").is_some()) || adds_weight(set, style.stroke.is_some(), inherits);
+            has_one.then_some(own)
+        };
+        let sheets = || self.para_sheets.iter().zip(&self.para_style_names);
+        let normal = sheets().next().and_then(|(sheet, name)| weight_of(sheet, name, &self.para_characters(None), character)).or(character);
+        let rescaled = sheets().enumerate().skip(1).filter_map(|(index, (sheet, name))| {
+            let set = self.characters_over_normal(Some(sheet));
+            (ParaWeight::of(&set).is_none() && weight_of(sheet, name, &set, normal).is_some()).then_some(index)
+        });
+        WeightsUnder { character, normal, rescaled: rescaled.collect() }
+    }
+
+    /// What the paragraph run or sheet `run` says of the weight of a stroke by its own attributes and its
+    /// styles over the Normal paragraph style, where the definitions of the sheets at `rescaled` have a
+    /// weight of their own ([`WeightsUnder::rescaled`]). The Normal paragraph style counts only where it
+    /// hides the weight: [`WeightsUnder::normal`] has the one that it gives.
+    fn weight_over_normal(&self, run: Option<&Val>, rescaled: &HashSet<usize>) -> Option<ParaWeight> {
+        let sheet = || sheet_index(run, &self.para_sheets).or_else(|| run.and_then(based_on_para));
+        ParaWeight::of(&self.characters_over_normal(run))
+            .or_else(|| sheet().filter(|index| rescaled.contains(index)).map(|_| ParaWeight::Hidden))
+            .or_else(|| ParaWeight::of(&self.para_characters(None)).filter(|weight| *weight == ParaWeight::Hidden))
+    }
+
+    /// The places of the character sheets that type has in paragraphs that `says` accepts, each given as its
+    /// run, in any story. An empty story has the style of its first run.
+    fn char_sheets_over(&self, says: impl Fn(Option<&Val>) -> bool) -> HashSet<usize> {
         // Characters past the last paragraph run have the Normal paragraph style's attributes.
         let normal = says(None);
         let mut found = HashSet::new();
@@ -1187,12 +1237,15 @@ impl Texts {
             let (Some(paras), Some(runs)) = (run_entries(story, "5"), run_entries(story, "6")) else { continue };
             let mut paras = paras.into_iter().filter(|(n, _)| *n > 0).map(|(n, run)| (n, says(run)));
             let (mut left, mut over) = paras.next().unwrap_or((usize::MAX, normal));
+            // The return that ends the last paragraph is no type ([`Story::made_node`]).
+            let empty = text.strip_suffix('\r').unwrap_or(text).is_empty();
             // Runs stop at the end of the text, and the last one takes what is left of it ([`Self::char_runs`]).
             let (mut remaining, last) = (text.chars().count(), runs.len().saturating_sub(1));
             for (at, (n, run)) in runs.into_iter().enumerate() {
                 let mut rest = if at == last { remaining } else { n.min(remaining) };
                 remaining -= rest;
                 let sheet = run.and_then(|run| sheet_index(based_on_char(run), &self.char_sheets));
+                found.extend(sheet.filter(|_| empty && at == 0 && over));
                 while rest > 0 {
                     if left == 0 {
                         (left, over) = paras.next().unwrap_or((usize::MAX, normal));
@@ -1206,14 +1259,11 @@ impl Texts {
         found
     }
 
-    /// Does a style whose sheet gives a stroke without a weight leave the weight to the styles under it? In
-    /// other apps' files Normal's sheet gives such type a weight that the Normal style may lack
-    /// ([`Self::normal_style_has_weight`]): the style then gets the weight itself. So it does over a paragraph
-    /// style that takes the weight of the Normal style away (`turned_off`: [`ParaWeight::TurnedOff`] of one that
-    /// is under it, or can be).
-    fn styles_inherit_weights(&self, own_data: bool, turned_off: bool) -> bool {
-        let normal = self.normal_style_has_weight();
-        if turned_off { own_data && !normal } else { own_data || normal }
+    /// Does a style whose sheet gives a stroke without a weight leave the weight to the styles under it, in
+    /// data that VectorCraft wrote? It does, except over a paragraph style that takes the weight of the
+    /// Normal style away (`hidden`: [`ParaWeight::Hidden`] of one that is under it, or can be).
+    fn own_style_leaves_weight(&self, hidden: bool) -> bool {
+        !(hidden && self.normal_style_has_weight())
     }
 
     /// Does the Normal character style set the stroke weight ([`set_char_attrs`])? It does with a stroke, when its
@@ -1230,10 +1280,12 @@ impl Texts {
     /// for those its sheet doesn't set. A duplicate name is not safely applicable. The character
     /// attributes that the sheets set (key 32) are read as those of a character sheet are
     /// ([`set_char_attrs`]), at the values type in the paragraph style alone has. The own scales of
-    /// the character styles, `character_scales`, tell that of the Normal one, which a stroke's weight
-    /// can come from ([`Self::character_style_defs`]). The warnings on the styles that
-    /// [`MAX_PARA_STYLE_TABS`] leaves out, and on the tab stops and the Kinsoku and Mojikumi sets that
-    /// the others lose, are added to `notes`, also for a style that no text uses.
+    /// the character styles, `character_scales`, tell that of the Normal one. In data that VectorCraft
+    /// didn't write (`own_data`), a style that gives a stroke without a weight leaves the weight to the
+    /// Normal styles where their definitions give the one that type in it has at its own scale
+    /// ([`Self::weights_under`]), and sets that weight where they give another or none. The warnings on
+    /// the styles that [`MAX_PARA_STYLE_TABS`] leaves out, and on the tab stops and the Kinsoku and
+    /// Mojikumi sets that the others lose, are added to `notes`, also for a style that no text uses.
     pub(super) fn paragraph_style_defs(
         &self,
         scale: f64,
@@ -1244,14 +1296,9 @@ impl Texts {
         notes: &mut Vec<String>,
     ) -> Vec<TextStyleDef> {
         let normal = self.para(None);
+        let under = if own_data { WeightsUnder::default() } else { self.weights_under(character_scales, own_scales, unlinked) };
         // A paragraph style is over the Normal one alone.
-        let under = ParaWeight::of(&self.para_characters(None));
-        let inherits_weight = self.styles_inherit_weights(own_data, under == Some(ParaWeight::TurnedOff));
-        let weight_scale = if under == Some(ParaWeight::Given) {
-            style_scale(NORMAL_PARA_STYLE, NORMAL_PARA_STYLE, own_scales, unlinked)
-        } else {
-            style_scale(NORMAL_CHAR_STYLE, NORMAL_CHAR_STYLE, character_scales, unlinked)
-        };
+        let hidden = ParaWeight::of(&self.para_characters(None)) == Some(ParaWeight::Hidden);
         let single_word = |para: &Para| para_style(para, 1.0).justification.single_word;
         // The names that [`Self::bound_named_paragraph_tabs`] took out.
         let given = style_names(&self.para_sheets, NORMAL_PARA_STYLE);
@@ -1293,7 +1340,12 @@ impl Texts {
                 if !characters.is_empty() {
                     let given = self.para_characters(Some(sheet));
                     let style = self.character_style(None, 0, &given);
-                    let inherits_weight = inherits_weight && (own_data || same_scale(own_scale, weight_scale));
+                    let inherits_weight = if own_data {
+                        self.own_style_leaves_weight(hidden)
+                    } else {
+                        let under = if name == NORMAL_PARA_STYLE { under.character } else { under.normal };
+                        under.is_some_and(|under| same_scale(under, style.stroke_width * own_scale))
+                    };
                     def.char_attrs = set_char_attrs(style, &characters, scale * own_scale, scale, false, inherits_weight, notes).unwrap_or_default();
                 }
                 Some(def)
@@ -1321,6 +1373,14 @@ impl Texts {
     /// `[Normal Paragraph Style]`.
     fn para_characters<'a>(&'a self, run: Option<&'a Val>) -> Vec<&'a Val> {
         self.para_chain(run).into_iter().filter_map(|features| features.get("32")).filter(|c| matches!(c, Val::Dict(d) if !d.is_empty())).collect()
+    }
+
+    /// [`Self::para_characters`] without those of `[Normal Paragraph Style]`.
+    fn characters_over_normal<'a>(&'a self, run: Option<&'a Val>) -> Vec<&'a Val> {
+        let normal = self.para_characters(None);
+        let mut given = self.para_characters(run);
+        given.retain(|c| !normal.iter().any(|n| std::ptr::eq(*n, *c)));
+        given
     }
 
     /// Omits a character key from `[Normal Paragraph Style]` when every key in its group that the
@@ -3905,12 +3965,27 @@ fn set_by<'a>(sheet: &'a Val, sheets: &'a [Val], max: usize, attributes: &str, b
     set
 }
 
+/// The weights of a stroke in the definitions that other styles are over ([`Texts::weights_under`]), each the weight in
+/// the file times the own scale of the style that has it. A style over them that gives a stroke without a weight leaves it
+/// to them where they give the one that type in the style has, and sets it otherwise.
+#[derive(Debug, Default)]
+struct WeightsUnder {
+    /// That of the Normal character style.
+    character: Option<f64>,
+    /// That of the Normal paragraph style, or else that of the Normal character style.
+    normal: Option<f64>,
+    /// The places of the other paragraph sheets whose definitions set the weight though their sheets give none.
+    rescaled: HashSet<usize>,
+}
+
 /// What the character attributes that a paragraph gives its type say of the weight of a stroke.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ParaWeight {
-    /// They turn the stroke off without the weight 0. The style then sets that weight ([`set_char_attrs`]), but
-    /// stroked type over it has the one that the sheets give, so a style with a stroke over it has to set the weight.
-    TurnedOff,
+    /// The definitions of its styles have another weight than stroked type over them, so a style with a stroke over
+    /// them has to set the weight. They do where the attributes turn the stroke off without the weight 0: the style
+    /// then sets that weight ([`set_char_attrs`]), but stroked type has the one that the sheets give. And they do where
+    /// a style has the weight of the styles under it at its own scale ([`WeightsUnder::rescaled`]).
+    Hidden,
     /// They give a weight, which a style with a stroke alone over them leaves to them.
     Given,
 }
@@ -3921,7 +3996,7 @@ impl ParaWeight {
         given.iter().find_map(|c| {
             let weight = c.get("63").and_then(Val::num);
             let turned_off = matches!(c.get("57"), Some(Val::Bool(false))) && weight != Some(0.0);
-            if turned_off { Some(Self::TurnedOff) } else { weight.map(|_| Self::Given) }
+            if turned_off { Some(Self::Hidden) } else { weight.map(|_| Self::Given) }
         })
     }
 }
@@ -3930,6 +4005,14 @@ impl ParaWeight {
 fn run_entries<'a>(story: &'a Val, key: &str) -> Option<Vec<Entry<'a>>> {
     let list = story.get("0")?.get(key).and_then(|p| p.get("0")).map(Val::list).unwrap_or_default();
     list.iter().map(|run| Some((run.get("1").and_then(Val::num)? as usize, run.get("0").and_then(|r| r.get("0"))))).collect()
+}
+
+/// Does a style whose sheets hold the character attributes `set` set the weight of a stroke beside a weight that they
+/// give? It does with a stroke that it turns off, which has none, and with one whose weight the styles under it
+/// don't give (`inherits_weight`). `stroked`: type in the style has a stroke.
+fn adds_weight(set: &[&Val], stroked: bool, inherits_weight: bool) -> bool {
+    let gives_stroke = set.iter().any(|features| features.get("54").is_some() || features.get("57").is_some());
+    gives_stroke && (!stroked || !inherits_weight)
 }
 
 /// The attributes ([`CHAR_STYLE_ATTRS`]) that a style sets whose sheets hold the character attributes
@@ -3952,8 +4035,7 @@ fn set_char_attrs(
     if !gives(["53", "56"]) {
         style.fill_paint = None;
     }
-    let gives_stroke = gives(["54", "57"]);
-    if !gives_stroke {
+    if !gives(["54", "57"]) {
         style.stroke_paint = None;
     }
     // A run places the source pattern or gradient in its own text frame.
@@ -4000,8 +4082,7 @@ fn set_char_attrs(
             }
         }
     }
-    if gives_stroke
-        && (c.stroke.is_none() || !inherits_weight)
+    if adds_weight(set, !c.stroke.is_none(), inherits_weight)
         && let Some(width) = values.get("stroke_width")
     {
         attrs.insert("stroke_width".into(), width.clone());
@@ -4063,7 +4144,7 @@ fn style_scale(name: &str, normal: &str, own_scales: &HashMap<String, f64>, unli
     own_scales.get(name).copied().filter(|_| !starts).unwrap_or(unlinked)
 }
 
-/// Are the own scales `a` and `b` one, but for rounding?
+/// Are `a` and `b`, two own scales or two weights at own scales, one but for rounding?
 fn same_scale(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * a.max(b)
 }
@@ -5122,7 +5203,7 @@ mod tests {
                 mojikumi_sets: vec![],
                 scripts: Scripts::default(),
             };
-            texts.character_style_defs(2.0, &HashMap::new(), 1.0, own_data, &mut vec![])
+            texts.character_style_defs(2.0, &HashMap::new(), &HashMap::new(), 1.0, own_data, &mut vec![])
         };
         let defs = |normal: &str, sheets: &[(&str, String)]| defs_in(false, normal, sheets);
         let d = DocSetup::default();
@@ -5203,7 +5284,7 @@ mod tests {
         ] {
             let mut texts = with_para_sheets(normal, &[("Normal", "")], "");
             texts.defaults = read(format!("/1 12 {defaults}").as_bytes()).unwrap();
-            let read_defs = texts.character_style_defs(2.0, &HashMap::new(), 1.0, false, &mut vec![]);
+            let read_defs = texts.character_style_defs(2.0, &HashMap::new(), &HashMap::new(), 1.0, false, &mut vec![]);
             assert_eq!(read_defs.first().map(|def| json!(def.attrs)), attrs, "{defaults}, {normal}");
         }
 
@@ -5262,7 +5343,7 @@ mod tests {
             let mut texts = with_para_sheets(weighed, &[("Normal", ""), ("Plain", plain.as_str())], "/32 << /38 0 >>");
             texts.char_sheets.push(read(format!("/0 (Own) /5 0 /6 << {stroke} >>").as_bytes()).unwrap());
             texts.char_style_names.push(Some("Own".to_string()));
-            let read_defs = texts.character_style_defs(2.0, &HashMap::new(), 1.0, false, &mut vec![]);
+            let read_defs = texts.character_style_defs(2.0, &HashMap::new(), &HashMap::new(), 1.0, false, &mut vec![]);
             assert_eq!(read_defs.last().map(|def| json!(def.attrs)), Some(attrs), "{off}");
         }
         // So does a paragraph style over a Normal paragraph style that does that. Both set the weight where only the
@@ -5282,7 +5363,7 @@ mod tests {
             texts.defaults = read(format!("/1 12 {defaults}").as_bytes()).unwrap();
             texts.char_sheets.push(read(format!("/0 (Own) /5 0 /6 << {stroke} >>").as_bytes()).unwrap());
             texts.char_style_names.push(Some("Own".to_string()));
-            let characters = texts.character_style_defs(2.0, &HashMap::new(), 1.0, false, &mut vec![]);
+            let characters = texts.character_style_defs(2.0, &HashMap::new(), &HashMap::new(), 1.0, false, &mut vec![]);
             let paragraphs = texts.paragraph_style_defs(2.0, &HashMap::new(), &HashMap::new(), 1.0, false, &mut vec![]);
             let what = format!("{defaults}, {normal}, {normal_paragraph}");
             assert_eq!(characters.last().map(|def| json!(def.attrs)).as_ref(), Some(attrs), "{what}");
@@ -5302,7 +5383,7 @@ mod tests {
             texts.stories = vec![read(format!("/0 << /0 ({text}) /5 << /0 [ {paras} ] >> /6 << /0 [ {runs} ] >> >>").as_bytes()).unwrap()];
             texts.char_sheets.push(read(format!("/0 (Own) /5 0 /6 << {stroke} >>").as_bytes()).unwrap());
             texts.char_style_names.push(Some("Own".to_string()));
-            let characters = texts.character_style_defs(2.0, &HashMap::new(), 1.0, false, &mut vec![]);
+            let characters = texts.character_style_defs(2.0, &HashMap::new(), &HashMap::new(), 1.0, false, &mut vec![]);
             assert_eq!(characters.last().map(|def| json!(def.attrs)).as_ref(), Some(attrs), "{text}, {runs}");
         }
 
@@ -5316,9 +5397,10 @@ mod tests {
         }
     }
 
-    /// In data that VectorCraft didn't write, a style with a stroke whose weight comes from a style of another scale sets
-    /// the weight at its own scale. It leaves the weight to a style of its scale, a character style also to the paragraph
-    /// style that gives its type a weight, and in VectorCraft's own data each style does.
+    /// In data that VectorCraft didn't write, a style with a stroke sets the weight at its own scale where the definitions
+    /// under it give another one, also one that the Normal paragraph style has only in its definition. It leaves the weight
+    /// to them where they give that one, a character style also to the paragraph style that gives its type a weight, and in
+    /// VectorCraft's own data each style does. Type in the styles then has the weight of the file at their scale.
     #[test]
     fn a_style_sets_a_weight_that_comes_from_a_style_of_another_scale() {
         let stroke = "/57 true /54 << /0 << /0 1 /1 [ 1.0 1.0 0.0 0.0 ] >> >>";
@@ -5332,34 +5414,61 @@ mod tests {
         let scales = |normal: &str, under: f64, own: f64| HashMap::from([(normal.to_string(), under), ("Own".to_string(), own)]);
         let weight = |attrs: &serde_json::Map<String, serde_json::Value>| attrs.get("stroke_width").and_then(serde_json::Value::as_f64);
         let own = format!("/5 << /32 << {stroke} >> >> /6 0");
-        // The scales of the Normal character and paragraph styles, and that of both own styles. The Normal character style
-        // gives the weight 3, and the Normal paragraph style none or 5, all drawn twice as large.
-        for (own_data, normal_paragraph, [character, paragraph], scale, weights) in [
-            (false, "/8 20", [1.0, 1.0], 1.0, [None, None]),
-            (false, "/8 20", [1.0, 1.0], 2.0, [Some(12.0), Some(12.0)]),
-            (false, "/8 20", [2.0, 1.0], 2.0, [None, None]),
-            (true, "/8 20", [1.0, 1.0], 2.0, [None, None]),
-            (false, "/63 5", [1.0, 2.0], 2.0, [Some(12.0), None]),
-            (false, "/63 5", [2.0, 1.0], 2.0, [None, Some(20.0)]),
+        // The scales of the Normal character and paragraph styles, and those of the own ones. The Normal character style gives
+        // the weight 3, and the Normal paragraph style none, 5, or a stroke alone, all drawn twice as large.
+        for (own_data, normal_paragraph, normal_scales, own_scales, weights) in [
+            (false, "/8 20", [1.0, 1.0], [1.0, 1.0], [None, None]),
+            (false, "/8 20", [1.0, 1.0], [2.0, 2.0], [Some(12.0), Some(12.0)]),
+            (false, "/8 20", [2.0, 1.0], [2.0, 2.0], [None, None]),
+            (true, "/8 20", [1.0, 1.0], [2.0, 2.0], [None, None]),
+            (false, "/63 5", [1.0, 2.0], [2.0, 2.0], [None, None]),
+            (false, "/63 5", [2.0, 1.0], [2.0, 2.0], [Some(20.0), Some(20.0)]),
+            (false, stroke, [2.0, 1.0], [2.0, 2.0], [Some(12.0), Some(12.0)]),
+            (false, stroke, [2.0, 1.0], [1.0, 1.0], [None, None]),
+            // The own paragraph style, which can be under the character style, has another weight than the Normal styles.
+            (false, "/8 20", [1.0, 1.0], [1.0, 2.0], [Some(6.0), Some(12.0)]),
+            (false, "/8 20", [1.0, 1.0], [2.0, 1.0], [Some(12.0), None]),
         ] {
             let under = format!("/5 << /32 << {normal_paragraph} >> >>");
             let texts = texts_of(&[("Normal", under.as_str()), ("Own", own.as_str())]);
-            let (characters, paragraphs) = (scales(NORMAL_CHAR_STYLE, character, scale), scales(NORMAL_PARA_STYLE, paragraph, scale));
-            let character_defs = texts.character_style_defs(2.0, &characters, 1.0, own_data, &mut vec![]);
+            let characters = scales(NORMAL_CHAR_STYLE, normal_scales[0], own_scales[0]);
+            let paragraphs = scales(NORMAL_PARA_STYLE, normal_scales[1], own_scales[1]);
+            let character_defs = texts.character_style_defs(2.0, &characters, &paragraphs, 1.0, own_data, &mut vec![]);
             let paragraph_defs = texts.paragraph_style_defs(2.0, &paragraphs, &characters, 1.0, own_data, &mut vec![]);
             let given = [character_defs.last().map(|def| weight(&def.attrs)), paragraph_defs.last().map(|def| weight(&def.char_attrs))];
-            assert_eq!(given, weights.map(Some), "{own_data}, {normal_paragraph}, {character} and {paragraph} under {scale}");
+            let what = format!("{own_data}, {normal_paragraph}, {own_scales:?} over {normal_scales:?}");
+            assert_eq!(given, weights.map(Some), "{what}");
+            if own_data {
+                continue;
+            }
+            let normal = character_defs.first().and_then(|def| weight(&def.attrs));
+            let styles = vectorcraft_doc::text::TypeStyles::new(&character_defs, &paragraph_defs, CharStyle::default());
+            let in_file = if normal_paragraph == "/63 5" { 5.0 } else { 3.0 };
+            for (paragraph, character, scale) in
+                [(None, Some("Own"), own_scales[0]), (Some("Own"), None, own_scales[1]), (Some("Own"), Some("Own"), own_scales[0])]
+            {
+                let drawn = weight(&styles.attrs_over_normal(paragraph, character)).or(normal);
+                assert_eq!(drawn, Some(in_file * scale * 2.0), "{what}: type in {character:?} and {paragraph:?}");
+            }
         }
         // Type in the character style is in a paragraph that gives no weight, in one whose style does, and in one that gives a
-        // weight itself where no paragraph style does.
+        // weight itself where no paragraph style does. An empty story has the style of its first run.
         let heavy = "/5 << /32 << /63 5 >> >> /6 0";
         let (sheets, itself) = ([("Normal", ""), ("Heavy", heavy)], format!("<< {heavy} >>"));
-        for (sheets, paragraph, given) in [(&sheets[..], "0", Some(12.0)), (&sheets[..], "1", None), (&sheets[..1], itself.as_str(), None)] {
+        let (in_own, after_normal) = ("<< /0 << /0 1 >> /1 1 >>", "<< /0 << /0 0 >> /1 0 >> << /0 << /0 1 >> /1 1 >>");
+        for (sheets, text, paragraph, runs, given) in [
+            (&sheets[..], "a", "0", in_own, Some(12.0)),
+            (&sheets[..], "a", "1", in_own, None),
+            (&sheets[..1], "a", itself.as_str(), in_own, None),
+            (&sheets[..], "", "0", in_own, Some(12.0)),
+            (&sheets[..], "", "1", in_own, None),
+            (&sheets[..], "", "1", after_normal, Some(12.0)),
+        ] {
             let mut texts = texts_of(sheets);
-            let runs = format!("/5 << /0 [ << /0 << /0 {paragraph} >> /1 1 >> ] >> /6 << /0 [ << /0 << /0 1 >> /1 1 >> ] >>");
-            texts.stories = vec![read(format!("/0 << /0 (a) {runs} >>").as_bytes()).unwrap()];
-            let defs = texts.character_style_defs(2.0, &scales(NORMAL_CHAR_STYLE, 1.0, 2.0), 1.0, false, &mut vec![]);
-            assert_eq!(defs.last().map(|def| weight(&def.attrs)), Some(given), "paragraph {paragraph} of {}", sheets.len());
+            let runs = format!("/5 << /0 [ << /0 << /0 {paragraph} >> /1 1 >> ] >> /6 << /0 [ {runs} ] >>");
+            texts.stories = vec![read(format!("/0 << /0 ({text}) {runs} >>").as_bytes()).unwrap()];
+            let defs = texts.character_style_defs(2.0, &scales(NORMAL_CHAR_STYLE, 1.0, 2.0), &HashMap::new(), 1.0, false, &mut vec![]);
+            assert_eq!(defs.last().map(|def| weight(&def.attrs)), Some(given), "{text:?} in {runs} over {} sheets", sheets.len());
         }
     }
 
@@ -5898,7 +6007,7 @@ mod tests {
             ..patterned_texts().with_paints(HashMap::from([("Anon 1".to_string(), type_paint(tiny))]))
         };
         for (scale, has_fill) in [(1.0, true), (10.0, false)] {
-            let defs = texts.character_style_defs(scale, &HashMap::new(), 1.0, false, &mut vec![]);
+            let defs = texts.character_style_defs(scale, &HashMap::new(), &HashMap::new(), 1.0, false, &mut vec![]);
             assert_eq!(defs.len(), 1, "{scale}");
             assert_eq!(defs[0].attrs.get("size").and_then(serde_json::Value::as_f64), Some(8.0 * scale), "{scale}");
             assert_eq!(defs[0].attrs.contains_key("fill"), has_fill, "{scale}: {:?}", defs[0].attrs);
@@ -6040,6 +6149,7 @@ mod tests {
             let defs = Texts { char_sheets, char_style_names, paints: texts.paints.clone(), ..patterned_texts() }.character_style_defs(
                 1.0,
                 &HashMap::new(),
+                &HashMap::new(),
                 1.0,
                 false,
                 &mut vec![],
@@ -6060,7 +6170,7 @@ mod tests {
         let char_sheets = vec![read(b"/0 (Normal)").unwrap(), read(title.as_bytes()).unwrap()];
         let char_style_names = style_names(&char_sheets, NORMAL_CHAR_STYLE);
         let texts = Texts { char_sheets, char_style_names, paints, ..patterned_texts() };
-        let defs = texts.character_style_defs(1.0, &HashMap::new(), 1.0, false, &mut vec![]);
+        let defs = texts.character_style_defs(1.0, &HashMap::new(), &HashMap::new(), 1.0, false, &mut vec![]);
         assert_eq!(defs.len(), 1);
         assert!(!dots.left_out(), "nor of a pattern");
     }
@@ -6084,7 +6194,7 @@ mod tests {
             // Only the style asked about has a name, so only it is defined.
             let char_style_names = (0..sheets.len()).map(|i| (i == style).then(|| "Style".to_string())).collect();
             let texts = Texts { char_sheets, char_style_names, ..patterned_texts() }.with_paints(HashMap::from([("Ink".to_string(), paint)]));
-            let defs = texts.character_style_defs(1.0, &HashMap::new(), 1.0, false, &mut vec![]);
+            let defs = texts.character_style_defs(1.0, &HashMap::new(), &HashMap::new(), 1.0, false, &mut vec![]);
             assert_eq!(defs.len(), 1);
             let mut notes = vec![];
             texts.note_paints_left_out(&mut notes);

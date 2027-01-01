@@ -154,6 +154,7 @@ impl<'a> Reader<'a> {
             group_ended: self.group_ended,
             look_ended: self.look_ended,
             plugin_group: self.plugin_group,
+            group_tags: self.group_tags,
             legacy_apart: self.legacy_apart,
             legacy_clip: self.legacy_clip,
             mesh_ended: self.mesh_ended,
@@ -4498,6 +4499,7 @@ impl<'a> Reader<'a> {
             group_ended,
             look_ended,
             plugin_group,
+            group_tags,
             legacy_apart,
             legacy_clip,
             mesh_ended,
@@ -4525,6 +4527,7 @@ impl<'a> Reader<'a> {
         let about_it = matches!(o.ty.as_str(), "ArtDictionary" | LEGACY_TEXT) || (self.look_ended == look_ended && children.is_empty());
         self.look_ended = look_ended.filter(|_| about_it);
         self.plugin_group = plugin_group;
+        self.group_tags = group_tags;
         self.legacy_apart = legacy_apart;
         self.legacy_clip = legacy_clip;
         self.mesh_ended = mesh_ended;

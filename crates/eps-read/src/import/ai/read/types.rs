@@ -515,6 +515,8 @@ pub(super) struct Frame {
     pub(super) look_ended: Option<NodeId>,
     /// [`Reader::plugin_group`] when it opened.
     pub(super) plugin_group: Option<NodeId>,
+    /// [`Reader::group_tags`] when it opened.
+    pub(super) group_tags: Option<(NodeId, usize)>,
     /// [`Reader::legacy_apart`] when it opened.
     pub(super) legacy_apart: Option<(NodeId, bool)>,
     /// [`Reader::legacy_clip`] when it opened.
@@ -934,7 +936,7 @@ pub(super) struct BrushArtColors {
 impl BrushArtColors {
     /// Keep at most `limit` names, using the first definition in color operator and image ink,
     /// mesh corner, then gradient stop order. A name that is both a spot ink's and a process color's
-    /// keeps the first definition of each kind, and counts twice. The first use at a 0% tint is kept
+    /// keeps the first definition of each kind, and counts twice. The first use at each other tint is kept
     /// too ([`FirstColors`]).
     pub(super) fn keep_first(&mut self, limit: usize) {
         let mut first = FirstColors::new(limit);
@@ -945,13 +947,14 @@ impl BrushArtColors {
 }
 
 /// Picks the first definition of each name and kind out of the named colors of brush art, up to a number
-/// of them. The first use of a kept one at a tint that shows none of it ([`Named::is_blank`]) is picked too,
-/// without counting: the warning about such links needs it (`Reader::file_swatches`).
+/// of them. The first use of a kept one at each other tint is picked too, without counting: the warnings about
+/// links at such tints need it (`Reader::file_swatches`). All tints that show none of it ([`Named::is_blank`])
+/// are one.
 #[derive(Debug)]
 pub(super) struct FirstColors {
     limit: usize,
-    /// The names and kinds kept, each with whether a use at such a tint was.
-    kept: HashMap<(String, bool), bool>,
+    /// The names and kinds kept, each with the bits of the tints that a use of it was kept for.
+    kept: HashMap<(String, bool), HashSet<u32>>,
 }
 
 impl FirstColors {
@@ -961,14 +964,14 @@ impl FirstColors {
 
     /// Whether `n`, the next color in order, is kept.
     pub(super) fn keep(&mut self, n: &Named) -> bool {
-        let blank = n.is_blank();
+        let tint = if n.is_blank() { 0.0_f32 } else { n.tint }.to_bits();
         let key = (n.name.clone(), n.spot);
-        if let Some(had) = self.kept.get_mut(&key) {
-            return blank && !std::mem::replace(had, true);
+        if let Some(tints) = self.kept.get_mut(&key) {
+            return tints.insert(tint);
         }
         let room = self.kept.len() < self.limit;
         if room {
-            self.kept.insert(key, blank);
+            self.kept.insert(key, HashSet::from([tint]));
         }
         room
     }

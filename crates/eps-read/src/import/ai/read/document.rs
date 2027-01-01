@@ -2591,7 +2591,8 @@ impl<'a> Reader<'a> {
 
     /// The swatches of the file's named colors and patterns, added to `doc`'s, and the new name of
     /// each color that took a numbered one, with a warning if a mesh spot ink still clashes with a
-    /// local process swatch, and one if a spot ink and a global process color can't be told apart.
+    /// local process swatch, and one if a spot ink and a global process color can't be told apart, by
+    /// their full colors or at a tint that the file uses.
     ///
     /// Color operators and image inks come first (a gradient, defined before the art, names a global
     /// process color as a stop and would otherwise make it an ink, #1771), followed by mesh corner
@@ -2714,7 +2715,14 @@ impl<'a> Reader<'a> {
                 Some((name, OneOfTwo { own, other }))
             })
             .collect();
-        if alike || process.values().any(OneOfTwo::alike) {
+        // At a tint where the two look alike, art in the one is linked to the swatch of the other. The full color tells
+        // which of the two a gradient stop has.
+        let mut uses = self.certain_kinds(type_colors).chain(&self.stop_spots);
+        let shares = |n: &super::Named| {
+            let of_two = apart.get(&n.name).map(|a| &a.color).or_else(|| process.get(&n.name));
+            of_two.is_some_and(|of_two| of_two.is_alike_in(n))
+        };
+        if alike || process.values().any(OneOfTwo::alike) || uses.any(shares) {
             warnings.push("a spot ink and a global process color with the same name share one swatch where their colors or tints match".to_string());
         }
         // A link at no tint has no color to be found by, so it stays with the name.

@@ -1675,19 +1675,21 @@ impl<'a> Reader<'a> {
         }
         let name = super::trace::look_name(&object, &mut self.trace_name).or(look.name.take());
         self.lock_origins.replace(look.id, &object);
-        stand_for(look, &object);
+        let tags_left_out = stand_for(look, &object);
         look.name = name;
         super::perspective::take_plane(look, &object);
         take_object_mask(look, &object, &self.alpha_masked);
-        self.drawn_parts.extend(stands_for_part.then_some(look.id));
+        let look = look.id;
+        self.drawn_parts.extend(stands_for_part.then_some(look));
         if hidden {
             // One that stays in an opacity mask is counted already.
             if !look_stays {
-                self.inner_looks.insert(look.id);
+                self.inner_looks.insert(look);
             }
         } else {
             self.drawn_looks += 1;
         }
+        self.pass_group_tags(object.id, look, tags_left_out);
         self.note_object_wrap();
         self.leave_type_hidden(object.id);
     }
@@ -1934,15 +1936,16 @@ fn shown_type(n: &Node, out: &mut Vec<NodeId>) {
 
 /// `look` stands for `object`: it takes the object's name, visibility, lock, attributes
 /// ([`take_attributes`]) and text wrap options, these unless its outline is too large for them
-/// ([`Node::text_wrap_to_give`]).
-pub(super) fn stand_for(look: &mut Node, object: &Node) {
+/// ([`Node::text_wrap_to_give`]). Returns how many of the object's tags it has no room for.
+pub(super) fn stand_for(look: &mut Node, object: &Node) -> usize {
     look.name = object.name.clone().or(look.name.take());
     look.visible = object.visible;
     look.locked = object.locked;
-    take_attributes(look, object);
+    let left_out = take_attributes(look, object);
     if let Some(wrap) = object.text_wrap_to_give([&*look]) {
         look.extras_mut().wrap = Some(wrap);
     }
+    left_out
 }
 
 /// A locked fallback group takes the original object's lock. Its members keep only the locks
@@ -1964,23 +1967,25 @@ fn clear_child_locks(parent: &mut Node, origins: &LockOrigins, origin: u64) {
 }
 
 /// The note, Show Center, URL and data (object tags) of `object` stay with the `look` that stands
-/// for it, in place of the look's own where the object has them.
-pub(crate) fn take_attributes(look: &mut Node, object: &Node) {
-    if let Some(a) = object.extras().attrs.as_deref().cloned() {
-        look.edit_attrs(|l| {
-            if a.show_center.is_some() {
-                l.show_center = a.show_center;
-            }
-            if !a.url.is_empty() {
-                l.url = a.url;
-            }
-            if !a.note.is_empty() {
-                l.note = a.note;
-            }
-            let room = MAX_TAGS.saturating_sub(l.data.len());
-            l.data.extend(a.data.into_iter().take(room));
-        });
-    }
+/// for it, in place of the look's own where the object has them. The object's tags go after the
+/// look's own, up to [`MAX_TAGS`] in all. Returns how many of its last ones have no room there.
+pub(crate) fn take_attributes(look: &mut Node, object: &Node) -> usize {
+    let Some(a) = object.extras().attrs.as_deref().cloned() else { return 0 };
+    look.edit_attrs(|l| {
+        if a.show_center.is_some() {
+            l.show_center = a.show_center;
+        }
+        if !a.url.is_empty() {
+            l.url = a.url;
+        }
+        if !a.note.is_empty() {
+            l.note = a.note;
+        }
+        let room = MAX_TAGS.saturating_sub(l.data.len());
+        let left_out = a.data.len().saturating_sub(room);
+        l.data.extend(a.data.into_iter().take(room));
+        left_out
+    })
 }
 
 /// The opacity mask of `object` that its drawn look `look` doesn't have and needs: none when the look has

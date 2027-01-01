@@ -27,6 +27,7 @@ use super::{
 };
 use crate::import::ate::{NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, area_length_fits, box_center, linked_own_scales, tidy_style_lengths, type_center};
 use crate::import::file_fonts::{PageFontBindings, PageFonts, keep_copied_page_fonts};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use vectorcraft_color::swatch::{REGISTRATION, registration};
 use vectorcraft_color::{Swatch, recolor::ColorKey};
@@ -1144,7 +1145,7 @@ pub(super) fn build_weighing(
         let [character_scales, own_scales] = [true, false].map(|character| scales_of_styles(&as_read, &large, unit, character));
         let kept = [true, false].map(|character| styles_as_read(&as_read, &large, character));
         let unlinked = unlinked_scale(visible, small.as_deref(), unit);
-        doc.char_styles = texts.character_style_defs(scale, &character_scales, unlinked, symbols_own_size, &mut notes).into();
+        doc.char_styles = texts.character_style_defs(scale, &character_scales, &own_scales, unlinked, symbols_own_size, &mut notes).into();
         // A style's swatch link takes the room that the type left.
         texts.note_paints_left_out(&mut notes);
         doc.para_styles = texts.paragraph_style_defs(scale, &own_scales, &character_scales, unlinked, symbols_own_size, &mut notes).into();
@@ -2301,6 +2302,44 @@ fn shows_any(effects: &[vectorcraft_doc::Effect]) -> bool {
     effects.iter().any(|e| e.visible)
 }
 
+/// `node` without its effects that draw nothing: those of a fill or stroke that paints nothing, and raster effects such as
+/// a shadow on a path whose fills and strokes all paint nothing. An effect that paints without art stays
+/// ([`vectorcraft_effects::paints_without_art`]). With `clear_shapes`, something around `node` uses the shape of its clear
+/// paint ([`uses_clear_shapes`]), so the effects of a fill or stroke at 0% opacity stay too.
+fn with_drawing_effects(node: &Node, clear_shapes: bool) -> Cow<'_, Node> {
+    use vectorcraft_doc::{AppearanceItem, Effect, coverage::draws_color};
+    use vectorcraft_effects::{draws_effects, is_raster, paints, paints_without_art};
+
+    let instance = matches!(node.kind, NodeKind::SymbolInstance { .. });
+    let draws = |item: &AppearanceItem| {
+        // The art of a brush has colors of its own.
+        let brushed = matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
+        let shows = clear_shapes || (item.opacity() > 0.0 && (instance || brushed || draws_color(item.paint())));
+        let painted = shows && (instance || paints(item));
+        draws_effects(node, item) && (painted || item.effects().iter().any(paints_without_art))
+    };
+    let Appearance { items, effects, .. } = &node.appearance;
+    let mut drawn = Cow::Borrowed(node);
+    for (at, item) in items.iter().enumerate() {
+        if shows_any(item.effects()) && !draws(item) {
+            drawn.to_mut().appearance.items[at].effects_mut().clear();
+        }
+    }
+    let needs_art = |e: &Effect| !e.visible || (is_raster(&e.id) && !paints_without_art(e));
+    let unpainted = matches!(node.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !items.iter().any(draws);
+    if unpainted && shows_any(effects) && effects.iter().all(needs_art) {
+        drawn.to_mut().appearance.effects.clear();
+    }
+    drawn
+}
+
+/// Does `node` use the shapes of the objects in it whose paint is clear? A knockout group or layer does, and so does an
+/// object that paints, combines, reshapes or measures its members.
+fn uses_clear_shapes(node: &Node) -> bool {
+    let plain = matches!(node.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) && !node.is_compound_shape() && node.extras().shaper.is_none();
+    !plain || node.knocks_out(false) || node.appearance.paints_members() || shows_any(&node.appearance.effects)
+}
+
 /// The most places of one object that get bounds of their own ([`copy_bounds`]).
 const MAX_PLACES_BOUNDED: usize = 256;
 /// The most copies of all live objects that get bounds of their own ([`LiveArt::copies`]).
@@ -2338,11 +2377,14 @@ fn draws_in_pieces(node: &Node) -> bool {
 /// Adds the bounds of what the page draws of `node` to `live`, the objects in `unread` left out, a symbol
 /// instance's by its symbol's art (`symbols`), and those of what effects draw of it: they can move it and
 /// draw copies of it outside its own bounds. Art the page doesn't draw ([`undrawn`]) has no copy in
-/// the page's art. `non_printing` as in [`Frame`] for a layer ([`non_printing_in`]).
-fn collect_live(node: &Node, symbols: &SymbolBoxes<'_>, unread: &BTreeSet<NodeId>, non_printing: bool, live: &mut LiveArt) {
+/// the page's art. `non_printing` as in [`Frame`] for a layer ([`non_printing_in`]), `clear_shapes` as in
+/// [`with_drawing_effects`].
+fn collect_live(node: &Node, symbols: &SymbolBoxes<'_>, unread: &BTreeSet<NodeId>, non_printing: bool, clear_shapes: bool, live: &mut LiveArt) {
     if undrawn(node, non_printing) || unread.contains(&node.id) {
         return;
     }
+    let drawn = with_drawing_effects(node, clear_shapes);
+    let node = &*drawn;
     let own = || node.visual_bounds_with(symbols);
     if draws_in_pieces(node) {
         live.in_pieces.extend(own());
@@ -2362,8 +2404,9 @@ fn collect_live(node: &Node, symbols: &SymbolBoxes<'_>, unread: &BTreeSet<NodeId
     }
     if let Some(children) = node.children() {
         let non_printing = non_printing_in(node, non_printing);
+        let clear_shapes = clear_shapes || uses_clear_shapes(node);
         for child in children {
-            collect_live(child, symbols, unread, non_printing, live);
+            collect_live(child, symbols, unread, non_printing, clear_shapes, live);
         }
     } else {
         live.objects.extend(own());
@@ -3482,7 +3525,7 @@ fn replace_objects(
     let unread_bounds: Vec<Option<Rect>> = {
         let symbols = doc.symbol_boxes();
         for layer in &doc.layers {
-            collect_live(layer, &symbols, &unread_ids, frame.non_printing, &mut live);
+            collect_live(layer, &symbols, &unread_ids, frame.non_printing, doc.page_knockout, &mut live);
         }
         unread.iter().map(|(id, _)| doc.node(*id).and_then(|n| drawn_bounds(n, &symbols, frame.non_printing))).collect()
     };
@@ -9719,7 +9762,7 @@ mod candidate_tests {
         assert_eq!(with_shadow.x1, SQUARE.x1 + 5.0);
         object.appearance.effects.insert(0, effect("distort.transform", serde_json::json!({"moveH": 30.0, "copies": 2})));
         let mut live = LiveArt::default();
-        collect_live(&object, &doc.symbol_boxes(), &BTreeSet::new(), false, &mut live);
+        collect_live(&object, &doc.symbol_boxes(), &BTreeSet::new(), false, false, &mut live);
         let copies = |b: Rect| [30.0, 60.0].map(|x| b + craft_geom::Vec2::new(x, 0.0));
         let [second, third] = copies(SQUARE);
         assert_eq!(live.objects, [second, third, SQUARE]);
@@ -9738,7 +9781,7 @@ mod candidate_tests {
         let [second, third] = [30.0, 60.0].map(|x| SQUARE + craft_geom::Vec2::new(x, 0.0));
         let mut live = LiveArt { copies: MAX_COPIES_BOUNDED - 3, ..LiveArt::default() };
         for _ in 0..2 {
-            collect_live(&object, &doc.symbol_boxes(), &BTreeSet::new(), false, &mut live);
+            collect_live(&object, &doc.symbol_boxes(), &BTreeSet::new(), false, false, &mut live);
             assert_eq!(live.copies, MAX_COPIES_BOUNDED - 1);
         }
         assert_eq!(live.in_pieces, [SQUARE, SQUARE, second, third, SQUARE, SQUARE.union(third)]);
@@ -9778,6 +9821,105 @@ mod candidate_tests {
         let from = Rect::new(50.0, 5.0, 95.0, 45.0);
         for ((on, put), shows) in [(ON_THE_OBJECT, false), (ON_ITS_FILL, false), (ON_A_HIDDEN_FILL, true)] {
             assert_eq!(boxes_beside_a_copied_object(from, put, shows, &[SQUARE, from, ELSEWHERE]), [SQUARE, ELSEWHERE], "effects on {on}");
+        }
+    }
+
+    /// The effects of a fill or stroke that paints nothing draw nothing either, and nor does the shadow of an object whose
+    /// fills all do, so the object is no object in pieces. It is one where an effect paints without art, and where
+    /// something around the object uses the shape of its clear paint.
+    #[test]
+    fn an_effect_on_paint_that_does_not_show_draws_nothing() {
+        use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+        use vectorcraft_doc::{AppearanceItem, Effect, FillLayer, Knockout, StrokeLayer};
+
+        fn with_fill(mut object: Node, paint: Paint, opacity: f32, effect: Effect) -> Node {
+            let mut fill = FillLayer::new(paint);
+            (fill.opacity, fill.effects) = (opacity, vec![effect]);
+            object.appearance.items.push(AppearanceItem::Fill(fill));
+            object
+        }
+        fn with_clear_fill(object: Node, effect: Effect) -> Node {
+            with_fill(object, Paint::solid(Color::BLACK), 0.0, effect)
+        }
+        /// `object` with its own fill clear and `effect` on all of it.
+        fn cleared(mut object: Node, effect: Effect) -> Node {
+            object.appearance.fill_mut().unwrap().opacity = 0.0;
+            object.appearance.effects.push(effect);
+            object
+        }
+        fn with_stroke(mut object: Node, paint: Paint, width: f64, brush: Option<&str>, effect: Effect) -> Node {
+            let mut stroke = StrokeLayer::new(paint, width);
+            (stroke.brush, stroke.effects) = (brush.map(Into::into), vec![effect]);
+            object.appearance.items.push(AppearanceItem::Stroke(stroke));
+            object
+        }
+        fn clear_gradient() -> Paint {
+            let stops = [0.0, 1.0].map(|offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) });
+            Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()))))
+        }
+        fn shadow(effect: Effect) -> Effect {
+            Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), ..effect }
+        }
+        fn white_background(effect: Effect) -> Effect {
+            Effect { id: vectorcraft_effects::RASTERIZE.into(), params: serde_json::json!({"background": "white"}), ..effect }
+        }
+        fn grouped(doc: &mut Document, object: Node, knockout: Knockout) -> Node {
+            let mut around = Node::group(doc.alloc_id(), vec![Arc::new(object)]);
+            around.knockout = knockout;
+            around
+        }
+
+        let cases: [(&str, PutEffect, bool); _] = [
+            ("a clear fill", |_, object, effect| with_clear_fill(object, effect), false),
+            ("a fill without a paint", |_, object, effect| with_fill(object, Paint::None, 1.0, effect), false),
+            ("the shadow of a gradient of clear stops", |_, object, effect| with_fill(object, clear_gradient(), 1.0, shadow(effect)), false),
+            (
+                "the shadow of a stroke of no weight",
+                |_, object, effect| with_stroke(object, Paint::solid(Color::BLACK), 0.0, None, shadow(effect)),
+                false,
+            ),
+            ("the shadow of an object with a clear fill alone", |_, object, effect| cleared(object, shadow(effect)), false),
+            ("a clear fill in a group", |doc, object, effect| grouped(doc, with_clear_fill(object, effect), Knockout::Neutral), false),
+            ("the white behind a clear fill", |_, object, effect| with_clear_fill(object, white_background(effect)), true),
+            ("the white behind an object with a clear fill alone", |_, object, effect| cleared(object, white_background(effect)), true),
+            (
+                "the shadow of a brush in a gradient of clear stops",
+                |_, object, effect| with_stroke(object, clear_gradient(), 2.0, Some("Round"), shadow(effect)),
+                true,
+            ),
+            ("a clear fill in a knockout group", |doc, object, effect| grouped(doc, with_clear_fill(object, effect), Knockout::On), true),
+            (
+                "a clear fill in a group in a knockout group",
+                |doc, object, effect| {
+                    let inner = grouped(doc, with_clear_fill(object, effect), Knockout::Off);
+                    grouped(doc, inner, Knockout::On)
+                },
+                true,
+            ),
+            (
+                "a clear fill on a knockout page",
+                |doc, object, effect| {
+                    doc.page_knockout = true;
+                    with_clear_fill(object, effect)
+                },
+                true,
+            ),
+            (
+                "a clear fill in a group with a fill of its own",
+                |doc, object, effect| {
+                    let mut around = grouped(doc, with_clear_fill(object, effect), Knockout::Neutral);
+                    around.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))));
+                    around
+                },
+                true,
+            ),
+        ];
+        let from = Rect::new(50.0, 5.0, 95.0, 45.0);
+        for (what, put, draws) in cases {
+            let boxes = |shows| boxes_beside_a_copied_object(from, put, shows, &[SQUARE, from, ELSEWHERE]);
+            assert_eq!(boxes(false), [SQUARE, ELSEWHERE], "{what}, the effect hidden");
+            let expected: &[Rect] = if draws { &[SQUARE] } else { &[SQUARE, ELSEWHERE] };
+            assert_eq!(boxes(true), expected, "{what}");
         }
     }
 
@@ -10931,7 +11073,7 @@ mod candidate_tests {
         doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(art), dynamic: false });
         let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Box".into(), xf: Affine::translate((20.0, 30.0)) });
         let mut live = LiveArt::default();
-        collect_live(&instance, &doc.symbol_boxes(), &BTreeSet::new(), false, &mut live);
+        collect_live(&instance, &doc.symbol_boxes(), &BTreeSet::new(), false, false, &mut live);
         assert_eq!(live.objects, [Rect::new(18.0, 29.0, 22.0, 31.0)]);
         assert_eq!(live.in_pieces, [Rect::new(18.0, 29.0, 22.0, 31.0)]);
     }
@@ -11364,7 +11506,7 @@ mod candidate_tests {
             let first = doc.layers[0].id;
             doc.insert(Some(first), 0, held).unwrap();
             let mut live = LiveArt::default();
-            collect_live(&doc.layers[0], &doc.symbol_boxes(), &BTreeSet::new(), false, &mut live);
+            collect_live(&doc.layers[0], &doc.symbol_boxes(), &BTreeSet::new(), false, false, &mut live);
             assert_eq!(live.objects, if drawn { vec![bounds] } else { vec![] }, "in a group {in_group}, a template layer {as_template}");
         }
     }

@@ -668,8 +668,10 @@ fn channel_gap(a: &Color, b: &Color) -> f32 {
 /// Gives each linked point of `meshes` the exact color of its ink at its tint: a point added between
 /// corners has a mix of theirs, which rounds. `named` has the colors that the corners link to, and
 /// `linked` the place there of each link name, which the points have in place of the swatch's. A color of
-/// `named` takes a tint of 0 when a point has it at a tint that shows none of it ([`Named::is_blank_at`]).
-pub(super) fn settle_links<'m>(meshes: impl IntoIterator<Item = &'m mut GradientMesh>, named: &mut [Named], linked: &HashMap<Arc<str>, usize>) {
+/// `named` takes a tint of 0 when a point has it at a tint that shows none of it ([`Named::is_blank_at`]),
+/// and is there once more for each other tint below 100% that the points have it at.
+pub(super) fn settle_links<'m>(meshes: impl IntoIterator<Item = &'m mut GradientMesh>, named: &mut Vec<Named>, linked: &HashMap<Arc<str>, usize>) {
+    let (mut tints, mut tinted) = (HashSet::new(), vec![]);
     for p in meshes.into_iter().flat_map(|mesh| &mut mesh.points) {
         let Some(at) = p.swatch.as_deref().and_then(|link| linked.get(link)) else { continue };
         let Some(ink) = named.get_mut(*at) else { continue };
@@ -679,11 +681,14 @@ pub(super) fn settle_links<'m>(meshes: impl IntoIterator<Item = &'m mut Gradient
         }
         if ink.is_blank_at(p.tint) {
             ink.tint = 0.0;
+        } else if p.tint < 1.0 && tints.insert((*at, p.tint.to_bits())) {
+            tinted.push(Named { tint: p.tint, ..ink.clone() });
         }
         if p.swatch.as_ref() != Some(&ink.name) {
             p.swatch = Some(ink.name.clone());
         }
     }
+    named.extend(tinted);
 }
 
 /// Give the points of `meshes` that show a tint below 100% of a spot ink the tint of the RGB color that
