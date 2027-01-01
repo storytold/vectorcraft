@@ -210,7 +210,6 @@ fn holds(_: &str, _: [u8; 32]) -> bool {
 /// What [`for_export`] needs to know before the export of document `uid` to a given `path` is encoded. When
 /// `path` leads to the document's file, waits for the document's writes in the background, one of which
 /// may write there.
-#[cfg_attr(target_arch = "wasm32", expect(clippy::needless_pass_by_ref_mut, reason = "the web writes no files in the background"))]
 pub(super) fn before_export(app: &mut VectorcraftApp, uid: Option<u64>, path: Option<&str>) -> Option<Reached> {
     let (uid, path) = uid.zip(path)?;
     wait_for_save_to(app, uid, path, false);
