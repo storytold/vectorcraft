@@ -266,6 +266,7 @@ fn write(
         pattern_reach: 0,
         filter_context: FilterContext::default(),
         brushes: Default::default(),
+        brush_effects: Default::default(),
         knockout: doc.page_knockout,
         knockout_restores: true,
         knockout_unrestored: false,
@@ -875,6 +876,8 @@ struct Writer<'a> {
     art_reach: HashMap<String, PaintReach>,
     /// The brushes of the document and of its placed files, each looked up when a stroke names it.
     brushes: vectorcraft_brush::BrushLookup,
+    /// Applies the live effects in brush art.
+    brush_effects: vectorcraft_effects::BrushArtBaker,
     /// Features written approximately (once each).
     warnings: Vec<String>,
     /// Notes on how the options were applied (once each).

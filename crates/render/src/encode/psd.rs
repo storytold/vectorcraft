@@ -1367,7 +1367,7 @@ fn inline_blends(t: &TextObject, by: Blending) -> bool {
     let mut placed = by.placed.borrow_mut();
     let runs = placed.entry(std::ptr::from_ref(t)).or_insert_with(|| {
         let t = by.doc.inline_resolved(t);
-        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).inlines.iter().map(|g| g.run).collect()
+        vectorcraft_text::laid_out(&t).inlines.iter().map(|g| g.run).collect()
     });
     runs.iter().any(|run| t.runs.get(*run).is_some_and(blends))
 }

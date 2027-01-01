@@ -123,6 +123,18 @@ fn valid_stroke_width(s: &StrokeLayer) -> bool {
     s.width > 0.0 && s.width.is_finite()
 }
 
+/// How many objects and path points `pieces` hold together.
+fn objects_and_points(pieces: &[Node]) -> usize {
+    let mut held = 0usize;
+    for piece in pieces {
+        piece.walk(&mut |n| {
+            let points: usize = n.path_data().map_or(0, |path| path.subpaths.iter().map(|sub| sub.anchors.len()).sum());
+            held = held.saturating_add(points.saturating_add(1));
+        });
+    }
+    held
+}
+
 /// `st` along a path drawn `k` times larger: its width and dashes with it.
 fn scaled_stroke(st: &StrokeLayer, k: f64) -> StrokeLayer {
     let mut s = st.clone();
@@ -260,6 +272,8 @@ pub(super) struct Writer<'a> {
     mixed_ink_ramps: ai_ops::MixedInkRamps,
     /// The brushes that strokes draw with, those of placed files included, once one asks for them.
     brushes: vectorcraft_brush::BrushLookup,
+    /// Applies the live effects in the art of those brushes.
+    brush_effects: vectorcraft_effects::BrushArtBaker,
     /// How many more objects and path points of brush art the file may hold.
     pub(super) brush_room: usize,
     /// Objects left to look at for the raster effects warning.
@@ -315,6 +329,7 @@ impl<'a> Writer<'a> {
             tile_work: TileWork::default(),
             mixed_ink_ramps: ai_ops::MixedInkRamps::default(),
             brushes: vectorcraft_brush::BrushLookup::default(),
+            brush_effects: Default::default(),
             brush_room: vectorcraft_doc::pattern::MAX_TILE_WORK,
             look_left: vectorcraft_effects::MAX_LOOKED_AT,
             brush_overprints: false,
@@ -1003,7 +1018,7 @@ impl<'a> Writer<'a> {
     /// Stroke `s` of `path` as a group of the art its brush draws. False, with nothing written, when
     /// its library has no such brush, inside too many symbols and live objects for all of the art, and when
     /// the art has more than the file has room for ([`Self::brush_room`]). The symbols and live objects in it
-    /// count as the art they are written as.
+    /// count as the art they are written as, and so do the live effects.
     fn brush_art(&mut self, path: &PathData, s: &StrokeLayer) -> bool {
         if self.brush_room == 0 || s.brush.is_none() || self.nest >= MAX_NEST {
             return false;
@@ -1011,26 +1026,30 @@ impl<'a> Writer<'a> {
         let Some((brush, s)) = self.brushes.resolved_stroke(self.doc, s) else { return false };
         // The budget includes one extra unit so the writer detects when the art exceeds the limit.
         let mut left = self.brush_room.saturating_add(1);
-        let mut pieces = vectorcraft_brush::stroke_pieces_within(self.doc, &brush, &path.to_bezpath(), &s, &mut left);
+        let pieces = vectorcraft_brush::stroke_pieces_within(self.doc, &brush, &path.to_bezpath(), &s, &mut left);
         // Brushes with their own art count pieces as they generate them.
         if !brush.has_art() {
-            for piece in &pieces {
-                piece.walk(&mut |n| {
-                    let points: usize = n.path_data().map_or(0, |path| path.subpaths.iter().map(|sub| sub.anchors.len()).sum());
-                    left = left.saturating_sub(points.saturating_add(1));
-                });
-            }
+            left = left.saturating_sub(objects_and_points(&pieces));
         }
         if left == 0 {
             return false;
         }
+        // Art that there is no room for takes nothing off what the effects in other strokes' art may make.
+        let measured = self.brush_effects.measure(self.doc, pieces.clone());
+        left = left.saturating_sub(objects_and_points(&measured).saturating_sub(objects_and_points(&pieces)));
+        if left == 0 {
+            return false;
+        }
+        let measured: Vec<Arc<Node>> = measured.into_iter().map(Arc::new).collect();
+        let Some(room) = self.room_after_expanding(&measured, left - 1) else { return false };
+        drop(measured);
+        self.brush_room = room;
+        let mut pieces = self.brush_effects.bake(self.doc, pieces);
         let overprints = s.overprint && s.blend == BlendMode::Normal;
         if overprints {
             pieces.iter_mut().for_each(vectorcraft_brush::mark_brush_overprints);
         }
         let pieces: Vec<Arc<Node>> = pieces.into_iter().map(Arc::new).collect();
-        let Some(room) = self.room_after_expanding(&pieces, left - 1) else { return false };
-        self.brush_room = room;
         let outer = std::mem::replace(&mut self.brush_overprints, overprints);
         self.nest += 1;
         self.group(&pieces, false, self.locked);
@@ -1204,10 +1223,12 @@ impl<'a> Writer<'a> {
         }
         .drawn_under(placed);
         let doc = self.doc;
-        let brushes = &self.brushes;
+        let (brushes, effects) = (&self.brushes, &self.brush_effects);
         let mut brush_art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
             let ((brush, st), path) = (brushes.resolved_stroke(doc, st)?, path?);
-            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, &st, left))
+            let pieces = vectorcraft_brush::stroke_pieces_within(doc, &brush, path, &st, left);
+            // Pieces that already hold too much are measured as they are.
+            Some(if *left == 0 { pieces } else { effects.measure(doc, pieces) })
         };
         work.reserve_typed(doc, def, count, writer, &mut brush_art, &mut |n, t| {
             if writable(doc, t) { n.type_path_shape().map(TypePieces::from) } else { type_as_outlines(n, t, writer.type_strokes) }
@@ -2023,7 +2044,7 @@ impl<'a> Writer<'a> {
         let resolved = self.doc.inline_resolved(t);
         let t = &*resolved;
         let db = vectorcraft_text::FontDb::global();
-        let layout = vectorcraft_text::layout(db, t);
+        let layout = vectorcraft_text::laid_out(t);
         let carried = carried_styles(t);
         self.written_type.note_outlined(db, t, &layout, &|_| true, &|st| carries(&carried, st));
         let bars = vectorcraft_text::decorations(&layout, db, t);

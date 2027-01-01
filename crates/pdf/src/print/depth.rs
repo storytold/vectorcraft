@@ -927,10 +927,8 @@ fn drawn_paints<'a>(doc: &Document, node: &'a Node) -> impl Iterator<Item = &'a 
 /// Inline symbols that survive layout, including the area frame's overset cutoff.
 pub(super) fn drawn_inline_symbols<'a>(doc: &Document, text: &'a TextObject) -> impl Iterator<Item = &'a str> + use<'a> {
     let layout = text.runs.iter().any(|run| run.inline.is_some()).then(|| crate::export::text_layout(doc, text).1);
-    layout
-        .into_iter()
-        .flat_map(|layout| layout.inlines)
-        .filter_map(|graphic| text.runs.get(graphic.run)?.inline.as_ref().map(|art| art.symbol.as_str()))
+    let runs: Vec<usize> = layout.iter().flat_map(|layout| &layout.inlines).map(|graphic| graphic.run).collect();
+    runs.into_iter().filter_map(|run| text.runs.get(run)?.inline.as_ref().map(|art| art.symbol.as_str()))
 }
 
 /// Art that can contribute to drawing depth. The PDF writer forces the root of placed symbols,

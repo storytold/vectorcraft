@@ -676,6 +676,8 @@ pub(crate) struct Scene<'a> {
     device_n_inks: HashMap<String, (Vec<usize>, Vec<usize>)>,
     warnings: Vec<String>,
     brushes: vectorcraft_brush::BrushLookup,
+    /// Applies the live effects in brush art.
+    brush_effects: vectorcraft_effects::BrushArtBaker,
     /// Objects left to look at for the raster effects warning.
     look_left: usize,
     /// Images, and whether their placements are marked `pixelated` → the index in `codes` of what
@@ -790,6 +792,7 @@ impl<'a> Scene<'a> {
             device_n_inks: HashMap::new(),
             warnings: vec![],
             brushes: Default::default(),
+            brush_effects: Default::default(),
             look_left: vectorcraft_effects::MAX_LOOKED_AT,
             images: HashMap::new(),
             colorized_images: HashMap::new(),
@@ -1251,9 +1254,13 @@ impl<'a> Scene<'a> {
         // Off the region, an object is still written when brush art painted along its brushed
         // strokes, or those of the objects in it, can reach the region, or when its type can
         // paint past its box onto the region. Brush art along glyphs starts where they end, so the
-        // two add up.
+        // two add up. So does what live effects in the art add.
         let off = |b: Rect, reach: f64| !overlaps(b.inflate(1.0 + reach, 1.0 + reach), self.region);
-        let reach = || vectorcraft_brush::reach_within(&self.symbols, n) + vectorcraft_effects::type_reach_within(&self.symbols, n);
+        let reach = || {
+            vectorcraft_brush::reach_within(&self.symbols, n)
+                + vectorcraft_effects::type_reach_within(&self.symbols, n)
+                + self.brush_effects.reach(&self.symbols, &self.brushes, n)
+        };
         match n.visual_bounds_with(&self.symbols) {
             Some(b) if !force && off(b, 0.0) && off(b, reach()) => return,
             None if !n.is_container() => return,
@@ -1714,15 +1721,17 @@ impl<'a> Scene<'a> {
             ..TileWriter::default()
         }
         .drawn_under(self.placed * paint_xf);
-        let brushes = &self.brushes;
+        let (brushes, effects) = (&self.brushes, &self.brush_effects);
         let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
             let (brush, path) = (brushes.stroke(doc, st)?, path?);
-            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
+            let pieces = vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left);
+            // Pieces that already hold too much are measured as they are.
+            Some(if *left == 0 { pieces } else { effects.measure(doc, pieces) })
         };
         let fonts = self.fonts;
         let mut type_art = |n: &Node, t: &TextObject| {
             let fonts = fonts?.borrow();
-            let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            let layout = vectorcraft_text::laid_out(t);
             let mut shown = |run: &TextRun, _, g: &PositionedGlyph| {
                 matches!(run.style.fill, Paint::Solid { .. }) && fits_a_font(g) && fonts.shows(g.font_id, g.gid, g.outline.elements().len())
             };
@@ -2011,6 +2020,8 @@ impl<'a> Scene<'a> {
         let mut used = 0;
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
         budget.depth_limit = (MAX_NEST - self.nest - 1) as usize;
+        let effects = |pieces| self.brush_effects.bake(doc, pieces);
+        budget.effects = Some(&effects);
         // On a page that the output device separates, brush colors separate as the art's do, once,
         // from the paint the stroke was given.
         let convert = doc.brush_plate.as_ref().filter(|_| self.in_rip);
@@ -2053,7 +2064,7 @@ impl<'a> Scene<'a> {
             self.note_losses(&shape);
             self.shape(&shape, &path.to_bezpath(), *rule);
         }
-        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let layout = vectorcraft_text::laid_out(t);
         if layout.ruby_omitted {
             self.warn("Ruby readings were omitted to keep text layout bounded");
         }

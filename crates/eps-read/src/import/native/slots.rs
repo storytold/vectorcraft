@@ -37,25 +37,63 @@ pub(super) const DREW_DIFFERENTLY: &str = "objects that drew differently from th
 pub(super) const SHOWN_NOT_ON_PAGE: &str =
     "objects that the file's own page doesn't draw came in shown, as the file doesn't say whether they are hidden";
 
+/// What the notes of parts left out say before a count, a type or names ([`is_loss`]).
+const PARTS_LEFT_OUT: [&str; 4] = [
+    SYMBOLS_LEFT_OUT,
+    "art in a part of the file that VectorCraft doesn't know",
+    "patterns in placed PDFs are left out",
+    "spot inks of placed PDFs past the first",
+];
+
+/// What the other notes of the page's program, the text document, the symbols and the text frames start with
+/// that say something of the file is left out or opens changed ([`is_loss`]).
+const READER_LOSSES: [&str; 15] = [
+    ai::SWATCH_NAMES_SHORTENED,
+    ai::TYPE_PAINTS_LEFT_OUT,
+    crate::symbol_guides::UNREAD,
+    super::build::CLIPPING_FRAME_UNPAINTED,
+    super::build::DEEP_FRAME_UNPAINTED,
+    super::layers::INK_LINKS_LOST,
+    super::layers::INK_NAMES_SHORT,
+    crate::import::ate::KINSOKU_SETS_LEFT_OUT,
+    crate::import::ate::MOJIKUMI_SETS_LEFT_OUT,
+    crate::import::data::IMAGE_UNREAD,
+    crate::import::data::LOST_INKS,
+    crate::import::data::REDUCED,
+    crate::import::data::TOO_LARGE,
+    crate::import::shading::TOO_MANY_PATCHES,
+    graphics::UNKNOWN_SHADINGS,
+];
+
 /// Does this import note say that the file has something the document doesn't (hidden text, art or
 /// layers that could not be read, opacity masks left out of objects that are painted, effects left out of
-/// single paths of compound paths, symbols, patterns and brush art past the limits, the ends of long font
-/// names, graphic styles or parts of them, the look of type whose art style wasn't read, an effect that
+/// single paths of compound paths, whatever one of the limits leaves out, the ends of long font
+/// and swatch names, settings, frames and patterns of type, images, shadings and other art that isn't
+/// read, graphic styles or parts of them, the look of type whose art style wasn't read, an effect that
 /// isn't read and has no drawing, glyphs of a font it carries that aren't drawn, characters in a CMap
 /// VectorCraft doesn't have, which can be other ones in the document, characters left out of the document,
-/// brushes left out or without some of their settings, the included bytes of placed files that come in as
-/// links, or the page's type that no text object takes or may not take)?
-/// Writing the document over the file would lose it for good.
+/// brushes left out or without some of their settings, the data of graphs that come in as plain art,
+/// variables, the spot inks or the full size of images, the full names of spot inks, the included bytes of
+/// placed files that come in as links, objects that come in as the art the file draws of them, type and paths
+/// that no longer clip, or the page's type that no text object takes or may not take)?
+/// Writing the document over the file would lose it for good. The words that tell are looked for where the notes
+/// have them, at their start or end: a name from the file, which notes give inside them, can have the same words.
 pub fn is_loss(note: &str) -> bool {
+    let mut own = note;
+    while let Some(rest) = own.strip_prefix(ai::IN_PLACED_EPS) {
+        own = rest;
+    }
+    // The document keeps the bytes of a placed file, with its objects.
+    let in_placed_file = own.len() < note.len();
     note.ends_with(TEXT_LEFT_OUT)
         || note.ends_with(TYPE_LEFT_OUT)
-        || note.ends_with("they came in as the page's art")
+        || (!in_placed_file && note.ends_with("they came in as the page's art"))
         || note.starts_with(ai::WARPED_TYPE_DRAWN)
         || note.starts_with(ai::WARPED_TYPE_KEPT)
+        || ai::DRAWN_NOTES.iter().any(|n| note.starts_with(n))
         || crate::import::is_graphic_style_tile_loss(note)
         || ai::is_brush_loss(note)
         || [crate::import::GRAPHIC_STYLES_IN_PART, crate::import::GRAPHIC_STYLES_LEFT_OUT].iter().any(|n| note.starts_with(n))
-        || note.contains(SYMBOLS_LEFT_OUT)
         || note.ends_with(ai::TYPE_STYLE_UNREAD)
         || [ai::NESTED_MASK_LEFT_OUT, ai::PATHS_MASK_LEFT_OUT, ai::TYPE_MASK_LEFT_OUT, ai::PATH_EFFECTS_LEFT_OUT].iter().any(|n| note.ends_with(n))
         || note.ends_with(ai::PLACED_COPIES_LEFT_OUT)
@@ -66,9 +104,8 @@ pub fn is_loss(note: &str) -> bool {
         || note.ends_with(ai::INSTANCE_CHANGES_LEFT_OUT)
         || note.ends_with(ai::APPEARANCE_LEFT_OUT)
         || note.ends_with(ai::STYLES_PAST_LIMIT)
-        || note.ends_with(ai::DEFINITIONS_LEFT_OUT)
         || note.ends_with(ai::FONT_NAMES_CUT)
-        || note.ends_with(ai::TYPE_CUT)
+        || PARTS_LEFT_OUT.iter().chain(&READER_LOSSES).chain(&ai::READ_LOSSES).any(|n| own.starts_with(n))
         || crate::import::text::LOSSES.iter().any(|n| note.ends_with(n))
         || [ART_LEFT_OUT, SHOWN_ART_LEFT_OUT, LAYERS_UNREAD, DREW_DIFFERENTLY, graphics::TOO_MUCH, graphics::NO_MEMORY_FOR_ART, graphics::FAR_AWAY]
             .iter()
@@ -1129,6 +1166,141 @@ pub(super) fn path_glyph_box(node: &Node, text: &vectorcraft_doc::TextObject, la
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the notes of something left out for a limit, or for a part that isn't read, say, and those of
+    /// objects that come in as drawn art, of masks that don't clip and of names and links that aren't kept.
+    const LEFT_OUT: &[&str] = &[
+        "left out",
+        "cut short",
+        "were shortened",
+        "past VectorCraft's",
+        "past the first",
+        "past its limits",
+        "couldn't be read",
+        "could not be read",
+        "partly read",
+        "weren't all read",
+        "as its drawn",
+        "as their drawn",
+        "came in as drawn",
+        "the envelope's drawn",
+        "keeps its drawn",
+        "doesn't clip",
+        "don't clip",
+        "does not clip",
+        "could not clip",
+        "shortened names",
+        "lost the link",
+    ];
+
+    /// The texts of the reader's sources with one of [`LEFT_OUT`] that aren't notes of a loss, and why.
+    const NO_LOSS: &[&str] = &[
+        // The document has that type as the outlines the page draws.
+        crate::import::native::build::UNSEEN_TEXT,
+        // A kind of art, which the note of the art left out names.
+        "whole blends and masked objects with symbols that are left out",
+        // Notes of a file of spacing sets, which isn't a document.
+        "the space at the start of a paragraph's first line was left out",
+        // What a PostScript error means. The note it is in says the file is read up to an error.
+        "data the program reads is damaged or cut short, or the program asks for a position in a file that has none",
+        // Why a file opens as its preview or is read up to an error. The note it is in is one of the two below.
+        "1; its layers couldn't be read either (1)",
+        // The format of the opened file decides about these two: Save asks for EPS and `.ai`.
+        "this file's PostScript couldn't be read (1): 1",
+        "the file was read up to an error (1): what follows it was left out",
+    ];
+
+    /// The string literals with one of [`LEFT_OUT`] in the Rust source `text`, without those in comments and in modules
+    /// of tests: lines that a `\` joins as one, and `1` for each value a literal formats. A literal that starts with
+    /// a named text isn't listed, as that text is a literal of its own.
+    fn notes_in(text: &str) -> Vec<String> {
+        let mut code = String::new();
+        let (mut test, mut module) = (false, false);
+        for line in text.lines() {
+            if module {
+                module = line != "}";
+                continue;
+            }
+            if test && line.contains("mod ") && line.ends_with('{') {
+                module = true;
+                continue;
+            }
+            test = line == "#[cfg(test)]";
+            let line = line.trim_start();
+            if !line.starts_with("//") {
+                let trailing = line.find(" // ").filter(|&at| line[..at].matches('"').count() % 2 == 0);
+                code.push_str(&line[..trailing.unwrap_or(line.len())]);
+                code.push('\n');
+            }
+        }
+        let mut found = vec![];
+        for (at, _) in LEFT_OUT.iter().flat_map(|part| code.match_indices(part)) {
+            let start = code[..at].rfind('"').map_or(0, |quote| quote + 1);
+            let end = at + code[at..].find('"').expect("the end of the literal");
+            let mut note = String::new();
+            for (i, part) in code[start..end].replace("\\\n", "").split('{').enumerate() {
+                note.push_str(if i == 0 { part } else { "1" });
+                note.push_str(if i == 0 { "" } else { part.split_once('}').map_or("", |(_, rest)| rest) });
+            }
+            if !code[start..].starts_with('{') || !code[start + 1..].starts_with(|c: char| c.is_ascii_uppercase()) {
+                found.push(note);
+            }
+        }
+        found
+    }
+
+    /// Every note in the reader's sources that says something of the file is left out is a loss, so that Save asks
+    /// before it writes over the file. A new note that isn't one is added to [`is_loss`], or to `NO_LOSS` with the reason.
+    #[test]
+    fn every_note_of_something_left_out_is_a_loss() {
+        let mut folders = vec![vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut notes = BTreeSet::new();
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                // test-lint: allow reads-source the test checks the notes in the reader's sources
+                let source = name.ends_with(".rs") && !name.starts_with("tests");
+                if path.is_dir() {
+                    folders.push(path);
+                } else if source {
+                    notes.extend(notes_in(&std::fs::read_to_string(&path).unwrap()));
+                }
+            }
+        }
+        for known in [PAGE_TYPE_LEFT_OUT, ai::FONT_NAMES_CUT, ai::TYPE_PAINTS_LEFT_OUT, crate::import::ate::TABS_LEFT_OUT, graphics::FAR_AWAY] {
+            assert!(notes.contains(known), "{known}, in {notes:?}");
+        }
+        let missing: Vec<&String> = notes.iter().filter(|n| !is_loss(n) && !NO_LOSS.contains(&n.as_str())).collect();
+        assert!(missing.is_empty(), "Save would write over the file without a question: {missing:#?}");
+        let unused: Vec<_> = NO_LOSS.iter().filter(|n| is_loss(n) || !notes.contains(**n)).collect();
+        assert!(unused.is_empty(), "no such note, or a loss: {unused:#?}");
+        // A reason after the note, or a placed file's name for it before, leaves it a loss.
+        for note in PARTS_LEFT_OUT.iter().chain(&READER_LOSSES).chain(&ai::READ_LOSSES) {
+            assert!(is_loss(&format!("{note} (it has too many objects)")) && is_loss(&format!("a placed EPS file: {note}")), "{note}");
+        }
+        // The document keeps the bytes of a placed file, so its objects are not lost.
+        let drawn = ai::DRAWN_NOTES.iter().map(|note| format!("{note} (2)"));
+        for note in drawn.chain(["symbols (1): they came in as the page's art".to_string()]) {
+            let placed = format!("a placed EPS file: {note}");
+            let twice = format!("a placed EPS file: {placed}");
+            assert_eq!([&note, &placed, &twice].map(|n| is_loss(n)), [true, false, false], "{note}");
+        }
+    }
+
+    /// A name from the file that has the words of a loss doesn't make the note that gives the name one.
+    #[test]
+    fn a_name_with_the_words_of_a_loss_is_none() {
+        for name in PARTS_LEFT_OUT.iter().chain(&READER_LOSSES).chain(&ai::READ_LOSSES) {
+            let odd =
+                format!("the name `{name}` isn't UTF-8 and was read as Mac Roman: if it looks wrong, open the file with another legacyNameEncoding");
+            let ink = format!("the file gives no process equivalent for the {name} ink: it shows as black");
+            let layer = format!("{SHOWN_NOT_ON_PAGE}: {name} (1)");
+            for note in [odd, ink, layer] {
+                assert!(!is_loss(&note) && !is_loss(&format!("a placed EPS file: {note}")), "{note}");
+            }
+        }
+    }
 
     /// Pieces of type join while their fonts fit the limit of one text, and a font named again takes no more room.
     #[test]

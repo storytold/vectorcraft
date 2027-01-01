@@ -106,7 +106,7 @@ impl Effect {
     /// Whether this Pathfinder effect has the parameter that applies it after the fills and strokes of
     /// its group.
     pub fn is_after_paint(&self) -> bool {
-        self.params.get("afterPaint").and_then(serde_json::Value::as_bool) == Some(true)
+        crate::random_transform::flag(&self.params, "afterPaint", false)
     }
 
     /// Whether this is a Subtract or Minus Back that applies after the paint, which leaves the members

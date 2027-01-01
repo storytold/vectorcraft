@@ -19,6 +19,7 @@ use craft::ui::style::{ComponentStyle, DataColor, Metrics, RuleLook, RuleWidth, 
 use craft_geom::BezPath;
 use egui::{Color32, CornerRadius, Pos2, Rect as ScreenRect, Response, Vec2};
 use vectorcraft_tools::Overlay;
+use vectorcraft_tools::addons::tangent_circle::{OUTSIDE_ISOLATION, PATH_LOCKED};
 
 use super::artboards::names_an_artboard;
 use super::text_highlight::{Region, SelectedText, tint};
@@ -433,7 +434,11 @@ fn paint<'a>(
             // The pasteboard names an artboard, so its label is not drawn twice.
             Overlay::Label { text, .. } if names_an_artboard(text) => {}
             Overlay::Label { p, text, color } => {
-                let run = TextRun::new(crate::panels::label_or_name(text, true).to_string()).role(TypeRole::Caption).data_color(data(*color));
+                let text = match text.as_str() {
+                    OUTSIDE_ISOLATION | PATH_LOCKED => crate::i18n::msg(text),
+                    _ => crate::panels::label_or_name(text, true).to_string(),
+                };
+                let run = TextRun::new(text).role(TypeRole::Caption).data_color(data(*color));
                 let layout = draw.layout(&run, f32::INFINITY);
                 draw.galley(view.to_screen(*p) + Vec2::new(8.0, -14.0), &layout);
             }

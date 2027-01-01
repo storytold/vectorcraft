@@ -21,7 +21,7 @@ use crate::import::ai::envelope::{Shared, Spent, WeighedStroke, aligns_dashes, s
 use crate::import::ai::style::{PartNames, transforms_copies};
 use crate::import::ai::type_places::{GradientLook, GradientPlaces, GradientRow, gradient_rows_to_place, type_gradient_places};
 use craft_geom::{PathData, Vec2};
-use vectorcraft_doc::{ArrowAlign, Arrowhead, Effect, StrokeGradientMode};
+use vectorcraft_doc::{ArrowAlign, Arrowhead, Effect, StrokeGradientMode, random_transform};
 use vectorcraft_effects::EffectWork;
 
 #[cfg(test)]
@@ -2588,12 +2588,12 @@ fn scales_retained_members(object: &Node, appearance: &Appearance, looks: &HashS
 /// file draws: an uneven scale, or one with Scale Strokes off?
 fn scales_strokes_apart(appearance: &Appearance) -> bool {
     appearance.effects.iter().any(|effect| {
-        if !effect.visible || effect.id != "distort.transform" || effect.params["objects"].as_bool() == Some(false) {
+        if !effect.visible || effect.id != "distort.transform" || !random_transform::flag(&effect.params, "objects", true) {
             return false;
         }
-        let scale = |axis| effect.params[axis].as_f64().unwrap_or(100.0).abs();
+        let scale = |axis| random_transform::num(&effect.params, axis, 100.0).abs();
         let (h, v) = (scale("scaleH"), scale("scaleV"));
-        h != v || (h != 100.0 && effect.params["strokes"].as_bool() != Some(true))
+        h != v || (h != 100.0 && !random_transform::flag(&effect.params, "strokes", false))
     })
 }
 
@@ -2878,13 +2878,14 @@ fn guides_reach_past(n: &Node) -> bool {
 }
 
 /// Do Transform params `p` scale, turn or reflect, so that where the object's bounds lie changes
-/// what they draw? Moving alone doesn't.
+/// what they draw? Moving alone doesn't. A value that is missing or can't be read counts as one that does.
 fn transform_measures(p: &serde_json::Value) -> bool {
-    p["scaleH"].as_f64() != Some(100.0)
-        || p["scaleV"].as_f64() != Some(100.0)
-        || p["rotate"].as_f64() != Some(0.0)
-        || p["reflectX"].as_bool() != Some(false)
-        || p["reflectY"].as_bool() != Some(false)
+    let turned_on = |key: &str| p.get(key).and_then(random_transform::read_switch) != Some(false);
+    random_transform::number(p, "scaleH") != Some(100.0)
+        || random_transform::number(p, "scaleV") != Some(100.0)
+        || random_transform::number(p, "rotate") != Some(0.0)
+        || turned_on("reflectX")
+        || turned_on("reflectY")
 }
 
 /// Do Free Distort params `p` move a corner of the box, so that where the object's bounds lie
@@ -2948,11 +2949,12 @@ fn moves_as_style(object: &Node, st: &crate::import::ai::style::ArtStyle, compar
         && all_outlines(object, 0)
         && st.effects.iter().all(|e| match e.id.as_str() {
             "distort.twist" => {
-                let within = |limit: f64| e.params["angle"].as_f64().is_some_and(|a| a.abs() <= limit);
+                let angle = random_transform::number(&e.params, "angle");
+                let within = |limit: f64| angle.is_some_and(|a| a.abs() <= limit);
                 (!stroked || (compared && e.visible))
                     && !placed_paints()
                     && if straight(object) {
-                        within(MAX_STRAIGHT_TWIST) && (e.params["angle"].as_f64() == Some(0.0) || !guides_reach_past(object))
+                        within(MAX_STRAIGHT_TWIST) && (angle == Some(0.0) || !guides_reach_past(object))
                     } else {
                         no_guides(object, 0) && within(MAX_TWIST)
                     }
@@ -2962,8 +2964,8 @@ fn moves_as_style(object: &Node, st: &crate::import::ai::style::ArtStyle, compar
                 // With Transform Objects off, no outline is placed from the bounds. A style read here
                 // paints with no pattern (`simple`), and what Transform Patterns does to a member's is
                 // checked against the drawn look (`moves_more`).
-                let placed = p["objects"].as_bool() != Some(false);
-                let copied = compared && placed && e.visible && p["copies"].as_i64().is_some_and(|n| n > 0);
+                let placed = random_transform::flag(p, "objects", true);
+                let copied = compared && e.visible && random_transform::copies(p) > 0;
                 !transform_measures(p) || ((!stroked || copied) && (!placed || !guides_reach_past(object)))
             }
             "distort.freeDistort" => {
@@ -4846,7 +4848,7 @@ impl LookPaints {
 /// Is one of `effects` a shown Pucker & Bloat that moves the outline, read only on the objects
 /// [`reshapes_whole`] names?
 pub fn puckers_outline(effects: &[vectorcraft_doc::Effect]) -> bool {
-    effects.iter().any(|e| e.visible && e.id == "distort.puckerBloat" && e.params["amount"].as_f64() != Some(0.0))
+    effects.iter().any(|e| e.visible && e.id == "distort.puckerBloat" && random_transform::number(&e.params, "amount") != Some(0.0))
 }
 
 /// Does everything `object` paints with `appearance` move with its outline under Zig Zag or Pucker &
@@ -5201,7 +5203,7 @@ impl Makes {
     /// bounded by the segments it is given counts as leaving their number.
     fn of(effects: &[Effect]) -> (Self, bool) {
         effects.iter().filter(|e| e.visible).fold((Self::NONE, true), |(made, known), e| {
-            let count = |key: &str, default: f64, max: f64| e.params[key].as_f64().unwrap_or(default).clamp(0.0, max) as usize;
+            let count = |key: &str, default: f64, max: f64| random_transform::num(&e.params, key, default).clamp(0.0, max) as usize;
             let times = |times| Self { times, kept: false, ..Self::NONE };
             let next = match e.id.as_str() {
                 "distort.zigZag" => times(count("ridges", 4.0, 100.0) + 1),
@@ -5209,7 +5211,7 @@ impl Makes {
                 "stylize.roundCorners" => times(2),
                 // Pieces a sixteenth of the diagonal long, shorter past half a turn.
                 "distort.twist" => {
-                    let turn = e.params["angle"].as_f64().unwrap_or(0.0).to_radians().abs();
+                    let turn = random_transform::num(&e.params, "angle", 0.0).to_radians().abs();
                     Self { split: Some((2.0 + 4.0 * turn).max(16.0)), ..times(1) }
                 }
                 "distort.freeDistort" => Self { split: Some(16.0), ..times(1) },
@@ -7587,6 +7589,19 @@ mod tests {
         assert_eq!((makes.times, known), (2, false));
     }
 
+    /// Numbers that a document stores as text count as the effect draws them.
+    #[test]
+    fn numbers_stored_as_text_count_in_what_effects_make() {
+        let ridges = |ridges: serde_json::Value| Makes::of(&[effect("distort.zigZag", serde_json::json!({ "ridges": ridges }))]).0.times;
+        assert_eq!([ridges(serde_json::json!(7)), ridges(serde_json::json!("7"))], [8, 8]);
+        let split = |angle: &str| Makes::of(&[effect("distort.twist", serde_json::json!({ "angle": angle }))]).0.split.unwrap();
+        assert_eq!(split("10"), 16.0);
+        assert!((split("360 deg") - (2.0 + 4.0 * std::f64::consts::TAU)).abs() < 1e-9);
+        for (amount, moves) in [("0 %", false), ("20 %", true)] {
+            assert_eq!(puckers_outline(&[effect("distort.puckerBloat", serde_json::json!({ "amount": amount }))]), moves, "{amount}");
+        }
+    }
+
     /// A group is checked with what the checks inside it worked out: each level of three nested Zig
     /// Zags costs the segments its own effect makes, and a look that isn't the outer effect's isn't
     /// taken.
@@ -8855,6 +8870,7 @@ mod tests {
 
     /// An effect that moves a gradient has an object in a mask compared with its pages, as a Transform's
     /// copies and an uneven scale of a group do. One that moves outlines alone doesn't, nor does a shadow.
+    /// Numbers stored as text and switches stored as numbers count as the effect draws them.
     #[test]
     fn objects_in_masks_are_compared_for_what_may_draw_apart() {
         let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
@@ -8864,13 +8880,25 @@ mod tests {
         let moved = || effect("distort.transform", serde_json::json!({"moveH": 20.0}));
         let copied = || effect("distort.transform", serde_json::json!({"moveH": 20.0, "copies": 1}));
         let shadow = || effect("stylize.dropShadow", serde_json::json!({}));
+        let transform = |params| effect("distort.transform", params);
+        let line = Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+        let line = Arc::new(Node::path(NodeId(4), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), line));
+        let stroked = || Arc::new(Node::group(NodeId(1), vec![line.clone()]));
+        let still = serde_json::json!({"scaleH": "100", "scaleV": "100 %", "rotate": "0", "reflectX": 0, "reflectY": 0, "moveH": 20.0});
         for (what, object, e, compared) in [
             ("a solid path moved", solid(), moved(), false),
             ("a solid path copied", solid(), copied(), true),
             ("a gradient moved", graded(), moved(), true),
             ("a gradient with a shadow", graded(), shadow(), false),
             ("a group moved", group(), moved(), false),
-            ("a group widened", group(), effect("distort.transform", serde_json::json!({"scaleH": 200.0})), true),
+            ("a group widened", group(), transform(serde_json::json!({"scaleH": 200.0})), true),
+            ("a group widened by text", group(), transform(serde_json::json!({"scaleH": "200"})), true),
+            ("a group with objects off as 0", group(), transform(serde_json::json!({"scaleH": 200.0, "objects": 0})), false),
+            ("a group with strokes on as 1", group(), transform(serde_json::json!({"scaleH": 200.0, "scaleV": 200.0, "strokes": 1})), false),
+            ("a stroked group turned", stroked(), transform(serde_json::json!({"rotate": 30.0})), true),
+            ("a stroked group moved, with text and 0", stroked(), transform(still), false),
+            ("a group twisted by text", group(), effect("distort.twist", serde_json::json!({"angle": "30"})), false),
+            ("a group twisted too far by text", group(), effect("distort.twist", serde_json::json!({"angle": "100"})), true),
             ("a group with a shadow", group(), shadow(), false),
         ] {
             let mut n = Node::clone(&object);

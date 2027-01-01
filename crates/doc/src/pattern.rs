@@ -4079,17 +4079,26 @@ impl RepeatSpec {
 
     /// The `instances` whose copies there is room for ([`crate::live::with_copy_room`]): the first
     /// that draws the source, or each source placed on its own, is no copy and always stays. A copy of
-    /// a source takes the anchors that `held` counts in it.
+    /// a source takes the anchors that `held` counts in it, in the one color of a copy that samples its
+    /// color: such a copy has no gradients.
     fn in_copy_room(&self, mut instances: Vec<RepeatInstance>, held: &dyn Fn(&Node) -> usize) -> Vec<RepeatInstance> {
         if !crate::live::copy_room_limited() {
             return instances;
         }
-        // Each source is counted for its first copy, once for all of them. A source that no copy
-        // draws isn't counted, as counting takes from the room that measuring art has.
+        // Each source is counted for its first copy, once for all of them, and once more in one color. A
+        // source that no copy draws isn't counted, as counting takes from the room that measuring art has.
         let repeated = self.repeated();
-        let counts = vec![std::cell::OnceCell::new(); repeated.len()];
-        let source_anchors = |index: usize| counts.get(index).zip(repeated.get(index)).map_or(0, |(count, n)| *count.get_or_init(|| held(n)));
+        let counts: Vec<std::cell::OnceCell<usize>> = vec![std::cell::OnceCell::new(); repeated.len()];
+        let colored = counts.clone();
+        let source_anchors = |index: usize, in_color: bool| {
+            let counts = if in_color { &colored } else { &counts };
+            let count = |n: &Arc<Node>| {
+                if in_color { in_one_color(std::slice::from_ref(n)).iter().fold(0, |all: usize, n| all.saturating_add(held(n))) } else { held(n) }
+            };
+            counts.get(index).zip(repeated.get(index)).map_or(0, |(counted, n)| *counted.get_or_init(|| count(n)))
+        };
         let anchors_of = |instance: &RepeatInstance| {
+            let source_anchors = |index| source_anchors(index, instance.color.is_some());
             let every = || (0..repeated.len()).fold(0, |all: usize, index| all.saturating_add(source_anchors(index)));
             instance.source.map_or_else(every, source_anchors)
         };
@@ -5920,6 +5929,25 @@ mod tests {
             let (kept, made) = crate::live::with_copy_room(100, || repeat.in_copy_room(instances, &held));
             assert_eq!((kept.len(), made.copied, made.cut), (3, true, false), "source {source:?}");
             assert_eq!(asked.into_inner(), counted, "source {source:?}");
+        }
+    }
+
+    /// A copy that samples its color takes room for the anchors of its source alone. One that keeps the
+    /// source's gradient takes room for the stops too.
+    #[test]
+    fn a_copy_in_one_sampled_color_takes_no_room_for_gradient_stops() {
+        use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
+        let mut repeat = repeater(false);
+        let stops = (0..=100u8).map(|i| GradientStop::new(f32::from(i) / 100.0, Color::BLACK)).collect();
+        let fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        Arc::make_mut(&mut repeat.source[0]).appearance = Appearance::basic(fill, Paint::None, 0.0).into();
+        let held = |n: &Node| crate::live::drawn_anchors(n, &HashSet::new());
+        let placed = |color| RepeatInstance { transform: Affine::IDENTITY, center: None, color, ordinal: 0, source: None };
+        for (color, copies) in [(Some([10, 20, 30]), 3), (None, 1)] {
+            // The room is four times this: enough for two copies of 4 anchors, not for one with 99 stops more.
+            let instances = vec![placed(color), placed(color), placed(color)];
+            let (kept, made) = crate::live::with_copy_room(2, || repeat.in_copy_room(instances, &held));
+            assert_eq!((kept.len(), made.cut), (copies, copies == 1), "{color:?}");
         }
     }
 
