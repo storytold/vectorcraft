@@ -68,12 +68,12 @@ const KEEPS: &[(&str, &str, &str)] = &[
     ("crates/eps-read/src/import/ai/read/containers.rs", "reshapes_paint", READ_STYLE),
     ("crates/eps-read/src/import/ai/read/ops.rs", "effect_lengths_in_range", READ_STYLE),
     ("crates/eps-read/src/import/ai/read/ops.rs", "effect_on_art", READ_STYLE),
-    ("crates/eps-read/src/import/ai/read/ops.rs", "hide_copies", READ_STYLE),
     ("crates/eps-read/src/import/ai/read/ops.rs", "is_box_of", READ_STYLE),
     ("crates/eps-read/src/import/ai/read/ops.rs", "moves_of", READ_STYLE),
     ("crates/eps-read/src/import/ai/read/ops.rs", "styled", READ_STYLE),
     ("crates/eps-read/src/import/ai/read/ops.rs", "with_last_ridges", READ_STYLE),
     ("crates/eps-read/src/import/ai/style.rs", "still", READ_STYLE),
+    ("crates/eps-read/src/import/ai/style.rs", "transforms_copies", READ_STYLE),
     ("crates/svg/src/import/fx.rs", "effects", READ_FILTER),
     ("crates/svg/src/import/fx.rs", "nearest_in_alpha_mask", READ_FILTER),
 ];

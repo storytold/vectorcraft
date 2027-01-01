@@ -5336,7 +5336,9 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   choice is not used for a gray image (gray samples, or a BMP or PCX palette of only grays; the palette of any other file counts as RGB), for one that embeds the working space, for one with a
   profile when the choice is about a missing one or the reverse, for one read into other colors than its
   file stores (AVIF, a gray or CMYK JPEG 2000 file, CMYK with transparency), for a JPEG 2000, HEIC or JPEG XL image
-  stored without a profile, and for one read without the profile its file has (`.pcraft`, BMP). A CMYK PSD or PSB file
+  stored without a profile, for one read without the profile its file has (`.pcraft`, BMP), and for one whose file
+  names sRGB without a profile (below). A PNG file whose `cICP` chunk names another space and a BMP file with
+  `LCS_CALIBRATED_RGB` show their numbers as sRGB, so they can be given a profile. A CMYK PSD or PSB file
   read with its layers can hold both kinds: when an opaque layer keeps its inks, the choice is about the file's CMYK
   profile, and a CMYK profile that it assigns also converts the inks of the layers with transparency. `warnings` say whether the image's RGB
   or CMYK profile was left out, or which profile its colors were converted into, and the document opens with unsaved
@@ -5453,10 +5455,14 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   image into the document's CMYK profile. In a document whose RGB profile is not sRGB, the numbers of an RGB file
   without a profile are read in the document's profile under every policy, both when it is linked and when `file.place`
   or `links.replaceEmbedded` embeds it. A gray image (gray samples, or a BMP or PCX palette of only grays; the palette
-  of any other file counts as RGB), a bitmap from the clipboard, and a PNG file whose `sRGB` or
-  `cICP` chunk names its color space keep their colors. So do BMP files with `LCS_sRGB` or `LCS_CALIBRATED_RGB` in the
-  V4 or V5 header's color-space field, and files of the formats above that are converted to sRGB
-  when they are read. The link keeps this choice, the name of the profile the document had then and, for `convert`, the
+  of any other file counts as RGB) and a bitmap from the clipboard keep their colors. So do files of the formats above
+  that are converted to sRGB when they are read, and files that name their color space without a profile. A PNG file
+  names it with a `cICP` chunk that specifies its primaries and transfer function, or else with an `sRGB` chunk, or else
+  with `gAMA` and `cHRM` chunks that hold the values of sRGB, each within 0.001, and no `iCCP` chunk. A PNG chunk with a
+  wrong checksum counts as missing. A BMP file names it with `LCS_sRGB` or `LCS_CALIBRATED_RGB` in the V4 or V5
+  header's color-space field. A JPEG, TIFF or WebP file names it with 1 (sRGB) in the ColorSpace tag of its EXIF data.
+  Another value, such as 0xFFFF (uncalibrated), and damaged EXIF data name nothing. The image of a `.pcraft` document
+  without a profile keeps its colors when the PNG it is read from names sRGB. The link keeps this choice, the name of the profile the document had then and, for `convert`, the
   intent and black point compensation, and the document saves them. Each read of the file, as by `links.update` or on opening, makes the colors again, also after the policies
   or the document's profile change. When a profile of that name is not loaded any more, the working space takes its
   place, with a warning. Linked images that share a saved preview each recover the colors their link specifies.
@@ -5482,8 +5488,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   app's File › Open asks before a document opens when the profile of its color mode is not the working space (use
   the embedded profile, convert the colors to the working space, or discard the profile); with `askMissingOpen` on,
   it asks when the document has no profile of its color mode (leave it, assign the working space, or assign a
-  profile). For a raster image file the questions are about the profile its image embeds, in the image's own model, and
-  a gray image asks nothing. A name longer than 120 characters is cut, and control characters are left out of it.
+  profile). For a raster image file the questions are about the profile its image embeds, in the image's own model. A
+  gray image and a file that names sRGB without a profile (above) ask nothing. A name longer than 120 characters is cut, and control characters are left out of it.
   Each question starts on what the model's policy does, except that a missing profile starts on assigning the working
   space when the policy is Convert to Working Space, and Cancel leaves the file closed. Files opened
   together ask one at a time, each opening only after its own answer. When Color Settings change the question
@@ -11491,10 +11497,12 @@ already walks Image Trace. Short agent entry points:
   app passes; every instance follows each edit and stays linked; ruler guides on that layer and on its sublayers are not
   part of the symbol, and they stay in the document when the mode ends; while another symbol is edited, that edit ends first,
   and a call that fails leaves it open), `symbol.exitEditing`
-  (leaves the mode; with nothing changed since the mode was entered it adds no undo step; it keeps ruler guides changed or
-  reordered since then, also in the undo group or batch that entered the mode, and is then an undo step of its own; in an
-  open undo group or a batch it is part of that group's or batch's step instead, and undoing that step takes back
-  everything in it, the changes to the guides included), `symbol.duplicate`,
+  (leaves the mode; with nothing changed since the mode was entered it adds no undo step, unless the step that
+  entered it also holds earlier edits, as a batch's can; it keeps ruler guides and art outside the symbol changed since
+  then, also by the undo group, batch, script or plug-in that entered the mode, and is then an undo step of its own;
+  in an open undo group it is part of that group's step instead, and undoing that step takes back everything in it;
+  in a batch that changes other art and then leaves, only the leaving is an undo step, and undoing it goes back into
+  the mode and keeps the change), `symbol.duplicate`,
   `symbol.selectInstances {name}`, `symbol.delete {name | names, expandInstances?}` (`names` deletes several in one
   undo step). `symbol.new` and `symbol.duplicate {name, newName?}` trim the white space around the
   name they are given, as `symbol.options` trims `newName`; a blank one gives "New Symbol" or "<name> copy".
@@ -23898,6 +23906,13 @@ Glass (`distort.glass`), Ocean Ripple (`distort.oceanRipple`), Diffuse Glow (`di
 because it fills its bounds and has no edge inside. A rotated one gets lines along its sides, because the rest of its
 bounds counts as white paper.
 
+Filters that spread an object's tones, count the empty part of its bounds as white paper, or draw along its sides use
+its painted bounds: the box of what it paints, with the corners that its strokes draw. The box leaves out the room for
+longer miters that a miter limit allows, and the group members that are hidden, at 0% opacity or without paint. Paths
+made into guides and template layers count as large as they are, also in an export, which does not draw them. In a layer
+with its Preview off, the members at 0% opacity or without paint count too, because the canvas draws their outlines.
+Blur Center of Radial Blur (`blur.radial`) is a place in the bounds with all of these.
+
 ## Glass textures
 
 Glass (`distort.glass`) takes an image file as its surface in `params.textureImage`, as `{path}` or
@@ -23932,7 +23947,7 @@ turn about the object's center; when they end up parallel to the rows or columns
 nearest ones. At an edge of the art's bounds, a line that De-Interlace takes out becomes a copy of the line inside.
 The bounds of type include its layout box or frame, and those of art with a shadow or blur include the room for it. The
 empty lines there count as lines of the art, so the first line of the letters or shape can be taken out.
-The lead that Stained Glass draws along the object's bounds keeps the page's axes. A `lightDirection` turns to the
+The lead that Stained Glass draws along the object's painted bounds keeps the page's axes. A `lightDirection` turns to the
 nearest of its eight directions on the page. An uneven scale can change the direction of the
 strokes of these five Brush Strokes filters, and it stretches the Texturizer surface. It does not turn or stretch the
 patterns of the other filters.

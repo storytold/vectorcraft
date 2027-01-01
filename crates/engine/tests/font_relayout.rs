@@ -242,6 +242,36 @@ fn leaving_symbol_editing_keeps_the_symbol_measured() {
     }
 }
 
+/// Type outside the symbol that the batch measured again after entering symbol editing is no edit, so
+/// leaving takes the batch's step back.
+#[test]
+fn leaving_after_a_batch_that_entered_and_rescanned_fonts_keeps_type_measured() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Symbol Batch Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let shape = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 4, "height": 4})).unwrap());
+    s.execute("select.set", &json!({"ids": [shape]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Mark"})).unwrap();
+    let id = point_type(&mut s, 40.0, FAMILY);
+    let fallback = width(&text(&s, id));
+    let steps = s.doc().unwrap().history.undo.len();
+
+    add_face(FAMILY);
+    let commands = json!({"commands": [
+        {"command": "symbol.edit", "params": {"name": "Mark"}},
+        {"command": "text.rescanFonts", "params": {}},
+    ]});
+    s.execute("command.batch", &commands).unwrap();
+    let measured = text(&s, id);
+    assert!(measured_now(&measured) && width(&measured) > fallback);
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    let st = s.doc().unwrap();
+    assert!(st.doc.symbol_edit.is_none());
+    assert!(measured_now(&text(&s, id)));
+    assert_eq!(st.history.undo.len(), steps);
+}
+
 /// A thread's story flows through its frames by the widths of the face that arrived: as it flows
 /// in a document whose font was there from the start.
 #[test]

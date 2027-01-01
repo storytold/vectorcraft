@@ -47,6 +47,7 @@ pub mod ink_names;
 pub mod inks;
 mod inline;
 pub mod intertwine;
+pub mod kept_results;
 pub mod shared;
 mod symbol_export_type;
 mod symbol_nine_slice;
@@ -80,6 +81,7 @@ pub use mem::{appearance_heap_bytes, paint_heap_bytes};
 pub mod metadata;
 pub mod mockup;
 mod mojikumi_names;
+pub mod named_space;
 mod nearest;
 pub use nearest::NearestFinder;
 pub mod node;
@@ -187,7 +189,6 @@ pub use live::{
 pub use live_paint::{GapOptions, GapSize};
 pub use metadata::{CopyrightStatus, DocMetadata};
 pub use node::Knockout;
-pub use node::changed_nodes;
 pub use node::ellipse_arc_with_anchors;
 pub use node::{
     BentType, ChangedMasks, ClipPaintBounds, Clipped, Extras, ExtrasMut, HiddenTextPaint, ImageMarks, ImageObject, LAYER_COLORS, LayerColor,
@@ -197,6 +198,7 @@ pub use node::{
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use node::{MAX_THREE_D_MEMBERS, fewest_solid_members};
 pub use node::{RepeaterExtent, Scaling};
+pub use node::{changed_nodes, changed_nodes_where};
 pub use orient::OrientedBox;
 pub use pattern::{Overlap, PatternDef, PatternEdit, RepeatKind, RepeatSpec, StandIn, TileType};
 pub use perspective::PerspectiveAttachment;

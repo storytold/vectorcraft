@@ -281,6 +281,9 @@ fn cancel_keeps_the_shortcut_set_a_workspace_names() {
         ("Missing", &[Import], Close::Cancel, "Shared", "Gone"),
         // Cancel after Save goes back to the Save, also when it changes no set.
         ("Missing", &[Save, Pick("Other")], Close::Cancel, "Shared", "Gone"),
+        ("Missing", &[Save, Pick("Other")], Close::Escape, "Shared", "Gone"),
+        ("Missing", &[Save, Pick("Other")], Close::Button, "Shared", "Gone"),
+        ("Missing", &[Save, Pick("Other")], Close::Ok, "Other", "Other"),
         ("Missing", &[Save, Pick("Other"), Pick("Shared")], Close::Cancel, "Shared", "Gone"),
         ("Missing", &[Save, Pick("Other"), Pick("Shared")], Close::Ok, "Shared", "Shared"),
         ("Missing", &[Pick("Other"), Save, Pick("Third")], Close::Escape, "Other", "Other"),
