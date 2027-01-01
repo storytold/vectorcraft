@@ -956,7 +956,7 @@ pub struct History {
     /// The first redo stack cleared while held, for rollback to a checkpoint.
     pub(crate) set_aside: Option<Arc<Vec<HistoryEntry>>>,
     /// The redo steps cleared by the edits a batch can still join away.
-    join_redo: Option<JoinRedo>,
+    pub(crate) join_redo: Option<JoinRedo>,
     /// The history to restore when leaving symbol editing without a change.
     pub(crate) symbol_edit_return: crate::cmd::symboledit::Return,
     /// Applied identity edits from trimmed working undo steps, oldest first. Only script
@@ -1075,8 +1075,9 @@ struct Nested {
     join_redo: Option<JoinRedo>,
 }
 
+/// The redo steps that a batch brings back when it joins its edits away at the document they belong to.
 #[derive(Clone, Debug)]
-struct JoinRedo {
+pub(crate) struct JoinRedo {
     from: Arc<Document>,
     steps: Arc<Vec<HistoryEntry>>,
 }
