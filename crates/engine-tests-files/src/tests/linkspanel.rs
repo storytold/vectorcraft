@@ -1795,6 +1795,58 @@ fn a_relink_lets_a_placed_document_in_a_symbol_out_of_a_clip_turned_off() {
     assert_eq!(symbol_clips(&s, "Clipped", inner).len(), 0);
 }
 
+/// Options that clip a picture again once it and its clip group were sheared put a second clip group inside the
+/// slanted one. Turning Clip off lets the picture out of both, in the layers and in a symbol.
+#[test]
+fn clip_off_lets_go_of_every_clip_around_a_sheared_picture() {
+    for preserve in ["fill", "fileDimensions"] {
+        for nested in [false, true] {
+            let case = format!("{preserve}, nested {nested}");
+            let (mut s, id, d) = squeezed("sheared-clips-off");
+            write(&d.file("wide.png"), &png(900, 300, BLUE));
+            apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+            let group = clip_group_of(&s, id);
+            run(&mut s, "select.set", json!({"ids": [group.0]}));
+            run(&mut s, "object.scale", json!({"sx": 50, "sy": 50}));
+            run(&mut s, "object.shear", json!({"angle": 20}));
+            apply(&mut s, id, json!({"preserve": preserve}));
+            assert_eq!(clips_around(&s, id).2, 2, "{case}");
+            if nested {
+                run(&mut s, "symbol.new", json!({"name": "Sheared", "ids": [group.0]}));
+                let inner = linked_in_symbol(&s);
+                run(&mut s, "links.placementOptions", json!({"ids": [inner.0], "clip": false}));
+                run(&mut s, "links.relink", json!({"ids": [inner.0], "path": d.file("wide.png")}));
+                assert_eq!(symbol_clips(&s, "Sheared", inner).len(), 0, "{case}");
+            } else {
+                apply(&mut s, id, json!({"clip": false}));
+                let doc = &s.doc().unwrap().doc;
+                assert!(matches!(doc.node(doc.parent_of(id).unwrap()).unwrap().kind, NodeKind::Layer { .. }), "{case}: unclipped");
+            }
+        }
+    }
+}
+
+/// The reply names the linked pictures that stay in place: those outside the layers until they are relinked, and
+/// distorted ones, which keep their corners then too.
+#[test]
+fn placement_options_say_which_linked_art_stays_in_place() {
+    let (mut s, id, _d) = squeezed("apply-waiting");
+    let (r, _) = apply(&mut s, id, json!({"preserve": "fit"}));
+    assert_eq!((r.get("waiting"), r.get("distorted"), r.get("warning")), (None, None, None), "{r}");
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "symbol.new", json!({"name": "Waits"}));
+    let inner = linked_in_symbol(&s);
+    let r = run(&mut s, "links.placementOptions", json!({"ids": [inner.0], "preserve": "fill"}));
+    assert_eq!((r["applied"].clone(), r["waiting"].clone(), r.get("distorted")), (json!([]), json!([inner.0]), None), "{r}");
+    assert_eq!(r["warning"], "Linked files in symbols, patterns and opacity masks take their Placement Options when they are relinked or updated.");
+
+    let (mut s, id, _d) = squeezed("apply-distorted-warning");
+    run(&mut s, "object.distort", json!({"corners": [[150, 50], [250, 50], [300, 250], [100, 250]]}));
+    let r = run(&mut s, "links.placementOptions", json!({"ids": [id.0], "preserve": "fill"}));
+    assert_eq!((r["applied"].clone(), r.get("waiting"), r["distorted"].clone()), (json!([]), None, json!([id.0])), "{r}");
+    assert_eq!(r["warning"], "Placement Options don't move distorted images. They keep their corners.");
+}
+
 /// Turning Clip off also lets art out of its clip group once the two were sheared, in the layers and in a symbol. A
 /// shape that is no slanted rectangle is the user's.
 #[test]

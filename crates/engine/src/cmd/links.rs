@@ -3235,7 +3235,8 @@ impl Nested<'_> {
         // Whether `n`, a clip group holding just the object, is Clip to Bounding Box's own from now
         // on ([`placement_clip`](vectorcraft_doc::NodeExtras::placement_clip)), as in the layers.
         let mut mark = None;
-        // Whether `n`, Clip to Bounding Box's own clip group, lets its art go, and whether the one around `n` does.
+        // Whether `n`, Clip to Bounding Box's own clip group, lets its art go, and whether the one around `n` does
+        // (only such a group's art asks for it: [`Self::held`]).
         let (mut release, mut let_go) = (false, false);
         if let Some(children) = n.children() {
             // A clip group holding just the object: its clipping path changes.
@@ -3249,6 +3250,8 @@ impl Nested<'_> {
             let ours = own.is_some();
             // That clip group, also once it was sheared: what lets the art go with Clip off.
             let loose = n.extras().placement_clip && clip_path.is_some_and(|(_, p)| p.path_data().is_some_and(slanted_rectangle));
+            // Whether the clip group around `n` lets go what `n` holds.
+            let outer = held_n && (plain || clip_path.is_some());
             let frame = own.clone().or_else(|| around_n.filter(|_| plain || clip_path.is_some()));
             for (i, c) in children.iter().enumerate() {
                 let art = clip_path.is_none_or(|(k, _)| i != k);
@@ -3258,7 +3261,9 @@ impl Nested<'_> {
                     self.held = loose && art;
                     let around = self.update(&mut new, nested);
                     self.held = false;
-                    release |= std::mem::take(&mut self.let_go) && loose && art;
+                    let asked = std::mem::take(&mut self.let_go);
+                    release |= asked;
+                    let_go |= asked && outer;
                     match (around, clip_path) {
                         (None, _) if Arc::ptr_eq(&new, c) => {}
                         (None, _) => slots.push((i, new)),
@@ -3278,12 +3283,11 @@ impl Nested<'_> {
                     _ => None,
                 });
                 let (new, clip) = (self.make)(c, held, frame.as_ref().filter(|_| art));
-                let inside = loose || held_n && (plain || clip_path.is_some());
-                let leaves = self.lets_go && art && inside && clip_off(&new);
+                let leaves = self.lets_go && art && (loose || outer) && clip_off(&new);
                 let mut new = Arc::new(new);
                 let _ = self.update(&mut new, true);
                 release |= loose && leaves;
-                let_go |= !loose && leaves;
+                let_go |= outer && leaves;
                 match (clip, clip_path) {
                     (ClipTo::Keep, _) => slots.push((i, new)),
                     // Clip to Bounding Box's own clip group takes the rectangle; a clip group the
@@ -3849,14 +3853,18 @@ fn own_clip(d: &Document, id: NodeId) -> Option<(NodeId, NodeId)> {
 ///   a clip group the user made is never reshaped: one already clipping it to that rectangle is
 ///   kept, and inside any other (a mask the user drew, a crop) the art gets a clip group of its
 ///   own, so both clip it.
-/// - Without Clip, the clip group Clip to Bounding Box made lets the art go, also once the two were sheared; the
-///   user's stay.
+/// - Without Clip, each clip group Clip to Bounding Box made around it lets the art go, also once the two were
+///   sheared, when a later rectangle went into a clip group inside the slanted one; the user's stay.
 fn reclip(d: &mut Document, id: NodeId, to: Option<Clip>, clip: bool) -> Result<bool> {
     let Some((frame, room)) = to else {
-        return match placement_clip_shaped(d, id, slanted_rectangle) {
-            Some((group, c, art)) if !clip => unclip_own(d, art, group, c).map(|()| true),
-            _ => Ok(false),
-        };
+        let (mut art, mut let_go) = (id, false);
+        while let Some((group, c, held)) = placement_clip_shaped(d, art, slanted_rectangle).filter(|_| !clip) {
+            unclip_own(d, held, group, c)?;
+            // A group that stays as a plain one is the art of the clip group around it.
+            art = if d.node(group).is_some() { group } else { held };
+            let_go = true;
+        }
+        return Ok(let_go);
     };
     clip_image_to(d, id, clip_shape((frame, room)))
 }
@@ -8579,7 +8587,11 @@ fn placement_options(s: &mut Session, p: &Value) -> Result<Value> {
         o.align = align.unwrap_or(o.align);
         o.clip = clip.unwrap_or(o.clip);
     };
-    let embedded: Vec<NodeId> = ids.iter().copied().filter(|id| image_of(&doc, *id).is_some_and(|im| im.link.is_none())).collect();
+    let (embedded, linked): (Vec<NodeId>, Vec<NodeId>) = ids.iter().copied().partition(|id| image_of(&doc, *id).is_some_and(|im| im.link.is_none()));
+    // What [`apply_placement`] leaves in place.
+    let (distorted, linked): (Vec<NodeId>, Vec<NodeId>) =
+        linked.into_iter().partition(|id| doc.stored_node(*id).is_some_and(|(n, _)| n.is_distorted_image()));
+    let waiting: Vec<NodeId> = linked.into_iter().filter(|id| doc.node(*id).is_none()).collect();
     drop(doc);
     // With the options as they were and nothing to move, the edit is taken back, leaving no undo step
     // (what File Dimensions left in place is still told).
@@ -8627,6 +8639,14 @@ fn placement_options(s: &mut Session, p: &Value) -> Result<Value> {
     if !previewing.is_empty() {
         out["previewing"] = json!(ids_json(&previewing));
         warnings.push("File Dimensions needs the linked file. Relink or update it first.");
+    }
+    if !waiting.is_empty() {
+        out["waiting"] = json!(ids_json(&waiting));
+        warnings.push("Linked files in symbols, patterns and opacity masks take their Placement Options when they are relinked or updated.");
+    }
+    if !distorted.is_empty() {
+        out["distorted"] = json!(ids_json(&distorted));
+        warnings.push("Placement Options don't move distorted images. They keep their corners.");
     }
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join(" "));

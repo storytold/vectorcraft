@@ -428,8 +428,8 @@ mod tests {
         }
     }
 
-    /// OK says in the status bar when File Dimensions waits for a file, and that an embedded image only keeps the
-    /// options.
+    /// OK says in the status bar when File Dimensions waits for a file, and that an embedded image, or one in a symbol,
+    /// only keeps the options for now.
     #[test]
     fn ok_says_what_waits_for_a_file() {
         let dir = vectorcraft_testkit::TempDir::new("placement-waits");
@@ -455,5 +455,20 @@ mod tests {
             let shown = app.status_parts();
             assert!(shown.iter().any(|part| part.contains(want)), "link {link}: {shown:?}");
         }
+        // One in a symbol waits for a relink.
+        app.run("select.all", json!({})).unwrap();
+        app.run("symbol.new", json!({"name": "Waits"})).unwrap();
+        let mut inner = None;
+        app.session.active().unwrap().doc.symbols[0].art.walk(&mut |n: &vectorcraft_doc::Node| {
+            if matches!(n.kind, vectorcraft_doc::NodeKind::Image(_)) {
+                inner = Some(n.id.0);
+            }
+        });
+        open(&mut app, &json!({"ids": [inner.unwrap()]})).unwrap();
+        let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "preserve", "value": "fill"}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(crate::dialogs::tests::confirm(&mut app));
+        let shown = app.status_parts();
+        assert!(shown.iter().any(|part| part.contains("Linked files in symbols")), "{shown:?}");
     }
 }
