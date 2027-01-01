@@ -931,6 +931,72 @@ fn letters_read_by_a_run_are_not_read_again_by_the_command() {
     }
 }
 
+/// The command reuses letters when separate, unselected type reflows. It reads them again
+/// when the type is selected or shares a group with the selected letters.
+#[test]
+fn a_run_applies_after_type_beside_its_letters_was_laid_out_again() {
+    use vectorcraft_doc::{NodeId, NodeKind};
+
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(FontDb::global());
+    for (selected, grouped) in [(false, false), (true, false), (false, true)] {
+        let mut s = joined_letters(false);
+        let mut ids: Vec<u64> = s.doc().unwrap().selection.objects.iter().map(|id| id.0).collect();
+        let text = s.execute("text.create", &json!({"x": 20, "y": 300, "text": "Type"})).unwrap()["id"].as_u64().unwrap();
+        if grouped {
+            s.execute("select.set", &json!({"ids": [ids[0], text]})).unwrap();
+            s.execute("object.group", &json!({})).unwrap();
+        }
+        if selected {
+            ids.push(text);
+        }
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        // The type has the bounds of a font that stands in for its own.
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let Some(NodeKind::Text(text)) = doc.node_mut(NodeId(text)).map(|node| &mut node.kind) else { panic!("the document has no type") };
+        let own = text.cached_bounds.unwrap();
+        text.cached_bounds = Some(craft_geom::Rect::new(own.x0, own.y0, own.center().x, own.y1));
+
+        let run = run_in_loaded_fonts(&s, "type.retype", &json!({"installed": false}));
+        let found = run.search().run().unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        before.type_measured.set(u64::MAX);
+        s.poll_fonts();
+        let st = s.doc().unwrap();
+        assert!(st.same_content(&before) && !Arc::ptr_eq(&st.doc, &before), "the type was not measured again");
+        if grouped {
+            let letter = NodeId(ids[0]);
+            assert_eq!(st.selection.objects, [letter]);
+            assert!(std::ptr::eq(st.doc.node(letter).unwrap(), before.node(letter).unwrap()));
+        }
+        let reread = selected || grouped;
+        assert_eq!(run.current(&s), !reread, "type selected: {selected}, grouped: {grouped}");
+        found.hand_in(&mut s);
+        let (result, read) = readings(|| s.execute("type.retype", run.params()).unwrap());
+        assert_eq!(read > 0, reread, "read letters {read} times with type selected: {selected}, grouped: {grouped}");
+        let texts: String = result["texts"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect();
+        assert_eq!(texts, "do", "{result}");
+    }
+}
+
+/// The letters read from an image are numbered past the document's objects. Once the document gave out ids, as it does when
+/// a graph is drawn again in new fonts, the command reads the letters again.
+#[test]
+fn a_run_does_not_apply_once_the_document_gave_out_an_id() {
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(FontDb::global());
+    let mut s = joined_letters(true);
+    let run = run_in_loaded_fonts(&s, "type.retype", &json!({"installed": false}));
+    let found = run.search().run().unwrap();
+    assert!(run.current(&s));
+    s.doc_mut().unwrap().change_unsaved(|doc| {
+        Arc::make_mut(doc).alloc_id();
+    });
+    assert!(s.doc().unwrap().same_objects(&run.content, &run.selection), "the image counts as changed");
+    assert!(!run.current(&s));
+    found.hand_in(&mut s);
+    let (_, read) = readings(|| s.execute("type.retype", run.params()).unwrap());
+    assert!(read > 0, "the command takes letters whose numbers are those of objects now");
+}
+
 #[test]
 fn lines_past_the_standard_canvas_limit_join_in_the_worker() {
     let _steady = vectorcraft_text::test_fonts::steady_fonts(FontDb::global());

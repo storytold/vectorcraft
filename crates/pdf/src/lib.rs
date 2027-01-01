@@ -94,10 +94,10 @@ pub use excerpt::{excerpt, page_count};
 pub use export::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas, page_art_areas, writes_hidden_layers};
 pub use file_info::{FileInfo, MAX_TEMPLATE_BYTES, file_info, metadata_template, read_template};
 pub use import::{
-    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, OVERLAPPING_GLYPHS_NOTE, PAGE_AGAIN_STEP,
-    PAGE_EDGE_TOLERANCE, PAGE_STEP, PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, STOP_INKS_NOTE, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE,
-    holds_outlines, import, import_opened, import_with_report, is_glyph_line_outlines, is_glyph_outlines, is_inks_note, is_layer_order_note, is_loss,
-    is_outlines_note, page_step, pages_read_again,
+    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, LinkAreas, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, OVERLAPPING_GLYPHS_NOTE,
+    PAGE_AGAIN_STEP, PAGE_EDGE_TOLERANCE, PAGE_STEP, PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, STOP_INKS_NOTE, UNMATCHED_GLYPHS_NOTE,
+    UNNAMED_CHARACTERS_NOTE, holds_outlines, import, import_opened, import_with_report, is_glyph_line_outlines, is_glyph_outlines, is_inks_note,
+    is_layer_order_note, is_loss, is_outlines_note, page_step, pages_read_again,
 };
 #[cfg(any(test, feature = "read-count"))]
 pub use import::{form_content_of, function_evaluations_of, imports_of};
@@ -215,6 +215,11 @@ pub struct ImportOptions {
     /// name (default); off, it has only the file's swatches, so its inks keep the names they have in
     /// the file, for a caller that names them among the swatches of a document of its own.
     pub default_swatches: bool,
+    /// The web and mail links of the pages come into the document (default): one that closely fits an object as the
+    /// URL of that object, any other one as the URL of a rectangle without paint. Off, they are only in
+    /// [`ImportReport::links`], with the warning for links that were left out, for a caller that may not keep the
+    /// art of the pages.
+    pub links: bool,
 }
 
 impl Default for ImportOptions {
@@ -234,6 +239,7 @@ impl Default for ImportOptions {
             line_outlines: true,
             strokes_in_range: true,
             default_swatches: true,
+            links: true,
         }
     }
 }
@@ -279,6 +285,8 @@ pub struct ImportReport {
     /// The first imported page's unrotated trim frame in points, mapped into the document.
     /// Absent when the imported pages use different rotations or scales for their art.
     pub graphic_style_trim_transform: Option<kurbo::Affine>,
+    /// Whether the trim box is at another place in one of the imported pages than in the first.
+    pub trims_apart: bool,
     /// The size in points of a unit of the first page read's user space: the `UserUnit` the PDF
     /// reader applies to that page (1 for a page without one). The page came in at its size in
     /// points, its numbers times this.
@@ -294,6 +302,9 @@ pub struct ImportReport {
     pub apart: Option<Box<vectorcraft_doc::Document>>,
     /// The page that drew each object of `document`.
     pub art_pages: ArtPages,
+    /// The links of the pages that `document` does not have: none unless [`ImportOptions::links`] is off. When some
+    /// were left out, [`LinkAreas::add_to`] gives the warning for it, which `warnings` does not have.
+    pub links: LinkAreas,
 }
 
 /// Result of an export with non-fatal warnings (features approximated or dropped).

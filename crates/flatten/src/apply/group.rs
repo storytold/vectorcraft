@@ -14,6 +14,7 @@ use super::{
 };
 use crate::analysis::{Blocks, finite, overlapping, reach};
 use crate::compose::{Builder, Elem, SpotInks, WholeOutlines, is_box};
+use crate::kept_regions::kept_regions;
 use crate::options::FlattenOptions;
 use crate::reach::{ClipReach, REACH};
 use crate::replaced::{ClipArea, ReplacedArt};
@@ -420,10 +421,8 @@ impl<'a, 'b> Group<'a, 'b> {
             return Ok(flat);
         }
         // The build stops at the first region past the limit. An arrangement that failed has no regions.
-        let regions = match self.o.region_limit().filter(|_| !every_region()) {
-            Some(limit) => po::regions_within(&self.b.shapes, limit).unwrap_or_default(),
-            None => po::regions(&self.b.shapes),
-        };
+        let limit = self.o.region_limit().filter(|_| !every_region());
+        let regions = kept_regions(&self.b.shapes, limit).unwrap_or_default();
         let all = regions.is_empty() || self.o.rasterize_all(regions.len());
         let sorted = (!all).then(|| self.sorted(&regions));
         let divides = |d: &Division| sorted.as_ref().is_none_or(|sorted| !sorted.complex.is_empty() && d.solid && !d.wraps);
@@ -904,10 +903,7 @@ impl<'a, 'b> Group<'a, 'b> {
             None => self.b.shapes[i].clone(),
         };
         let shapes: Vec<po::Shape> = order.iter().map(shape).collect();
-        let mut regions = match most {
-            Some(most) => po::regions_within(&shapes, most)?,
-            None => po::regions(&shapes),
-        };
+        let mut regions = Arc::unwrap_or_clone(kept_regions(&shapes, most)?);
         regions.iter_mut().flat_map(|r| &mut r.sources).for_each(|source| *source = order[*source]);
         (!regions.is_empty()).then_some(regions)
     }

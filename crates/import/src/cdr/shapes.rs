@@ -139,6 +139,10 @@ pub(super) struct Builder {
     pub(super) line_heights: HashMap<(String, String), f64>,
     /// An editable fountain was kept without applying an unverified placement field.
     pub(super) fountain_approximated: bool,
+    /// Open paths open with their fills hidden.
+    pub(super) hides_open_fills: bool,
+    /// A fill of an open path was hidden.
+    pub(super) open_fills_hidden: bool,
     /// The chains of blends between objects of the drawing.
     pub(super) blends: super::blends::Chains,
     /// The subpath and segment counts of shared blend paths.
@@ -149,8 +153,11 @@ pub(super) struct Builder {
     pub(super) blend_copies_cut: bool,
     /// A blend has settings that a live blend does not have or only comes near to.
     pub(super) blends_approximated: bool,
-    /// The hidden copies of the objects that two live blends of one chain share.
+    /// The hidden copies of objects that are key objects of a live blend while the objects themselves
+    /// show in the blend below or beside the blend.
     pub(super) shared_copies: HashSet<NodeId>,
+    /// The copies that show a fill which the object itself hides.
+    pub(super) filled_copies: HashSet<NodeId>,
     /// A lock on blend steps was dropped to keep a key editable.
     pub(super) blend_step_locks_lost: bool,
     /// A key object of a live blend has a drop shadow, which its steps take too.
@@ -228,12 +235,15 @@ impl Builder {
             text_path_costs: HashMap::new(),
             line_heights: HashMap::new(),
             fountain_approximated: false,
+            hides_open_fills: false,
+            open_fills_hidden: false,
             blends: super::blends::Chains::new(),
             blend_path_costs: HashMap::new(),
             blend_copies_left: chunks.count(super::blends::MAX_COPIES),
             blend_copies_cut: false,
             blends_approximated: false,
             shared_copies: HashSet::new(),
+            filled_copies: HashSet::new(),
             blend_step_locks_lost: false,
             blend_shadows: false,
             blend_steps_lost: false,
@@ -443,7 +453,8 @@ impl Builder {
         made
     }
 
-    /// Shape `s` placed by `to_doc`; as a clipping path when `clipping`.
+    /// Shape `s` placed by `to_doc`; as a clipping path when `clipping`. An open path keeps its fills as
+    /// hidden ones when [`Self::hides_open_fills`] is set.
     fn shape(&mut self, s: &cd::Shape, to_doc: Affine, clipping: bool) -> Option<Arc<Node>> {
         let m = to_doc * affine(&s.matrix);
         let (mut path, live) = outline_of(&s.geometry, m)?;
@@ -466,18 +477,19 @@ impl Builder {
         } else {
             s.fill.as_ref().map(|color| self.paint(color))
         };
-        if let Some(paint) = fill {
-            items.push(AppearanceItem::Fill(FillLayer::new(paint)));
-        }
+        let visible = !(self.hides_open_fills && is_open(&path));
+        let row = |paint| AppearanceItem::Fill(FillLayer { visible, ..FillLayer::new(paint) });
+        items.extend(fill.map(row));
         // A shape filled with tiles has no uniform fill.
         if let Some(t) = &s.tiles {
             let paint = self.tile_fill(t, to_doc, path.control_bounds().unwrap_or_default());
-            items.extend(paint.map(|p| AppearanceItem::Fill(FillLayer::new(p))));
+            items.extend(paint.map(row));
         }
         if let Some(t) = &s.vector_tiles {
             let paint = self.vector_tile_fill(t, to_doc, path.control_bounds().unwrap_or_default());
-            items.extend(paint.map(|p| AppearanceItem::Fill(FillLayer::new(p))));
+            items.extend(paint.map(row));
         }
+        self.open_fills_hidden |= !visible && items.iter().any(AppearanceItem::is_fill);
         if let Some(o) = s.outline.as_ref().filter(|o| !o.behind_fill) {
             items.push(AppearanceItem::Stroke(self.arrowed_stroke(o, s, &mut path)));
         }
@@ -841,6 +853,11 @@ pub(super) fn bez(p: &cd::Path) -> BezPath {
     bp
 }
 
+/// Whether `path` is open: none of its subpaths is closed.
+pub(super) fn is_open(path: &PathData) -> bool {
+    !path.subpaths.iter().any(|sub| sub.closed)
+}
+
 /// The path of `geometry` placed by `m`, with the live shape it stays; `None` for a rectangle whose
 /// sides are not numbers.
 pub(super) fn outline_of(geometry: &Geometry, m: Affine) -> Option<(PathData, Option<LiveShape>)> {
@@ -1025,6 +1042,56 @@ mod tests {
 
     fn ink(i: usize, tint: f32) -> cd::Color {
         cd::Color::Spot { name: format!("Ink {i}"), tint, look: Some([1.0, 0.0, 0.0]) }
+    }
+
+    /// A path without a closed subpath, a container among them, keeps its fill as a hidden one when
+    /// the drawing doesn't show the fills of open curves, and when it doesn't say, except in a `.cmx`
+    /// file. A path that also has a closed subpath shows its fill.
+    #[test]
+    fn open_paths_show_their_fills_as_the_drawing_says() {
+        let pt = |x, y| cd::Pt { x, y };
+        let sub = |closed| cd::SubPath {
+            start: pt(0.0, 0.0),
+            segments: [(40.0, 0.0), (40.0, 40.0)].map(|(x, y)| cd::Segment::Line(pt(x, y))).into(),
+            closed,
+        };
+        let shape = |closed: &[bool]| {
+            let path = cd::Path { subpaths: closed.iter().map(|&closed| sub(closed)).collect() };
+            cd::Shape::new(Geometry::Path(path), cd::Matrix::IDENTITY, Some(cd::Color::Gray(0.5)), None)
+        };
+        let tiled = cd::Shape { fill: None, tiles: Some(super::super::tiles::tests::tiles()), ..shape(&[false]) };
+        let patterned = cd::Shape { fill: None, vector_tiles: Some(super::super::vector_tiles::tests::tiles()), ..shape(&[false]) };
+        let fountain = cd::Shape { fill: None, fountain: Some(crate::tests_cdr::two_color_fountain()), ..shape(&[false]) };
+        for (version, setting, open) in [(1500, Some(false), false), (1500, Some(true), true), (900, None, false), (0, None, true)] {
+            let mut d = filled([]);
+            (d.version, d.open_curves_filled) = (version, setting);
+            d.pages[0].layers[0].objects = vec![
+                cd::Object::Shape(Box::new(shape(&[false, false]))),
+                cd::Object::Shape(Box::new(tiled.clone())),
+                cd::Object::Shape(Box::new(patterned.clone())),
+                cd::Object::Shape(Box::new(fountain.clone())),
+                cd::Object::Clip { container: Box::new(shape(&[false])), objects: vec![] },
+                cd::Object::Shape(Box::new(shape(&[true]))),
+                cd::Object::Shape(Box::new(shape(&[false, true]))),
+            ];
+            let mut b = Builder::new();
+            let doc = b.document(&d);
+            let mut fills = Vec::new();
+            doc.walk(|n| {
+                if n.path_data().is_some() {
+                    let [AppearanceItem::Fill(fill)] = n.appearance.items.as_slice() else { panic!("{:?}", n.appearance.items) };
+                    assert!(!fill.paint.is_none(), "{version}");
+                    fills.push(fill);
+                }
+            });
+            // The layer holds the objects bottom to top.
+            let shown: Vec<_> = fills.iter().map(|fill| fill.visible).collect();
+            assert_eq!(shown, [true, true, open, open, open, open, open], "{version} {setting:?}");
+            let Paint::Gradient(gradient) = &fills[3].paint else { panic!("{:?}", fills[3].paint) };
+            let [start, end] = gradient.gradient.stops.as_slice() else { panic!("{:?}", gradient.gradient.stops) };
+            assert!(start.offset < end.offset && start.color != end.color && gradient.geom.is_some(), "{version} {setting:?}");
+            assert_eq!(b.open_fills_hidden, !open, "{version} {setting:?}");
+        }
     }
 
     /// Adding the spot swatches reads the name of each swatch of the document and of each spot

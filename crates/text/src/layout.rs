@@ -51,6 +51,7 @@ pub use driver::{
 pub(crate) use driver::{fit_passes, layout_faces_per_call, line_pitch};
 #[cfg(test)]
 pub(crate) use driver::{layout_with_ruby_work_limit, with_ruby_work_limit};
+pub(crate) use flow::later_line_indents;
 #[cfg(test)]
 pub(crate) use on_path::{layout_trying_each_start, path_arrangements};
 pub use region::{uses_shaped_frame, wraps_by_box};

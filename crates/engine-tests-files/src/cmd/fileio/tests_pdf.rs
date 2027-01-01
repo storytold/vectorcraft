@@ -74,6 +74,53 @@ fn export_pdf_writes_the_compatibility_header_and_the_range() {
     assert!(b64(&v).starts_with(b"%PDF-1.6"));
 }
 
+/// The address and the rectangle of each link annotation in the text of an uncompressed PDF.
+fn link_annotations(pdf: &[u8]) -> Vec<(String, Vec<f64>)> {
+    let text = String::from_utf8_lossy(pdf);
+    let between = |s: &str, key: &str, open: char, close: char| {
+        let (_, value) = s.split_once(key)?;
+        let (value, _) = value.split_once(open)?.1.split_once(close)?;
+        Some(value.to_string())
+    };
+    text.split("endobj")
+        .filter(|object| object.split_whitespace().collect::<String>().contains("/Subtype/Link"))
+        .map(|object| {
+            let rect = between(object, "/Rect", '[', ']').unwrap();
+            (between(object, "/URI", '(', ')').unwrap(), rect.split_whitespace().map(|v| v.parse().unwrap()).collect())
+        })
+        .collect()
+}
+
+/// #2411. A PDF with a link over a square and one over an empty part of the page is opened and moved. Saved
+/// without the editing data, opened again and saved with it, and opened from it, the file has both links where
+/// they were moved to.
+#[test]
+fn a_pdf_keeps_its_web_links_through_an_edit() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+
+    let link = |rect: &str, name: &str| format!("<< /Subtype /Link /Rect [{rect}] /A << /S /URI /URI (https://example.com/{name}) >> >> ");
+    let entries = format!("/Annots [{}{}]", link("20 50 60 80", "square"), link("100 20 160 40", "area"));
+    let file = pdf_with(&[PdfPage { entries, ..PdfPage::new(200.0, 100.0, "1 0 0 rg 20 50 40 30 re f") }], &[], None);
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "links.pdf", "dataBase64": vectorcraft_format::base64_encode(&file)})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("object.move", &json!({"dx": 30, "dy": 10})).unwrap();
+    for preserve in [false, true, false] {
+        let pdf = b64(&export(&mut s, json!({"preserveEditing": preserve, "compression": {"compressText": false}})));
+        let found = link_annotations(&pdf);
+        // 30 pt to the right and 10 pt nearer to the bottom of the page.
+        let expected = [("https://example.com/square", [50.0, 40.0, 90.0, 70.0]), ("https://example.com/area", [130.0, 10.0, 190.0, 30.0])];
+        assert_eq!(found.len(), expected.len(), "{found:?}");
+        for ((address, rect), (expected, sides)) in found.iter().zip(expected) {
+            assert_eq!((address.as_str(), rect.len()), (expected, sides.len()), "{found:?}");
+            for (side, expected) in rect.iter().zip(sides) {
+                assert!((side - expected).abs() < 0.01, "{found:?}");
+            }
+        }
+        s.execute("document.open", &json!({"name": "again.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)})).unwrap();
+    }
+}
+
 /// `useArtboards: false` writes one page, the bounds of the visible art, as `document.export`
 /// does, whatever artboards are chosen. Art longer than 200 in keeps its size with
 /// `longPagesInPoints`. A document with no visible art and a value that isn't a boolean are
