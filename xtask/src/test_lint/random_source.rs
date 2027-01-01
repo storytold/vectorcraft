@@ -65,9 +65,25 @@ const HASHERS: &[&str] = &["Digest", "Hasher", "Hmac", "Md5", "RandomState", "Sh
 /// The methods that write into a buffer.
 const FILLS: &[&str] = &["copy_from_slice", "extend", "extend_from_slice", "fill"];
 
-/// The methods that choose among the values in front of them, or look at them. Their arguments give no value.
-const CHOICES: &[&str] =
-    &["filter", "find", "inspect", "inspect_err", "max_by", "max_by_key", "min_by", "min_by_key", "partition", "rfind", "skip_while", "take_while"];
+/// The methods that choose among the values in front of them, look at them or give them another error. Their arguments
+/// give no value.
+const CHOICES: &[&str] = &[
+    "filter",
+    "find",
+    "inspect",
+    "inspect_err",
+    "map_err",
+    "max_by",
+    "max_by_key",
+    "min_by",
+    "min_by_key",
+    "ok_or",
+    "ok_or_else",
+    "partition",
+    "rfind",
+    "skip_while",
+    "take_while",
+];
 
 /// The methods that give the first parameter of their closure the value before the closure, and the others what the
 /// method is called on.
@@ -82,8 +98,28 @@ const ERRORS: &[&str] = &["inspect_err", "is_err_and", "map_err", "or_else", "un
 /// The methods that put an error of their own in the place of a failure.
 const NEW_ERRORS: &[&str] = &["map_err", "ok_or", "ok_or_else", "or", "or_else"];
 
-/// The methods that give a failure on when the value they are called on has one.
-const PASSES: &[&str] = &["and_then", "copied", "filter", "flatten", "inspect", "inspect_err", "map", "map_err", "ok", "ok_or", "ok_or_else"];
+/// The methods of `Result` and `Option` that give a failure on when the value they are called on has one.
+/// <https://doc.rust-lang.org/std/result/enum.Result.html>
+const PASSES: &[&str] = &[
+    "and",
+    "and_then",
+    "as_deref",
+    "as_mut",
+    "as_ref",
+    "cloned",
+    "copied",
+    "filter",
+    "flatten",
+    "inspect",
+    "inspect_err",
+    "map",
+    "map_err",
+    "ok",
+    "ok_or",
+    "ok_or_else",
+    "transpose",
+    "zip",
+];
 
 /// The words in front of the name of an item.
 const ITEMS: &[&str] = &["const", "enum", "fn", "mod", "static", "struct", "trait", "type", "union"];
@@ -980,7 +1016,9 @@ mod tests {
             "SystemTime::now().elapsed().map(|_| 42).map(|n| { let id = n; id })",
             "let id = now_unix().checked_add(1).map_or(3, |_| 4);",
             "let id = times(now_unix()).fold(0, |n, _| n + 1);",
-            // An error of its own in the place of the time.
+            // An error that holds the time, and one of its own in the place of the time.
+            "let id = row.id.ok_or_else(|| now_unix())?;",
+            "row.id.ok_or(now_unix()).map(|n| { let id = n; id })",
             "now_unix().checked_add(1).ok_or(7).unwrap_or_else(|code| { let id = code; id })",
             "now_unix().checked_add(1).ok_or_else(|| 7).map_or_else(|code| { let id = code; id }, |_| 3)",
             "match SystemTime::now().elapsed().map_err(|_| 7) {\n    Ok(_) => 1,\n    Err(code) => {\n        let id = code;\n        id\n    }\n}",
@@ -1100,6 +1138,7 @@ mod tests {
             "let id = getrandom::u64().or_else(move |_| checked(getrandom::u64()))?;",
             "let id = getrandom::u64().ok().or_else(|| getrandom::u64().ok().filter(|&n| n != 0));",
             "let id = getrandom::u64().ok().or_else(|| Some(getrandom::u64().ok()).flatten())?;",
+            "let id = getrandom::u64().unwrap_or_else(|_| *getrandom::u64().as_ref().expect(\"random numbers\"));",
             "let id = getrandom::u64().unwrap_or_else(|_| loop {\n    if let Ok(n) = getrandom::u64() {\n        break n;\n    }\n});",
             "let id = getrandom::u64().map(Some).or_else(|_| Ok(None))?;",
             "let key = getrandom::u64().map_or_else(|_| Key { salt: None }, Key::of);",
