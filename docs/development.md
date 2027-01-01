@@ -987,7 +987,7 @@ A call that changes the disk, such as `std::fs::write` or `File::create`, needs 
 
 `lossy-check` reads the code that ships. It reports a check of a path that is given the text of the path: `check_read`, `check_write`, `check_write_unguarded`, `check_write_unrecorded`, `check_resolved` and `resolve` of `file_access`, and `may_read`, `may_write` and `may_write_file`, with what `to_string_lossy` or `display` gives. That text has `U+FFFD` for each part of a name that is not valid Unicode, so it names another file, and the check is not about the one that is opened. Give the check the path itself: it takes a `Path` as well as a text. Keep the text for messages.
 
-The rule follows the text through the locals of a function, through a function or a closure of the file whose body is one expression, and into a `format!`. It does not find text from a field, a parameter, an `if`, a `match`, a function of another file or a method that is passed as a value (`map(Path::to_string_lossy)`). `check_read(&path.to_string_lossy())` does not compile: the checks take every `AsRef<Path>`, and the `Cow<str>` of `to_string_lossy` is not one until it becomes a `String` or a `&str`.
+The rule follows the text through the locals of a function, through a function or a closure of the file whose body is one expression, and into a `format!`. It does not find text from a field, a parameter, an `if`, a `match`, a function of another file, a method that returns it (`store.location()`) or a method that is passed as a value (`map(Path::to_string_lossy)`). `check_read(&path.to_string_lossy())` does not compile: the checks take every `AsRef<Path>`, and the `Cow<str>` of `to_string_lossy` is not one until it becomes a `String` or a `&str`.
 
 ### Files written over an open drawing
 

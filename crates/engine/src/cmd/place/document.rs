@@ -595,7 +595,7 @@ fn linked_file(path: &str) -> Option<FileRead> {
 }
 
 /// The linked file at `path` as it is now, when it can be read and is no longer than its [`file_room`].
-/// A caller tries a path where it can read none once for an output
+/// A path that this caller could not read is not tried again for the same output
 /// ([`vectorcraft_doc::placed_document::path_failed_for_output`]).
 fn read_linked_file(path: &str) -> Option<FileRead> {
     use vectorcraft_doc::placed_document::{note_path_failed_for_output, path_failed_for_output};

@@ -58,6 +58,51 @@ fn a_script_loads_no_plugin_from_outside_its_folder_through_a_name_that_is_not_t
     assert_eq!(r["failed"].as_array().map(Vec::len), Some(links), "{r}");
 }
 
+/// A plug-in file in a folder that may be read loads also when its name is not valid text: for a caller that is
+/// confined to read roots, and for a command that a script runs.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_plugin_whose_file_name_is_not_text_loads_from_a_folder_that_may_be_read() {
+    use crate::file_access::{AutomationRoots, ScriptGate, ScriptScope, confine, with_script_gate};
+    let _folder = PREFS_FOLDER.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = crate::tests_links::Folder::new("plugin-own-name-not-text");
+    let id = "test.engine.own.bytesname";
+    #[cfg(unix)]
+    let mut name: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]);
+    #[cfg(windows)]
+    let mut name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
+    name.push(".wasm");
+    let src = tpl::returning(&tpl::manifest(id, "filter", "{}"), r#"{"objects":[]}"#);
+    match std::fs::write(folder.0.join(name), wat::parse_str(src).unwrap()) {
+        Ok(()) => {}
+        // APFS refuses a name that isn't valid UTF-8 with EILSEQ (92 on macOS).
+        Err(e) if cfg!(target_os = "macos") && e.raw_os_error() == Some(92) => {
+            eprintln!("skipped: no file with such a name can be made here: {e}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    }
+    let roots = AutomationRoots::new(&[&folder.0], &[]).unwrap();
+    let gate = ScriptGate {
+        read: ScriptScope::of_folder(&folder.0),
+        write: ScriptScope::default(),
+        documents: vec![],
+        held: vec![],
+        linked: Default::default(),
+        also: None,
+    };
+    let mut s = session();
+    let path = json!({"path": folder.0.to_string_lossy()});
+    let confined = confine(roots.as_ref(), || s.execute("plugin.reload", &path));
+    let installed = vectorcraft_plugins::registry::remove(id);
+    let scripted = with_script_gate(gate, || s.execute("plugin.reload", &path));
+    let installed = [installed, vectorcraft_plugins::registry::remove(id)];
+    assert_eq!(installed, [true, true], "{confined:?} {scripted:?}");
+    for r in [confined.unwrap(), scripted.unwrap()] {
+        assert_eq!((&r["loaded"], &r["failed"]), (&json!([id]), &json!([])), "{r}");
+    }
+}
+
 /// A plug-in file a load has opened is checked by its real path in the scope the load began in,
 /// also on another thread: inside the read root it passes, outside it is refused, and so is a file
 /// the system failed to name. The refusal names a file outside the root by its file name alone.

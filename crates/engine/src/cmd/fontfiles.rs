@@ -92,11 +92,16 @@ pub(crate) fn is_listed(family: &str, style: &str) -> bool {
     !family.trim().is_empty() && !vectorcraft_text::is_generic_family(family) && family.len() <= MAX_NAME && style.len() <= MAX_NAME
 }
 
+/// Whether a caller is shown `path` whole: always without automation read roots, with them only when
+/// it may read the path.
+fn is_shown_whole(path: &Path) -> bool {
+    crate::file_access::current().is_none() || crate::file_access::check_read(path).is_ok()
+}
+
 /// `path` as a caller is shown it: with automation read roots, a path outside them is given as its
 /// file name.
 pub(crate) fn shown(path: &Path) -> String {
-    let readable = crate::file_access::current().is_none() || path.to_str().is_some_and(|p| crate::file_access::check_read(p).is_ok());
-    let shown = if readable { Some(path.as_os_str()) } else { path.file_name() };
+    let shown = if is_shown_whole(path) { Some(path.as_os_str()) } else { path.file_name() };
     shown.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
@@ -425,11 +430,10 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         crate::file_access::check_read(f).map_err(EngineError::Other)?;
     }
     let report = copy_into_own(&files, dir)?;
-    // The caller sees the Fonts folder and the copies in it only where its read roots reach.
-    let readable = |p: &Path| crate::file_access::current().is_none() || p.to_str().is_some_and(|p| crate::file_access::check_read(p).is_ok());
+    // With automation read roots, the caller sees the Fonts folder and the paths of the copies in it only inside them.
     let pairs = |v: &[(PathBuf, PathBuf)]| v.iter().map(|(from, to)| json!({ "from": from.to_string_lossy(), "to": shown(to) })).collect::<Vec<_>>();
     let mut out = json!({
-        "folder": readable(dir).then(|| dir.to_string_lossy()), "copied": pairs(&report.copied), "kept": pairs(&report.kept),
+        "folder": is_shown_whole(dir).then(|| dir.to_string_lossy()), "copied": pairs(&report.copied), "kept": pairs(&report.kept),
         "skipped": report.skipped.iter().map(|(file, why)| json!({ "file": shown(file), "reason": why })).collect::<Vec<_>>(),
     });
     if !report.copied.is_empty() || !report.kept.is_empty() {

@@ -124,9 +124,9 @@ pub trait RecoveryStore: Send + Sync {
     fn remove(&self, name: &str) -> std::result::Result<(), String>;
     /// Where the entries are, as the user knows it (a folder, "browser storage").
     fn location(&self) -> String;
-    /// Is [`RecoveryStore::location`] a folder on this computer (default: no)?
-    fn in_folder(&self) -> bool {
-        false
+    /// The folder on this computer that the entries are in (default: they are in none).
+    fn folder(&self) -> Option<&std::path::Path> {
+        None
     }
     /// The areas in the store (default: those with entries).
     fn areas(&self) -> std::result::Result<Vec<String>, String> {
@@ -683,8 +683,8 @@ impl RecoveryStore for FolderStore {
     fn location(&self) -> String {
         self.0.to_string_lossy().into_owned()
     }
-    fn in_folder(&self) -> bool {
-        true
+    fn folder(&self) -> Option<&std::path::Path> {
+        Some(&self.0)
     }
     fn areas(&self) -> std::result::Result<Vec<String>, String> {
         let mut areas: Vec<_> = Self::names(&self.0, true)?.into_iter().filter(|n| Self::area_name(n)).collect();
@@ -899,8 +899,8 @@ pub fn folder(s: &Session) -> Option<(String, bool)> {
 /// hold the user's files too, each area.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn own_folders(s: &Session) -> std::result::Result<Vec<std::path::PathBuf>, String> {
-    let installed = s.recovery.store.as_ref().filter(|store| store.in_folder()).map(|store| store.location());
-    let mut out: Vec<_> = s.recovery.default_folder.iter().cloned().chain(installed).map(std::path::PathBuf::from).collect();
+    let installed = s.recovery.store.as_ref().and_then(|store| store.folder()).map(std::path::Path::to_path_buf);
+    let mut out: Vec<_> = s.recovery.default_folder.iter().map(std::path::PathBuf::from).chain(installed).collect();
     if let Some((chosen, true)) = folder(s) {
         let store = FolderStore::new(chosen);
         for area in store.areas()? {
@@ -989,7 +989,7 @@ pub fn heartbeat(s: &mut Session) -> Vec<u64> {
 fn keep_hold(s: &mut Session) -> Vec<u64> {
     drop_left_done(s);
     let Some(own) = &mut s.recovery.own else { return vec![] };
-    if own.beats || own.hold.as_deref().map_or(!own.store.in_folder(), |h| own.store.still_held(&own.area, h)) {
+    if own.beats || own.hold.as_deref().map_or(own.store.folder().is_none(), |h| own.store.still_held(&own.area, h)) {
         return vec![];
     }
     let (store, area) = (own.store.clone(), own.area.clone());
@@ -1064,7 +1064,7 @@ fn holding<T>(
 
 /// [`holding`] for an area that is not this session's.
 fn holding_left<T>(store: &dyn RecoveryStore, file: &str, work: impl FnOnce() -> std::result::Result<T, String>) -> std::result::Result<T, String> {
-    if !store.in_folder() {
+    if store.folder().is_none() {
         return work();
     }
     let (area, _) = file.split_once('/').ok_or("not a recovery copy name")?;
@@ -1136,7 +1136,7 @@ pub fn claim(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<String> 
     } else if let Some(own) = &s.recovery.own {
         // A new recovery folder is not a request to discard copies in the old one. Leave them
         // recoverable even if a write to the new location fails; the next copy starts there.
-        if own.store.in_folder() {
+        if own.store.folder().is_some() {
             let old = own.store.location();
             s.recovery.left.retain(|_, (store, _)| store.location() != old);
             leave(s);
@@ -1234,7 +1234,7 @@ fn clear_own_area(store: &dyn RecoveryStore, area: &str, hold: Option<SharedHold
 /// Desktop ownership is positive evidence from the marker plus a current exclusive hold. Other
 /// stores are already scoped to recovery and keep their heartbeat/announcement contract.
 fn require_mutable(store: &dyn RecoveryStore, area: &str, hold: Option<&(dyn std::any::Any + Send + Sync)>) -> std::result::Result<(), String> {
-    if store.made(area) && (!store.in_folder() || hold.is_some_and(|h| store.surely_held(area, h))) {
+    if store.made(area) && (store.folder().is_none() || hold.is_some_and(|h| store.surely_held(area, h))) {
         Ok(())
     } else {
         Err(format!("`{area}` is not an owned and held recovery area"))
@@ -1547,11 +1547,10 @@ fn shown_path(path: Option<String>) -> Option<String> {
 /// Where `store` keeps its copies, as a reply names it: a recovery folder outside the automation
 /// read roots is `null`.
 fn shown_location(store: &dyn RecoveryStore) -> Value {
-    let location = store.location();
-    if store.in_folder() && crate::file_access::check_read(&location).is_err() {
+    if store.folder().is_some_and(|folder| crate::file_access::check_read(folder).is_err()) {
         return Value::Null;
     }
-    json!(location)
+    json!(store.location())
 }
 
 fn read_meta(store: &dyn RecoveryStore, file: &str) -> Meta {
@@ -1686,7 +1685,7 @@ impl RecoveryJob {
         }
         // If a valid write finished just before the folder changed, don't delete that old-root
         // copy when the completion arrives. The live document will be copied to the new root.
-        if self.store.in_folder() && store(s).is_none_or(|now| now.location() != self.store.location()) {
+        if self.store.folder().is_some() && store(s).is_none_or(|now| now.location() != self.store.location()) {
             return;
         }
         let snapshot = self.save.snapshot().clone();
@@ -2114,7 +2113,7 @@ fn keeper(s: &Session, store: &dyn RecoveryStore, area: &str, held: &[&str]) -> 
             for k in areas.iter().filter(|k| k.as_str() != area && !held.contains(&k.as_str())) {
                 match store.list_area(k) {
                     Ok(entries) => names.extend(entries),
-                    Err(_) if store.in_folder() && matches!(store.lock(k), Ok(Lock::Held(_))) => {}
+                    Err(_) if store.folder().is_some() && matches!(store.lock(k), Ok(Lock::Held(_))) => {}
                     Err(_) => return Some(Owner::Running),
                 }
             }
@@ -2389,7 +2388,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     // A frame whose first paragraph continues from the frame before draws it without the
     // paragraph's first-line indent and list marker.
     super::threads::mark_continued(&mut doc);
-    if store.in_folder() && missing_details {
+    if store.folder().is_some() && missing_details {
         warnings.push(
             "The recovery details were missing or unreadable. Images kept separately may be missing; the original draft was left in place.".into(),
         );
@@ -2397,7 +2396,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     // The images, from the entries of the copy's area.
     let mut copy_only = require_mutable(store.as_ref(), from, hold.first().map(|h| h.as_ref())).is_err()
         || !owns_copy(store.as_ref(), file)
-        || (store.in_folder() && missing_details);
+        || (store.folder().is_some() && missing_details);
     let mut blobs: BTreeMap<String, Arc<Vec<u8>>> = BTreeMap::new();
     for (key, r) in &meta.images {
         vectorcraft_doc::cancel::check()?;
@@ -2421,7 +2420,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
                 doc.images.insert(key.clone(), blob);
             }
             Err(e) => {
-                copy_only |= store.in_folder();
+                copy_only |= store.folder().is_some();
                 warnings.push(format!("the image “{key}” of the recovered document couldn't be read: {e}"));
             }
         }

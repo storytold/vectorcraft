@@ -114,6 +114,29 @@ fn a_fonts_folder_whose_name_is_not_text_is_made() {
     assert_eq!(std::fs::read(fonts.join("a.otf")).unwrap(), b"font");
 }
 
+/// With read roots, a path inside them is shown whole, also when a name in it is not valid Unicode, and a path
+/// outside them is shown as its file name.
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn a_path_inside_the_read_roots_is_shown_whole() {
+    use std::ffi::OsString;
+    let (_dir, root) = folder("shown");
+    let (inside, outside) = (root.join("in"), root.join("out"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    #[cfg(unix)]
+    let not_text: OsString = std::os::unix::ffi::OsStringExt::from_vec(b"Fonts-\xff".to_vec());
+    #[cfg(windows)]
+    let not_text: OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
+    let roots = crate::file_access::AutomationRoots::new(&[inside.as_path()], &[]).unwrap();
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    for name in [OsString::from("Fonts"), not_text] {
+        let paths = [inside.join(&name), outside.join(&name)];
+        let shown = crate::file_access::confine(roots.as_ref(), || paths.each_ref().map(|path| fontfiles::shown(path)));
+        assert_eq!(shown, [text(&paths[0]), text(Path::new(&name))]);
+    }
+}
+
 /// A copy asks the write guard for its own path, as each other write does.
 #[test]
 fn a_write_guard_keeps_a_font_out_of_the_folder() {

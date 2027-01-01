@@ -8,10 +8,10 @@
 //! through the locals that hold it, or from a function or a closure of the file whose body is one
 //! expression. It also reports a `format!` with the text of a path among its values.
 //!
-//! It does not find text that comes from a field, a parameter, an `if`, a `match`, another file or a method
-//! that is passed as a value (`map(Path::to_string_lossy)`). The checks take every `AsRef<Path>`, which the
-//! `Cow<str>` of `to_string_lossy` is not, so a call with that value does not compile. The rule is for the
-//! texts that do.
+//! It does not find text that comes from a field, a parameter, an `if`, a `match`, another file, a method
+//! that returns it (`store.location()`) or a method that is passed as a value (`map(Path::to_string_lossy)`).
+//! The checks take every `AsRef<Path>`, which the `Cow<str>` of `to_string_lossy` is not, so a call with that
+//! value does not compile. The rule is for the texts that do.
 
 use super::flow::{Callable, KEYWORDS, Source, Span, arguments, bare, callables, called, source, value_of, whole_call};
 use super::loops::shipped;

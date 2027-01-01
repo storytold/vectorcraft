@@ -1047,7 +1047,7 @@ pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let applied = profile.is_some();
     let (mut d, links_from, warnings) = match profile {
-        Some(p) => (settings.document_from_profile(p.doc), Some(p.file), p.warnings),
+        Some(p) => (settings.document_from_profile(p.doc), p.file, p.warnings),
         None => (settings.document(), None, vec![]),
     };
     d.grid = s.prefs.grid();
@@ -1171,8 +1171,9 @@ const PROFILE_DENIED: &str = "the request may not read the New Document profiles
 /// A profile's file as [`Session::read_profile`] read it.
 struct ReadProfile {
     doc: Document,
-    /// The file's path, which its links' relative paths name places from.
-    file: String,
+    /// The file's path, which its links' relative paths name places from. `None` when the path is not
+    /// valid Unicode: the text made from it names another file.
+    file: Option<String>,
     /// A warning for each color profile the file carries that can't be used.
     warnings: Vec<String>,
 }
@@ -1251,15 +1252,16 @@ impl Session {
         self.profile_path(name).map_or(ProfileFile::None, |p| profile_file(&p))
     }
 
-    /// Profile `name`'s document, its file's path and a warning for each color profile the file
-    /// carries that can't be used: `None` when it has no file (the shipped profile, the defaults),
-    /// the reason when the request being served may not read it, or its file is a link or a folder,
-    /// can't be read, is larger than [`MAX_PROFILE_BYTES`] or isn't a native document VectorCraft
-    /// reads. Its linked files are read with its own color settings, which a new document made from it
-    /// has too, or with those of the document in front when what is read goes `into_front`.
+    /// Profile `name`'s document, its file's path ([`ReadProfile::file`]) and a warning for each
+    /// color profile the file carries that can't be used: `None` when it has no file (the shipped
+    /// profile, the defaults), the reason when the request being served may not read it, or its file
+    /// is a link or a folder, can't be read, is larger than [`MAX_PROFILE_BYTES`] or isn't a native
+    /// document VectorCraft reads. Its linked files are read with its own color settings, which a new
+    /// document made from it has too, or with those of the document in front when what is read goes
+    /// `into_front`.
     fn read_profile(&self, name: &str, into_front: bool) -> Result<Option<ReadProfile>> {
         let Some(path) = self.profile_path(name) else { return Ok(None) };
-        let file = path.to_string_lossy().to_string();
+        let file = path.to_str().map(str::to_owned);
         // Checked before the file is looked for, so a request that may not read the folder learns
         // nothing of its files, nor where the folder is.
         // A script's gate does not apply to reads of the app's own folder; the automation roots in
@@ -1288,7 +1290,7 @@ impl Session {
         // a document reads them. They are part of the profile, so a script's gate does not apply to
         // them either; the automation roots in force still do.
         let links = crate::file_access::app_folder_read(|| {
-            let base = super::links::LinkBase::file(Some(&file));
+            let base = super::links::LinkBase::file(file.as_deref());
             if into_front {
                 super::links::resolve(&mut doc, base, false, false)
             } else {

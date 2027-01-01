@@ -26,7 +26,7 @@
 #[cfg(unix)]
 use std::cell::Cell;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(all(unix, not(target_os = "macos")))]
 use craft::platform::clipboard::TryLaterReadWithText;
@@ -34,6 +34,8 @@ use craft::platform::clipboard::{
     ClipboardBackend, ClipboardError, ClipboardImage, Flavor, LaterRead, ProcessWide, SystemClipboard, TryLaterRead, URI_LIST,
 };
 use vectorcraft_engine::cmd::clipboard::{BITMAP, COPIES, FILE_HEAD, Flavour, PNG, TEXT, file_flavour};
+use vectorcraft_engine::file_access::{check_read, check_read_opened};
+use vectorcraft_ui_egui::OpenedFile;
 use vectorcraft_ui_egui::sysclip::{CLIPBOARD_LIMITS, FORMATS_ONLY};
 #[cfg(unix)]
 use vectorcraft_ui_egui::sysclip::{CaptureOffer, OfferState};
@@ -397,16 +399,9 @@ fn copied_file_within(paths: Vec<PathBuf>, mimes: &[&str], limit: usize) -> Opti
             _ => path,
         };
         // A paste sent by automation reads only what its roots allow.
-        match path.to_str() {
-            Some(p) => {
-                if vectorcraft_engine::file_access::check_read(p).is_err() {
-                    log::debug!("clipboard: reading a copied file failed: refused by the file access rules");
-                    return None;
-                }
-            }
-            // A lossy name would check another file than the one opened.
-            None if vectorcraft_engine::file_access::current().is_none() => {}
-            None => return None,
+        if check_read(&path).is_err() {
+            log::debug!("clipboard: looking up a copied file failed: refused by the file access rules");
+            return None;
         }
         // A device or pipe may never end: only a regular file is read whole.
         match std::fs::metadata(&path) {
@@ -417,33 +412,42 @@ fn copied_file_within(paths: Vec<PathBuf>, mimes: &[&str], limit: usize) -> Opti
                 return None;
             }
         }
-        let mut file = match std::fs::File::open(&path) {
-            Ok(file) => file,
+        match std::fs::File::open(&path) {
+            Ok(file) => read_copied_file(file, &path, mimes, limit),
             Err(e) => {
                 log::debug!("clipboard: opening a copied file failed: {:?}", e.kind());
-                return None;
+                None
             }
-        };
-        // The file opened may not be the one looked at: its size is checked before any read.
-        let meta = match file.metadata() {
-            Ok(meta) => meta,
-            Err(e) => {
-                log::debug!("clipboard: reading a copied file's size failed: {:?}", e.kind());
-                return None;
-            }
-        };
-        if !meta.is_file() || meta.len() > limit as u64 {
-            return None;
         }
-        let mut head = Vec::with_capacity(FILE_HEAD);
-        if let Err(e) = (&mut file).take(FILE_HEAD as u64).read_to_end(&mut head) {
-            log::debug!("clipboard: reading a copied file failed: {:?}", e.kind());
-            return None;
-        }
-        let mime = file_flavour(&path.to_string_lossy(), &head, mimes)?;
-        let data = read_rest(file, head, limit)?;
-        (!data.is_empty()).then_some(Flavour { mime, data })
     })
+}
+
+/// [`copied_file_within`] for one file, opened by `path`. The file opened may not be the one looked at: its
+/// kind and size, and whether a paste sent by automation may read it, are checked before any read.
+fn read_copied_file(file: std::fs::File, path: &Path, mimes: &[&str], limit: usize) -> Option<Flavour> {
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(e) => {
+            log::debug!("clipboard: reading a copied file's size failed: {:?}", e.kind());
+            return None;
+        }
+    };
+    if !meta.is_file() || meta.len() > limit as u64 {
+        return None;
+    }
+    let mut opened = OpenedFile::new(file, path);
+    if check_read_opened(opened.real.as_deref()).is_err() {
+        log::debug!("clipboard: reading a copied file failed: refused by the file access rules");
+        return None;
+    }
+    let mut head = Vec::with_capacity(FILE_HEAD);
+    if let Err(e) = (&mut opened.reader).take(FILE_HEAD as u64).read_to_end(&mut head) {
+        log::debug!("clipboard: reading a copied file failed: {:?}", e.kind());
+        return None;
+    }
+    let mime = file_flavour(&path.to_string_lossy(), &head, mimes)?;
+    let data = read_rest(opened.reader, head, limit)?;
+    (!data.is_empty()).then_some(Flavour { mime, data })
 }
 
 /// `data` (the first bytes read of `file`) followed by the rest of `file`, or `None` when they come
@@ -985,6 +989,57 @@ mod tests {
         std::fs::write(&red, png(2, 2)).unwrap();
         let with_cr = PathBuf::from(format!("{}\r", red.display()));
         assert_eq!(copied_file(vec![with_cr], &PASTE_ORDER).map(|f| f.mime), Some(PNG));
+    }
+
+    /// A copied file whose name is not valid Unicode pastes by the same rule as any other: with read roots, when it
+    /// is inside them.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_copied_file_whose_name_is_not_unicode_pastes_inside_the_read_roots() {
+        use vectorcraft_engine::file_access::{AutomationRoots, confine};
+        #[cfg(unix)]
+        let mut name: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]);
+        #[cfg(windows)]
+        let mut name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
+        name.push(".png");
+        let (inside, outside) = (dir("name-inside"), dir("name-outside"));
+        let paths = [&inside, &outside].map(|folder| folder.path().join(&name));
+        for path in &paths {
+            match std::fs::write(path, png(3, 2)) {
+                Ok(()) => {}
+                // APFS refuses a name that isn't valid UTF-8 with EILSEQ (92 on macOS).
+                Err(e) if cfg!(target_os = "macos") && e.raw_os_error() == Some(92) => {
+                    eprintln!("skipped: no file with such a name can be made here: {e}");
+                    return;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        let roots = AutomationRoots::new(&[inside.path()], &[]).unwrap();
+        let pastes = || paths.each_ref().map(|path| copied_file(vec![path.clone()], &PASTE_ORDER).map(|f| f.mime));
+        assert_eq!(confine(roots.as_ref(), pastes), [Some(PNG), None]);
+        assert_eq!(pastes(), [Some(PNG); 2]);
+    }
+
+    /// When another file is opened by the path of a copied file, the paste reads it only where that other file may
+    /// be read.
+    #[test]
+    fn a_copied_file_is_checked_again_once_it_is_open() {
+        use vectorcraft_engine::file_access::{AutomationRoots, confine};
+        let (inside, outside) = (dir("opened-inside"), dir("opened-outside"));
+        let [copied, other] = [&inside, &outside].map(|folder| folder.path().join("red.png"));
+        for path in [&copied, &other] {
+            std::fs::write(path, png(3, 2)).unwrap();
+        }
+        let roots = AutomationRoots::new(&[inside.path()], &[]).unwrap();
+        let pastes = || {
+            [&copied, &other].map(|opened| {
+                let file = std::fs::File::open(opened).unwrap();
+                read_copied_file(file, &copied, &PASTE_ORDER, MAX_BYTES).map(|f| f.mime)
+            })
+        };
+        assert_eq!(confine(roots.as_ref(), pastes), [Some(PNG), None]);
+        assert_eq!(pastes(), [Some(PNG); 2]);
     }
 
     /// A copied file of more than 64 MiB is skipped before it is read, and the next one pastes.
