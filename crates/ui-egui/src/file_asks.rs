@@ -303,7 +303,8 @@ fn start(
 
 /// Ask whether to replace the file `path`, which the save dialog did not ask about: it answered
 /// `answered`, which the question names when it is another path, or the file was not there yet when it
-/// closed. `then` runs when the user proceeds.
+/// closed. `then` runs when the user proceeds, and may replace the version there then
+/// ([`crate::io::own_file::approving`]).
 /// Returns `{pending: "replaceFile"}`.
 pub(crate) fn ask_replace(
     app: &mut VectorcraftApp,
@@ -318,11 +319,12 @@ pub(crate) fn ask_replace(
     let prompt = StandardPrompt::replace_file(name(path), answered).instance(("vectorcraft.replaceFile", app.file_asks.next_question));
     let dialog = dialogs.with(|host| host.open(prompt));
     let (scope, automated) = (ScopeHandle::capture(), app.automation_asked());
+    let asked = path.to_string();
     app.file_asks.replacing.push(Replacing {
         dialog,
         scope,
         automated,
-        then: Box::new(then),
+        then: Box::new(move |app| crate::io::own_file::approving(app, &asked, then)),
         #[cfg(not(target_arch = "wasm32"))]
         save_doc: None,
         follow: None,
@@ -620,7 +622,8 @@ fn run_replace_answer(app: &mut VectorcraftApp, answered: Option<(DialogResult<P
         let all: Vec<String> = r.files.iter().chain(&r.allowed).cloned().collect();
         crate::io::save::allow_replacing(app, &all);
         crate::io::own_file::note_approved(app, &r.files);
-        let ReplaceFiles { scope, automated, then, .. } = r;
+        let ReplaceFiles { scope, automated, picked, then, .. } = r;
+        let then = |app: &mut VectorcraftApp| picked.run(app, then);
         let result = as_answered(app, scope, automated, |app| match question {
             Some(question) => run_answered(app, question, false, then),
             None => then(app),

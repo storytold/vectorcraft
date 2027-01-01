@@ -19,10 +19,34 @@ pub(super) struct OwnTarget {
     /// The version there at the OK of the question about replacing the file ([`note_approved`]). That one
     /// may be replaced, a later one not.
     approved: Option<OwnFile>,
+    /// What a save panel's answer allows the write to replace.
+    picked: PickedOwn,
 }
 
 /// A path that led to a document's own file, and the version the document knows of that file.
 pub(super) type Reached = (String, OwnFile);
+
+/// The path that a person agreed to replace in a save panel, or in the question about its answer, when it led to the own
+/// file of an open document, with the version there then ([`approving`]). The write that goes on with the answer may
+/// replace that version at that path, a later one not. It keeps this while it asks something else.
+#[derive(Clone, Default)]
+pub(crate) struct PickedOwn(Vec<Reached>);
+
+impl PickedOwn {
+    /// What the write that starts now may replace so.
+    pub(crate) fn of(app: &VectorcraftApp) -> Self {
+        app.saves.picked_own.clone()
+    }
+
+    /// Runs `write`, which goes on with the answer.
+    pub(crate) fn run<R>(self, app: &mut VectorcraftApp, write: impl FnOnce(&mut VectorcraftApp) -> R) -> R {
+        let before = std::mem::replace(&mut app.saves.picked_own, self);
+        // A panic caught further up still takes the permission back.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(app)));
+        app.saves.picked_own = before;
+        r.unwrap_or_else(|e| std::panic::resume_unwind(e))
+    }
+}
 
 impl OwnTarget {
     /// A target that compares `file`, as for a write that automation asked for.
@@ -40,7 +64,8 @@ impl OwnTarget {
         let replaces = |file: &OwnFile| app.saves.replace_files_ok.iter().any(|path| file.is_at(path));
         let version = |file: OwnFile| app.saves.approved_own.iter().find(|approved| approved.path() == file.path()).cloned();
         let approved = file.get().filter(replaces).and_then(version);
-        Self { file, began: FileMoment::now(), unasked: !answered && app.automation_asked(), reached: Vec::new(), approved }
+        let unasked = !answered && app.automation_asked();
+        Self { file, began: FileMoment::now(), unasked, reached: Vec::new(), approved, picked: PickedOwn::of(app) }
     }
 
     /// A moment before the write starts, for what records the version it left ([`OwnFileCell::set`]).
@@ -84,11 +109,11 @@ impl OwnTarget {
         let mut target = self.clone();
         if let Some(file) = self.file.get().filter(|_| self.unasked) {
             let links = file.links_beside(paths);
-            if !links.is_empty() {
-                let file = self.known(file);
-                target.reached.retain(|(reached, _)| !links.contains(reached));
-                target.reached.extend(links.into_iter().map(|link| (link, file.clone())));
-            }
+            target.reached.retain(|(reached, _)| !links.contains(reached));
+            target.reached.extend(links.into_iter().map(|link| {
+                let known = self.known(file.clone(), &link);
+                (link, known)
+            }));
         }
         target
     }
@@ -97,7 +122,7 @@ impl OwnTarget {
     /// that led to the file.
     pub(super) fn for_file(&self, path: &str) -> Self {
         let reached = self.compared_at(path).map(|file| (path.to_string(), file)).into_iter().collect();
-        Self { file: self.file.clone(), began: self.began, unasked: self.unasked, reached, approved: self.approved.clone() }
+        Self { reached, ..self.clone() }
     }
 
     fn file_at(&self, path: &str) -> Option<OwnFile> {
@@ -106,14 +131,16 @@ impl OwnTarget {
 
     /// The version that the document's file is compared with when `path` leads to it ([`Self::known`]).
     fn known_at(&self, path: &str) -> Option<OwnFile> {
-        self.file_at(path).map(|file| self.known(file))
+        self.file_at(path).map(|file| self.known(file, path))
     }
 
-    /// The version that the document's file `file` is compared with: the approved one once the file is another
-    /// than the app knows.
-    fn known(&self, file: OwnFile) -> OwnFile {
-        let approved = self.approved.as_ref().filter(|approved| approved.path() == file.path() && file.changed());
-        approved.cloned().unwrap_or(file)
+    /// The version that the document's file `file`, to which `path` leads, is compared with: the approved one once the
+    /// file is another than the app knows.
+    fn known(&self, file: OwnFile, path: &str) -> OwnFile {
+        let picked = self.picked.0.iter().filter(|(picked, _)| picked == path).map(|(_, version)| version);
+        // The OK of a question is later than the answer of the save panel.
+        let approved = self.approved.iter().chain(picked).find(|approved| approved.path() == file.path());
+        approved.filter(|_| file.changed()).cloned().unwrap_or(file)
     }
 
     /// The place in `reached` of the path that names the entry at `path`, also with another spelling: the folder
@@ -266,6 +293,19 @@ pub(crate) fn note_approved(app: &mut VectorcraftApp, files: &[String]) {
         app.saves.approved_own.retain(|approved| approved.path() != own.path());
         app.saves.approved_own.extend(OwnFile::now_with_contents(own.path()));
     }
+}
+
+/// Runs `write`, which goes on once a person agreed to replace the file at `path`: the save panel asked about it, or a
+/// question did. When `path` leads to the own file of an open document, automation's write to it may replace the version
+/// there now, also one that another program wrote, and no later one ([`PickedOwn`]).
+pub(crate) fn approving<R>(app: &mut VectorcraftApp, path: &str, write: impl FnOnce(&mut VectorcraftApp) -> R) -> R {
+    let mut picked = PickedOwn::default();
+    // A write that a person asked for compares nothing.
+    if app.automation_asked() {
+        let own = app.session.documents().iter().filter_map(|st| st.own_file_at(path));
+        picked.0.extend(own.filter_map(|own| Some((path.to_string(), OwnFile::now_with_contents(own.path())?))));
+    }
+    picked.run(app, write)
 }
 
 /// Whether an export to `path` can write `file`: the one at `path` or, when it writes `several` files, one beside
@@ -577,7 +617,9 @@ mod tests {
             app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
             app.run("document.save", json!({"path": path})).unwrap();
             rectangle(&mut app);
-            let saving = crate::file_asks::as_automated(&mut app, automated, |app| app.run("file.saveAs", json!({"path": path}))).unwrap();
+            // With options no dialog asks for them.
+            let params = json!({"path": path, "options": {}});
+            let saving = crate::file_asks::as_automated(&mut app, automated, |app| app.run("file.saveAs", params)).unwrap();
             assert_eq!(saving["background"], true, "{about}");
             vectorcraft_testkit::wait_until("the writer of the save", || held.load(Ordering::SeqCst));
             if writes_first {

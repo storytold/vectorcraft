@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use crate::VectorcraftApp;
+use crate::io::own_file::PickedOwn;
 use crate::io::save::{SaveQuestion, drop_asked, run_answered};
 
 /// The key of a confirmation, and what the reply of a command that opened one says is pending.
@@ -65,6 +66,8 @@ pub(crate) struct Asked {
     scope: ScopeHandle,
     /// Automation asked ([`VectorcraftApp::automation_asked`]): the command runs as automation.
     automated: bool,
+    /// What a save panel's answer allows the save or export that asked to replace: the command keeps it.
+    picked: PickedOwn,
 }
 
 struct DocumentOwner {
@@ -172,6 +175,8 @@ pub(crate) struct ReplaceFiles {
     pub(crate) scope: ScopeHandle,
     /// Automation asked ([`VectorcraftApp::automation_asked`]): the command runs again as automation.
     pub(crate) automated: bool,
+    /// What a save panel's answer allows the save or export to replace: the command that runs again keeps it.
+    pub(crate) picked: PickedOwn,
 }
 
 /// Ask `message` (with an optional `detail` line), both in the UI language; OK runs `command`
@@ -239,7 +244,8 @@ fn ask_with(
     if !detail.is_empty() {
         prompt = prompt.paragraph(detail.to_string());
     }
-    let asked = Asked { command, params, then, document, scope: ScopeHandle::capture(), automated: app.automation_asked() };
+    let (scope, automated, picked) = (ScopeHandle::capture(), app.automation_asked(), PickedOwn::of(app));
+    let asked = Asked { command, params, then, document, scope, automated, picked };
     let prompt = prompt.button(PromptChoice::Proceed, yes.to_string()).button(PromptChoice::Cancel, tl!("Cancel"));
     open_question_on(app, &dialogs, Question { prompt: QuestionPrompt::Ok(Box::new(prompt)), asked: Some(asked) });
 }
@@ -270,6 +276,7 @@ pub(crate) fn ask_revert(app: &mut VectorcraftApp, message: &str, detail: &str) 
         document: Some(DocumentOwner { uid, reverts: None }),
         scope: ScopeHandle::capture(),
         automated: app.automation_asked(),
+        picked: PickedOwn::default(),
     };
     open_question_on(app, &dialogs, Question { prompt: QuestionPrompt::Revert(Box::new(dialog)), asked: Some(asked) });
 }
@@ -359,6 +366,7 @@ pub(crate) fn ask_replace_files_noting(app: &mut VectorcraftApp, doc: u64, files
             then,
             scope: ScopeHandle::capture(),
             automated: app.automation_asked(),
+            picked: PickedOwn::of(app),
         });
     // Asked when a Background Save or Export ends: a dialog open then stays, and this waits its turn
     // (however many messages wait: the save or export needs the answer).
@@ -423,7 +431,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
         return;
     };
     if let Some(DialogResult::Ok(Some(asked))) = dialogs.with(|host| host.take::<Question>()) {
-        let Asked { command, params, then, document, scope, automated } = asked;
+        let Asked { command, params, then, document, scope, automated, picked } = asked;
         let refusal = document.and_then(|owner| match app.session.active() {
             Some(st) if st.uid == owner.uid => {
                 owner.reverts.filter(|reverts| *reverts != st.reverts).map(|_| tl!("The document was reverted. Reopen this dialog to continue."))
@@ -434,11 +442,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
             app.status(reason);
         } else if let Err(e) = crate::file_asks::as_answered(app, scope, automated, |app| {
             // What follows a save that asked waits for the save that OK runs.
-            run_answered(app, SaveQuestion::Losing, false, |app| match then {
-                Some(then) => then(app),
-                // The question about modified links: their files are read off the UI thread.
-                None if command == "links.update" => crate::panels::links::update_from_menu(app, params).map(|()| Value::Null),
-                None => app.run(&command, params),
+            run_answered(app, SaveQuestion::Losing, false, |app| {
+                picked.run(app, |app| match then {
+                    Some(then) => then(app),
+                    // The question about modified links: their files are read off the UI thread.
+                    None if command == "links.update" => crate::panels::links::update_from_menu(app, params).map(|()| Value::Null),
+                    None => app.run(&command, params),
+                })
             })
         }) {
             app.status(e);

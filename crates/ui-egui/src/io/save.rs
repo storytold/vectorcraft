@@ -24,7 +24,7 @@ use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::export::{file_url, open_in_app_for_person};
 use super::open::{HOST_FILE_NAME_LIMIT, cleaned_host_file_name, host_file_name, host_name_taken, note_recent, other_host_names};
-use super::own_file::OwnTarget;
+use super::own_file::{OwnTarget, PickedOwn, approving};
 use super::{
     EngineError, Format, Progress, SAVE_FORMATS, SaveMode, SavePlan, SavedView, Services, TEMPLATE_FORMATS, Value, VectorcraftApp, Writer,
     background, dialogs, fileio, json, progress, svg_options,
@@ -330,6 +330,8 @@ pub(crate) struct Saves {
     replace_losing_ok: LosingOk,
     /// The original snapshot for the export command a confirmation runs again.
     pub(super) export_retry: Option<WriteSnapshot>,
+    /// What a save panel's answer allows the write that goes on with it to replace, while that write starts.
+    pub(super) picked_own: PickedOwn,
     #[cfg(not(target_arch = "wasm32"))]
     done: HashMap<u64, SaveDone>,
     /// What goes on once each document's save has compared the file, asked about it or picked one ([`follow`]).
@@ -374,6 +376,7 @@ impl Saves {
             replace_asked: false,
             replace_losing_ok: LosingOk::default(),
             export_retry: None,
+            picked_own: PickedOwn::default(),
             #[cfg(not(target_arch = "wasm32"))]
             done: HashMap::new(),
             follows: HashMap::new(),
@@ -1059,14 +1062,15 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     a == b || name(a) == name(b) && matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
-/// What the OK of a replace question allows the save or export it runs again, kept while that one
-/// waits in the background queue.
+/// What the OK of a replace question or a save panel's answer allows the save or export it goes on with, kept
+/// while that one waits in the background queue.
 #[derive(Default)]
 pub(crate) struct Allowance {
     files: Vec<String>,
     finished: Vec<(String, Version)>,
     losing: LosingOk,
     retry: Option<WriteSnapshot>,
+    picked: PickedOwn,
     free: fileio::NewNames,
 }
 
@@ -1096,6 +1100,7 @@ pub(crate) fn take_allowance(app: &mut VectorcraftApp) -> Allowance {
         finished: std::mem::take(&mut app.saves.finished_before),
         losing: std::mem::take(&mut app.saves.replace_losing_ok),
         retry: app.saves.export_retry.take(),
+        picked: std::mem::take(&mut app.saves.picked_own),
         free: std::mem::take(&mut app.saves.free_names),
     }
 }
@@ -1108,6 +1113,7 @@ pub(crate) fn give_allowance(app: &mut VectorcraftApp, allowance: Allowance) {
     app.saves.finished_before = allowance.finished;
     app.saves.replace_losing_ok = allowance.losing;
     app.saves.export_retry = allowance.retry;
+    app.saves.picked_own = allowance.picked;
 }
 
 /// The names that the save or export to `path`, which starts now, writes only while no file is there:
@@ -2199,9 +2205,11 @@ pub(crate) fn replaces_found(
         fileio::expect_new(path);
         app.file_asks.picked_free.push(path.to_string());
     }
-    let asked = path == picked && (portal || !app.file_asks.unasked());
-    if !there || asked {
+    if !there {
         return then(app, path.to_string());
+    }
+    if path == picked && (portal || !app.file_asks.unasked()) {
+        return approving(app, path, |app| then(app, path.to_string()));
     }
     let path = path.to_string();
     Ok(file_asks::ask_replace(app, &path.clone(), picked, move |app| then(app, path)))
@@ -2903,8 +2911,9 @@ pub(super) fn checks_replaced(app: &mut VectorcraftApp) -> (Option<crate::Exists
 /// written already, if any: the question says that there are some, and OK replaces them too while
 /// they are as they were written. `losing` says what replacing the source files among `files` loses
 /// ([`losing_files`]). `names` are the names it still writes only while no file is there.
-/// `asked` is the file-access scope and automation flag of the request that started the save or
-/// export, captured before it went to the background: `then` runs under them.
+/// `asked` is the file-access scope and automation flag of the request that started the save, and what
+/// its save panel's answer allows it to replace, captured before it went to the background: `then` runs
+/// under them.
 fn ask_to_replace_files(
     app: &mut VectorcraftApp,
     doc: u64,
@@ -2912,13 +2921,13 @@ fn ask_to_replace_files(
     (allowed, names): (&[String], fileio::NewNames),
     written: Vec<(String, Version)>,
     then: dialogs::confirm::Then,
-    asked: (ScopeHandle, bool),
+    asked: (ScopeHandle, bool, PickedOwn),
 ) -> Result<Value, String> {
     if let Err(e) = replacement_window(app) {
         note_picked(app, &names);
         return Err(e);
     }
-    let (scope, automated) = asked;
+    let (scope, automated, picked) = asked;
     let note = if written.is_empty() { "" } else { tl!("Some files have already been saved. Cancel skips only the remaining files.") };
     let note = joined_notes(note, losing);
     let allowed: Vec<String> = allowed.iter().filter(|f| !written.iter().any(|(w, _)| w == *f)).cloned().collect();
@@ -2929,7 +2938,9 @@ fn ask_to_replace_files(
         })
     });
     scope.run(|| {
-        file_asks::as_automated(app, automated, |app| dialogs::confirm::ask_replace_files_noting(app, doc, files, &allowed, &note, then));
+        file_asks::as_automated(app, automated, |app| {
+            picked.run(app, |app| dialogs::confirm::ask_replace_files_noting(app, doc, files, &allowed, &note, then));
+        });
     });
     Ok(json!({ "pending": dialogs::confirm::REPLACE_FILES }))
 }
@@ -3023,6 +3034,8 @@ pub(crate) struct ReplaceAsk {
     scope: ScopeHandle,
     /// Automation started the export.
     automated: bool,
+    /// What its save panel's answer allows it to replace.
+    picked: PickedOwn,
     /// The file the document was read from, whose question says what replacing it loses.
     losing: Losing,
 }
@@ -3199,7 +3212,7 @@ impl ReplaceAsk {
         let check = (exists.is_some() || losing.source.is_some())
             .then(|| -> fileio::ReplaceCheck { Arc::new(move |p: &str| asks.asks(exists.as_ref(), &path, &known, p)) });
         let rules = ReplaceRules { check, allowed, creates, drawing: losing.drawing.clone() };
-        Self { rules, doc, scope: ScopeHandle::capture(), automated: app.automation_asked(), losing }
+        Self { rules, doc, scope: ScopeHandle::capture(), automated: app.automation_asked(), picked: PickedOwn::of(app), losing }
     }
 
     /// Which files the export may write without asking, for a writer on another thread.
@@ -3236,7 +3249,7 @@ impl ReplaceAsk {
     /// is lost when one of `files` is the file the document was read from.
     pub(crate) fn ask_noting(self, app: &mut VectorcraftApp, files: &[String], note: &str, again: dialogs::confirm::Then) -> Result<Value, String> {
         replacement_window(app)?;
-        let Self { rules: ReplaceRules { allowed, .. }, doc, scope, automated, losing } = self;
+        let Self { rules: ReplaceRules { allowed, .. }, doc, scope, automated, picked, losing } = self;
         let (losing_note, again) = losing.asking(files, again);
         let note = joined_notes(note, &losing_note);
         let (uid, reverts) = doc.unwrap_or_default();
@@ -3250,7 +3263,7 @@ impl ReplaceAsk {
         });
         scope.run(|| {
             file_asks::as_automated(app, automated, |app| {
-                dialogs::confirm::ask_replace_files_noting(app, uid, files, &allowed, &note, again);
+                picked.run(app, |app| dialogs::confirm::ask_replace_files_noting(app, uid, files, &allowed, &note, again));
             });
         });
         Ok(json!({ "pending": dialogs::confirm::REPLACE_FILES }))
@@ -3935,7 +3948,7 @@ fn write_claimed(
     // its question, tells the user.
     let told_in_reply = by_control && (app.file_asks.automated() || !app.dialog_work.after_reply());
     // Ask whether the save may replace files and resolve recent paths under the request's scope.
-    let asked_scope = ScopeHandle::capture();
+    let (asked_scope, picked_own) = (ScopeHandle::capture(), PickedOwn::of(app));
     // The watcher records the written file only when this scope may read it.
     #[cfg(not(target_arch = "wasm32"))]
     let finish_scope = asked_scope.clone();
@@ -4171,7 +4184,7 @@ fn write_claimed(
             let (losing, params) = losing_save(source_files.as_ref(), &files, params);
             let then = save_again(mode, params, retry, automatic, compared, reverts);
             let known = (allowed.as_slice(), names);
-            let mut asked = ask_to_replace_files(app, uid, (&files, &losing), known, written, then, (asked_scope, by_control))?;
+            let mut asked = ask_to_replace_files(app, uid, (&files, &losing), known, written, then, (asked_scope, by_control, picked_own))?;
             // `finish` takes in the version of the document's own file that was written.
             if let Some(path) = r.get("path") {
                 asked["path"] = path.clone();
