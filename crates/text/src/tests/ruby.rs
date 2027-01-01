@@ -253,6 +253,30 @@ fn ruby_moves_the_lines_after_it_down() {
     assert!(lay.lines[0].baseline > plain.lines[0].baseline + 2.0, "{} vs {}", lay.lines[0].baseline, plain.lines[0].baseline);
 }
 
+/// Ruby over the first line of area type starts at the top of the frame with First Baseline Ascent,
+/// by either measure, and the line's first baseline says how far that puts the line down.
+#[test]
+fn ruby_over_the_first_line_starts_at_the_frames_top() {
+    use vectorcraft_doc::FirstBaselineMeasure::{Font, Letters};
+    let frame = PathData::from_bezpath(&Rect::new(0.0, 0.0, 200.0, 200.0).to_path(0.1));
+    let laid = |ruby: bool, measure| {
+        let mut t = TextObject::point(Point::ZERO, "HO\nHO", style(20.0));
+        t.ruby = if ruby { vec![RubySpan::new(0, 2, "ho")] } else { vec![] };
+        t.set_measured_frame(frame.clone(), measure);
+        layout(db(), &t)
+    };
+    assert!(laid(false, Letters).lines[0].baseline < laid(false, Font).lines[0].baseline - 1.0, "the measures differ");
+    for measure in [Font, Letters] {
+        let (plain, lay) = (laid(false, measure), laid(true, measure));
+        let (first, second) = (&lay.lines[0], &lay.lines[1]);
+        assert!(ruby_ink(&lay).y0.abs() < 1e-6, "{measure:?}: {:?}", ruby_ink(&lay));
+        assert!(first.baseline > plain.lines[0].baseline + 2.0, "{measure:?}: {} {}", first.baseline, plain.lines[0].baseline);
+        assert!((first.baseline - first.first_baseline).abs() < 1e-9, "{measure:?}: {} {}", first.baseline, first.first_baseline);
+        let pitch = |l: &TextLayout| l.lines[1].baseline - l.lines[0].baseline;
+        assert!((pitch(&lay) - pitch(&plain)).abs() < 1e-9, "{measure:?}: {} {}", second.baseline, first.baseline);
+    }
+}
+
 fn plain_text_with(frame: TextKind) -> TextObject {
     let mut t = TextObject::point(Point::ZERO, "漢字", style(20.0));
     t.kind = frame;

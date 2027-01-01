@@ -137,8 +137,9 @@ fn auto_height_in_columns_matches_the_full_search() {
     assert_eq!((undo_len(&quick), undo_len(&full)), (start + edits, start + edits));
 }
 
-/// A line that starts with a letter smaller than the rest of it can sit higher or lower at the top
-/// of a column than `columns_hold` places it. When the columns do not hold the text at the upper
+/// With a first baseline measured by the font, a line that starts with a letter smaller than the rest
+/// of it can sit higher or lower at the top of a column than `columns_hold` places it. When the
+/// columns do not hold the text at the upper
 /// height the search ends on, or do hold it at the lower one, Auto Size lays the columns out at
 /// every step, and the frame gets the height the full search gives it. In 2 columns, lines in 6 pt
 /// alternate with lines that start with a 6 pt letter and go on in 30 pt, with auto leading and
@@ -159,7 +160,7 @@ fn auto_height_in_columns_matches_the_full_search_when_lines_start_small() {
             }
             s.execute("text.setRangeStyle", &json!({"id": id, "leading": leading})).unwrap();
             s.execute("select.set", &json!({"ids": [id]})).unwrap();
-            s.execute("text.areaOptions", &json!({"columns": 2, "gutter": 12})).unwrap();
+            s.execute("text.areaOptions", &json!({"columns": 2, "gutter": 12, "firstBaseline": "fontAscent"})).unwrap();
             (s, NodeId(id))
         };
         let ((mut quick, id), (mut full, _)) = (make(), make());

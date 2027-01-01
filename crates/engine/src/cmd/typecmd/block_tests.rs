@@ -366,7 +366,8 @@ fn point_type_with_gaps_indents_and_vertical_type_turns_into_block() {
     let before = line_start(&text(&s, id), 4);
     s.execute("type.dynamicText", &json!({"on": true})).unwrap();
     let t = text(&s, id);
-    let defaults = vectorcraft_doc::AreaOptions { word_gap: 150.0, ..Default::default() };
+    let first_baseline_measure = vectorcraft_doc::FirstBaselineMeasure::Letters;
+    let defaults = vectorcraft_doc::AreaOptions { first_baseline_measure, word_gap: 150.0, ..Default::default() };
     assert_eq!(t.area, defaults);
     assert_eq!(size_at(&t, 4), 12.0, "options from an earlier frame");
     assert!((line_start(&t, 4).x - before.x).abs() < 0.05, "{before:?} → {:?}", line_start(&t, 4));

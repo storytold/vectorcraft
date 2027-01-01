@@ -21,10 +21,13 @@
 //!   ([`CREATOR_VERSION`]); with patterns, `%%VectorCraftPatternRasterSpace: CanvasOrigin`
 //!   ([`PATTERN_RASTER_CANVAS`]); in an EPS, `%%VectorCraftTemplateLayers: Flagged`
 //!   ([`TEMPLATE_LAYERS_FLAGGED`]); with a text document, `%%VectorCraftLastLines: Direction`
-//!   ([`LAST_LINES_BY_DIRECTION`]), and with area type that came from a file whose lines are lower or
+//!   ([`LAST_LINES_BY_DIRECTION`]) and `%%VectorCraftFirstBaseline: Letters`
+//!   ([`BASELINES_BY_LETTERS`]); with area type that came from a file whose lines are lower or
 //!   higher than its options put them here, `%%VectorCraftLineShift:` ([`LINE_SHIFT`]) with the shift
-//!   and the frames that have it; with a Scribble, `%%VectorCraftScribbleAngles: Counterclockwise`
-//!   ([`SCRIBBLE_ANGLES`]).
+//!   and the frames that have it; with area type whose Ascent or Em Box Height is measured by the
+//!   font's metrics, `%%VectorCraftFontBaseline:` ([`FONT_BASELINE`]) with that First Baseline, its
+//!   minimum and the frames that have them; with a Scribble,
+//!   `%%VectorCraftScribbleAngles: Counterclockwise` ([`SCRIBBLE_ANGLES`]).
 //! - Setup: the gradients the art uses as `n Bn` and a definition of each (§3.5: `%AI5_BeginGradient:
 //!   (name)`, `(name) type stops Bd`, `[`, each stop on a `%_` line as `color style opacity 6 midpoint
 //!   rampPoint Bs`, `BD`, `%AI5_EndGradient`), those only the swatches use in a non-printing block
@@ -378,8 +381,8 @@ mod read_symbols;
 mod writer;
 mod zstd;
 pub(crate) use vectorcraft_eps_read::ai_editing::{
-    COMPACT_UNLINKED_MASK, CREATOR_TEXT, IMAGES_IN_PROFILE, LAST_LINES_BY_DIRECTION, LAYER_DIM_ALL_ART_KEY, LAYER_MASK_KEY, LINE_SHIFT,
-    PATTERN_RASTER_CANVAS, SCRIBBLE_ANGLES, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED,
+    BASELINES_BY_LETTERS, COMPACT_UNLINKED_MASK, CREATOR_TEXT, FONT_BASELINE, IMAGES_IN_PROFILE, LAST_LINES_BY_DIRECTION, LAYER_DIM_ALL_ART_KEY,
+    LAYER_MASK_KEY, LINE_SHIFT, PATTERN_RASTER_CANVAS, SCRIBBLE_ANGLES, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED,
 };
 pub(crate) use writer::walk_placed;
 
@@ -2068,8 +2071,8 @@ fn header(doc: &Document, o: &AiEditingOptions, w: &Writer, art: Rect, first: Re
         let _ = writeln!(s, "%{TEMPLATE_LAYERS_FLAGGED}");
     }
     if !w.texts.is_empty() {
-        let _ = writeln!(s, "%{LAST_LINES_BY_DIRECTION}");
-        s.push_str(&w.texts.line_shift_comments());
+        let _ = writeln!(s, "%{LAST_LINES_BY_DIRECTION}\n%{BASELINES_BY_LETTERS}");
+        s.push_str(&w.texts.frame_comments());
     }
     if w.scribbles {
         let _ = writeln!(s, "%{SCRIBBLE_ANGLES}");

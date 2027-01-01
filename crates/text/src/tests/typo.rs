@@ -1635,6 +1635,117 @@ fn inset_and_first_baseline_options() {
     assert!(cap.lines[0].baseline < base.lines[0].baseline && cap.lines[0].baseline > 5.0);
 }
 
+/// How far below the top of its frame `t`'s first line has its baseline, with `first_baseline`
+/// measured by `measure`.
+fn first_line_at(db: &FontDb, t: &TextObject, first_baseline: FirstBaseline, measure: FirstBaselineMeasure) -> f64 {
+    let mut t = t.clone();
+    (t.area.first_baseline, t.area.first_baseline_measure) = (first_baseline, measure);
+    layout(db, &t).lines[0].baseline
+}
+
+/// How high above its baseline the ink of `letter` reaches, set alone in `st`.
+fn ink_top(db: &FontDb, letter: &str, st: CharStyle) -> f64 {
+    let l = layout(db, &point(letter, st));
+    assert_eq!(l.glyphs.len(), 1, "{letter}");
+    -l.glyphs[0].outline.bounding_box().y0
+}
+
+/// First Baseline Ascent measured by the letters: the top of the letter d of the first line's font
+/// is at the top of the frame, whether or not the line has a d. The letter l and the font's ascent,
+/// which are higher in a font whose d is low, don't count. A font without a d has its ascent there,
+/// and measured by the font every font has.
+#[test]
+fn ascent_by_letters_starts_at_the_top_of_the_letter_d() {
+    use crate::test_fonts::remapped_source_sans;
+    const LOW_D: &str = "Lowdee Sans";
+    const NO_D: &str = "Deeless Sans";
+    let db = FontDb::with_font_dirs(vec![]);
+    let low = remapped_source_sans(LOW_D, "LowdeeSans-Regular", &[('d', 'x'), ('l', 'l'), ('H', 'H')]).unwrap();
+    let none = remapped_source_sans(NO_D, "DeelessSans-Regular", &[('l', 'l'), ('H', 'H')]).unwrap();
+    assert_eq!((db.add_font(low), db.add_font(none)), (1, 1));
+    let styled = |family: &str, v_scale: f64| CharStyle { font_family: family.into(), v_scale, ..style(20.0) };
+    let frame = Rect::new(0.0, 0.0, 300.0, 300.0);
+    for (family, text, v_scale) in [
+        ("Source Sans 3", "dog", 100.0),
+        ("Source Sans 3", "HOT", 100.0),
+        ("Source Sans 3", "HOT", 150.0),
+        ("Source Serif 4", "HOT", 100.0),
+        (LOW_D, "dl", 100.0),
+        (LOW_D, "Hl", 100.0),
+        (NO_D, "Hl", 100.0),
+    ] {
+        let what = format!("{family}, {text}, {v_scale}%");
+        let t = area(text, styled(family, v_scale), frame, Justify::Left);
+        let ascent = layout(&db, &t).lines[0].ascent;
+        let d = if family == NO_D { ascent } else { ink_top(&db, "d", styled(family, v_scale)) };
+        assert!(family == NO_D || d < ascent - 1.0, "{what}: {d} {ascent}");
+        let by_letters = first_line_at(&db, &t, FirstBaseline::Ascent, FirstBaselineMeasure::Letters);
+        assert!((by_letters - d).abs() < 1e-6, "{what}: {by_letters} for a d {d} high");
+        let by_font = first_line_at(&db, &t, FirstBaseline::Ascent, FirstBaselineMeasure::Font);
+        assert!((by_font - ascent).abs() < 1e-9, "{what}: {by_font} for an ascent of {ascent}");
+    }
+    let (d, l) = (ink_top(&db, "d", styled(LOW_D, 100.0)), ink_top(&db, "l", styled(LOW_D, 100.0)));
+    assert!(d < l - 1.0, "the d of the font is lower than its l: {d} {l}");
+}
+
+/// First Baseline Em Box Height measured by the letters: the middle of the capitals is half an em
+/// below the top of the frame. Measured by the font, the top of the frame is 0.88 em above the
+/// baseline. A font with an ideograph and vertical metrics has the top of the ideograph's cell there
+/// by either measure.
+#[test]
+fn em_box_height_by_letters_centers_the_em_box_on_the_capitals() {
+    use crate::test_fonts::{VERTICAL_TALL, remapped_source_sans, vertical_font, with_tables};
+    const IDEOGRAPHIC: &str = "Ideocell Sans";
+    let db = FontDb::with_font_dirs(vec![]);
+    let frame = Rect::new(0.0, 0.0, 300.0, 300.0);
+    let first = |family: &str, measure| {
+        let t = area("dog", CharStyle { font_family: family.into(), ..style(20.0) }, frame, Justify::Left);
+        first_line_at(&db, &t, FirstBaseline::EmBoxHeight, measure)
+    };
+    for family in ["Source Serif 4", "Inter", "JetBrains Mono"] {
+        let capital = ink_top(&db, "H", CharStyle { font_family: family.into(), ..style(20.0) });
+        assert!(capital > 10.0 && capital < 15.0, "{family}: {capital}");
+        let by_letters = first(family, FirstBaselineMeasure::Letters);
+        assert!((by_letters - capital / 2.0 - 10.0).abs() < 1e-6, "{family}: {by_letters} with capitals {capital} high");
+        let by_font = first(family, FirstBaselineMeasure::Font);
+        assert!((by_font - 17.6).abs() < 1e-9, "{family}: {by_font}");
+    }
+    // A cell of 1.4 em whose top is 1.1 em above the baseline: its em box is from -0.1 to 0.9 em.
+    let named = remapped_source_sans(IDEOGRAPHIC, "IdeocellSans-Regular", &[('国', VERTICAL_TALL), ('d', 'd'), ('o', 'o'), ('g', 'g')]).unwrap();
+    let tables = skrifa::FontRef::new(&named).unwrap();
+    let table = |tag: &[u8; 4]| tables.table_data(skrifa::Tag::new(tag)).map(|data| data.as_bytes().to_vec());
+    let ideographic = with_tables(&vertical_font(true).unwrap(), &[(b"cmap", table(b"cmap")), (b"name", table(b"name"))]).unwrap();
+    assert_eq!(db.add_font(ideographic), 1);
+    for measure in [FirstBaselineMeasure::Font, FirstBaselineMeasure::Letters] {
+        let at = first(IDEOGRAPHIC, measure);
+        assert!((at - 18.0).abs() < 1e-6, "{measure:?}: {at}");
+    }
+}
+
+/// The first line's own characters decide where it goes by the letters: the highest d of a line of
+/// several sizes or fonts, and not that of the line below. A line without characters has the font and
+/// the size of its place, and a Min further down sets the baseline.
+#[test]
+fn the_highest_letter_d_of_the_first_line_decides() {
+    let serif = |size: f64| CharStyle { font_family: "Source Serif 4".into(), ..style(size) };
+    let d = |st: CharStyle| ink_top(db(), "d", st);
+    assert!(d(serif(20.0)) > d(style(20.0)) + 0.1, "the serif's d is higher");
+    for (runs, want) in [
+        (vec![run("H", 10.0), run("O", 20.0), run("T", 15.0)], d(style(20.0))),
+        (vec![run("H", 20.0), TextRun::new("O", serif(20.0))], d(serif(20.0))),
+        (vec![run("H\n", 10.0), run("OT", 20.0)], d(style(10.0))),
+        (vec![TextRun::new("\n", serif(20.0)), run("HOT", 10.0)], d(serif(20.0))),
+    ] {
+        let mut t = area("", style(12.0), Rect::new(0.0, 0.0, 300.0, 300.0), Justify::Left);
+        t.runs = runs;
+        let at = first_line_at(db(), &t, FirstBaseline::Ascent, FirstBaselineMeasure::Letters);
+        assert!((at - want).abs() < 1e-6, "{:?}: {at} {want}", t.runs);
+        t.area.first_baseline_min = 30.0;
+        let at = first_line_at(db(), &t, FirstBaseline::Ascent, FirstBaselineMeasure::Letters);
+        assert!((at - 30.0).abs() < 1e-9, "{:?}: {at}", t.runs);
+    }
+}
+
 /// First Baseline Em Box Height: the top of the first line's ideographic em box (the one leading
 /// measured from em box top to top uses) touches the top of the type area inside the inset. On a
 /// line of several sizes the largest em box decides, and a Min further down sets the baseline.
@@ -1692,14 +1803,27 @@ fn lines_starting_a_column_sit_at_their_first_baseline() {
             FirstBaseline::EmBoxHeight,
             FirstBaseline::Fixed,
         ] {
-            for (first_baseline_min, inset, lower) in [(0.0, 0.0, 0.0), (18.0, 6.0, 0.0), (0.0, 6.0, -0.25)] {
+            for (first_baseline_measure, first_baseline_min, inset, lower) in [
+                (FirstBaselineMeasure::Font, 0.0, 0.0, 0.0),
+                (FirstBaselineMeasure::Font, 18.0, 6.0, 0.0),
+                (FirstBaselineMeasure::Font, 0.0, 6.0, -0.25),
+                (FirstBaselineMeasure::Letters, 0.0, 0.0, 0.0),
+                (FirstBaselineMeasure::Letters, 0.0, 6.0, -0.25),
+            ] {
                 for height in [100.0, 120.0, 140.0] {
                     let mut t = area(&text, style(12.0), Rect::new(0.0, 0.0, 420.0, height), Justify::Left);
                     t.runs = runs.clone();
                     t.para.leading_model = model;
-                    let lines_lower = (lower, 0.0);
-                    let opts =
-                        LayoutOptions { columns: 3, gutter: 10.0, first_baseline, first_baseline_min, inset, lines_lower, ..Default::default() };
+                    let opts = LayoutOptions {
+                        columns: 3,
+                        gutter: 10.0,
+                        first_baseline,
+                        first_baseline_measure,
+                        first_baseline_min,
+                        inset,
+                        lines_lower: (lower, 0.0),
+                        ..Default::default()
+                    };
                     let l = layout_with(db(), &t, &opts);
                     let starts: Vec<&LineInfo> =
                         l.lines.iter().enumerate().filter(|(i, li)| *i == 0 || l.lines[i - 1].region != li.region).map(|(_, li)| li).collect();
@@ -1716,6 +1840,41 @@ fn lines_starting_a_column_sit_at_their_first_baseline() {
         }
     }
     assert!(other_sizes >= 20, "lines of another size than the first start {other_sizes} columns");
+}
+
+/// With Ascent and Em Box Height by the letters, a line that starts a column has its own first
+/// baseline there when it goes on in larger type than it starts in, with auto leading and with a
+/// leading that all lines share.
+#[test]
+fn a_line_that_starts_small_has_its_first_baseline_at_the_top_of_a_column() {
+    let (small, start, large) = ("small words\n", "b", " BIG\n");
+    let text = format!("{small}{start}{large}").repeat(6);
+    for first_baseline in [FirstBaseline::Ascent, FirstBaseline::EmBoxHeight] {
+        // The heights leave a 6 pt line no room below the last small line of the first column.
+        for (leading, height) in [(None, 95.0), (Some(36.0), 100.0)] {
+            let mut t = area(&text, style(6.0), Rect::new(0.0, 0.0, 420.0, height), Justify::Left);
+            t.runs = [run(small, 6.0), run(start, 6.0), run(large, 30.0)].repeat(6);
+            for r in &mut t.runs {
+                r.style.leading = leading;
+            }
+            let opts = LayoutOptions {
+                columns: 3,
+                gutter: 10.0,
+                first_baseline,
+                first_baseline_measure: FirstBaselineMeasure::Letters,
+                ..Default::default()
+            };
+            let l = layout_with(db(), &t, &opts);
+            let starts: Vec<&LineInfo> =
+                l.lines.iter().enumerate().filter(|(i, li)| *i == 0 || l.lines[i - 1].region != li.region).map(|(_, li)| li).collect();
+            assert_eq!(starts.len(), 3, "{first_baseline:?} {height}");
+            assert!(text[starts[1].start..].starts_with("b BIG"), "{first_baseline:?} {height}: {:?}", starts[1]);
+            assert!(starts[1].first_baseline > 2.0 * starts[0].first_baseline, "{:?} {:?}", starts[0], starts[1]);
+            for li in starts {
+                assert!((li.baseline - li.first_baseline).abs() < 1e-9, "{first_baseline:?} {height}: {li:?}");
+            }
+        }
+    }
 }
 
 /// `LayoutOptions::lines_lower`: the lines go lower by a share of the first line's ascent, twice as
@@ -2084,6 +2243,25 @@ fn both_parts_of_a_justified_line_around_an_object_go_as_low() {
         let want = last * step as f64 / (baselines.len() - 1) as f64;
         assert!((after.baseline - before.baseline - want).abs() < 1e-6, "{step}: {} to {}", before.baseline, after.baseline);
     }
+}
+
+/// A centered line is at the same height in a round frame as in a rectangle, whichever way its first
+/// baseline is measured.
+#[test]
+fn a_centered_line_is_as_high_in_a_round_frame_as_in_a_rectangle() {
+    let round = Circle::new((150.0, 150.0), 150.0).to_path(0.01);
+    let rect = Rect::new(0.0, 0.0, 300.0, 300.0).to_path(0.1);
+    let centered = |frame: &kurbo::BezPath, measure: FirstBaselineMeasure| {
+        let mut t = area_path("One", style(40.0), frame, Justify::Left);
+        (t.area.vertical_align, t.area.first_baseline_measure) = (VerticalAlign::Center, measure);
+        layout(db(), &t).lines[0].baseline
+    };
+    for measure in [FirstBaselineMeasure::Font, FirstBaselineMeasure::Letters] {
+        let (round, rect) = (centered(&round, measure), centered(&rect, measure));
+        assert!((round - rect).abs() < 0.3, "{measure:?}: {round} in the circle, {rect} in the rectangle");
+    }
+    let [font, letters] = [FirstBaselineMeasure::Font, FirstBaselineMeasure::Letters].map(|measure| centered(&rect, measure));
+    assert!(letters < font - 1.0, "the measures differ: {letters} {font}");
 }
 
 #[test]

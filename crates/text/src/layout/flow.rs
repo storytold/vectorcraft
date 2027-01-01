@@ -10,9 +10,9 @@ use super::vertical::{
     space_japanese_and_latin,
 };
 use super::{
-    Affine, BidiInfo, Burasagari, CharStyle, Ctx, EPS, Flex, Justify, KinsokuShoriType, LeadingModel, LineFit, LineInfo, ListMarker, ParaStyle,
-    Params, Point, Punct, Range, SGlyph, SingleWordJustify, TextObject, VerticalAlign, apply_desired, cap_x_heights, compose, fit_line, hyphen_glyph,
-    is_cjk, is_word_space, kashida, mark_word_ends, style_metrics,
+    Affine, BidiInfo, Burasagari, CharStyle, Ctx, EPS, FirstBaselineMeasure, Flex, Justify, KinsokuShoriType, LeadingModel, LineFit, LineInfo,
+    ListMarker, ParaStyle, Params, Point, Punct, Range, SGlyph, SingleWordJustify, TextObject, VerticalAlign, apply_desired, cap_x_heights, compose,
+    fit_line, hyphen_glyph, is_cjk, is_word_space, kashida, mark_word_ends, style_metrics,
 };
 use crate::justify::{flex_within, is_format_control};
 use crate::shape::{
@@ -73,6 +73,35 @@ fn clear_art(sg: &mut [SGlyph]) {
     for graphic in sg.iter_mut().filter_map(|glyph| glyph.inline.as_mut()) {
         (graphic.reach, graphic.align) = ((0.0, 0.0), 0.0);
     }
+}
+
+/// Let the heights of the letters of `sg`'s fonts decide where a cell's first line goes only when
+/// `measure`, the first baseline's, is by them.
+fn measure_letters(measure: FirstBaselineMeasure, sg: &mut [SGlyph]) {
+    if measure == FirstBaselineMeasure::Font {
+        for glyph in sg {
+            (glyph.d_top, glyph.box_top) = (0.0, 0.0);
+        }
+    }
+}
+
+/// The metrics of a line without characters, of leading `lead`, in the style at byte `at`. They hold
+/// the heights of its font's letters when `measure`, the first baseline's, is by them.
+fn empty_line(cx: &Ctx<'_>, at: usize, lead: f64, measure: FirstBaselineMeasure) -> Metrics {
+    let (face, style) = (cx.face_at(at), cx.style_at(at));
+    let (asc, desc, _) = style_metrics(face.as_deref(), style);
+    let (cap, xh) = cap_x_heights(face.as_deref(), style);
+    let em_top = |top: f64| top * style.size * style.v_scale / 100.0;
+    let top = em_top(face.as_ref().map_or(EM_CENTER, |face| face.ideographic_centre()) + 0.5);
+    let (d_top, box_top) = match (measure, face) {
+        (FirstBaselineMeasure::Font, _) => (0.0, 0.0),
+        (FirstBaselineMeasure::Letters, None) => (asc, top),
+        (FirstBaselineMeasure::Letters, Some(face)) => {
+            let heights = face.letter_heights();
+            (em_top(heights.d_top), em_top(heights.box_top))
+        }
+    };
+    Metrics { asc, desc, lead, cap, xh, top, d_top, box_top, art: (0.0, 0.0) }
 }
 
 /// Set how Character Alignment moves the inline graphics of `sg` ([`crate::shape::InlineBox::align`]).
@@ -476,6 +505,7 @@ pub(super) fn flow(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, reg
         prev: None,
         pending: 0.0,
         fb: cx.opts.first_baseline,
+        fb_measure: cx.opts.first_baseline_measure,
         fb_min: cx.opts.first_baseline_min,
         // Lines aligned otherwise go lower once they are aligned (`lower_lines`).
         lower: if cx.opts.vertical_align == VerticalAlign::Top { cx.opts.lines_lower.0 } else { 0.0 },
@@ -726,15 +756,8 @@ fn prepare_paragraph<'a, 'text>(
     } else {
         clear_art(&mut sg);
     }
-    let pm = {
-        let face = cx.face_at(pr.start);
-        let (asc, desc, _) = style_metrics(face.as_deref(), cx.style_at(pr.start));
-        let lead = auto_leading(cx.style_at(pr.start));
-        let style = cx.style_at(pr.start);
-        let (cap, xh) = cap_x_heights(face.as_deref(), style);
-        let centre = face.map_or(EM_CENTER, |face| face.ideographic_centre());
-        Metrics { asc, desc, lead, cap, xh, top: (centre + 0.5) * style.size * style.v_scale / 100.0, art: (0.0, 0.0) }
-    };
+    measure_letters(pen.fb_measure, &mut sg);
+    let pm = empty_line(cx, pr.start, auto_leading(cx.style_at(pr.start)), pen.fb_measure);
     if pi > 0 {
         pen.pending += para.space_before;
     }
@@ -904,11 +927,15 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &PlacementConte
     // next row/column if it no longer fits).
     loop {
         let before = refit.then(|| pen.clone());
-        let first_in_region = pen.prev.is_none();
+        let starts_region = pen.prev.is_none();
         let Some((mut baseline, mut x0, mut x1, same_baseline)) = pen.place(est, ind_l, ind_r, word) else {
             cx.out.overflow = cx.text.len() > if *i < n { sg[*i].byte } else { pr.start };
             return None;
         };
+        // Measured by the letters, a line that went on to the next row/column as it was placed has its
+        // first baseline there. Measured by the font, it is as far below the one `est` has there as its
+        // leading is larger.
+        let first_in_region = starts_region || (pen.fb_measure == FirstBaselineMeasure::Letters && pen.prev.is_none());
         let hyphenate = (para.hyphenate && (*hyphen_limit == 0 || *hyphen_run < *hyphen_limit)).then_some((&para.hyphenation, *zone));
         let glyphs: &[SGlyph] = sg;
         let custom_pairs = *custom_pairs;

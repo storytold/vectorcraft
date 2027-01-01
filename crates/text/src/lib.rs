@@ -104,7 +104,7 @@ pub use shape::{
 };
 pub use vectorcraft_doc::TextObject;
 
-pub use vectorcraft_doc::{AreaFit, FirstBaseline, TextFlow, VerticalAlign};
+pub use vectorcraft_doc::{AreaFit, FirstBaseline, FirstBaselineMeasure, TextFlow, VerticalAlign};
 
 /// Paragraph composer; stored per text object in [`vectorcraft_doc::ParaStyle::composer`].
 pub use vectorcraft_doc::Composer;
@@ -155,6 +155,8 @@ pub struct LayoutOptions {
     /// Inset from the frame edges in points.
     pub inset: f64,
     pub first_baseline: FirstBaseline,
+    /// How an Ascent and an Em Box Height are measured ([`vectorcraft_doc::AreaOptions::measure`]).
+    pub first_baseline_measure: FirstBaselineMeasure,
     /// Minimum first-baseline offset in points.
     pub first_baseline_min: f64,
     /// Vertical alignment of the lines in each row/column (Area Type Options "Align").
@@ -184,6 +186,7 @@ impl Default for LayoutOptions {
             row_gutter: None,
             inset: 0.0,
             first_baseline: FirstBaseline::Ascent,
+            first_baseline_measure: FirstBaselineMeasure::Font,
             first_baseline_min: 0.0,
             vertical_align: VerticalAlign::Top,
             lines_lower: (0.0, 0.0),
@@ -441,12 +444,12 @@ pub struct LineInfo {
     /// Area type: how far the line's baseline sits below the top of its frame cell (inside the
     /// inset, with the lines aligned to the top) when the line starts the cell: the metric of the
     /// line that Area Type Options › First Baseline picks (the em box top with top-to-top leading),
-    /// at least the First Baseline minimum. With Top alignment it includes the first line's share
-    /// of [`LayoutOptions::lines_lower`]. Other alignments apply their shifts after alignment and
-    /// leave them out of this field. When layout moves a line on from the cell before and
-    /// the line's first character has smaller metrics than the rest of it, or moves the line down
-    /// to where it has room (in a frame that is not a rectangle, or beside wrap objects), the line
-    /// can sit elsewhere. It is 0 for type on a path.
+    /// at least the First Baseline minimum, and the room its ruby takes. With Top alignment it
+    /// includes the first line's share of [`LayoutOptions::lines_lower`]. Other alignments apply
+    /// their shifts after alignment and leave them out of this field. When layout moves a line on
+    /// from the cell before and the line's first character has smaller metrics than the rest of it,
+    /// or moves the line down to where it has room (in a frame that is not a rectangle, or beside
+    /// wrap objects), the line can sit elsewhere. It is 0 for type on a path.
     pub first_baseline: f64,
     /// Byte range of the line in the plain text (excludes the paragraph's `\n`).
     pub start: usize,

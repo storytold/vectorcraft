@@ -1,7 +1,10 @@
 use super::breaking::lowered;
 use super::flow::flow;
 use super::region::Region;
-use super::{Affine, Ctx, Mojikumi, Punct, Range, Rect, SGlyph, Tcy, TextLayout, TextObject, VerticalAlign, continues_cluster, is_cjk, punct};
+use super::{
+    Affine, Ctx, FirstBaselineMeasure, LineInfo, Mojikumi, Punct, Range, Rect, SGlyph, Tcy, TextLayout, TextObject, VerticalAlign, continues_cluster,
+    is_cjk, punct,
+};
 
 /// `v` as the nearest multiple of `unit`, the point that whole-point advances are counted in. With a
 /// unit other than 1 pt both numbers hold the noise of a scale, so a half is told to a billionth.
@@ -498,9 +501,15 @@ pub(super) fn finish_bounds(out: &mut TextLayout, runs: usize) -> Option<Rect> {
     glyph_ink
 }
 
-/// Space left in each cell after flowing top-aligned: (space above the first line's ascent, space
-/// below the last line's descent, number of distinct baselines). Cells without lines are `None`.
-fn cell_space(out: &TextLayout, regions: &[Region]) -> Vec<Option<(f64, f64, usize)>> {
+/// Space left in each cell after flowing top-aligned: (space above the first line, space below the
+/// last line's descent, number of distinct baselines). Cells without lines are `None`. The first
+/// line starts at its ascent, or, with `measure` by the letters, at the height that hangs from the
+/// top of a cell ([`LineInfo::first_baseline`]).
+fn cell_space(out: &TextLayout, regions: &[Region], measure: FirstBaselineMeasure) -> Vec<Option<(f64, f64, usize)>> {
+    let height = |l: &LineInfo| match measure {
+        FirstBaselineMeasure::Font => l.ascent,
+        FirstBaselineMeasure::Letters => l.first_baseline,
+    };
     regions
         .iter()
         .enumerate()
@@ -509,7 +518,7 @@ fn cell_space(out: &TextLayout, regions: &[Region]) -> Vec<Option<(f64, f64, usi
             let mut bottom = f64::NEG_INFINITY;
             let mut baselines: Vec<f64> = vec![];
             for l in out.lines.iter().filter(|l| l.region == ri) {
-                top = top.min(l.baseline - l.ascent);
+                top = top.min(l.baseline - height(l));
                 bottom = bottom.max(l.baseline + l.descent);
                 if !baselines.iter().any(|b| (b - l.baseline).abs() < 1e-6) {
                     baselines.push(l.baseline);
@@ -671,9 +680,9 @@ pub(super) fn lower_lines(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObje
 /// each cell's lines started lower (or spaced wider) until it settles, at most eight passes; a
 /// pass that would push text out of the frame is undone and retried with half the step.
 pub(super) fn align_vertically(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, regions: &mut [Region]) {
-    let align = cx.opts.vertical_align;
+    let (align, measure) = (cx.opts.vertical_align, cx.opts.first_baseline_measure);
     if plain(regions) {
-        let space = cell_space(&cx.out, regions);
+        let space = cell_space(&cx.out, regions, measure);
         let steps = if align == VerticalAlign::Justify { baseline_steps(&cx.out, regions.len()) } else { vec![] };
         let offs: Vec<f64> = cx
             .out
@@ -711,7 +720,7 @@ pub(super) fn align_vertically(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &Tex
     // How much of the measured space a pass takes up: halved after a pass that lost text.
     let mut step = 1.0;
     for _ in 0..8 {
-        let space = cell_space(&cx.out, regions);
+        let space = cell_space(&cx.out, regions, measure);
         let mut moved = false;
         let saved: Vec<(f64, f64)> = regions.iter().map(|r| (r.shift, r.gap)).collect();
         for (r, s) in regions.iter_mut().zip(&space) {

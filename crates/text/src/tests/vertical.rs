@@ -281,19 +281,20 @@ fn fit_first_line_leaves_a_frame_with_no_room_along_the_line() {
 
 /// First Baseline Em Box Height in vertical area type: the first column's em box edge touches the
 /// frame's right edge inside the inset, as far in as leading measured from em box top to top sets
-/// it.
+/// it. Vertical type measures it and an Ascent by the font's metrics in new type too.
 #[test]
 fn em_box_height_sets_a_vertical_frames_first_column_at_its_em_box() {
-    use vectorcraft_doc::{FirstBaseline, LeadingModel};
-    let first = |fb: FirstBaseline, model: LeadingModel| {
+    use vectorcraft_doc::{FirstBaseline, FirstBaselineMeasure, LeadingModel};
+    let measured = |fb: FirstBaseline, model: LeadingModel, measure: FirstBaselineMeasure| {
         let mut t = vertical("§§");
-        t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 100.0, 105.0).to_path(0.1)) };
+        t.set_measured_frame(PathData::from_bezpath(&Rect::new(0.0, 0.0, 100.0, 105.0).to_path(0.1)), measure);
         t.area.first_baseline = fb;
         t.area.inset = 5.0;
         t.para.leading_model = model;
         let l = layout(FontDb::global(), &t);
         (l.lines[0].baseline, l.lines[0].first_baseline)
     };
+    let first = |fb: FirstBaseline, model: LeadingModel| measured(fb, model, FirstBaselineMeasure::Font);
     let (baseline, distance) = first(FirstBaseline::EmBoxHeight, LeadingModel::RomanBaseline);
     let (em_top, _) = first(FirstBaseline::Ascent, LeadingModel::EmBoxTop);
     let (ascent, ascent_distance) = first(FirstBaseline::Ascent, LeadingModel::RomanBaseline);
@@ -303,6 +304,9 @@ fn em_box_height_sets_a_vertical_frames_first_column_at_its_em_box() {
     assert!((baseline - distance - edge).abs() < 1e-9, "{baseline} {distance} {edge}");
     assert!((ascent - ascent_distance - edge).abs() < 1e-9, "{ascent} {ascent_distance} {edge}");
     assert!((baseline - ascent).abs() > 0.1, "not the ascent: {baseline} {ascent}");
+    for (fb, want) in [(FirstBaseline::EmBoxHeight, (baseline, distance)), (FirstBaseline::Ascent, (ascent, ascent_distance))] {
+        assert_eq!(measured(fb, LeadingModel::RomanBaseline, FirstBaselineMeasure::Letters), want, "{fb:?} of new type");
+    }
 }
 
 /// `baselines`: one per line that holds characters, along it for horizontal type and down the

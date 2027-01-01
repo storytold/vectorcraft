@@ -1,5 +1,5 @@
 use super::driver::layout_with;
-use super::{Affine, CharStyle, Ctx, EPS, Point, PositionedGlyph, RubyAlign, RubyPosition, Shape, TextKind, TextObject};
+use super::{Affine, CharStyle, Ctx, EPS, FirstBaselineMeasure, Point, PositionedGlyph, RubyAlign, RubyPosition, Shape, TextKind, TextObject};
 
 /// Fixed work floor for one text object's ruby annotations. The budget charges the
 /// candidate glyph indices that would be copied per span and the persisted reading bytes that
@@ -460,6 +460,17 @@ fn ruby_ink_extents(glyphs: &[PositionedGlyph], baseline: f64) -> (f64, f64) {
     (ascent, descent)
 }
 
+/// The room that line `index`, of ascent `asc`, has above its baseline for ruby. A line that starts a
+/// cell of type whose first baseline is measured by its letters has the room from the cell's top down,
+/// which can be less than its ascent.
+fn room_above(cx: &Ctx<'_>, index: usize, asc: f64) -> f64 {
+    let lines = &cx.out.lines;
+    let cell = |at: usize| lines.get(at).map(|line| line.region);
+    let starts_cell = index.checked_sub(1).is_none_or(|before| cell(before) != cell(index));
+    let first = lines.get(index).filter(|_| starts_cell && cx.opts.first_baseline_measure == FirstBaselineMeasure::Letters);
+    first.map_or(asc, |line| line.first_baseline.min(asc))
+}
+
 fn grow_ruby_lines(cx: &mut Ctx<'_>, t: &TextObject, placed: Vec<PlacedRuby>, old_ascent: &[f64], old_descent: &[f64]) {
     let line_count = cx.out.lines.len();
     // Phase B: grow each line's box to fit its ruby, then move the lines on after it by what they
@@ -468,6 +479,7 @@ fn grow_ruby_lines(cx: &mut Ctx<'_>, t: &TextObject, placed: Vec<PlacedRuby>, ol
     let mut growth = vec![0.0_f64; line_count];
     for ruby in &placed {
         if let (Some(asc), Some(desc), Some(slot)) = (old_ascent.get(ruby.line), old_descent.get(ruby.line), growth.get_mut(ruby.line)) {
+            let asc = room_above(cx, ruby.line, *asc);
             let grown = (asc.max(ruby.ascent) + desc.max(ruby.descent)) - (asc + desc);
             *slot = slot.max(grown.max(0.0));
         }
@@ -493,6 +505,7 @@ fn grow_ruby_lines(cx: &mut Ctx<'_>, t: &TextObject, placed: Vec<PlacedRuby>, ol
     }
     for (index, line) in cx.out.lines.iter_mut().enumerate() {
         line.baseline += shift.get(index).copied().unwrap_or(0.0);
+        line.first_baseline += growth.get(index).copied().unwrap_or(0.0);
     }
     shift_base_glyphs(cx, &shift);
     append_ruby_glyphs(cx, placed, &shift);

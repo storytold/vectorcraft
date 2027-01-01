@@ -3467,6 +3467,35 @@ fn type_reads_back_as_text() {
     assert!((b.x0 - 150.0).abs() < 1e-3 && (b.y1 - 190.0).abs() < 1e-3, "{b:?}");
 }
 
+/// Each object of area type comes back with the measure of its own first baseline, without a warning.
+/// Those of a file without the comment for it, as older ones are, go by the font's metrics.
+#[test]
+fn area_type_keeps_the_measure_of_its_first_baseline() {
+    use vectorcraft_doc::FirstBaselineMeasure::{Font, Letters};
+    use vectorcraft_doc::{TextKind, TextObject};
+    let mut doc = Document::new(300.0, 200.0);
+    let layer = doc.layers[0].id;
+    for (x, measure) in [(20.0, Letters), (100.0, Font), (180.0, Letters)] {
+        let mut area = TextObject::point(craft_geom::Point::ZERO, "Area", style(10.0, Paint::solid(Color::BLACK)));
+        area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 50.0)) };
+        area.xf = Affine::translate((x, 80.0));
+        area.area.first_baseline_measure = measure;
+        let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(area)));
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let out = write(&doc);
+    assert!(!out.warnings.iter().any(|w| w == TYPE || w == TYPE_ATTRIBUTES), "{:?}", out.warnings);
+    let measures = |bytes: &[u8]| {
+        let read = crate::import(bytes).unwrap();
+        texts(&read.document).iter().map(|(_, t)| t.area.first_baseline_measure).collect::<Vec<_>>()
+    };
+    assert_eq!(measures(&out.bytes), [Letters, Font, Letters]);
+    let text = String::from_utf8(out.bytes).unwrap();
+    let mark = "%%VectorCraftFirstBaseline: Letters\n";
+    assert_eq!(text.matches(mark).count(), 2, "{text}");
+    assert_eq!(measures(text.replace(mark, "").as_bytes()), [Font; 3]);
+}
+
 /// Area type that Shrink Text to Fit scales down is written at the sizes, leading and baseline
 /// shifts it draws at, so it reads back fitting its frame.
 #[test]

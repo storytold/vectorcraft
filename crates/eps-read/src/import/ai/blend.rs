@@ -2592,7 +2592,7 @@ fn same_area((a, ka): (&AreaOptions, f64), (b, kb): (&AreaOptions, f64)) -> bool
         && (a.columns <= 1 || near(a.gutter, b.gutter))
         && (a.rows <= 1 || near(a.row_gutter.unwrap_or(a.gutter), b.row_gutter.unwrap_or(b.gutter)))
         && near(a.inset, b.inset)
-        && a.first_baseline == b.first_baseline
+        && (a.first_baseline, a.measure()) == (b.first_baseline, b.measure())
         && (a.first_baseline_min * ka - b.first_baseline_min * kb).abs() <= PLACE_TOLERANCE
         && a.vertical_align == b.vertical_align
         && a.flow == b.flow

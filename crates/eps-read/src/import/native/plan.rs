@@ -326,8 +326,8 @@ pub(super) fn make_slots(
 
 /// The file keeps where the lines of a story's first frame are, and those of no other. The frames after
 /// it in `made`, the type of the slots `infos` with their `stories`, set their lines as much lower as
-/// the first one does ([`Story::place_first_line`]) where they have its First Baseline and its vertical
-/// alignment, are area type and have no saved shift of their own.
+/// the first one does ([`Story::place_first_line`]) where they have its First Baseline with its measure
+/// and its vertical alignment, are area type and have no saved shift of their own.
 fn share_line_shift(infos: &[SlotInfo], stories: &[Option<Arc<Story>>], made: &mut [Option<Made>]) {
     let mut shifts: BTreeMap<u32, vectorcraft_doc::LineShift> = BTreeMap::new();
     for ((info, story), made) in infos.iter().zip(stories).zip(made.iter()) {
@@ -348,7 +348,8 @@ fn share_line_shift(infos: &[SlotInfo], stories: &[Option<Arc<Story>>], made: &m
             && let NodeKind::Text(t) = &mut node.kind
             && matches!(t.kind, TextKind::Area { .. })
             && t.area.line_shift.is_none()
-            && (t.area.first_baseline, t.area.vertical_align) == (shift.first_baseline, shift.vertical_align)
+            && (t.area.first_baseline, t.area.measure()) == (shift.first_baseline, shift.first_baseline_measure)
+            && t.area.vertical_align == shift.vertical_align
         {
             t.area.line_shift = Some(*shift);
         }

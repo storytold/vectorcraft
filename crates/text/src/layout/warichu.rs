@@ -417,8 +417,9 @@ fn place_block(g: &mut [SGlyph], text: &str, s: &WariStyle, (vertical, whole): (
         if s.auto_leading {
             gl.leading /= r;
         }
-        // The first baseline (Cap Height, x Height) measures the line's own size too.
+        // The first baseline (Cap Height, x Height, Ascent by the letter d) measures the line's own size too.
         gl.cap /= r;
         gl.xh /= r;
+        gl.d_top /= r;
     }
 }

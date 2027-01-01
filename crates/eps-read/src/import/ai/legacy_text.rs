@@ -27,7 +27,8 @@ use craft_geom::AnchorKind;
 use kurbo::{Affine, BezPath, ParamCurve, ParamCurveArclen};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
-    AppearanceItem, Burasagari, CharStyle, FillLayer, Justify, NodeKind, ParaStyle, TabAlign, TabStop, TextKind, TextObject, TextRun,
+    AppearanceItem, Burasagari, CharStyle, FillLayer, FirstBaselineMeasure, Justify, NodeKind, ParaStyle, TabAlign, TabStop, TextKind, TextObject,
+    TextRun,
 };
 use vectorcraft_text::is_format_control;
 
@@ -193,6 +194,8 @@ struct PendingBreak {
 pub(super) struct LegacyText {
     /// `To`'s type: 0 point type, 1 area type, 2 type on a path.
     kind: i64,
+    /// [`TypeState::baseline_measure`] where it began.
+    baseline_measure: FirstBaselineMeasure,
     /// Its text paths in file order: area type has one for each linked area (§15.5.3).
     paths: Vec<TextPath>,
     /// Between `Tp` and `TP`: the path read is the text path.
@@ -908,6 +911,9 @@ pub(super) struct TypeState {
     /// The header names VectorCraft (`%%Creator`) or its procedure set ([`crate::legacy_ai::PROCSET`]):
     /// VectorCraft's files have no vertical type.
     pub(super) own_file: bool,
+    /// How the next text object measures its first baseline: by the font's metrics, unless the comment
+    /// [`crate::ai_editing::BASELINES_BY_LETTERS`] stands before it.
+    pub(super) baseline_measure: FirstBaselineMeasure,
     /// `TY`: a Kumi block recorded for later use, which horizontal type keeps as its mark.
     kumi_recorded: bool,
     /// A line breaking value (`TG`) was read: VectorCraft has no setting for it.
@@ -958,6 +964,7 @@ impl Default for TypeState {
             vertical: false,
             upright_roman: None,
             own_file: false,
+            baseline_measure: FirstBaselineMeasure::Font,
             kumi_recorded: false,
             line_breaking: false,
             japanese_layout: false,
@@ -1359,7 +1366,8 @@ impl Reader<'_> {
         let kind = nums::<1>(vals).map_or(0, |[k]| k as i64);
         // A tab definition left open by an earlier text object (an `Xb` with no `XB`) ends here.
         self.type_state.tabs = None;
-        self.text = Some(LegacyText { kind, gs: self.gs.clone(), hidden, ..LegacyText::default() });
+        let baseline_measure = std::mem::take(&mut self.type_state.baseline_measure);
+        self.text = Some(LegacyText { kind, baseline_measure, gs: self.gs.clone(), hidden, ..LegacyText::default() });
     }
 
     /// `a b c d tx ty startPt Tp`: the text path begins.
@@ -2030,6 +2038,7 @@ impl Reader<'_> {
             obj.type_path_paint = paint.filter(|_| !matches!(kind, TextKind::Point)).map(Box::new);
             obj.kind = kind;
             obj.cap_height_lines = matches!(obj.kind, TextKind::Area { .. });
+            obj.area.first_baseline_measure = t.baseline_measure;
             obj.vertical = vertical;
             obj.xf = to_doc * m * FLIP;
             match story.take() {

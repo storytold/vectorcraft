@@ -1,7 +1,8 @@
 //! What the `.ai` reader knows editing data VectorCraft wrote by, and the entries of its own that
 //! data holds. The writer is `vectorcraft-eps`'s `ai_editing`.
 
-use vectorcraft_doc::LineShift;
+use serde_json::Value;
+use vectorcraft_doc::{FirstBaseline, LineShift};
 
 /// Private Boolean key in an AI9_Mask dictionary whose unlinked art uses the layer's units.
 pub const COMPACT_UNLINKED_MASK: &str = "VectorCraftCompactUnlinkedMask";
@@ -56,6 +57,19 @@ pub const LAST_LINES_BY_DIRECTION: &str = "%VectorCraftLastLines: Direction";
 /// JSON and the index of each frame in the text document that has it.
 pub const LINE_SHIFT: &str = "%VectorCraftLineShift:";
 
+/// The comment (after its first `%`) that marks area type whose First Baseline measures an Ascent and an
+/// Em Box Height by the font's letters ([`vectorcraft_doc::FirstBaselineMeasure::Letters`]). In the
+/// header of editing data it holds for every frame that no [`FONT_BASELINE`] comment names; data
+/// VectorCraft wrote without it measures both by the font's metrics. In a legacy file, whose type is text
+/// objects ([`crate::legacy_ai`]), it stands before each text object that it holds for.
+pub const BASELINES_BY_LETTERS: &str = "%VectorCraftFirstBaseline: Letters";
+
+/// The start of a header comment (after its first `%`) for area type whose Ascent or Em Box Height is
+/// measured by the font's metrics, which the text document has no option for. After it come the First
+/// Baseline and its minimum, in the units of the text document, as a JSON array, and the index of each
+/// frame in the text document that has them.
+pub const FONT_BASELINE: &str = "%VectorCraftFontBaseline:";
+
 /// The comments in the header of the editing data `data`, each without its first `%`.
 fn header_comments(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     data.split(|b| matches!(b, b'\r' | b'\n'))
@@ -64,25 +78,47 @@ fn header_comments(data: &[u8]) -> impl Iterator<Item = &[u8]> {
         .map_while(|line| line.strip_prefix(b"%").filter(|c| *c != b"%EndComments"))
 }
 
-/// The frames that the [`LINE_SHIFT`] comments in the header of the editing data `data` name, each with
-/// its line shift. A comment whose shift can't be read names none.
-pub(crate) fn line_shifts(data: &[u8]) -> impl Iterator<Item = (usize, LineShift)> {
+/// The frames that the comments starting with `mark` in the header of the editing data `data` name, each
+/// with the JSON value that stands before them. A comment without such a value names none.
+fn frames_named(data: &[u8], mark: &'static str) -> impl Iterator<Item = (usize, Value)> {
     header_comments(data)
-        .filter_map(|comment| {
-            let said = std::str::from_utf8(comment.strip_prefix(LINE_SHIFT.as_bytes())?).ok()?;
-            let mut json = serde_json::Deserializer::from_str(said).into_iter::<LineShift>();
-            let shift = json.next()?.ok()?;
+        .filter_map(move |comment| {
+            let said = std::str::from_utf8(comment.strip_prefix(mark.as_bytes())?).ok()?;
+            let mut json = serde_json::Deserializer::from_str(said).into_iter::<Value>();
+            let value = json.next()?.ok()?;
             let frames = said.get(json.byte_offset()..)?.split_ascii_whitespace();
-            Some(frames.map_while(|frame| frame.parse::<usize>().ok()).map(move |frame| (frame, shift)))
+            Some(frames.map_while(|frame| frame.parse::<usize>().ok()).map(move |frame| (frame, value.clone())))
         })
         .flatten()
 }
 
+/// The frames that the [`LINE_SHIFT`] comments in the header of the editing data `data` name, each with
+/// its line shift. A comment whose shift can't be read names none.
+pub(crate) fn line_shifts(data: &[u8]) -> impl Iterator<Item = (usize, LineShift)> {
+    frames_named(data, LINE_SHIFT).filter_map(|(frame, shift)| Some((frame, serde_json::from_value(shift).ok()?)))
+}
+
+/// The frames that the [`FONT_BASELINE`] comments in the header of the editing data `data` name, each with
+/// its First Baseline and its minimum. A comment whose values can't be read names none.
+pub(crate) fn font_baselines(data: &[u8]) -> impl Iterator<Item = (usize, (FirstBaseline, f64))> {
+    frames_named(data, FONT_BASELINE).filter_map(|(frame, baseline)| Some((frame, serde_json::from_value(baseline).ok()?)))
+}
+
 /// Is the editing data `data` VectorCraft's without [`LAST_LINES_BY_DIRECTION`] in its header?
 pub(crate) fn last_lines_by_page(data: &[u8]) -> bool {
+    own_without(data, LAST_LINES_BY_DIRECTION)
+}
+
+/// Is the editing data `data` VectorCraft's without [`BASELINES_BY_LETTERS`] in its header?
+pub(crate) fn baselines_by_font(data: &[u8]) -> bool {
+    own_without(data, BASELINES_BY_LETTERS)
+}
+
+/// Is the editing data `data` VectorCraft's without the comment `mark` in its header?
+fn own_without(data: &[u8], mark: &str) -> bool {
     let mut own = false;
     for comment in header_comments(data) {
-        if comment == LAST_LINES_BY_DIRECTION.as_bytes() {
+        if comment == mark.as_bytes() {
             return false;
         }
         if let Some(creator) = comment.strip_prefix(b"%Creator:") {

@@ -15840,10 +15840,10 @@ fn an_empty_last_frame_keeps_the_style_of_the_last_paragraph() {
 }
 
 /// Each First Baseline kind the text document holds, Em Box Height included, comes back with its
-/// minimum, without a warning.
+/// minimum and measured by the letters, without a warning.
 #[test]
 fn every_first_baseline_kind_comes_back_with_its_minimum() {
-    use vectorcraft_doc::{FirstBaseline, TextKind, TextObject};
+    use vectorcraft_doc::{FirstBaseline, FirstBaselineMeasure, TextKind, TextObject};
     for (kind, min) in [
         (FirstBaseline::Ascent, 0.0),
         (FirstBaseline::CapHeight, 6.0),
@@ -15859,6 +15859,7 @@ fn every_first_baseline_kind_comes_back_with_its_minimum() {
         area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 140.0, 160.0)) };
         area.xf = Affine::IDENTITY;
         area.area.first_baseline = kind;
+        area.area.first_baseline_measure = FirstBaselineMeasure::Letters;
         area.area.first_baseline_min = min;
         let n = text_node(&mut d, area);
         d.insert(Some(layer), usize::MAX, n).unwrap();
@@ -15866,7 +15867,78 @@ fn every_first_baseline_kind_comes_back_with_its_minimum() {
         assert!(warnings.is_empty(), "{kind:?}: {warnings:?}");
         let back = read_back(&d);
         let NodeKind::Text(t) = &back.layers[0].children().unwrap()[0].kind else { panic!("type") };
-        assert_eq!((t.area.first_baseline, t.area.first_baseline_min), (kind, min), "{kind:?}");
+        let read = (t.area.first_baseline, t.area.first_baseline_min, t.area.first_baseline_measure);
+        assert_eq!(read, (kind, min, FirstBaselineMeasure::Letters), "{kind:?}");
+    }
+}
+
+/// An Ascent and an Em Box Height by the font's metrics come back with that measure, with their minimum
+/// and with the line shift taken with it, without a warning, also from a large canvas and when the type
+/// that was read is saved again. Without the comment that names it, the type has a fixed first baseline
+/// that puts its first lines where they were. It has its own kind of First Baseline where that puts them
+/// there too, when its first lines are at two distances, and in vertical type.
+#[test]
+fn a_first_baseline_by_the_font_comes_back_and_keeps_its_lines_without_its_comment() {
+    use vectorcraft_doc::{CharStyle, FirstBaseline, FirstBaselineMeasure, LineShift, TextKind, TextObject, TextRun};
+    let sans = style(12.0, Color::BLACK);
+    let serif = CharStyle { font_family: "Source Serif 4".into(), ..sans.clone() };
+    let large = CharStyle { size: 24.0, ..sans.clone() };
+    let framed = |runs: &[(&str, &CharStyle)], first_baseline: FirstBaseline| {
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "", sans.clone());
+        t.runs = runs.iter().map(|(text, style)| TextRun::new(*text, (*style).clone())).collect();
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 140.0, 60.0)) };
+        t.xf = Affine::IDENTITY;
+        t.area.first_baseline = first_baseline;
+        t
+    };
+    let ascent = framed(&[("Area", &sans)], FirstBaseline::Ascent);
+    let (mut lowest, mut shifted, mut vertical) = (ascent.clone(), ascent.clone(), ascent.clone());
+    lowest.area.first_baseline_min = 18.5;
+    shifted.area.line_shift = Some(LineShift { first: -0.25, ..LineShift::default() });
+    vertical.vertical = true;
+    let mut columns = framed(&[("One\nTwo\n", &sans), ("Big", &large)], FirstBaseline::Ascent);
+    columns.area.columns = 2;
+    let place = |t: &TextObject| {
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        assert!(!layout.glyphs.is_empty(), "{t:?}");
+        layout.glyphs.iter().map(|g| t.xf * g.origin).collect::<Vec<_>>()
+    };
+    let stays = |a: &TextObject, b: &TextObject| {
+        let (a, b) = (place(a), place(b));
+        a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| a.distance(*b) < 1e-2)
+    };
+    let options = |t: &TextObject| (t.area.first_baseline, t.area.first_baseline_measure, r3(t.area.first_baseline_min * t.xf.as_coeffs()[0]));
+    // Each type, and how far below its frame's top its first line is where it is fixed there.
+    for (what, t, fixed) in [
+        ("an Ascent", ascent, Some(12.0)),
+        ("a minimum", lowest, Some(18.5)),
+        ("a line shift", shifted, Some(9.0)),
+        ("an Em Box Height", framed(&[("Area", &serif)], FirstBaseline::EmBoxHeight), Some(0.88 * 12.0)),
+        ("an Em Box Height of a font with an em box", framed(&[("Area", &sans)], FirstBaseline::EmBoxHeight), None),
+        ("two distances", columns, None),
+        ("vertical type", vertical, None),
+    ] {
+        for width in [300.0, 20_000.0] {
+            let what = format!("{what}, {width} pt wide");
+            let mut d = Document::new(width, 200.0);
+            let n = text_node(&mut d, t.clone());
+            put(&mut d, n);
+            let warnings = export_ai_editing(&d, &opts()).unwrap().warnings;
+            assert!(warnings.is_empty(), "{what}: {warnings:?}");
+            let once = read_back(&d);
+            for (saved, back) in [("once", only_text(&once)), ("twice", only_text(&read_back(&once)))] {
+                assert_eq!(options(&back), options(&t), "{what}, saved {saved}");
+                assert_eq!(back.area.line_shift, t.area.line_shift, "{what}, saved {saved}");
+                assert!(stays(&back, &t), "{what}, saved {saved}: {:?} for {:?}", place(&back), place(&t));
+            }
+            let text = program(&d);
+            let without = text.replace("%%VectorCraftFontBaseline: ", "%%Other: ");
+            assert_ne!(without, text, "{what}");
+            let other = only_text(&crate::ai_alone(without.as_bytes()).unwrap().0);
+            let (kind, min) = fixed.map_or((t.area.first_baseline, 0.0), |at| (FirstBaseline::Fixed, at));
+            assert_eq!(options(&other), (kind, FirstBaselineMeasure::Letters, r3(min)), "{what}");
+            assert!(fixed.is_none() || stays(&other, &t), "{what}: {:?} for {:?}", place(&other), place(&t));
+        }
     }
 }
 
@@ -15876,19 +15948,25 @@ fn every_first_baseline_kind_comes_back_with_its_minimum() {
 /// below it comes back without one.
 #[test]
 fn area_type_s_vertical_alignment_and_line_shift_come_back() {
-    use vectorcraft_doc::{FirstBaseline, LineShift, TextKind, TextObject, VerticalAlign};
+    use vectorcraft_doc::{FirstBaseline, FirstBaselineMeasure, LineShift, TextKind, TextObject, VerticalAlign};
     for (vertical_align, key) in
         [(VerticalAlign::Top, None), (VerticalAlign::Center, Some(1)), (VerticalAlign::Bottom, Some(2)), (VerticalAlign::Justify, Some(3))]
     {
         let shifts = [(None, 300.0), (Some((vertical_align, -0.25, 0.0)), 300.0), (Some((VerticalAlign::Justify, 0.125, -0.5)), 20_000.0)];
         for (shift, width) in shifts {
             let what = format!("{vertical_align:?}, {shift:?}, {width} pt wide");
-            let line_shift =
-                shift.map(|(measured, first, last)| LineShift { first_baseline: FirstBaseline::Ascent, vertical_align: measured, first, last });
+            let line_shift = shift.map(|(measured, first, last)| LineShift {
+                first_baseline: FirstBaseline::Ascent,
+                first_baseline_measure: FirstBaselineMeasure::Letters,
+                vertical_align: measured,
+                first,
+                last,
+            });
             let mut d = Document::new(width, 200.0);
             let layer = d.layers[0].id;
             let mut below = TextObject::point(craft_geom::Point::ZERO, "Area", style(12.0, Color::BLACK));
             below.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 140.0, 160.0)) };
+            below.area.first_baseline_measure = FirstBaselineMeasure::Letters;
             below.xf = Affine::IDENTITY;
             let mut area = below.clone();
             (area.area.vertical_align, area.area.line_shift) = (vertical_align, line_shift);
@@ -15981,12 +16059,12 @@ fn threaded_frames_come_back_with_their_own_insets() {
     assert_eq!(insets.collect::<Vec<_>>(), [r3(3.0), r3(5.0)]);
 }
 
-/// A minimum first baseline with the Ascent first baseline is reported, and kept with the others.
+/// A minimum first baseline with an Ascent by the letters is reported, and kept with the others.
 /// An end bracket of an open path that the reader would read as none is reported, and one further
 /// from the path's end comes back.
 #[test]
 fn a_first_baseline_minimum_and_a_path_end_the_reader_cant_read_are_reported() {
-    use vectorcraft_doc::{FirstBaseline, TextKind, TextObject};
+    use vectorcraft_doc::{FirstBaseline, FirstBaselineMeasure, TextKind, TextObject};
     let with = |t: TextObject| {
         let mut d = Document::new(300.0, 200.0);
         let layer = d.layers[0].id;
@@ -15998,7 +16076,7 @@ fn a_first_baseline_minimum_and_a_path_end_the_reader_cant_read_are_reported() {
     let mut area = TextObject::point(craft_geom::Point::ZERO, "Area", style(12.0, Color::BLACK));
     area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 140.0, 160.0)) };
     area.xf = Affine::IDENTITY;
-    area.area.first_baseline_min = 40.0;
+    (area.area.first_baseline_measure, area.area.first_baseline_min) = (FirstBaselineMeasure::Letters, 40.0);
     let (warnings, _) = with(area.clone());
     assert_eq!(warnings, [writer::TYPE_ATTRIBUTES]);
     area.area.first_baseline = FirstBaseline::Fixed;

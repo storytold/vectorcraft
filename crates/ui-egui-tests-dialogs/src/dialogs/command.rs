@@ -4,7 +4,7 @@ use vectorcraft_ui_egui::VectorcraftApp;
 
 mod tests {
     use serde_json::json;
-    use vectorcraft_doc::{NodeKind, TextFlow, VerticalAlign};
+    use vectorcraft_doc::{FirstBaseline, FirstBaselineMeasure, NodeKind, TextFlow, VerticalAlign};
     use vectorcraft_engine::Session;
     use vectorcraft_ui_egui::testing::steps::AppSteps;
 
@@ -117,7 +117,18 @@ mod tests {
                 command: "text.areaOptions",
                 field: "firstBaseline",
                 value: json!("emBoxHeight"),
-                effect: |app, id| area!(app, id).first_baseline == vectorcraft_doc::FirstBaseline::EmBoxHeight,
+                effect: |app, id| {
+                    (area!(app, id).first_baseline, area!(app, id).first_baseline_measure)
+                        == (FirstBaseline::EmBoxHeight, FirstBaselineMeasure::Letters)
+                },
+            },
+            Row {
+                command: "text.areaOptions",
+                field: "firstBaseline",
+                value: json!("fontAscent"),
+                effect: |app, id| {
+                    (area!(app, id).first_baseline, area!(app, id).first_baseline_measure) == (FirstBaseline::Ascent, FirstBaselineMeasure::Font)
+                },
             },
             Row { command: "text.areaOptions", field: "flow", value: json!("rows"), effect: |app, id| area!(app, id).flow == TextFlow::Rows },
             Row { command: "object.rasterize", field: "background", value: json!("white"), effect: |app, _| corner(app) == [255, 255, 255, 255] },

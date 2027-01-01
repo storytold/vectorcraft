@@ -3291,7 +3291,9 @@ fn convert_to_area_leaves_the_options_of_an_earlier_frame_out() {
         s.execute("type.convertToPointType", &json!({"ids": [id.0]})).unwrap();
         let point = obj(&s, id);
         s.execute("type.convertToAreaType", &json!({"ids": [id.0]})).unwrap();
-        assert_eq!(obj(&s, id).area, vectorcraft_doc::AreaOptions { fit, word_gap: 150.0, ..Default::default() }, "{name}");
+        let first_baseline_measure = vectorcraft_doc::FirstBaselineMeasure::Letters;
+        let options = vectorcraft_doc::AreaOptions { fit, first_baseline_measure, word_gap: 150.0, ..Default::default() };
+        assert_eq!(obj(&s, id).area, options, "{name}");
         // One undo step takes the frame and its options back.
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(obj(&s, id), point, "{name}");

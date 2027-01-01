@@ -459,9 +459,11 @@ private editing data. VectorCraft:
   where it moves the spacing no further than that quarter: other spacing is left out with a warning); other character
   and paragraph attributes are left out with a warning. A tab leader's characters past the eighth, control characters in a leader, other OpenType features,
   kerning before a line's first character and a language the reader has no number for are among those left out. Area type with Dynamic Text (Block) is
-  written with its word gap as the word spacing of its paragraphs. A story that the text document has no room for with its manual kerning,
-  language, hyphenation options, justification options, tab stops and Mojikumi set is written without them, with the
-  warning, and the stories before it lose theirs too when it still doesn't fit. Type written with an art style doesn't
+  written with its word gap as the word spacing of its paragraphs. Horizontal area type whose First Baseline is Font
+  Ascent or Font Em Box Height is written with a fixed one at the distance of its first lines, when they are all at one
+  distance, and a comment by which VectorCraft opens it with its own. A story that the text document has no room for with
+  its manual kerning, language, hyphenation options, justification options, tab stops and Mojikumi set is written without
+  them, with the warning, and the stories before it lose theirs too when it still doesn't fit. Type written with an art style doesn't
   lose them: when there is no room for them in its story, or stories before it have lost theirs, it is
   written as its outlines. A pattern or gradient fill or stroke of type is written as black in the text document and names an art
   style of one paint, which holds the pattern or gradient and its place on the page, in the form the reader above reads; in a

@@ -9,7 +9,7 @@ use craft_objects::{Decoded, Limits, Payload, Report, bundle, fixtures};
 use serde_json::json;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::appearance::{Arrowhead, Dash, FillLayer, StrokeLayer};
-use vectorcraft_doc::text::{AreaOptions, FirstBaseline, Justify, VerticalAlign};
+use vectorcraft_doc::text::{AreaOptions, FirstBaseline, FirstBaselineMeasure, Justify, VerticalAlign};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, ParaStyle, TextKind, TextObject, TextRun,
 };
@@ -657,7 +657,7 @@ fn a_thread_onto_a_path_stays_linked_and_converts_its_colors() {
 }
 
 /// Type in a round frame pastes as type whose lines are measured by their cap height. Type from an
-/// older document isn't measured so, and carries its outlines for a paste to keep its lines.
+/// older document that isn't measured so carries its outlines for a paste to keep its lines.
 #[test]
 fn type_in_a_round_frame_needs_its_outlines_only_when_its_lines_would_move() {
     let mut new = TextObject::point(Point::ZERO, "In a circle", styled(10.0, Color::rgb(0.0, 0.0, 1.0)));
@@ -680,6 +680,53 @@ fn type_in_a_round_frame_needs_its_outlines_only_when_its_lines_would_move() {
     assert!(!matches!(back.nodes[1].kind, NodeKind::Text(_)), "{:?}", back.nodes[1].kind);
 }
 
+/// How far below the top of its frame each line of area type `t` is.
+fn baselines(t: &TextObject) -> Vec<f64> {
+    let TextKind::Area { frame } = &t.kind else { panic!("area type: {:?}", t.kind) };
+    let top = frame.bounds().unwrap().y0;
+    vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines.iter().map(|l| l.baseline - top).collect()
+}
+
+/// Type whose Ascent goes by its letters pastes as type with a fixed first baseline where its first line
+/// was, in a rectangle and in a round frame, at the top, centered, at the bottom and justified. Type
+/// whose Ascent goes by the font's metrics pastes with an Ascent, and vertical type, whose Ascent is the
+/// font's either way, is copied with one.
+#[test]
+fn an_ascent_by_the_letters_pastes_with_its_lines_in_place() {
+    let typed = |frame: PathData, vertical_align: VerticalAlign| {
+        let mut t = TextObject::point(Point::ZERO, "One\nTwo\nThree", styled(10.0, Color::rgb(0.0, 0.0, 1.0)));
+        t.set_new_frame(frame);
+        t.area.vertical_align = vertical_align;
+        t
+    };
+    let square = Rect::new(0.0, 0.0, 150.0, 150.0);
+    let mut rows = vec![];
+    for align in VerticalAlign::ALL {
+        rows.extend([shapes::rectangle(square), shapes::ellipse(square)].map(|frame| (typed(frame, align), FirstBaseline::Fixed)));
+    }
+    let mut by_font = typed(shapes::rectangle(square), VerticalAlign::Top);
+    by_font.area.first_baseline_measure = FirstBaselineMeasure::Font;
+    assert!(baselines(&by_font)[0] > baselines(&rows[0].0)[0] + 1.0, "the measures differ");
+    rows.push((by_font, FirstBaseline::Ascent));
+    let copied = |t: TextObject| Clipboard { nodes: vec![text_node(1, t)], source_artboard: Some(ARTBOARD), ..Clipboard::default() };
+    for (t, first_baseline) in rows {
+        let what = format!("{:?}", t.area);
+        let want = baselines(&t);
+        assert_eq!(want.len(), 3, "{what}");
+        let (back, _) = round_trip(&copied(t));
+        let pasted = text_of(&back.nodes[0]);
+        assert_eq!(pasted.area.first_baseline, first_baseline, "{what}");
+        let got = baselines(pasted);
+        assert_eq!(got.len(), want.len(), "{what}");
+        assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6), "{what}: {got:?}, not {want:?}");
+    }
+    let mut vertical = typed(shapes::rectangle(square), VerticalAlign::Top);
+    vertical.vertical = true;
+    let payload = to_objects(&copied(vertical));
+    let CoKind::Text(text) = &payload.nodes[0].kind else { panic!("{:?}", payload.nodes[0].kind) };
+    assert!(matches!(text.first_baseline, craft_objects::model::FirstBaseline::Ascent), "{:?}", text.first_baseline);
+}
+
 /// Area type whose lines a file set lower than its options put them pastes as type, its lines in the
 /// same places. Justified type whose last line is lower too has no options for that and pastes as its
 /// fallback. Type in a frame too short for a line stays type.
@@ -689,14 +736,9 @@ fn type_whose_lines_its_file_set_lower_pastes_with_its_lines_in_place() {
         let mut t = TextObject::point(Point::ZERO, "One\nTwo\nThree", styled(10.0, Color::rgb(0.0, 0.0, 1.0)));
         t.set_new_frame(shapes::rectangle(Rect::new(0.0, 0.0, 150.0, 150.0)));
         t.area.vertical_align = vertical_align;
-        t.area.line_shift = Some(vectorcraft_doc::LineShift { first_baseline: FirstBaseline::Ascent, vertical_align, first, last });
+        let (first_baseline, first_baseline_measure) = (t.area.first_baseline, t.area.measure());
+        t.area.line_shift = Some(vectorcraft_doc::LineShift { first_baseline, first_baseline_measure, vertical_align, first, last });
         t
-    };
-    // From the frame's top.
-    let baselines = |t: &TextObject| -> Vec<f64> {
-        let TextKind::Area { frame } = &t.kind else { panic!("area type: {:?}", t.kind) };
-        let top = frame.bounds().unwrap().y0;
-        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines.iter().map(|l| l.baseline - top).collect()
     };
     for (align, shares, live) in [
         (VerticalAlign::Top, (0.2, 0.0), true),
@@ -737,44 +779,48 @@ fn type_whose_lines_its_file_set_lower_pastes_with_its_lines_in_place() {
 #[test]
 fn a_thread_whose_lines_its_file_set_higher_leaves_each_frame_its_lines() {
     let lines = |t: &TextObject| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines;
-    // A word a line, the first line lower by `first` of its ascent.
-    let words = |text: &str, height: f64, vertical_align, first: f64| {
-        let mut t = TextObject::point(Point::ZERO, text, styled(10.0, Color::rgb(0.0, 0.0, 1.0)));
-        t.set_new_frame(shapes::rectangle(Rect::new(0.0, 0.0, 26.0, height)));
-        t.area.vertical_align = vertical_align;
-        t.area.line_shift = Some(vectorcraft_doc::LineShift { vertical_align, first, ..Default::default() });
-        t
-    };
-    let tall = lines(&words("One Two Six", 150.0, VerticalAlign::Top, 0.0));
-    assert_eq!(tall.len(), 3);
-    // Half a point short of a third line.
-    let height = tall[2].baseline - tall[0].baseline + tall[0].ascent + tall[2].descent - 0.5;
-    for (align, first, second, linked) in [
+    let rows = [
         (VerticalAlign::Center, 0.2, 0.0, true),
         (VerticalAlign::Center, -0.9, 0.0, false),
         (VerticalAlign::Center, 0.0, -0.9, true),
         (VerticalAlign::Justify, 0.2, 0.0, true),
         (VerticalAlign::Justify, -0.9, 0.0, false),
         (VerticalAlign::Justify, 0.0, -0.9, true),
-    ] {
-        let one = words("One Two ", height, align, first);
-        let start = lines(&one)[0].baseline;
-        if first != 0.0 {
-            assert_eq!(start > tall[0].ascent, first > 0.0, "{start}");
-        }
-        let clip = Clipboard {
-            nodes: vec![text_node(1, one), text_node(2, words("Six Ten", height, align, second))],
-            text_threads: vec![vec![NodeId(1), NodeId(2)]],
-            source_artboard: Some(ARTBOARD),
-            ..Clipboard::default()
+    ];
+    for first_baseline_measure in [FirstBaselineMeasure::Font, FirstBaselineMeasure::Letters] {
+        // A word a line, the first line lower by `first` of its ascent.
+        let words = |text: &str, height: f64, vertical_align, first: f64| {
+            let mut t = TextObject::point(Point::ZERO, text, styled(10.0, Color::rgb(0.0, 0.0, 1.0)));
+            t.set_new_frame(shapes::rectangle(Rect::new(0.0, 0.0, 26.0, height)));
+            (t.area.vertical_align, t.area.first_baseline_measure) = (vertical_align, first_baseline_measure);
+            t.area.line_shift = Some(vectorcraft_doc::LineShift { first_baseline_measure, vertical_align, first, ..Default::default() });
+            t
         };
-        let (back, _) = round_trip(&clip);
-        assert_eq!((back.nodes.len(), back.text_threads.len()), (2, usize::from(linked)), "{align:?} {first} {second}");
-        assert_eq!(matches!(back.nodes[0].kind, NodeKind::Text(_)), linked, "{align:?} {first} {second}");
-        if linked {
-            assert_eq!(text_of(&back.nodes[0]).plain_text().trim_end(), "One Two");
+        let tall = lines(&words("One Two Six", 150.0, VerticalAlign::Top, 0.0));
+        assert_eq!(tall.len(), 3);
+        // Half a point short of a third line.
+        let height = tall[2].baseline + tall[2].descent - 0.5;
+        for (align, first, second, linked) in rows {
+            let what = format!("{first_baseline_measure:?} {align:?} {first} {second}");
+            let one = words("One Two ", height, align, first);
+            let start = lines(&one)[0].baseline;
+            if first != 0.0 {
+                assert_eq!(start > tall[0].baseline, first > 0.0, "{what}: {start}");
+            }
+            let clip = Clipboard {
+                nodes: vec![text_node(1, one), text_node(2, words("Six Ten", height, align, second))],
+                text_threads: vec![vec![NodeId(1), NodeId(2)]],
+                source_artboard: Some(ARTBOARD),
+                ..Clipboard::default()
+            };
+            let (back, _) = round_trip(&clip);
+            assert_eq!((back.nodes.len(), back.text_threads.len()), (2, usize::from(linked)), "{what}");
+            assert_eq!(matches!(back.nodes[0].kind, NodeKind::Text(_)), linked, "{what}");
+            if linked {
+                assert_eq!(text_of(&back.nodes[0]).plain_text().trim_end(), "One Two");
+            }
+            assert_eq!(text_of(&back.nodes[1]).plain_text(), "Six Ten", "{what}");
         }
-        assert_eq!(text_of(&back.nodes[1]).plain_text(), "Six Ten", "{align:?} {first} {second}");
     }
 }
 

@@ -4,8 +4,8 @@ use super::region::Region;
 use super::ruby::{ruby_layout, work_limit_for_base_glyphs};
 use super::vertical::{EM_CENTER, QUARTER_TURN, align_vertically, finish_bounds, lower_lines};
 use super::{
-    Affine, BezPath, CharStyle, Ctx, FontDb, HashMap, LayoutOptions, OtFeatures, PathData, Point, Rect, Shape, TextKind, TextLayout, TextObject,
-    Vec2, VerticalAlign, keep_lone_ligature_carets,
+    Affine, BezPath, CharStyle, Ctx, FirstBaselineMeasure, FontDb, HashMap, LayoutOptions, OtFeatures, PathData, Point, Rect, Shape, TextKind,
+    TextLayout, TextObject, Vec2, VerticalAlign, keep_lone_ligature_carets,
 };
 
 /// Lay out a text object into text-space glyph outlines (default [`LayoutOptions`]).
@@ -35,6 +35,8 @@ fn object_options(t: &TextObject, color_glyph_ink_links: bool) -> LayoutOptions 
         row_gutter: a.row_gutter,
         inset: a.inset,
         first_baseline: a.first_baseline,
+        // Vertical type always has the font's measure.
+        first_baseline_measure: if t.vertical { FirstBaselineMeasure::Font } else { a.measure() },
         first_baseline_min: a.first_baseline_min,
         vertical_align: a.vertical_align,
         lines_lower: a.lines_lower(),

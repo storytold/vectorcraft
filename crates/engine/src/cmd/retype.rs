@@ -1432,7 +1432,7 @@ impl Block {
             return single(&self.lines);
         }
         let mut area = t.clone();
-        super::typemenu::point_to_area(&mut area);
+        super::typemenu::point_to_area(&mut area, vectorcraft_doc::FirstBaselineMeasure::Letters);
         let mut point = None;
         if in_range(&area) && first_mismatch(&area, &matches, size, first.slack).is_none() {
             point = Some(std::mem::replace(&mut t, area));

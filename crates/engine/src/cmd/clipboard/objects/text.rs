@@ -14,7 +14,8 @@ use craft_geom::{Affine, Point, Rect};
 use craft_objects::model::{self as co, Fallback, Feature, Group, NodeKind as CoKind, SubPath};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::{
-    AreaOptions, CharPosition, FirstBaseline, GlyphForm, Justify, ParaDirection, ScriptMetrics, TabAlign, TypeStyles, VerticalAlign,
+    AreaOptions, CharPosition, FirstBaseline, FirstBaselineMeasure, GlyphForm, Justify, ParaDirection, ScriptMetrics, TabAlign, TypeStyles,
+    VerticalAlign,
 };
 use vectorcraft_doc::{CharStyle, DocSetup, Node, NodeKind, ParaStyle, TabStop, TextKind, TextObject, TextRun, TextStyleDef};
 use vectorcraft_text::{FontDb, FontMatch};
@@ -274,11 +275,25 @@ fn started_at(sp: &craft_geom::SubPath, at: f64) -> craft_geom::SubPath {
     craft_geom::SubPath::new(anchors, true)
 }
 
-/// The Area Type Options that set the lines of type `t` where they are, for type whose lines go lower
-/// or higher than its own put them ([`AreaOptions::lines_lower`]): with a fixed first baseline, which
-/// is measured from the top for centered type and type at the bottom too. `None` when a line would be
-/// elsewhere with them, or when a frame that is `followed` by another could take a line from it.
-/// Type too large for its frame, without a line to keep in place, has its own options.
+/// Whether the lines of type `t` go lower or higher than its own Area Type Options put them
+/// ([`AreaOptions::lines_lower`]).
+fn lines_moved(t: &TextObject) -> bool {
+    t.area.lines_lower() != (0.0, 0.0)
+}
+
+/// Whether type `t` has an Ascent measured by its letters. The format's Ascent is the font's own, as
+/// vertical type is laid out.
+fn ascent_by_letters(t: &TextObject) -> bool {
+    !t.vertical && t.area.first_baseline == FirstBaseline::Ascent && t.area.measure() == FirstBaselineMeasure::Letters
+}
+
+/// The Area Type Options that set the lines of type `t` where they are, for type that the format's
+/// options would set elsewhere ([`lines_moved`], [`ascent_by_letters`]): with a fixed first baseline.
+/// Centered type and type at the bottom whose lines moved has it measured from the top, and so has
+/// centered type in a frame that isn't a rectangle, where the height of the first line's font counts
+/// too. `None` when a line would be elsewhere with them, or when a frame that is `followed` by another
+/// could take a line from it. Type too large for its frame, without a line to keep in place, has its own
+/// options.
 fn fixed_lines(t: &TextObject, followed: impl Fn() -> bool) -> Option<AreaOptions> {
     let lay_out = |t: &TextObject| vectorcraft_text::layout(FontDb::global(), t).lines;
     let mut fixed = t.clone();
@@ -286,7 +301,13 @@ fn fixed_lines(t: &TextObject, followed: impl Fn() -> bool) -> Option<AreaOption
     let lines = lay_out(t);
     let Some(first) = lines.first() else { return Some(fixed.area) };
     let mut offset = first.first_baseline;
-    if t.area.vertical_align != VerticalAlign::Top {
+    if !lines_moved(t) {
+        if t.area.vertical_align == VerticalAlign::Center && vectorcraft_text::uses_shaped_frame(t) {
+            let TextKind::Area { frame } = &t.kind else { return None };
+            fixed.area.vertical_align = VerticalAlign::Top;
+            offset = first.baseline - frame.bounds()?.y0 - t.area.inset.max(0.0);
+        }
+    } else if t.area.vertical_align != VerticalAlign::Top {
         if matches!(t.area.vertical_align, VerticalAlign::Center | VerticalAlign::Bottom) {
             fixed.area.vertical_align = VerticalAlign::Top;
         }
@@ -307,9 +328,9 @@ fn fixed_lines(t: &TextObject, followed: impl Fn() -> bool) -> Option<AreaOption
 /// Writes the Area Type Options of `t` to `text`. The predicate `followed` says whether another
 /// frame comes after this one in the thread.
 fn area(text: &mut co::Text, t: &TextObject, followed: impl Fn() -> bool, own: &mut Vec<&'static str>) {
-    let moved = t.area.lines_lower() != (0.0, 0.0);
-    let fixed = if moved { fixed_lines(t, followed) } else { None };
-    if moved && fixed.is_none() {
+    let elsewhere = lines_moved(t) || ascent_by_letters(t);
+    let fixed = if elsewhere { fixed_lines(t, followed) } else { None };
+    if elsewhere && fixed.is_none() {
         own.push(needs::TEXT_LAYOUT);
     }
     let a = fixed.as_ref().unwrap_or(&t.area);
@@ -782,6 +803,8 @@ fn rectangle_moved_in(path: &[SubPath], i: co::Insets, inset: f64) -> Option<Vec
     Some(vec![SubPath::new(sp.anchors.iter().map(|a| to_moved(a.p)).collect(), true)])
 }
 
+/// The Area Type Options of frame `text`, with `inset` inside each of its sides. Its first baseline is
+/// measured by the font's metrics, as the format measures an Ascent.
 fn area_options(text: &co::Text, inset: f64) -> AreaOptions {
     let (first_baseline, first_baseline_min) = match text.first_baseline {
         co::FirstBaseline::CapHeight => (FirstBaseline::CapHeight, 0.0),

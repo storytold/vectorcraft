@@ -452,6 +452,27 @@ fn a_tall_graphic_on_a_line_kept_from_a_file_stays_inside_a_round_frame() {
     assert_eq!(corners_outside_the_circle(&mut t, true), []);
 }
 
+/// With First Baseline Ascent measured by the letters, the first line starts at the top of a graphic
+/// that is higher than the letter d, and at the top of the d beside a lower one.
+#[test]
+fn the_first_line_by_letters_starts_at_the_top_of_a_high_graphic() {
+    let first = |scale: Option<f64>| {
+        let mut t = scale.map_or_else(|| TextObject::point(Point::ZERO, "HO", style(20.0)), |scale| text("H", art(scale), "O", 20.0));
+        t.set_new_frame(PathData::from_bezpath(&Rect::new(0.0, 0.0, 300.0, 300.0).to_path(0.1)));
+        layout(db(), &t)
+    };
+    let alone = first(None).lines[0].baseline;
+    for (scale, high) in [(3.0, true), (1.0, true), (0.5, false)] {
+        let l = first(Some(scale));
+        let (baseline, top) = (l.lines[0].baseline, l.inlines[0].bounds.y0);
+        if high {
+            assert!(top.abs() < 1e-6 && baseline > alone + 1.0, "scale {scale}: {top} {baseline}");
+        } else {
+            assert!(top > 1.0 && (baseline - alone).abs() < 1e-6, "scale {scale}: {top} {baseline}");
+        }
+    }
+}
+
 /// A graphic that Character Alignment raises beside a larger character has room where it is drawn.
 #[test]
 fn a_graphic_aligned_with_a_larger_character_stays_inside_a_round_frame() {

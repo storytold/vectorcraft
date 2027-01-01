@@ -10062,7 +10062,8 @@ fn area_type_keeps_its_area_type_options() {
     assert_eq!((b.rows, b.columns, b.gutter, b.row_gutter), (1, 2, 5.0, None));
     assert_eq!((a.inset, b.inset), (0.0, 2.0));
     assert_eq!(b.first_baseline, vectorcraft_doc::FirstBaseline::CapHeight);
-    assert_eq!(texts[2].area, vectorcraft_doc::AreaOptions::default());
+    let defaults = vectorcraft_doc::AreaOptions { first_baseline_measure: vectorcraft_doc::FirstBaselineMeasure::Letters, ..Default::default() };
+    assert_eq!(texts[2].area, defaults);
 }
 
 /// The file has the lines of a thread's first frame only. The first line goes where it is there, and a

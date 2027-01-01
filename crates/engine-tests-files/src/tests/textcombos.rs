@@ -200,14 +200,16 @@ fn auto_height_x_line_shift() {
         let id = area(&mut s, 160.0, 100.0, STORY, json!({}));
         let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("area type") };
-        let shift = vectorcraft_doc::LineShift { vertical_align, first: 0.5, last: 0.25, ..Default::default() };
+        let first_baseline_measure = t.area.measure();
+        let shift = vectorcraft_doc::LineShift { first_baseline_measure, vertical_align, first: 0.5, last: 0.25, ..Default::default() };
         (t.area.vertical_align, t.area.line_shift) = (vertical_align, Some(shift));
+        assert_ne!(t.area.lines_lower(), (0.0, 0.0), "{vertical_align:?}: the file's lines are lower");
         s.execute("text.areaOptions", &json!({"fit": "autoHeight"})).unwrap();
         let t = text(&s, id);
         assert_eq!(t.area.line_shift, None, "{vertical_align:?}");
         let (b, l) = (frame(&s, id), lay(&t));
         let (Some(first), Some(last)) = (l.lines.first(), l.lines.last()) else { panic!("{vertical_align:?}: no lines") };
-        let (above, below) = (first.baseline - first.ascent - b.y0, b.y1 - last.baseline - last.descent);
+        let (above, below) = (first.baseline - first.first_baseline - b.y0, b.y1 - last.baseline - last.descent);
         assert!(above.abs() < 0.01 && below.abs() < 0.01, "{vertical_align:?}: {above} above the lines, {below} below");
         assert_tight(&s, id, "with a line shift");
     }
@@ -221,8 +223,9 @@ fn auto_height_keeps_every_line_of_shifted_top_aligned_type() {
     let id = area(&mut s, 160.0, 100.0, "One\nTwo\nThree", json!({}));
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("area type") };
-    let shift = vectorcraft_doc::LineShift { first: 0.5, ..Default::default() };
+    let shift = vectorcraft_doc::LineShift { first_baseline_measure: t.area.measure(), first: 0.5, ..Default::default() };
     t.area.line_shift = Some(shift);
+    assert_eq!(t.area.lines_lower(), (0.5, 0.0));
     let before = lay(t);
     assert_eq!((before.lines.len(), before.overflow), (3, false));
 
@@ -245,7 +248,8 @@ fn auto_height_keeps_the_line_shift_in_a_frame_with_two_rows() {
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("area type") };
     assert_eq!((t.area.rows, t.area.vertical_align), (2, VerticalAlign::Center));
-    let shift = vectorcraft_doc::LineShift { vertical_align: VerticalAlign::Center, first: 0.5, ..Default::default() };
+    let (vertical_align, first_baseline_measure) = (VerticalAlign::Center, t.area.measure());
+    let shift = vectorcraft_doc::LineShift { first_baseline_measure, vertical_align, first: 0.5, ..Default::default() };
     t.area.line_shift = Some(shift);
     assert_eq!(t.area.lines_lower(), (0.5, 0.0));
     let before = lay(t).baselines();
