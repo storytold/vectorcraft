@@ -658,9 +658,10 @@ fn check_membrane_graphics(symbols: &mut SymbolArt<'_>, n: &Node, id: &str, p: &
         graphics::validate_surface_symbols(symbols, p, face)?;
     }
     let fx = Effect { id: id.into(), params: p.clone(), visible: true };
+    let faces = material::faces(symbols.document(), &fx, p, shapes);
     let mut dropped = false;
     // Art that can't be built with the graphics draws without them.
-    let built = surfaces_with(symbols, n, &fx, shapes, false, true, &mut dropped);
+    let built = surfaces_with(symbols, n, &faces.fx, &faces.shapes, false, true, &mut dropped);
     if dropped || built.is_none() {
         return Err(graphics_refusal(built.is_some()));
     }
@@ -712,8 +713,9 @@ fn check_mapped_graphics(symbols: &mut SymbolArt<'_>, n: &Node, id: &str, p: &Va
         return Ok(());
     }
     let fx = Effect { id: id.into(), params: p.clone(), visible: true };
+    let faces = material::faces(symbols.document(), &fx, p, shapes);
     let mut dropped = false;
-    let built = surfaces_with(symbols, n, &fx, shapes, false, false, &mut dropped);
+    let built = surfaces_with(symbols, n, &faces.fx, &faces.shapes, false, false, &mut dropped);
     // A profile with no painted solid has no caps to validate. A side carrier, if there is one,
     // still has to build the pieces that carry its graphics.
     if dropped || side && built.is_none() {

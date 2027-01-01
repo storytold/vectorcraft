@@ -155,13 +155,18 @@ const ROWS: &[Row] = &[
             },
             Keep { file: "crates/engine/src/cmd/fileio/encode.rs", function: "bounds_without", why: "the copy is measured and not written" },
             Keep {
+                file: "crates/engine/src/cmd/fileio/encode.rs",
+                function: "with_layers",
+                why: "the copy is searched for 3D effects and is not written",
+            },
+            Keep {
                 file: "crates/engine/src/cmd/fileio/export.rs",
                 function: "without_unused_resources_in",
                 why: "the copy is searched for the names of symbols and patterns",
             },
             Keep {
                 file: "crates/engine/src/cmd/fileio/export.rs",
-                function: "shaded_faces_warnings",
+                function: "empty_non_printing_layers",
                 why: "the copy is searched for 3D effects and is not written",
             },
             Keep {

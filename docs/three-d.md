@@ -146,8 +146,9 @@ pages describe it.
   under the effects after it. The mode
   is saved with the effect. Shaded faces drawn in place of an image show a library material in one color each
   ([Material library](#material-library)). The status bar and the command result's `warning` field report when the
-  shaded faces are drawn instead, and so do the warnings of an export or a print job that holds them. The lighting follows the same lights as the shaded faces but in linear light, so lit
-  areas differ from the shaded faces' colors. Ambient Light keeps its full range from 0 to 200%;
+  shaded faces are drawn instead, and so do the warnings of an export or a print job that holds them, those in the Print
+  dialog's Summary and those of Preview in Browser in Save for Web. The lighting follows the same lights as the shaded
+  faces but in linear light, so lit areas differ from the shaded faces' colors. Ambient Light keeps its full range from 0 to 200%;
   at 100% with no directional light, the image in the Studio [environment](#environment) keeps the paint's colors.
 - Below them are the Object, Rotation and Lighting tabs of the effect's options dialog, with the same controls
   and ranges, showing the 3D effect of the first selected object (its own effects first, then those of its fills
@@ -799,6 +800,8 @@ those faces without its textures. These rules are VectorCraft's own:
 - The faces of an unlit material and the graphics on them are not shaded. The object still casts its shadow.
 - A texture that can't be read is left out of the faces. The warning for the faces then tells of the texture, and Apply
   refuses a material with such a texture.
+- The copies of an object's paints in its faces can take 256 MiB. A gradient or a pattern does not count when the faces
+  show the base color in its place.
 
 Export 3D Object defaults to glTF for a newly collected object using a library surface. In every format
 the textures and the solid's UV coordinates preserve the applied material, including its repeat, rotation and offset:

@@ -183,15 +183,25 @@ pub(crate) fn validate_in(doc: Option<&Document>, n: &Node, id: &str, p: &Value)
     let shapes = solid_shapes(n, (path, rule), solid_paints(n), before, (id, p));
     let b = union_bounds(&shapes).ok_or("Revolve requires a shape with at least two anchors")?;
     let [shape] = shapes.as_slice() else { return check_shapes(doc, id, p, &shapes, b) };
-    let wire = wireframe_params(id, p);
     let mut options = Revolve { fill_rule: shape.rule, ..art_options(id, p) };
     check_map_symbols(doc, id, p, &shapes, b, &mut options, &mut 0)?;
-    check_surface(&shape.path, b, options, surface_item(&shape.items).filter(|_| !wire), &mut 0, &mut RevolveBudget::default())?;
-    if wire {
-        return Ok(());
+    let mut sweep = RevolveBudget::default();
+    if wireframe_params(id, p) {
+        return check_surface(&shape.path, b, options, None, &mut 0, &mut sweep);
     }
-    check_graphics(doc, id, &shape.path, b, options, p, &mut 0)?;
+    let (painted, unlit) = crate::solids::material::painted(doc, id, p, &shapes);
+    let item = painted.first().and_then(|s| surface_item(&s.items));
+    let drawn = face_options(options, unlit);
+    check_surface(&shape.path, b, drawn, item, &mut 0, &mut sweep)?;
+    check_graphics(doc, id, &shape.path, b, drawn, p, &mut 0)?;
     check_shadow(p, [(&shape.path, rule)], b, options)
+}
+
+/// The options that the shaded faces of a surface are swept with, from `options`: without Shading for the
+/// `unlit` surface of a library material ([`crate::solids::material::painted`]). The shadow is cast from
+/// the surface that `options` themselves give.
+fn face_options(options: Revolve, unlit: bool) -> Revolve {
+    Revolve { shade: options.shade && !unlit, ..options }
 }
 
 /// An error when the surfaces of `shapes`, the members of a group or the copies of one object, swept
@@ -203,10 +213,12 @@ fn check_shapes(doc: Option<&Document>, id: &str, p: &Value, shapes: &[Profile],
     let mut copies = 0;
     // In wireframe mode the edges are drawn with no paint copies, graphics or shadow.
     let wire = wireframe_params(id, p);
+    let (painted, unlit) = if wire { (Cow::Borrowed(shapes), false) } else { crate::solids::material::painted(doc, id, p, shapes) };
     // Each shape is swept with its own fill rule, as it is drawn.
-    let ruled = |s: &Profile| Revolve { fill_rule: s.rule, ..options };
+    let drawn = face_options(options, unlit);
+    let ruled = |s: &Profile| Revolve { fill_rule: s.rule, ..drawn };
     let mut sweep = RevolveBudget::default();
-    for s in shapes {
+    for s in painted.iter() {
         let item = surface_item(&s.items);
         let mut own_sweep = RevolveBudget::default();
         let budget = if item.is_some() { &mut sweep } else { &mut own_sweep };
@@ -359,19 +371,23 @@ pub(crate) fn validate_item_of(doc: Option<&Document>, n: &Node, id: &str, p: &V
         if edited {
             maps?;
         }
-        let path = shape.path;
-        let wire = wireframe_params(kind, &params);
-        check_surface(&path, b, options, (crate::paints(item) && !wire).then_some(item), &mut copies, &mut RevolveBudget::default())?;
-        if wire {
+        let path = &shape.path;
+        let mut sweep = RevolveBudget::default();
+        if wireframe_params(kind, &params) {
+            check_surface(path, b, options, None, &mut copies, &mut sweep)?;
             continue;
         }
+        let (painted, unlit) = crate::solids::material::painted(doc, kind, &params, std::slice::from_ref(&shape));
+        let paint = painted.first().and_then(|s| surface_item(&s.items)).filter(|_| crate::paints(item));
+        let drawn = face_options(options, unlit);
+        check_surface(path, b, drawn, paint, &mut copies, &mut sweep)?;
         // The graphics of every item add their paints' copies to the graphics' budget, as they
         // are drawn; only the edited item's graphics are refused here.
-        let graphics = check_graphics(doc, kind, &path, b, options, &params, &mut graphic_copies);
+        let graphics = check_graphics(doc, kind, path, b, drawn, &params, &mut graphic_copies);
         if edited {
             graphics?;
         }
-        check_shadow(&params, [(&path, shape.rule)], b, options)?;
+        check_shadow(&params, [(path, shape.rule)], b, options)?;
     }
     Ok(())
 }
@@ -1862,7 +1878,7 @@ fn shapes_art(doc: Option<&Document>, n: &Node, swept: Swept, expand: bool, buil
         let doc = doc.filter(|_| longest == Some(k));
         let fx = &*faces.fx;
         let cast = casts(fx, opacity * s.opacity);
-        let options = Revolve { fill_rule: s.rule, shade: options.shade && !faces.unlit, ..options };
+        let options = Revolve { fill_rule: s.rule, ..face_options(options, faces.unlit) };
         Some((opacity, blend, surface(doc, n, &s.path, b, options, fx, paint, opacity, blend, trim, copies, cast, maps, dropped)))
     };
     // If a numbered sweep fails or the art exceeds the shared limits, every member draws without maps.

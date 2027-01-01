@@ -2239,7 +2239,8 @@ pub(super) fn encode_native_to(doc: &Document, f: &Format, p: &Value, base: Link
 /// left out since `before` ([`crate::cmd::rasterfx::left_out_warnings`]). An effect left incomplete
 /// counts in the art that the files hold: a writer bakes the whole document. 3D effects in that art that
 /// draw their shaded faces and not their image add the reason ([`super::export::note_shaded_faces`]),
-/// but not for a text file, which holds no art. The encoders of `.ai` files give both warnings
+/// but not for a text file, which holds no art. The layer records of a PSD hold its hidden layers too
+/// ([`Encoded::layer_art`]). The encoders of `.ai` files give both warnings
 /// themselves, for the pages and the editing copy they write. The art on the temporary layer of opacity mask
 /// or symbol editing is in none of the files. The document's links are looked for from `base`.
 pub(super) fn note_left_out_of_files(enc: &mut Encoded, doc: &Document, format: &str, base: LinkBase<'_>, before: crate::cmd::rasterfx::LeftOut) {
@@ -2257,8 +2258,18 @@ pub(super) fn note_left_out_of_files(enc: &mut Encoded, doc: &Document, format: 
     };
     crate::cmd::rasterfx::note_left_out(before, &mut enc.warnings);
     if !matches!(format, "ai" | "ait" | "txt") {
-        super::export::note_shaded_faces(doc, enc.areas.as_deref(), enc.held, &mut enc.warnings);
+        // The layer records draw all of the shown art.
+        let records = (!enc.layer_art.is_empty()).then(|| with_layers(doc, enc.layer_art.clone()));
+        super::export::note_shaded_faces(records.as_ref().unwrap_or(doc), enc.areas.as_deref(), enc.held, &mut enc.warnings);
     }
+}
+
+/// A copy of `doc` with `layers` in place of its own.
+fn with_layers(doc: &Document, layers: Vec<Arc<Node>>) -> Document {
+    let mut copy = doc.clone();
+    copy.layers = layers;
+    copy.drop_lookup_cache();
+    copy
 }
 
 /// What `encode` makes of `doc` in the format `f`, with the warnings about what drawing it left out

@@ -13457,7 +13457,7 @@ compound path, type, clipping group, blend, envelope, repeat, gradient mesh, Int
 SVG/PDF exports bake the same faces the canvas draws. A placed document that the canvas shows only by its file's preview
 draws there without the faces. Exports read the file and bake them; when the file can't be read they write its preview without the faces. Only one Revolve is supported per profile.
 Type sweeps as its glyph outlines and stays type. On a group or layer, every visible member sweeps about one axis on the chosen edge of the members' bounds together, in its own paint, and the members stay editable. A clipping group sweeps its art inside the clipping path, a blend its keys and steps, an envelope its bent art, a repeat its copies, a gradient mesh its flat-colored pieces (at most 4,096), an Intertwine its members and their raised parts, a placed document the art of its file inside its crop, and a symbol instance its symbol's art where the instance places it, alone or in a group ([three-d.md](three-d.md#clipping-groups-blends-and-symbol-instances)). An image, alone or in a group, is refused with "trace it first with Object › Image Trace › Make"; a group holding another object that can't be swept is refused, and so is type with no outlines or a group with no shape in it.
-A surface takes at most 16,384 profile points and 163,840 faces, the members of a group together, counted after any geometry effects before the Revolve. A straight segment takes one point, a curve takes at least four, and each contour takes one. Each curved segment takes 16 samples; on a surface over those limits every curve takes as many as fit, down to 4, and the call is refused below that with "reduce Segments or simplify the profile". The call is also refused with "reduce Segments or simplify the gradient" when the faces' copies of the paint would take more than 256 MiB, counted together for the members of a group and for the fills and strokes of one object that carry a Revolve. To find the holes, mesh export cuts each sampled piece of a closed contour where it crosses another closed contour, adding a profile point at each cut, and tests the middle of each part against the closed contours whose bounds share its cell of a grid over the profile. It refuses the profile as too complex when its contours overlap so much that the search would take more than 16,000,000 steps, where each path element tested, each contour looked at and each contour placed in a grid cell counts one.
+A surface takes at most 16,384 profile points and 163,840 faces, the members of a group together, counted after any geometry effects before the Revolve. A straight segment takes one point, a curve takes at least four, and each contour takes one. Each curved segment takes 16 samples; on a surface over those limits every curve takes as many as fit, down to 4, and the call is refused below that with "reduce Segments or simplify the profile". The call is also refused with "reduce Segments or simplify the gradient" when the faces' copies of the paint would take more than 256 MiB, counted together for the members of a group and for the fills and strokes of one object that carry a Revolve. A paint does not count when the faces show the base color of a library material in its place. To find the holes, mesh export cuts each sampled piece of a closed contour where it crosses another closed contour, adding a profile point at each cut, and tests the middle of each part against the closed contours whose bounds share its cell of a grid over the profile. It refuses the profile as too complex when its contours overlap so much that the search would take more than 16,000,000 steps, where each path element tested, each contour looked at and each contour placed in a grid cell counts one.
 
 Parameters: `angle` (degrees, 0..360, default 360), `offset` (points, 0..100000, default 0),
 `edge` (`"left"` or `"right"`), `rotationX/Y/Z` (degrees, defaults 0/0/0), `perspectiveAngle`
@@ -13622,9 +13622,15 @@ included, or in a blending mode other than Normal draws the shaded faces. Revolv
 fill's or stroke's surface as an image under the effects after it. The status bar and
 the command result's `warning` field report when the shaded faces are drawn instead. When a texture of a library
 material can't be read, the warning tells of the texture. Each reason is also one warning of an export or a `file.print`
-job that holds such faces, those in symbols, pattern tiles and opacity masks included. An object in a symbol counts with
+job that holds such faces, those in symbols, pattern tiles and opacity masks included, and of `print.preview`,
+`document.exportForWeb.preview`, `document.exportForWeb.saveColorTable` and `webExport.optimizeToFileSize`. An object in a
+symbol counts with
 the paints and the size that an instance gives it. The editing copy of a `.ai` or
-`.eps` file holds those of hidden objects, of objects on template layers and of objects off the artboards too. A native
+`.eps` file holds those of hidden objects, of objects on template layers and of objects off the artboards too. A PSD file
+with `hiddenLayers` holds those of the hidden layers and objects that it has as layers. A PDF without `includeNonPrinting`
+and `createLayers`, and an HP-GL plot, do not count the objects on layers that do not print. Those in symbols and pattern
+tiles do count when an object in the file has a raster effect, whose image can show them. A print job that does not print as
+a bitmap counts the objects within 1 pt of the area that a page prints. A native
 file, which keeps the effect, and a text file, which holds no art, give none. A `render` that is not an
 object, another key, another value, and `render` on Extrude & Bevel (Classic), Revolve (Classic) or Rotate (Classic)
 are refused before the document changes. In wireframe mode the graphics' art is not checked against the graphics
@@ -25799,7 +25805,8 @@ doesn't either without a flattener preset; with one, and in PostScript, it names
 pattern tiles, without working out which images the flattener draws. For PostScript separations with a preset
 that preserves overprints, it leaves out the overprinting colorized images that put no ink on the plates printed.
 The warnings of `file.print` and `print.preview` list what the job leaves out of the document or prints differently
-first (art outside the imageable area or type in a fallback font). Only the PostScript writer reports
+first (art outside the imageable area, type in a fallback font, or the shaded faces of a 3D object in Rendered mode).
+Only the PostScript writer reports
 when it flattens transparency. Notes on settings follow. They describe an option not applied or applied another way,
 including halftone screens, fixed flatness, and copies per sheet that don't fit. Each kind keeps the order it is given in.
 
@@ -26790,7 +26797,8 @@ Selected Slices; it opens on All Slices when `none` is remembered.
 `output: html` adds
 `<stem>.html` placing them, with each slice's URL, target, alt text and status message, and No Image / HTML Text cells.
 Without `path` the files come back as `{name, dataBase64}`. As in the raster exports, `warnings` says when an image
-couldn't be decoded and is missing from the image; the files are written all the same.
+couldn't be decoded and is missing from the image, and why a 3D object in Rendered mode is drawn with its shaded faces;
+the files are written all the same.
 
 `outputSettings` holds the dialog's Output Settings: how the page is written, the names of the files and the page's
 background. The defaults write the page described above.

@@ -1150,20 +1150,46 @@ fn is_plain_container(n: &Node) -> bool {
 /// `areas` that `held` lets the file hold ([`vectorcraft_render::effects::rendered::rendered_warnings`]), each
 /// reason once. `None` checks the whole document, and an empty list no art ([`Encoded::areas`]). The art of a
 /// symbol counts as each instance draws it ([`with_art_of_instances`]), and all of it for an instance that is
-/// only partly over an area. Template layers give no reason, and neither do symbols and patterns that nothing in
-/// the file names ([`without_unused_resources_in`]), the fills that Don't Fill Open Paths leaves out and the art
-/// of placed files.
+/// only partly over an area. Template layers, also those in symbols and pattern tiles, give no reason, and neither
+/// do symbols and patterns that nothing in the file names ([`without_unused_resources_in`]), the fills that Don't
+/// Fill Open Paths leaves out and the art of placed files.
 pub(super) fn shaded_faces_warnings(doc: &Document, areas: Option<&[craft_geom::Rect]>, held: HeldArt) -> Vec<String> {
     let regions = areas.unwrap_or_default();
     // Finding the art over the regions measures every object, so a document without such an effect skips it.
     if (areas.is_some() && regions.is_empty()) || !doc.any_node(renders) {
         return vec![];
     }
-    let mut shown = shown_art(doc, regions, held.hidden);
-    if let Some(layers) = super::pdf::without_left_out(&shown.layers, held.non_printing) {
-        shown.layers = layers;
+    let mut shown = shown_art(&doc.without_template_layers(), regions, held.hidden);
+    if !held.non_printing {
+        empty_non_printing_layers(&mut shown);
     }
     shaded_faces_warnings_in(&shown, held)
+}
+
+/// Hide and empty the layers of `doc` that do not print, also those in symbols and pattern tiles. The image of a
+/// raster effect shows all the layers of the symbols and tiles in it, so when an object has such an effect, the
+/// layers in symbols and tiles keep their art.
+fn empty_non_printing_layers(doc: &mut Document) {
+    use crate::cmd::fonts::EffectImages;
+
+    let emptied = |art: &[Arc<Node>]| super::pdf::without_left_out(art, false);
+    if let Some(layers) = emptied(&doc.layers) {
+        doc.layers = layers;
+    }
+    let art = &*doc;
+    if art.any_node(|n| EffectImages::RasterEffects.sample(art, n)) {
+        return;
+    }
+    for symbol in &mut doc.symbols {
+        if let Some(art) = emptied(std::slice::from_ref(&symbol.art)).and_then(|mut art| art.pop()) {
+            symbol.art = art;
+        }
+    }
+    for pattern in &mut doc.patterns {
+        if let Some(art) = emptied(&pattern.art) {
+            pattern.art = art;
+        }
+    }
 }
 
 /// [`shaded_faces_warnings`] of all the art of `shown`, template layers included.

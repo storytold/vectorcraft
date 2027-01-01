@@ -92,15 +92,25 @@ pub(crate) struct Faces<'a> {
     pub(crate) unlit: bool,
 }
 
-/// What the shaded faces of 3D effect `fx`, with the merged parameters `p`, are built from on `shapes`.
-/// A library surface ([`surface`]) colors every fill and stroke as it does in the rendered image, with
-/// one color for the whole face ([`face_color`]), and its transparency multiplies their opacity, which
-/// the mapped graphics share. An unlit surface takes no light, and neither do its graphics. Without a
-/// library surface nothing changes. The faces hold no textures, so these are VectorCraft's own rules.
+/// What the shaded faces of 3D effect `fx`, with the merged parameters `p`, are built from on `shapes`:
+/// the shapes that [`painted`] gives, and `fx`, without Shading for an unlit surface.
 pub(crate) fn faces<'a>(doc: Option<&Document>, fx: &'a Effect, p: &Value, shapes: &'a [Profile]) -> Faces<'a> {
-    let Some(surface) = surface(&fx.id, p) else {
-        return Faces { fx: Cow::Borrowed(fx), shapes: Cow::Borrowed(shapes), unlit: false };
-    };
+    let (shapes, unlit) = painted(doc, &fx.id, p, shapes);
+    let mut fx = Cow::Borrowed(fx);
+    if unlit && let Some(params) = fx.to_mut().params.as_object_mut() {
+        params.insert("shade".into(), Value::Bool(false));
+    }
+    Faces { fx, shapes, unlit }
+}
+
+/// `shapes` as the shaded faces of 3D effect `id`, with the merged parameters `p`, show them, and whether
+/// their surface is unlit. A library surface ([`surface`]) colors every fill and stroke as it does in the
+/// rendered image, with one color for the whole face ([`face_color`]), and its transparency multiplies
+/// their opacity, which the mapped graphics share. An unlit surface takes no light, and neither do its
+/// graphics. Without a library surface nothing changes. The faces hold no textures, so these are
+/// VectorCraft's own rules.
+pub(crate) fn painted<'a>(doc: Option<&Document>, id: &str, p: &Value, shapes: &'a [Profile]) -> (Cow<'a, [Profile]>, bool) {
+    let Some(surface) = surface(id, p) else { return (Cow::Borrowed(shapes), false) };
     let averages = averages(doc, &surface);
     let mut shapes = shapes.to_vec();
     for item in shapes.iter_mut().flat_map(|shape| &mut shape.items) {
@@ -113,13 +123,7 @@ pub(crate) fn faces<'a>(doc: Option<&Document>, fx: &'a Effect, p: &Value, shape
         }
         *opacity *= averages.shown;
     }
-    let mut fx = Cow::Borrowed(fx);
-    if surface.unlit
-        && let Some(params) = fx.to_mut().params.as_object_mut()
-    {
-        params.insert("shade".into(), Value::Bool(false));
-    }
-    Faces { fx, shapes: Cow::Owned(shapes), unlit: surface.unlit }
+    (Cow::Owned(shapes), surface.unlit)
 }
 
 /// The color of a face painted with `paint` under the library surface `surface`: its base color, or the

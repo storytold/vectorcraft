@@ -6,7 +6,8 @@ use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::symbol_overrides::SymbolOverride;
-use vectorcraft_doc::{Appearance, Effect, Node, NodeKind, OpacityMask, PatternDef, Symbol};
+use vectorcraft_doc::{Appearance, Effect, LayerColor, Node, NodeKind, OpacityMask, PatternDef, Symbol};
+use vectorcraft_engine::cmd::print::{PreviewArtCache, preview_with_art};
 use vectorcraft_engine::cmd::rasterfx::with_png_export_warnings;
 use vectorcraft_render::effects;
 use vectorcraft_render::effects::rendered::{OPAQUE_ONLY, PATHS_ONLY, TOO_LARGE};
@@ -42,12 +43,26 @@ fn offset() -> Effect {
 fn squares() -> (Session, [NodeId; 3]) {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
-    let ids = [10, 100, 400].map(|x| {
-        let made = s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 20, "height": 20})).unwrap();
-        NodeId(made["id"].as_u64().unwrap())
-    });
+    let ids = [10.0, 100.0, 400.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
     s.execute("threeD.addGraphic", &json!({"name": "Mark", "ids": [ids[0].0]})).unwrap();
     (s, ids)
+}
+
+/// Adds a black square to the document of [`squares`], from `x` across and `side` wide. Its mapped graphic keeps it from
+/// being drawn as an image, and its faces are seen from the front, so they have the outline of the square.
+fn add_square_from_the_front(s: &mut Session, x: f64, side: f64) {
+    let id = super::rect(s, x, 20.0, side, side);
+    s.edit("Set Up", |d, _| {
+        let mut look = with_graphic();
+        for angle in ["rotationX", "rotationY", "rotationZ"] {
+            look[0].params[angle] = json!(0);
+        }
+        let n = d.node_mut(id).unwrap();
+        n.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        n.appearance.effects = look;
+        Ok(())
+    })
+    .unwrap();
 }
 
 /// How often the warnings of `reply` say `reason`.
@@ -61,10 +76,29 @@ fn reasons(reply: &Value) -> [usize; 2] {
     [OPAQUE_ONLY, PATHS_ONLY].map(|reason| told(reply, reason))
 }
 
-/// Each reason is one warning of every file and print job that holds the faces, however many objects have it. An
-/// object that an image shows gives none. A hidden one and one off the artboard count only for a file with an
-/// editing copy, which holds all of the art. A native file, which keeps the effect, gives none, and neither does a
-/// text file, which holds no art.
+/// The [`reasons`] that Save for Web gives at `percent` of the size for the image of the selected slice, which has the
+/// number `slice`, or for the whole image without one: when it writes the image, previews it, saves its color table and
+/// looks for a file size.
+fn web_reasons(s: &mut Session, slice: Option<usize>, percent: f64) -> [[usize; 2]; 4] {
+    let scope = if slice.is_some() { "selected" } else { "none" };
+    [
+        ("document.exportForWeb", json!({"format": "png24", "slices": scope, "percent": percent})),
+        ("document.exportForWeb.preview", json!({"format": "png24", "percent": percent})),
+        ("document.exportForWeb.saveColorTable", json!({"format": "png8", "percent": percent})),
+        ("webExport.optimizeToFileSize", json!({"format": "png24", "percent": percent, "desiredK": 100})),
+    ]
+    .map(|(command, mut params)| {
+        if let Some(number) = slice.filter(|_| command != "document.exportForWeb") {
+            params["slice"] = json!(number);
+        }
+        reasons(&s.execute(command, &params).unwrap())
+    })
+}
+
+/// Each reason is one warning of every file and print job that holds the faces, and of each preview of one, however
+/// many objects have it. An object that an image shows gives none. A hidden one and one off the artboard count only
+/// for a file with an editing copy, which holds all of the art. A native file, which keeps the effect, gives none, and
+/// neither does a text file, which holds no art.
 #[test]
 fn an_export_tells_once_why_3d_objects_have_their_shaded_faces() {
     let (mut s, ids) = squares();
@@ -106,6 +140,12 @@ fn an_export_tells_once_why_3d_objects_have_their_shaded_faces() {
             ("file.print", json!({"format": "pdf"}), shown),
             ("file.print", json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true}}}), shown),
             ("file.print", json!({"format": "postscript"}), shown),
+            ("print.preview", json!({"format": "pdf"}), shown),
+            ("print.preview", json!({"format": "postscript"}), shown),
+            ("document.exportForWeb", json!({"format": "png24"}), shown),
+            ("document.exportForWeb.preview", json!({"format": "png24"}), shown),
+            ("document.exportForWeb.saveColorTable", json!({"format": "png8"}), shown),
+            ("webExport.optimizeToFileSize", json!({"format": "png24", "desiredK": 100}), shown),
             ("document.save", json!({"format": "vectorcraft"}), [0, 0]),
         ] {
             let got = reasons(&s.execute(command, &params).unwrap());
@@ -120,6 +160,97 @@ fn an_export_tells_once_why_3d_objects_have_their_shaded_faces() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Save for Web gives the reasons for the objects in the slices that it writes, or in the whole image. The preview of a
+/// slice, its color table and the search for its file size give those for the objects in the slice.
+#[test]
+fn save_for_web_tells_of_the_shaded_faces_in_the_images_it_writes() {
+    let (mut s, [first, _, beside]) = squares();
+    s.edit("Set Up", |d, _| {
+        d.node_mut(first).unwrap().appearance.effects = with_graphic();
+        d.node_mut(beside).unwrap().appearance.effects = reshaped();
+        Ok(())
+    })
+    .unwrap();
+    // The slices are the two halves of the artboard, so their numbers are 1 and 2. Only the first is over an object
+    // with a 3D effect. The other such object is off the artboard.
+    let slices = [0, 100].map(|x| {
+        let made = s.execute("object.slice.create", &json!({"x": x, "y": 0, "width": 100, "height": 100})).unwrap();
+        made["id"].clone()
+    });
+    for ((id, number), want) in slices.into_iter().zip(1..).zip([[1, 0], [0, 0]]) {
+        s.execute("object.slice.select", &json!({"slices": [id]})).unwrap();
+        assert_eq!(web_reasons(&mut s, Some(number), 100.0), [want; 4], "slice {number}");
+    }
+    for (clip, want) in [(true, [1, 0]), (false, [1, 1])] {
+        let params = json!({"format": "png24", "slices": "none", "clipToArtboard": clip});
+        assert_eq!(reasons(&s.execute("document.exportForWeb", &params).unwrap()), want, "{params}");
+    }
+}
+
+/// The image of a slice has whole pixels, each 20 pt wide at 5% of the size. Save for Web tells of an object in those
+/// pixels that is beside the slice, and not of one in the part of the slice that they leave out.
+#[test]
+fn save_for_web_tells_of_the_shaded_faces_in_the_whole_pixels_of_a_slice() {
+    for (width, x, want) in [(29, 24.0, [0, 0]), (31, 34.0, [1, 0])] {
+        let (mut s, _) = squares();
+        add_square_from_the_front(&mut s, x, 2.0);
+        s.execute("object.slice.create", &json!({"x": 0, "y": 0, "width": width, "height": 100})).unwrap();
+        assert_eq!(web_reasons(&mut s, Some(1), 5.0), [want; 4], "an object at {x} pt and a slice {width} pt wide");
+    }
+}
+
+/// The whole image has whole pixels too. The image of an artboard 200 pt wide is 10 pixels wide at 5.2% of the size, and
+/// they end about 8 pt before its edge. At 5.3% it is 11 pixels wide, and they end about 8 pt past the edge. Save for Web
+/// tells of an object that those pixels show.
+#[test]
+fn save_for_web_tells_of_the_shaded_faces_in_the_whole_pixels_of_an_image() {
+    for (percent, x, want) in [(5.2, 195.0, [0, 0]), (5.3, 203.0, [1, 0])] {
+        let (mut s, _) = squares();
+        add_square_from_the_front(&mut s, x, 2.0);
+        assert_eq!(web_reasons(&mut s, None, percent), [want; 4], "an object at {x} pt and an image at {percent}% of the size");
+    }
+}
+
+/// The vector pages of a print job hold the objects within 1 pt of the artboard, so the job tells of one that starts
+/// less than 1 pt past its edge. A job that prints the page as a bitmap does not. Neither tells of an object 5 pt past
+/// the edge. The preview gives what the job gives.
+#[test]
+fn a_print_job_tells_of_the_shaded_faces_within_1_pt_of_its_vector_pages() {
+    for (past, on_vector_pages) in [(0.9, [1, 0]), (5.0, [0, 0])] {
+        let (mut s, _) = squares();
+        add_square_from_the_front(&mut s, 200.0 + past, 20.0);
+        for (bitmap, want) in [(false, on_vector_pages), (true, [0, 0])] {
+            for format in ["pdf", "postscript"] {
+                let params = json!({"format": format, "settings": {"advanced": {"printAsBitmap": bitmap}}});
+                for command in ["print.preview", "file.print"] {
+                    assert_eq!(reasons(&s.execute(command, &params).unwrap()), want, "{command} {params}, {past} pt past the edge");
+                }
+            }
+        }
+    }
+}
+
+/// A print preview that keeps its artwork between settings tells of the objects on the artboards that each of them
+/// prints. After an edit it tells of the new effect.
+#[test]
+fn a_kept_print_preview_tells_of_the_shaded_faces_on_the_artboards_it_prints() {
+    let (mut s, [.., beside]) = squares();
+    s.execute("artboard.new", &json!({"x": 300, "y": 0, "width": 200, "height": 100})).unwrap();
+    let mut cache = PreviewArtCache::default();
+    for (look, want) in [(with_graphic(), [1, 0]), (reshaped(), [0, 1]), (image(), [0, 0])] {
+        s.edit("Set Up", |d, _| {
+            d.node_mut(beside).unwrap().appearance.effects = look;
+            Ok(())
+        })
+        .unwrap();
+        let got = ["1", "2", "2", "1"].map(|range| {
+            let (preview, _) = preview_with_art(&s, &json!({"settings": {"artboards": "range", "range": range}}), &mut cache).unwrap();
+            reasons(&preview)
+        });
+        assert_eq!(got, [[0, 0], want, want, [0, 0]]);
+    }
 }
 
 /// A fill and a stroke with a 3D effect of their own each give their reason, and the Offset Path of the group around
@@ -301,10 +432,11 @@ fn an_export_checks_the_fill_drawn_by_a_symbol_instance() {
 /// it, with its stroke of 1 pt at the instance's factor for stroke weights.
 #[test]
 fn an_export_checks_the_size_drawn_by_a_symbol_instance() {
-    for (side, scale, strokes, want) in [(20, 1.0, 1.0, 0), (20, 20.0, 1.0, 1), (20, 1.0, 400.0, 1), (400, 1.0, 1.0, 1), (400, 0.05, 1.0, 0)] {
+    for (side, scale, strokes, want) in
+        [(20.0, 1.0, 1.0, 0), (20.0, 20.0, 1.0, 1), (20.0, 1.0, 400.0, 1), (400.0, 1.0, 1.0, 1), (400.0, 0.05, 1.0, 0)]
+    {
         let (mut s, _) = squares();
-        let made = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": side, "height": side})).unwrap();
-        let id = NodeId(made["id"].as_u64().unwrap());
+        let id = super::rect(&mut s, 0.0, 0.0, side, side);
         s.edit("Set Up", |d, _| {
             let mut art = d.remove(id).unwrap();
             let n = Arc::make_mut(&mut art);
@@ -434,7 +566,7 @@ fn an_export_tells_of_the_shaded_faces_on_the_template_layers_it_keeps() {
     })
     .unwrap();
     s.execute("layer.new", &json!({})).unwrap();
-    s.execute("shape.rectangle", &json!({"x": 50, "y": 20, "width": 20, "height": 20})).unwrap();
+    super::rect(&mut s, 50.0, 20.0, 20.0, 20.0);
     s.execute("layer.setProps", &json!({"id": template, "template": true})).unwrap();
     for (params, want) in [
         (json!({"format": "svg"}), [0, 0]),
@@ -448,7 +580,59 @@ fn an_export_tells_of_the_shaded_faces_on_the_template_layers_it_keeps() {
     }
 }
 
-/// A hidden object counts when the options of the export keep it in the file.
+/// A 3D object on a layer in the art of a symbol or of a pattern tile counts for the files that show the layer. Only an
+/// editing copy has a template layer. A PDF has a layer that does not print when its options keep such layers or an
+/// image of a raster effect shows it.
+#[test]
+fn an_export_tells_of_the_shaded_faces_on_the_layers_in_symbols_and_tiles_that_it_shows() {
+    let pdf = |non_printing: bool| json!({"compatibility": "1.7", "preserveEditing": false, "includeNonPrinting": non_printing});
+    // The last column has the counts for a layer that prints, a template layer and a layer that does not print.
+    let exports = [
+        ("document.export", json!({"format": "svg"}), [1, 0, 1]),
+        ("document.export", json!({"format": "png", "artboard": 0}), [1, 0, 1]),
+        ("document.export", json!({"format": "ai"}), [1, 1, 1]),
+        ("document.exportForWeb", json!({"format": "png24"}), [1, 0, 1]),
+        ("file.print", json!({"format": "pdf"}), [1, 0, 1]),
+        ("document.exportPdf", pdf(true), [1, 0, 1]),
+        ("document.exportPdf", pdf(false), [1, 0, 0]),
+    ];
+    for resource in ["symbol", "tile"] {
+        for (i, (is_template, prints)) in [(false, true), (true, true), (false, false)].into_iter().enumerate() {
+            let (mut s, [first, second, _]) = squares();
+            let shows_it = s.edit("Set Up", |d, _| {
+                let plain = d.remove(first).unwrap();
+                let mut raised = Node::clone(&plain);
+                raised.id = d.alloc_id();
+                raised.appearance.effects = with_graphic();
+                let mut layer = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+                if let NodeKind::Layer { template, printable, children, .. } = &mut layer.kind {
+                    (*template, *printable) = (is_template, prints);
+                    children.push(Arc::new(raised));
+                }
+                let art = Arc::new(Node::group(d.alloc_id(), vec![plain, Arc::new(layer)]));
+                if resource == "tile" {
+                    d.patterns.push(PatternDef::new("Tile", vec![art]));
+                    d.node_mut(second).unwrap().appearance.set_fill(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY });
+                    return Ok(second);
+                }
+                d.symbols.push(Symbol { name: "Noted Square".into(), art, dynamic: false });
+                let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Noted Square".into(), xf: Affine::IDENTITY });
+                Ok(d.insert(Some(d.layers[0].id), 0, instance).unwrap())
+            });
+            let case = format!("{resource}, template: {is_template}, prints: {prints}");
+            for (command, params, want) in &exports {
+                assert_eq!(reasons(&s.execute(command, params).unwrap()), [want[i], 0], "{case}, {command} {params}");
+            }
+            let blur = json!({"ids": [shows_it.unwrap().0], "item": null, "effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}});
+            s.execute("effect.apply", &blur).unwrap();
+            let blurred = reasons(&s.execute("document.exportPdf", &pdf(false)).unwrap());
+            assert_eq!(blurred, [usize::from(!is_template), 0], "{case}, in an image");
+        }
+    }
+}
+
+/// A hidden object counts when the options of the export keep it in the file. A PSD keeps one only as a layer of its
+/// own.
 #[test]
 fn an_export_tells_of_the_shaded_faces_of_the_hidden_objects_it_keeps() {
     let (mut s, [first, ..]) = squares();
@@ -464,6 +648,32 @@ fn an_export_tells_of_the_shaded_faces_of_the_hidden_objects_it_keeps() {
         (json!({"format": "ai", "aiVersion": "7", "hiddenObjects": "omit"}), [0, 0]),
         (json!({"format": "svg", "hiddenLayers": true}), [1, 0]),
         (json!({"format": "svg", "hiddenLayers": false}), [0, 0]),
+        (json!({"format": "psd", "hiddenLayers": true, "maxEditability": true}), [1, 0]),
+        (json!({"format": "psd", "hiddenLayers": true}), [0, 0]),
+        (json!({"format": "psd", "maxEditability": true}), [0, 0]),
+    ] {
+        assert_eq!(reasons(&s.execute("document.export", &params).unwrap()), want, "{params}");
+    }
+}
+
+/// A PSD with layers can hold the pixels of a hidden layer. Then it tells of the objects that the layer has on the
+/// artboard.
+#[test]
+fn a_psd_tells_of_the_shaded_faces_on_the_hidden_layers_it_keeps() {
+    let (mut s, [first, _, off_page]) = squares();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    s.edit("Set Up", |d, _| {
+        d.node_mut(first).unwrap().appearance.effects = with_graphic();
+        d.node_mut(off_page).unwrap().appearance.effects = reshaped();
+        Ok(())
+    })
+    .unwrap();
+    s.execute("layer.new", &json!({})).unwrap();
+    s.execute("layer.setProps", &json!({"id": layer, "visible": false})).unwrap();
+    for (params, want) in [
+        (json!({"format": "psd", "hiddenLayers": true}), [1, 0]),
+        (json!({"format": "psd", "hiddenLayers": true, "layers": false}), [0, 0]),
+        (json!({"format": "psd"}), [0, 0]),
     ] {
         assert_eq!(reasons(&s.execute("document.export", &params).unwrap()), want, "{params}");
     }
