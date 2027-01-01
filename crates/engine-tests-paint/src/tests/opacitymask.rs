@@ -1063,6 +1063,39 @@ fn entering_a_mask_whose_art_snaps_to_the_pixel_grid_is_a_change_to_save() {
     assert!(!dirty(&s));
 }
 
+/// A symbol set made with the Symbol Sprayer has its Symbol Set Density recorded by its id. Looking at a mask or
+/// a symbol that holds one records nothing for the copy on the editing layer, so the document stays saved.
+#[test]
+fn looking_at_a_mask_or_symbol_that_holds_a_symbol_set_keeps_the_document_saved() {
+    let mut s = session();
+    let swatch = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 8, "height": 8})).unwrap()["id"].clone();
+    s.execute("symbol.new", &json!({"ids": [swatch], "name": "Dot"})).unwrap();
+    let below = s.execute("shape.rectangle", &json!({"x": 0, "y": 100, "width": 300, "height": 100})).unwrap()["id"].clone();
+    let points: Vec<Value> = (0..12).map(|i| json!([20 + i * 20, 150])).collect();
+    let mut spray = || {
+        s.execute("select.none", &json!({})).unwrap();
+        s.execute("symbol.spray", &json!({"name": "Dot", "points": points, "radius": 10, "density": 8})).unwrap()["id"].clone()
+    };
+    let (in_mask, in_symbol) = (spray(), spray());
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [below, in_mask]})).unwrap();
+    s.execute("symbol.new", &json!({"ids": [in_symbol], "name": "Dots"})).unwrap();
+    s.doc_mut().unwrap().mark_saved();
+    let saved = s.doc().unwrap().doc.clone();
+    let recorded = saved.unknown.get(Document::SYMBOL_SET_DENSITY_KEY).cloned();
+    assert_eq!(recorded.as_ref().and_then(|r| r.as_object()).map(|r| r.len()), Some(2), "{recorded:?}");
+    let obj = json!({"id": below});
+    let visits = [
+        ("transparency.editOpacityMask", obj, "transparency.stopEditingOpacityMask"),
+        ("symbol.edit", json!({"name": "Dots"}), "symbol.exitEditing"),
+    ];
+    for (enter, params, leave) in visits {
+        s.execute(enter, &params).unwrap();
+        assert_eq!(doc(&s).unknown.get(Document::SYMBOL_SET_DENSITY_KEY), recorded.as_ref(), "{enter}");
+        s.execute(leave, &json!({})).unwrap();
+        assert!(!dirty(&s) && std::sync::Arc::ptr_eq(&saved, &s.doc().unwrap().doc), "{leave}");
+    }
+}
+
 /// An edit joined to the entering step (in an undo group) stays when mask editing is left, and a
 /// batch that edits a mask is one step.
 #[test]
