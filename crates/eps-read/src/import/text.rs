@@ -1626,7 +1626,7 @@ impl Interp<'_> {
         Ok(pushed)
     }
 
-    /// Place stretches along the baseline in the state of the first letter.
+    /// Place stretches along the baseline, in the state in force: for a `kshow`, that of its first letter.
     fn place_code_stretches(&mut self, line: CodeLine<'_>, set: (TextObject, MeasuredCodes, Typed<'_>), visible: &[bool], made: Made) -> Res<usize> {
         let CodeLine { vertical, widths, moves, xf, .. } = line;
         let Made { draw, shown } = made;

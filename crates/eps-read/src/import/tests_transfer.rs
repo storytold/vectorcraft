@@ -206,7 +206,7 @@ fn flat_colors_go_through_no_function() {
     for (before, after) in [("", gray_image(DATA)), (&*gray_image(DATA), String::new())] {
         let r = read(&format!("{{1 exch sub}} settransfer 1 0 0 setrgbcolor {before} 0 0 5 5 rectfill {after}"));
         let fills: Vec<Paint> = objects(&r.document).iter().filter_map(|n| fill(n).cloned()).collect();
-        assert_eq!(fills, [red.clone()], "{:?}", all(&r.document));
+        assert_eq!(fills, std::slice::from_ref(&red), "{:?}", all(&r.document));
     }
 }
 
