@@ -1663,19 +1663,21 @@ fn a_group_past_the_limit_has_the_state_that_the_configuration_gives_it() {
 /// The members of a membership dictionary are looked up once, however often its art is tagged.
 #[test]
 fn a_membership_dictionary_used_again_looks_up_only_its_first_member() {
-    const MEMBERS: usize = 100;
+    const MEMBERS: usize = 1000;
     let refs: Vec<String> = (0..MEMBERS).map(|i| format!("{} 0 R", first_extra(1) + i)).collect();
     let all = format!("<< /Type /OCMD /OCGs [{}] >>", refs.join(" "));
     let group = ocg("Group", "");
     let objs: Vec<&str> = std::iter::repeat_n(group.as_str(), MEMBERS).chain([all.as_str()]).collect();
+    let catalog = format!("/OCProperties << /OCGs [{}] /D << >> >> ", refs[0]);
     let lookups = |uses: usize| {
         let page = PdfPage {
             resources: format!("/Properties << /All {} 0 R >>", first_extra(1) + MEMBERS),
             ..PdfPage::new(100.0, 100.0, &"/OC /All BDC 1 0 0 rg 10 10 20 20 re f EMC ".repeat(uses))
         };
         crate::import_scan::TEST_MEMBER_LOOKUPS.set(0);
-        let d = import(&pdf_with_catalog(&[page], &objs, &format!("/OCProperties << /OCGs [{}] /D << >> >> ", refs[0]), None)).unwrap();
-        assert_eq!(colors(&d.layers[0]).len(), uses);
+        // (On this thread: the count is this thread's.)
+        let report = crate::import::read(&pdf_with_catalog(&[page], &objs, &catalog, None), &ImportOptions::default()).unwrap();
+        assert_eq!(colors(&report.document.layers[0]).len(), uses);
         crate::import_scan::TEST_MEMBER_LOOKUPS.get()
     };
     let (one, many) = (lookups(1), lookups(50));
