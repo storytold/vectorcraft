@@ -712,11 +712,8 @@ fn type_with_a_substitution_highlight_is_drawn_as_sharp() {
 /// Alternate Glyphs is on, and with its method while it is off.
 #[test]
 fn type_with_an_alternate_glyph_highlight_is_drawn_as_sharp() {
-    // Source Serif 4 (bundled with vectorcraft-text's `bundled-fonts`) ligates "fi".
-    if vectorcraft_text::FontDb::global().face("Source Serif 4", "Regular").is_none() {
-        eprintln!("SKIPPED: type_with_an_alternate_glyph_highlight_is_drawn_as_sharp; no Source Serif 4");
-        return;
-    }
+    // Source Serif 4 ligates "fi".
+    assert!(vectorcraft_text::FontDb::global().face("Source Serif 4", "Regular").is_some(), "the tests are built with Source Serif 4");
     let draw = |m: TypeAntiAlias, alternates: bool| {
         let mut d = Document::new(f64::from(W), f64::from(H));
         d.setup.highlight_substituted_fonts = false;
@@ -986,6 +983,25 @@ fn discarded_white_character_overprints_keep_the_selected_type_edges() {
         let yellow = with_ink(TypeAntiAlias::Crisp, stroke, Color::rgb(1.0, 1.0, 0.0), true, true);
         assert_eq!(alphas(&yellow, &opts), sharp, "overprinting ink uses Sharp");
     }
+}
+
+/// A character stroke at 0% opacity draws nothing, so its overprint doesn't turn off the edge method of the fill.
+#[test]
+fn an_invisible_overprinting_character_stroke_keeps_the_selected_type_edges() {
+    let stroked = |anti_alias, stroke_opacity| {
+        let mut d = page(anti_alias, None);
+        let art = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+        let NodeKind::Text(t) = &mut Arc::make_mut(&mut art[0]).kind else { panic!("expected text") };
+        let style = &mut t.runs[0].style;
+        style.stroke = Paint::solid(Color::rgb(1.0, 1.0, 0.0));
+        (style.stroke_width, style.stroke_opacity, style.overprint_stroke) = (2.0, stroke_opacity, true);
+        d
+    };
+    let opts = RenderOptions { overprint_preview: true, ..Default::default() };
+    let plain = alphas(&page(TypeAntiAlias::Crisp, None), &opts);
+    assert_eq!(alphas(&stroked(TypeAntiAlias::Crisp, 0.0), &opts), plain);
+    let [crisp, sharp] = [TypeAntiAlias::Crisp, TypeAntiAlias::Sharp].map(|a| alphas(&stroked(a, 1.0), &opts));
+    assert_eq!(crisp, sharp, "a visible overprinting stroke uses Sharp");
 }
 
 /// The warm draw count and source reads on a cached separation redraw with stable font inputs.

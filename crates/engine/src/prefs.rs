@@ -34,8 +34,8 @@ fn language_tag<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<S
     Ok(tag.or_else(|| vectorcraft_doc::setup::LANGUAGES.first().map(|(_, t, _)| *t)).unwrap_or_default().to_string())
 }
 
-/// Application preferences (Edit → Preferences). Every field is reachable through `prefs.get` /
-/// `prefs.set {key, value}` (camelCase keys, validated against [`cmd::prefscmds::PREF_SPECS`]).
+/// Application preferences (Edit → Preferences). Fields exposed through `prefs.get` and
+/// `prefs.set {key, value}` use camelCase keys validated against [`cmd::prefscmds::PREF_SPECS`].
 /// Deserializing `Prefs` fails on a single value of the wrong type: [`Prefs::from_saved`] reads saved
 /// preferences.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -130,6 +130,10 @@ pub struct Prefs {
     /// and marks the cards smaller than that art. The clipboard is read when the dialog opens.
     pub new_document_clipboard_preset: bool,
     pub use_preview_bounds: bool,
+    /// The Control bar's Transform Each switch (`object.transformEachByKey`, off by default): with a
+    /// key object set, a drag of the bounding box or with a transform tool transforms each selected
+    /// object about its own center. The switch is its control: the Preferences window has no row for it.
+    pub transform_key_object_each: bool,
     /// Align and Distribute use enclosed outlines and glyph ink for object centers.
     pub align_optical_centers: bool,
     /// The Align panel, the Control bar and the Properties panel show the outside-edge align
@@ -356,6 +360,10 @@ pub struct Prefs {
     /// Selection tool and the tools that draw rectangles, ellipses, polygons and stars, objects selected whole show their
     /// outline and bounding box without anchor points.
     pub hide_anchors_with_selection_and_shape_tools: bool,
+    /// Selection & Anchor Display › Mark the First Anchor of Selected Paths (off by default): a ring around the first
+    /// anchor of each selected path, with every tool. While a tool draws on from an end of an open path, the ring marks
+    /// its other end even if the path is unselected.
+    pub mark_path_start: bool,
     pub hide_corner_widget_above: f64,
     pub pen_rubber_band: bool,
     pub curvature_rubber_band: bool,
@@ -560,8 +568,8 @@ pub struct Prefs {
     /// User Interface › Torn-Off Tool Groups in a Row: a tool group torn off a toolbar opens as one row of tools. Off by
     /// default, a strip opens as one column. A strip that is already open keeps its layout.
     pub tool_strips_in_row: bool,
-    /// User Interface › Add Tool… Menu in Submenus lists the tools in an Add Tool submenu beside Add Command and Add Menu Item.
-    /// The menu lists the tools directly by default.
+    /// User Interface › Add Tool… Menu in Submenus lists the tools in an Add Tool submenu, one submenu per heading, beside
+    /// Add Command and Add Menu Item (the default). Off, the menu lists every tool itself.
     pub add_tool_submenus: bool,
     /// User Interface › Tool Icons: "classic" (the default), pictures based on the tools' icons in 0.24,
     /// or "current", this version's pictures, which the toolbar, its flyouts, tool cards and the command palette show.
@@ -769,7 +777,7 @@ pub struct Prefs {
     pub recent_new_docs: Vec<cmd::newdoc::DocSettings>,
     /// Edit → PDF Presets: the user's presets (the built-in ones aren't stored). A local library,
     /// not a Preferences dialog field: resetting the preferences keeps it; `pdf.preset.*` edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::cmd::pdfcmds::untagged_presets")]
+    #[serde(skip_serializing_if = "Vec::is_empty", with = "crate::cmd::pdfcmds::untagged_presets")]
     pub pdf_presets: Vec<vectorcraft_pdf::PdfPreset>,
     /// File → Export for Screens: the user's batch export presets (`document.exportPresets.*`;
     /// the built-in ones aren't stored). A local library, not a Preferences dialog field.
@@ -1016,8 +1024,8 @@ pub const TOOL_SETTINGS_VERSION: u32 = 1;
 
 /// The version of the defaults these preferences are saved with ([`Prefs::defaults_version`]).
 /// Version 1 turns Display Bitmaps as Anti-aliased Images off. Version 2 sets both rows of
-/// Appearance of Black to rich black.
-pub const DEFAULTS_VERSION: u32 = 2;
+/// Appearance of Black to rich black. Version 3 turns Add Tool… Menu in Submenus on.
+pub const DEFAULTS_VERSION: u32 = 3;
 
 fn is_zero(v: &u32) -> bool {
     *v == 0
@@ -1186,7 +1194,8 @@ impl Prefs {
     /// Every preference is saved with its value, changed or not, so before version 1 a saved
     /// `smoothBitmaps` was the old default unless it was off: it becomes off. Before version 2 a
     /// saved `blackOnScreen` or `blackOutput` was the old default, `accurate`, unless it was
-    /// `rich`: both become `rich`. A version newer than this one is kept.
+    /// `rich`: both become `rich`. Before version 3 a saved `addToolSubmenus` was the old default,
+    /// off, unless it was on: it becomes on. A version newer than this one is kept.
     pub fn migrate_defaults(&mut self) {
         if self.defaults_version < 1 {
             self.smooth_bitmaps = false;
@@ -1194,6 +1203,9 @@ impl Prefs {
         if self.defaults_version < 2 {
             self.black_on_screen = "rich".into();
             self.black_output = "rich".into();
+        }
+        if self.defaults_version < 3 {
+            self.add_tool_submenus = true;
         }
         self.defaults_version = self.defaults_version.max(DEFAULTS_VERSION);
     }
@@ -1274,6 +1286,7 @@ impl Default for Prefs {
             action_studio_auto_record: false,
             new_document_clipboard_preset: false,
             use_preview_bounds: false,
+            transform_key_object_each: false,
             align_optical_centers: false,
             align_outside_edges: false,
             align_push_together: false,
@@ -1347,6 +1360,7 @@ impl Default for Prefs {
             highlight_nearest_scissors_cut: false,
             show_handles_multiple_anchors: false,
             hide_anchors_with_selection_and_shape_tools: true,
+            mark_path_start: false,
             hide_corner_widget_above: 177.0,
             pen_rubber_band: true,
             curvature_rubber_band: true,
@@ -1451,7 +1465,7 @@ impl Default for Prefs {
             swatch_group_folders: false,
             tool_group_labels: false,
             tool_strips_in_row: false,
-            add_tool_submenus: false,
+            add_tool_submenus: true,
             ui_tool_icons: s("classic"),
             tool_icon_size: s("regular"),
             open_documents_as_tabs: true,

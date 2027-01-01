@@ -606,6 +606,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     let preview_limit = if saving { SAVE_PREVIEW } else { MAX_PREVIEW };
     let created = vectorcraft_doc::metadata::output_time();
     let mut renderer = vectorcraft_render::Renderer::new();
+    let mut thumbnails = vectorcraft_render::Renderer::for_pictures();
     let mut carries_editing = false;
     let mut carries_native = false;
     for (board, region, origin) in pages {
@@ -642,7 +643,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
         let thumbnail = match (set.thumbnails, &shown) {
             (false, _) => None,
             (true, Some(img)) => Some(thumbnail_of(img, rect)?),
-            (true, None) => Some(straight(&render(&mut renderer, doc, rect, THUMBNAIL, false)?)),
+            (true, None) => Some(straight(&render(&mut thumbnails, doc, rect, THUMBNAIL, false)?)),
         };
         let preview = shown.as_ref().map(straight);
         drop(shown);
@@ -672,7 +673,13 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     let warnings = if carries_editing {
         previews
     } else {
-        crate::cmd::fonts::drawn_preview_warnings(&previews, doc, &[], Some(&regions), super::export::HiddenArtwork::Omitted)
+        crate::cmd::fonts::drawn_preview_warnings(
+            &previews,
+            doc,
+            &[],
+            Some(&regions),
+            (super::HeldArt::default(), crate::cmd::fonts::EffectImages::RasterEffects),
+        )
     };
     enc.warnings.retain(|warning| !warnings.contains(warning));
     enc.warnings.splice(..0, warnings);

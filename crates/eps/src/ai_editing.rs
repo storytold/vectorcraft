@@ -379,6 +379,7 @@ pub(crate) use vectorcraft_eps_read::ai_editing::{
     COMPACT_UNLINKED_MASK, CREATOR_TEXT, IMAGES_IN_PROFILE, LAST_LINES_BY_DIRECTION, LAYER_DIM_ALL_ART_KEY, LAYER_MASK_KEY, PATTERN_RASTER_CANVAS,
     SCRIBBLE_ANGLES, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED,
 };
+pub(crate) use writer::walk_placed;
 
 use program::Program;
 use writer::Writer;
@@ -534,12 +535,14 @@ struct Written {
 /// ([`vectorcraft_brush::carry_placed_brushes`]). When the copies that all the clipping paths make do not
 /// fit in the limit on generated objects, the clipping paths are written without them. A stroke that
 /// the characters of type have inside or outside their outlines is written as the type object's own where
-/// an art style holds it ([`writer::with_own_strokes`]).
+/// an art style holds it ([`writer::with_own_strokes`]). The data that objects keep
+/// ([`crate::object_data`]) is left out with a warning.
 fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep_wraps: bool, eps_page: Option<Rect>) -> Result<Written, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let live = (keep_wraps, true, writer::ImageEffects::All, writer::ImagesCrowded::default());
     let source = vectorcraft_brush::carry_placed_brushes(source, false);
+    let object_data = crate::object_data::has_object_data(&source);
     // The writer holds the region of each clip group.
     let fits = vectorcraft_effects::measured_without_clip_copies(&source);
     let source = fits.as_ref().unwrap_or(&source);
@@ -553,6 +556,9 @@ fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep
     }
     if fits.is_some() && !out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT) {
         out.warnings.push(writer::OBJECT_LIMIT.into());
+    }
+    if object_data {
+        out.warnings.push(crate::object_data::NOT_IN_EDITING_DATA.into());
     }
     Ok(out)
 }

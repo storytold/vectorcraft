@@ -42,7 +42,7 @@ pub mod handles;
 pub mod hit;
 mod id_index;
 pub mod image_quad;
-pub use id_index::{path_copies, path_lookups, tree_walks};
+pub use id_index::{IdMap, IdSet, path_copies, path_lookups, tree_walks};
 pub mod ink_names;
 pub mod inks;
 mod inline;
@@ -79,6 +79,7 @@ mod mem;
 pub use mem::{appearance_heap_bytes, paint_heap_bytes};
 pub mod metadata;
 pub mod mockup;
+mod mojikumi_names;
 mod nearest;
 pub use nearest::NearestFinder;
 pub mod node;
@@ -98,7 +99,7 @@ pub mod png_rows;
 pub mod ppi;
 pub mod process_setting;
 pub mod profiles;
-mod pucker_bloat;
+pub mod pucker_bloat;
 pub mod puppet;
 pub mod random_transform;
 pub mod range;
@@ -140,7 +141,7 @@ pub use stored_brush::find_stored_brush;
 pub mod style_libs;
 pub mod swatches;
 mod symbols;
-pub use symbols::{ArtChange, BrushReach, EmptyInstances, SymbolBoxes, SymbolIndex, SymbolState, without_hidden_members};
+pub use symbols::{ArtChange, BrushReach, EmptyInstances, NodeBoxes, SymbolBoxes, SymbolIndex, SymbolState, without_hidden_members};
 #[cfg(any(test, feature = "symbol-read-count"))]
 #[doc(hidden)]
 pub use symbols::{art_boxes_measured, symbols_read};
@@ -254,7 +255,7 @@ pub use canvas_range::BeyondCanvas;
 pub use clipping_paths::{ClippingPathAt, ClippingPathCache, child_index_after_move};
 #[cfg(test)]
 use document_ext::free_id;
-pub use document_guides::{AngledGuides, GuideTransform};
+pub use document_guides::{AngledGuides, GuideTransform, SYMBOL_SET, is_symbol_set, with_settled_symbol_sets};
 pub use graphic_style::{DEFAULT_GRAPHIC_STYLE, GraphicStyle};
 pub use guides::{GridPrefs, Guide, RulerMode};
 #[cfg(test)]

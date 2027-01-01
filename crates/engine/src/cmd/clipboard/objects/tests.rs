@@ -553,6 +553,22 @@ fn type_round_trips_through_craft_objects() {
     assert_eq!(o.plain_text(), "Along");
 }
 
+/// Independent character fill and stroke opacities survive a shared clipboard round trip.
+#[test]
+fn character_paint_opacity_round_trips_through_craft_objects() {
+    let fill = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let stroke = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let style =
+        CharStyle { fill: fill.clone(), fill_opacity: 0.3, stroke: stroke.clone(), stroke_width: 2.0, stroke_opacity: 0.6, ..Default::default() };
+    let point = TextObject::point(Point::new(200.0, 100.0), "Label", style);
+    let clip = Clipboard { nodes: vec![text_node(1, point)], source_artboard: Some(ARTBOARD), ..Clipboard::default() };
+    let (back, report) = round_trip(&clip);
+    assert!(!report.dropped().contains(&Feature::Opacity), "{:?}", report.dropped());
+    let st = &text_of(&back.nodes[0]).runs[0].style;
+    assert_eq!((&st.fill, &st.stroke, st.stroke_width), (&fill, &stroke, 2.0));
+    assert_eq!((st.fill_opacity, st.stroke_opacity), (0.3, 0.6));
+}
+
 /// Area frames keep their shared story and its order through the clipboard, even when their
 /// paint order differs from their thread order.
 #[test]
@@ -4592,6 +4608,53 @@ fn pngs_count_the_anchor_points_that_paired_contours_give_the_steps_of_a_blend()
     clip.symbols[0].art = Arc::new(art);
     // The instance, the blend, two keys of 324 anchor points and 60 steps of at most 648.
     assert_png_objects(&clip.to_document(), &clip.nodes[0], false, 1 + 1 + 2 * (1 + 324 / 32) + 60 * (1 + 648 / 32), "an instance");
+}
+
+/// A step that stretches a blend unevenly can flatten a corner of its keys, after which the steps of that
+/// blend take more anchor points than those between the keys as drawn. They count at the most they can have.
+#[test]
+fn pngs_count_the_anchor_points_of_a_blend_that_a_step_stretches() {
+    use craft_geom::{Anchor, AnchorKind, SubPath};
+    use vectorcraft_doc::BlendSpacing;
+    use vectorcraft_doc::blend::blend_expand;
+
+    // The anchor points of the first step of `blend`.
+    let step_anchors = |blend: &Node| {
+        let NodeKind::Blend { children, spec } = &blend.kind else { panic!("a blend: {:?}", blend.kind) };
+        let drawn = blend_expand(children, spec);
+        assert_eq!(drawn.len(), 202);
+        let NodeKind::Path { path, .. } = &drawn[1].kind else { panic!("a path") };
+        path.anchor_count()
+    };
+    let at = Point::new;
+    let corner = |p: Point, h_in: Point, h_out: Point| Anchor { p, h_in, h_out, kind: AnchorKind::Corner };
+    let bent = SubPath::new(
+        vec![
+            corner(at(0.0, 0.0), at(0.0, 0.0), at(30.0, 0.0)),
+            corner(at(100.0, 10.0), at(70.0, 9.67), at(130.0, 9.67)),
+            corner(at(200.0, 0.0), at(170.0, 0.0), at(200.0, 0.0)),
+        ],
+        false,
+    );
+    let line = SubPath::polyline(&[at(0.0, 100.0), at(60.0, 100.0), at(130.0, 100.0), at(200.0, 100.0)], false);
+    let black = || vec![fill(Paint::solid(Color::BLACK))];
+    let inner = blend(3, vec![path(1, PathData::single(bent), black()), path(2, PathData::single(line), black())], BlendSpacing::Steps(200));
+    assert_eq!(step_anchors(&inner), 5);
+
+    let wide = path(4, shapes::rectangle(Rect::new(1000.0, 0.0, 3000.0, 100.0)), black());
+    let outer = blend(5, vec![wide, inner], BlendSpacing::Steps(1));
+    let NodeKind::Blend { children, spec } = &outer.kind else { panic!("a blend") };
+    let drawn = blend_expand(children, spec);
+    assert_eq!(drawn.len(), 3);
+    let stretched = step_anchors(&drawn[1]);
+    // Each of the 4 intervals between the 5 anchor points can split into 32.
+    let most = 4 * 32 + 1;
+    assert!(stretched > 5 && stretched <= most, "{stretched} anchor points");
+
+    // The blend, its keys and its steps.
+    let inner = |anchors: u64| 1 + 2 + 200 * (1 + anchors / 32);
+    let doc = Clipboard::default().to_document();
+    assert_png_objects(&doc, &outer, true, 1 + 1 + inner(5) + inner(most as u64), "stretched by a step");
 }
 
 /// A PNG counts the steps of a blend in a symbol at the size the symbol is placed at, rounded up to a

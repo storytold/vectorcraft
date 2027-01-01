@@ -1946,7 +1946,8 @@ fn a_see_through_stroke_over_part_of_type_set_by_the_whole_line_keeps_its_text()
         (x, y) = (x + 20.0 * cos, y + 20.0 * sin);
     }
     for (show, fill, over) in [
-        (right_to_left, "\u{5D0}\u{5D1}\u{5D2}\u{5D3}", vec![drawn("\u{5D0}\u{5D1}", false, None), drawn("\u{5D2}\u{5D3}", false, stroke)]),
+        // The span on the right is read first.
+        (right_to_left, "\u{5D2}\u{5D3}\u{5D0}\u{5D1}", vec![drawn("\u{5D2}\u{5D3}", false, stroke), drawn("\u{5D0}\u{5D1}", false, None)]),
         (curve.as_str(), "ABCD", vec![drawn("A", false, None), drawn("B", false, stroke), drawn("CD", false, None)]),
     ] {
         let content = format!("/G gs 0.5 w BT /F1 24 Tf 40 80 Td {show} 0 Tr ET");

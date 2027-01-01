@@ -771,6 +771,7 @@ pub(super) fn fallback_warnings(fallbacks: &super::fonts::PrintedFallbacks) -> V
     super::place::document::warn_placed_previews(fallbacks.placed.len(), &mut warnings);
     let limited = fallbacks.placed_read_limit.len() + fallbacks.placed_left_out.len();
     super::place::document::warn_placed_preview_limit(limited, &mut warnings);
+    super::place::document::warn_placed_without_file(fallbacks.placed_without_file.len(), &mut warnings);
     warnings
 }
 
@@ -1106,6 +1107,7 @@ fn pages_by_artboards(doc: &Document, set: &PrintSettings) -> Result<Option<usiz
 /// Prepare the document of `request` and make its PDF or PostScript job.
 fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let PrintRequest {
         source,
         link_paths,

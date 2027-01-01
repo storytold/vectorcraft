@@ -14,6 +14,25 @@ fn halftone_inline_editor_normalizes_stored_style_case() {
     assert_eq!(editor_params(&n.appearance.effects[0])["style"], json!("gridDots"));
 }
 
+/// The inline editor's rows show a number stored as text, and a switch stored as a number, as the effect
+/// draws them.
+#[test]
+fn the_inline_editor_shows_the_values_that_the_effect_draws_with() {
+    let app = app_with_a_selected_rectangle();
+    let shown = |id: &str, params: Value, row: &str| {
+        let e = Effect { id: id.into(), params, visible: true };
+        let values = editor_params(&e);
+        let rows = editor_rows(&app, &e, &values);
+        crate::dialogs::form::json_of(&rows, &fields_of(&rows, &values))[row].clone()
+    };
+    let radii = [json!({"radius": "8 pt"}), json!({"radius": 8.0})].map(|params| shown("blur.gaussian", params, "radius"));
+    assert_eq!(radii, [json!(8), json!(8)]);
+    let own_ppi = json!({"useDocumentResolution": 0, "resolution": "300"});
+    let presets = [json!({"useDocumentResolution": 1}), json!({"useDocumentResolution": true}), own_ppi]
+        .map(|params| shown(vectorcraft_effects::RASTERIZE, params, "resolutionPreset"));
+    assert_eq!(presets, ["document", "document", "300"].map(Value::from));
+}
+
 /// The row of a new Outline Stroke, Scribble or Convert to Shape edits `onArt` for a path, and for two
 /// paths that differ in their fill. With a group, whose effect doesn't take the option, the row leaves
 /// it out.
@@ -64,6 +83,10 @@ fn the_on_art_row_is_left_out_for_an_unmarked_compound_clipping_path() {
         assert_eq!(n.id.0, compound);
         row_values(app, None, None, 0, &n.appearance.effects[0]).get("onArt").cloned()
     };
+    assert_eq!(option(&app), Some(json!(true)));
+    let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    // A file can store the option as a number.
+    doc.node_mut(NodeId(compound)).unwrap().appearance.effects[0].params["onArt"] = json!(1);
     assert_eq!(option(&app), Some(json!(true)));
     let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
     let vectorcraft_doc::NodeKind::Group { clip, .. } = &mut doc.node_mut(group).unwrap().kind else { panic!("a group") };

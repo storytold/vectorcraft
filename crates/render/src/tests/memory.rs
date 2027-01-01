@@ -861,6 +861,45 @@ fn nine_slice_instances_keep_their_placed_art_between_frames() {
     assert!(placed.len() == 1 && !Arc::ptr_eq(&placed[0], &kept[0]), "under the moved guides");
 }
 
+/// The enlarged instances of a 9-slice symbol whose art shows another symbol share the measurements of
+/// both symbols and the index of the symbols' names in a frame, however many instances there are. That
+/// holds for the first frame of a renderer and for the next one.
+#[test]
+fn nine_slice_instances_of_a_frame_share_the_measurements_of_their_symbol() {
+    let _fonts = fonts_steady();
+    let work = |instances: u32| {
+        let mut d = Document::new(200.0, 100.0);
+        let dot = symbol_art(&mut d);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
+        let mut art = vec![Arc::new(symbol_art(&mut d))];
+        art.push(Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::scale(0.5) })));
+        let art = Node::group(d.alloc_id(), art);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice("S", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        let l = d.layers[0].id;
+        for i in 0..instances {
+            // Each has a size of its own, so each has placed art of its own.
+            let xf = Affine::translate((100.0, 50.0)) * Affine::scale_non_uniform(2.0 + f64::from(i) / 100.0, 2.0);
+            let id = d.alloc_id();
+            d.insert(Some(l), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "S".into(), xf })).unwrap();
+        }
+        let mut r = Renderer::new();
+        [(); 2].map(|()| {
+            let before = (vectorcraft_doc::art_boxes_measured(), vectorcraft_doc::symbols_read());
+            r.render(&d, 200, 100, Affine::IDENTITY, &RenderOptions::default());
+            let sliced = r.placed_arts.used_in(r.stamp).filter(|e| e.slice.is_some()).count();
+            assert_eq!(sliced, instances as usize, "each instance is placed by its own cells");
+            [vectorcraft_doc::art_boxes_measured() - before.0, vectorcraft_doc::symbols_read() - before.1]
+        })
+    };
+    let ([first, next], [many_first, many_next]) = (work(1), work(40));
+    assert!(first[0] >= 2, "the first frame measures both symbols: {first:?}");
+    for (one, many) in [(first, many_first), (next, many_next)] {
+        let [boxes, names] = [0, 1].map(|i| many[i].saturating_sub(one[i]));
+        assert!(boxes < 10 && names < 10, "39 more instances measured {boxes} more art boxes and read {names} more names");
+    }
+}
+
 /// The art of a scaled 9-slice instance is a bar across the guides, painted with pattern `Tile`: it
 /// is placed as one piece while the tile holds a symbol instance, and in clip groups for the cells
 /// while it does not. After a frame, the next one draws as a new renderer does when the tile gains

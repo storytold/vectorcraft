@@ -388,6 +388,19 @@ impl Opened {
         self.pdf.pages().len()
     }
 
+    /// Returns the distinct user-space units in points, smallest first. Page indices are zero-based.
+    /// `None` selects all pages. Indices past the last page are ignored.
+    pub fn user_units(&self, pages: Option<&[usize]>) -> Vec<f64> {
+        let all_pages = self.pdf.pages();
+        let mut units: Vec<f64> = match pages {
+            Some(indices) => indices.iter().filter_map(|&i| all_pages.get(i)).map(|page| f64::from(page.user_unit())).collect(),
+            None => all_pages.iter().map(|page| f64::from(page.user_unit())).collect(),
+        };
+        units.sort_by(f64::total_cmp);
+        units.dedup();
+        units
+    }
+
     /// The pages' trim boxes and bleed, as an import of every page on its trim box takes them,
     /// without importing any page's art.
     pub fn trim_pages(&self) -> TrimPages {

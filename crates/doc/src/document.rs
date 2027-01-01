@@ -1,6 +1,7 @@
 use super::artboard::{Artboard, LockedArtboards};
 use super::graphic_style::default_graphic_styles;
 use super::guides::{GridPrefs, RulerMode};
+use super::id_index::{IdMap, IdSet};
 use super::limits::{DocError, FORMAT_VERSION, MAX_NEXT_ID};
 use super::units::{ColorMode, Unit};
 use super::{
@@ -226,6 +227,18 @@ impl Document {
             && *svg_size_in_points == other.svg_size_in_points
             && *connectors == other.connectors
             && self.same_replaced_placed_art(other)
+    }
+
+    /// Is this document, which an edit made from `before`, the same as `before`? Besides what `==`
+    /// compares, an ID taken for a new object, a link given to an object again
+    /// ([`crate::links::LinksGiven::new_since`]) and art given to a placed file ([`Self::set_placed_art`])
+    /// count as changes. Objects and resources that the two versions share are not read, and the first
+    /// part that differs ends the comparison.
+    pub fn unchanged_since(&self, before: &Self) -> bool {
+        self.next_id == before.next_id
+            && self.link_given.new_since(&before.link_given).is_empty()
+            && self.same_replaced_placed_art(before)
+            && *self == *before
     }
 
     /// The retained ID for this node while its name or custom ID still yields `base`.
@@ -633,9 +646,8 @@ impl Document {
     /// [`Document::index_path`] of every id in `ids` that is in the tree, in one walk of it: an
     /// edit of many objects looks them all up for the cost of one search instead of one each. Like
     /// `index_path`, an id that appears twice maps to its first place in tree order.
-    pub fn index_paths(&self, ids: impl IntoIterator<Item = NodeId>) -> std::collections::HashMap<NodeId, Vec<usize>> {
-        use std::collections::{HashMap, HashSet};
-        fn walk(nodes: &[Arc<Node>], want: &HashSet<NodeId>, path: &mut Vec<usize>, out: &mut HashMap<NodeId, Vec<usize>>) -> bool {
+    pub fn index_paths(&self, ids: impl IntoIterator<Item = NodeId>) -> IdMap<Vec<usize>> {
+        fn walk(nodes: &[Arc<Node>], want: &IdSet, path: &mut Vec<usize>, out: &mut IdMap<Vec<usize>>) -> bool {
             for (i, n) in nodes.iter().enumerate() {
                 path.push(i);
                 if want.contains(&n.id) && !out.contains_key(&n.id) {
@@ -653,8 +665,8 @@ impl Document {
             }
             false
         }
-        let mut want: HashSet<NodeId> = ids.into_iter().collect();
-        let mut out = HashMap::with_capacity(want.len());
+        let mut want: IdSet = ids.into_iter().collect();
+        let mut out = IdMap::with_capacity_and_hasher(want.len(), Default::default());
         // Cached paths that still check out ([`id_index`]); the rest take one walk. For a good
         // share of the document, one walk is quicker than checking each cached path.
         if let Some(cache) = self.index.get().filter(|c| want.len().saturating_mul(8) < c.len()) {
@@ -668,11 +680,14 @@ impl Document {
         }
         if !want.is_empty() {
             crate::id_index::note_tree_walk();
-            let mut rest = HashMap::with_capacity(want.len());
+            let mut rest = IdMap::with_capacity_and_hasher(want.len(), Default::default());
             walk(&self.layers, &want, &mut Vec::new(), &mut rest);
             // The cache keeps the paths of found ids it doesn't have, for the next lookup.
             if let Some(cache) = self.index.get().filter(|_| rest.len() <= crate::id_index::ADDED_PATHS) {
                 rest.iter().for_each(|(id, p)| cache.note_added(*id, p));
+            }
+            if out.is_empty() {
+                return rest;
             }
             out.extend(rest);
         }
@@ -696,7 +711,7 @@ impl Document {
     /// them. As for every cached lookup, a second node given an existing id after the cache was
     /// built is not found while the first one's cached path checks out (see [`id_index`]).
     pub fn nodes_in_order(&self, ids: impl IntoIterator<Item = NodeId>) -> Vec<&Node> {
-        let want: std::collections::HashSet<NodeId, std::hash::BuildHasherDefault<crate::id_index::IdHasher>> = ids.into_iter().collect();
+        let want: IdSet = ids.into_iter().collect();
         // As in `index_paths`, one walk is quicker than checking the cached paths of a good share
         // of the document.
         let cache = self.index.get().filter(|c| want.len().saturating_mul(8) < c.len());
@@ -798,7 +813,13 @@ impl Document {
         up.iter().filter_map(|id| self.node(*id)).find(|p| p.id != n.id && owns_members_appearance(p)).unwrap_or(n)
     }
 
+    /// The node that holds `id`: `None` for a top-level layer and for an id that is not in the tree. The lookup cache
+    /// answers without copying the index path, as in [`Document::node`].
     pub fn parent_of(&self, id: NodeId) -> Option<NodeId> {
+        if let Some(parent) = self.index.get().and_then(|cached| cached.parent_in(&self.layers, id)) {
+            crate::id_index::note_path_lookup();
+            return parent;
+        }
         let a = self.ancestry(id)?;
         (a.len() >= 2).then(|| a[a.len() - 2])
     }
@@ -1378,8 +1399,8 @@ impl Document {
         self.is_editable_with(&self.locked_artboards(), id)
     }
 
-    /// [`Document::is_editable`] with the locked artboards `locks` of this document, measured
-    /// once for many ids.
+    /// Check visibility and node locks in this document, and artboard locks with `locks`, which
+    /// measures the art once for many ids.
     pub fn is_editable_with(&self, locks: &LockedArtboards, id: NodeId) -> bool {
         self.ancestry(id).is_some_and(|a| a.iter().all(|i| self.node(*i).is_some_and(|n| n.visible && !n.locked))) && !locks.holds_id(id)
     }
@@ -1396,24 +1417,29 @@ impl Document {
         self.locked_artboards_except(usize::MAX)
     }
 
+    /// Measure this document's art against the locked `artboards` from another document state.
+    pub fn locked_artboards_from(&self, artboards: &[Artboard]) -> LockedArtboards<'_> {
+        self.locks_except(artboards, usize::MAX, false)
+    }
+
     /// [`Document::locked_artboards`] leaving out artboard `index`.
     pub fn locked_artboards_except(&self, index: usize) -> LockedArtboards<'_> {
-        self.locks_except(index, false)
+        self.locks_except(&self.artboards, index, false)
     }
 
     /// [`Document::locked_artboards`] starting with the symbol art boxes earlier hit tests kept
     /// ([`Document::kept_symbol_boxes`]). Kept boxes made after it keep its measurements too
     /// ([`crate::symbols::KeptBoxes::keeping`]).
     pub(crate) fn locked_artboards_kept(&self) -> LockedArtboards<'_> {
-        self.locks_except(usize::MAX, true)
+        self.locks_except(&self.artboards, usize::MAX, true)
     }
 
     /// [`Document::locked_artboards_except`], with `kept` measuring with kept art boxes.
-    fn locks_except(&self, index: usize, kept: bool) -> LockedArtboards<'_> {
+    fn locks_except(&self, artboards: &[Artboard], index: usize, kept: bool) -> LockedArtboards<'_> {
         // Art flush with an edge from outside can overlap it by a rounding error, as in
         // `art_bounds_on` (#1295).
         let rects: Vec<Rect> =
-            self.artboards.iter().enumerate().filter(|(i, a)| a.locked && *i != index).map(|(_, a)| a.rect.inflate(-1e-6, -1e-6)).collect();
+            artboards.iter().enumerate().filter(|(i, a)| a.locked && *i != index).map(|(_, a)| a.rect.inflate(-1e-6, -1e-6)).collect();
         // The objects of pattern editing mode's layer, a sublayer's objects included.
         fn objects(n: &Node, out: &mut std::collections::HashSet<NodeId>) {
             for c in n.children().into_iter().flatten() {

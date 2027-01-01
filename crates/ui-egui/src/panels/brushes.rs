@@ -268,7 +268,7 @@ pub(crate) fn sample_definition(doc: &Document, def: &Value, rect: Rect, at: egu
             proof: Some(ProofSetup { target: ProofTarget::Rgb(SRGB.into()), preserve_numbers: true, ..Default::default() }),
             ..Default::default()
         };
-        let image = vectorcraft_render::Renderer::new().render_region_with(&preview, craft_geom::Rect::new(0.0, 0.0, w, h), scale, &opts);
+        let image = vectorcraft_render::Renderer::for_pictures().render_region_with(&preview, craft_geom::Rect::new(0.0, 0.0, w, h), scale, &opts);
         let (width, height) = (image.width as usize, image.height as usize);
         let x = ((at.x - rect.left()) / rect.width() * width as f32) as usize;
         let y = ((at.y - rect.top()) / rect.height() * height as f32) as usize;

@@ -5,7 +5,8 @@
 //! * `all-unguarded`: `assert!(….all(…))` in a test that neither checks a length, emptiness,
 //!   count, first item or `any` in an assertion's condition or compared operands (a check of a
 //!   plain local, such as `xs.len()`, counts for an `.all(…)` only when no code between them may
-//!   shrink or replace that local), nor takes an
+//!   shrink or replace that local, and the length of an array does not count for the lists inside it or for
+//!   the items that a filter keeps), nor takes an
 //!   item by a numeric index (not one it then iterates), or a first item by unwrapping or a
 //!   panicking `let … else`: `.all()` is true for an empty
 //!   collection (negated `.all(…)`, including `== false`, and predicates saying that no item
@@ -221,8 +222,12 @@
 //!   hold, so a failure shows a borrow panic or hangs ([`message_borrow`]).
 //! - `double-borrow`: a guard of a cell or a lock taken while the test still holds another one of it, so
 //!   the test panics or hangs ([`double_borrow`]).
-//! - `dropped-frame`: an egui frame whose output a test throws away, which panics when the frame changed
-//!   a texture ([`dropped_frame`]).
+//! - `dropped-frame`: an egui frame whose output or textures a test throws away, which panics when the
+//!   frame changed a texture ([`dropped_frame`]).
+//! - `hidden-error`: an assertion that a result is `Ok`, which fails without showing the error
+//!   ([`hidden_error`]).
+//! - `either-outcome`: an assertion that passes when the call succeeds and when it fails
+//!   ([`either_outcome`]).
 //! - `held-wait`: a test waits for all of the background work while its own gate still holds a part of
 //!   it ([`held_wait`]).
 //! - `idle-frame`: a test expects the app to ask for no more frames while the scan of the system's fonts
@@ -235,6 +240,7 @@
 //!   order ([`last_by_name`]).
 //! - `empty-maximum`: an upper bound on the maximum of a collection that can be empty, which the start
 //!   value of the maximum passes ([`empty_maximum`]).
+//! - `fixed-length`: a check of the length of an array whose type already gives it ([`fixed_length`]).
 //! - `fill-presence`: a check that some path of a list is filled, whatever its shape
 //!   ([`fill_presence`]).
 //! - `color-presence`: a check that some pixel of a picture has a color, wherever it is
@@ -276,6 +282,9 @@
 //! - `inverted-rect`: a rectangle in a test whose second corner is left of or above the first
 //!   ([`inverted_rect`]).
 //!
+//! `build-folder` finds a test that reads the checkout through the folder it was compiled in, which another
+//! machine that runs the test does not have ([`build_folder`]).
+//!
 //! `undeclared-read` reads all code: a file that a crate reads from another crate's folder and does not
 //! declare, so CI leaves its tests out of a change to that file ([`undeclared_read`]).
 //!
@@ -315,6 +324,8 @@
 //!   document keeps it on top ([`clip_by_place`]).
 //! - `settled-copies`: code that settles the random values of every object in some art, also of the keys and
 //!   the sources that a blend or a repeat draws again ([`settled_copies`]).
+//! - `effect-param-read`: a number or a switch of an effect read in another way than the effect reads it
+//!   ([`effect_param_read`]).
 //! - `nested-mask`: art that takes the place of an object without its opacity mask when one object in the art
 //!   has a mask ([`nested_mask`]).
 //! - `unsettled-look`: output that gives a new object the appearance of another one, whose random effects
@@ -405,6 +416,9 @@
 //! `english-label` also reads code that ships: a menu or a radio row of the interface that shows the English
 //! `label()` of its choices without `tl!` ([`english_label`]).
 //!
+//! `translated-status` also reads code that ships: a status message that the interface stores in its own
+//! language ([`translated_status`]).
+//!
 //! `link-on-ui` also reads code that ships: a command of the interface that reads linked files on the UI
 //! thread ([`link_on_ui`]).
 //!
@@ -486,10 +500,12 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+mod asserted;
 mod bare_decoder;
 mod bare_refusal;
 mod bent_closing_edge;
 mod brush_reach;
+mod build_folder;
 mod builtin_workspace;
 mod cache_key;
 pub mod catalog_rows;
@@ -520,7 +536,9 @@ mod dropped_notes;
 mod dropped_parse;
 mod dropped_range;
 mod dropped_refusal;
+mod effect_param_read;
 mod effect_params;
+mod either_outcome;
 mod empty_clip_box;
 mod empty_maximum;
 mod english_label;
@@ -530,6 +548,7 @@ mod fill_presence;
 mod fitted_bounds;
 mod fixed_bytes;
 mod fixed_chunks;
+mod fixed_length;
 mod flow;
 mod font_scan;
 mod font_skip;
@@ -539,6 +558,7 @@ mod hand_caption;
 mod held_context;
 mod held_wait;
 mod hex_alpha;
+mod hidden_error;
 pub mod icons;
 mod idle_frame;
 mod ignored_type;
@@ -606,6 +626,7 @@ mod test_only_fn;
 mod thread_limit;
 mod thread_spawn;
 mod timed_gate;
+mod translated_status;
 mod types;
 mod unbounded_wait;
 mod unchecked_row;
@@ -737,12 +758,15 @@ pub enum Rule {
     MessageBorrow,
     DoubleBorrow,
     DroppedFrame,
+    HiddenError,
+    EitherOutcome,
     HeldWait,
     HeldContext,
     UnheldAnswer,
     WrittenId,
     LastByName,
     EmptyMaximum,
+    FixedLength,
     FillPresence,
     ColorPresence,
     UnpaintedStroke,
@@ -772,6 +796,7 @@ pub enum Rule {
     SplitCanvas,
     ClipByPlace,
     SettledCopies,
+    EffectParamRead,
     NestedMask,
     UnsettledLook,
     UnsettledMembers,
@@ -797,6 +822,7 @@ pub enum Rule {
     ForeignHref,
     SplicedPlural,
     EnglishLabel,
+    TranslatedStatus,
     ClearedCache,
     LinkOnUi,
     UnnamedSnap,
@@ -822,6 +848,7 @@ pub enum Rule {
     RolePick,
     NextVersion,
     InvertedRect,
+    BuildFolder,
     UndeclaredRead,
 }
 
@@ -888,12 +915,15 @@ impl Rule {
         Rule::MessageBorrow,
         Rule::DoubleBorrow,
         Rule::DroppedFrame,
+        Rule::HiddenError,
+        Rule::EitherOutcome,
         Rule::HeldWait,
         Rule::HeldContext,
         Rule::UnheldAnswer,
         Rule::WrittenId,
         Rule::LastByName,
         Rule::EmptyMaximum,
+        Rule::FixedLength,
         Rule::FillPresence,
         Rule::ColorPresence,
         Rule::UnpaintedStroke,
@@ -923,6 +953,7 @@ impl Rule {
         Rule::SplitCanvas,
         Rule::ClipByPlace,
         Rule::SettledCopies,
+        Rule::EffectParamRead,
         Rule::NestedMask,
         Rule::UnsettledLook,
         Rule::UnsettledMembers,
@@ -948,6 +979,7 @@ impl Rule {
         Rule::ForeignHref,
         Rule::SplicedPlural,
         Rule::EnglishLabel,
+        Rule::TranslatedStatus,
         Rule::ClearedCache,
         Rule::LinkOnUi,
         Rule::UnnamedSnap,
@@ -973,6 +1005,7 @@ impl Rule {
         Rule::RolePick,
         Rule::NextVersion,
         Rule::InvertedRect,
+        Rule::BuildFolder,
         Rule::UndeclaredRead,
     ];
 
@@ -1039,12 +1072,15 @@ impl Rule {
             Rule::MessageBorrow => "message-borrow",
             Rule::DoubleBorrow => "double-borrow",
             Rule::DroppedFrame => "dropped-frame",
+            Rule::HiddenError => "hidden-error",
+            Rule::EitherOutcome => "either-outcome",
             Rule::HeldWait => "held-wait",
             Rule::HeldContext => "held-context",
             Rule::UnheldAnswer => "unheld-answer",
             Rule::WrittenId => "written-id",
             Rule::LastByName => "last-by-name",
             Rule::EmptyMaximum => "empty-maximum",
+            Rule::FixedLength => "fixed-length",
             Rule::FillPresence => "fill-presence",
             Rule::ColorPresence => "color-presence",
             Rule::UnpaintedStroke => "unpainted-stroke",
@@ -1074,6 +1110,7 @@ impl Rule {
             Rule::SplitCanvas => "split-canvas",
             Rule::ClipByPlace => "clip-by-place",
             Rule::SettledCopies => "settled-copies",
+            Rule::EffectParamRead => "effect-param-read",
             Rule::NestedMask => "nested-mask",
             Rule::UnsettledLook => "unsettled-look",
             Rule::UnsettledMembers => "unsettled-members",
@@ -1099,6 +1136,7 @@ impl Rule {
             Rule::ForeignHref => "foreign-href",
             Rule::SplicedPlural => "spliced-plural",
             Rule::EnglishLabel => "english-label",
+            Rule::TranslatedStatus => "translated-status",
             Rule::ClearedCache => "cleared-cache",
             Rule::LinkOnUi => "link-on-ui",
             Rule::UnnamedSnap => "unnamed-snap",
@@ -1124,6 +1162,7 @@ impl Rule {
             Rule::RolePick => "role-pick",
             Rule::NextVersion => "next-version",
             Rule::InvertedRect => "inverted-rect",
+            Rule::BuildFolder => "build-folder",
             Rule::UndeclaredRead => "undeclared-read",
         }
     }
@@ -1265,7 +1304,13 @@ impl Rule {
                 "bind the guard to a local once and use it for both (`let app = panel.app();` in a block of its own), or bind the first value in a statement before the second one: a guard that no local holds lives to the end of its statement"
             }
             Rule::DroppedFrame => {
-                "end the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`: dropping the output panics when the frame changed a texture"
+                "end the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`, or keep the output as `let mut out = …` and call `out.textures_delta.clear()`: dropping the output panics when the frame changed a texture"
+            }
+            Rule::HiddenError => {
+                "show the error in the message, `assert!(r.is_ok(), \"{:?}\", r.err())`, or `unwrap` the result where the test checks more: a failure in a log otherwise does not say what went wrong"
+            }
+            Rule::EitherOutcome => {
+                "assert the one outcome that the code has for this input, `assert_eq!(r, Err(…))` or a check of the value of `r.unwrap()`: a change from one to the other passes"
             }
             Rule::HeldContext => "call the context before the closure and use the value in it, or after the closure with what it gives",
             Rule::HeldWait => {
@@ -1279,6 +1324,9 @@ impl Rule {
             }
             Rule::LastByName => {
                 "look for the control among the nodes inside its dialog, or keep the controls of the name in a local and assert that `found.len()` is 1: the tree lists its nodes in the order of a hash map"
+            }
+            Rule::FixedLength => {
+                "compare the array itself (`assert_eq!(kept, [a, b])`) or what is in its entries, or remove the assertion: the compiler already gives the array this length"
             }
             Rule::EmptyMaximum => {
                 "also assert the number of entries, or that there are some: the maximum of an empty collection is the start value of the `fold`"
@@ -1348,6 +1396,9 @@ impl Rule {
             }
             Rule::ClipByPlace => {
                 "take the clipping path with `Node::clipping_path` or `Node::clipping_path_index`, or from a list of members with `vectorcraft_doc::split_clipping_path`: an open document keeps it on top of the art, so the first member is art that it clips. If the code has just built the group, say so in an allow comment"
+            }
+            Rule::EffectParamRead => {
+                "read it with `num`, `number`, `flag` or `copies` of `vectorcraft_doc::random_transform`, as the effect does: a file can store the number as text and the switch as 1. Where the code made the effect itself, write `// test-lint: allow effect-param-read <reason>` on the line above"
             }
             Rule::UnsettledLook => {
                 "call `random_transform::settle_appearance` or `settle_own` on the object before the new one gets its appearance: a Transform with Random on takes its shares from the id of its object, so the copies move. If the new object is to take shares of its own, say so in an allow comment"
@@ -1445,6 +1496,9 @@ impl Rule {
             Rule::EnglishLabel => {
                 "translate the text where it is shown, as in `Entry::new(mode, tl!(mode.label()))`: the `label()` of a type outside the interface is English. If the names are the same in every language, say so in an allow comment"
             }
+            Rule::TranslatedStatus => {
+                "store the English text, as in `app.status(\"No document\")` or `app.status(i18n::fmt(\"{name} is open\", &[(\"name\", name)]))`: the status bar translates it with `i18n::msg` when it draws, by its `@msg` row"
+            }
             Rule::ClearedCache => {
                 "keep the pictures in a `craft_ui::primitives::TextureStore`, or remove only the entries that this frame has not drawn: a window that shows more pictures than the limit makes all of them again on each frame"
             }
@@ -1507,6 +1561,9 @@ impl Rule {
             }
             Rule::InvertedRect => {
                 "`Rect::new` takes two corners, `(x0, y0, x1, y1)`: write them in order, or give a size with `Rect::from_origin_size((x, y), (width, height))`. If the test needs the corners the other way round, say so in the name of the local or in a comment, with a word such as `inverted`"
+            }
+            Rule::BuildFolder => {
+                "take the folder from `vectorcraft_testkit::crate_dir(env!(\"CARGO_MANIFEST_DIR\"))`, or without that crate from `std::env::var_os(\"CARGO_MANIFEST_DIR\")` with the `env!` as its fallback: CI runs the Windows tests on another machine than the one that compiles them"
             }
             Rule::UndeclaredRead => {
                 "add the file or its folder to `reads` under `[package.metadata.craft]` in the `Cargo.toml` of the crate that reads it"
@@ -1619,7 +1676,7 @@ fn route_gate_changed(
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
 /// `bent-closing-edge`, `uncut-outline`, `clip-by-place`, `settled-copies`, `nested-mask`, `unsettled-look`,
-/// `unsettled-members`, `empty-clip-box`, `kept-renderer`, `random-source`, `path-slash`, `data-link`,
+/// `effect-param-read`, `unsettled-members`, `empty-clip-box`, `kept-renderer`, `random-source`, `path-slash`, `data-link`,
 /// `lost-setting`, `param-in-edit`, `dropped-edit`, `dropped-notes`, `kept-box`, `joined-warning`,
 /// `foreign-href`, `spliced-plural`, `english-label`, `link-on-ui`, `unmarked-clip-paint` and
 /// `lost-symbol-size`, and of `cleared-cache` when the function starts to make textures, which read the code that ships too, of
@@ -1652,6 +1709,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::DefaultExtras
             | Rule::ClipByPlace
             | Rule::SettledCopies
+            | Rule::EffectParamRead
             | Rule::NestedMask
             | Rule::UnsettledLook
             | Rule::UnsettledMembers
@@ -4448,6 +4506,8 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(message_borrow::hits(&file));
     hits.extend(double_borrow::hits(&file));
     hits.extend(dropped_frame::hits(&file));
+    hits.extend(hidden_error::hits(&file, &hits));
+    hits.extend(either_outcome::hits(&file));
     hits.extend(held_wait::hits(&file));
     hits.extend(held_context::hits(&file));
     hits.extend(unheld_answer::hits(&file));
@@ -4484,6 +4544,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(split_canvas::hits(&file));
     hits.extend(clip_by_place::hits(&file, inherited_cfgs));
     hits.extend(settled_copies::hits(&file, inherited_cfgs));
+    hits.extend(effect_param_read::hits(&file, inherited_cfgs));
     hits.extend(nested_mask::hits(&file, inherited_cfgs));
     hits.extend(unsettled::hits(&file, inherited_cfgs));
     hits.extend(empty_clip_box::hits(&file, inherited_cfgs));
@@ -4508,6 +4569,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
     hits.extend(dropped_edit::hits(&file, inherited_cfgs));
     hits.extend(english_label::hits(&file, inherited_cfgs));
+    hits.extend(translated_status::hits(&file, inherited_cfgs));
     hits.extend(cleared_cache::hits(&file, inherited_cfgs));
     hits.extend(link_on_ui::hits(&file, inherited_cfgs));
     hits.extend(unnamed_snap::hits(&file, inherited_cfgs));
@@ -4526,6 +4588,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(next_version::hits(&file));
     hits.extend(inverted_rect::hits(&file));
     hits.extend(undeclared_read::hits(&file, &ctx.manifests));
+    hits.extend(build_folder::hits(&file, inherited_cfgs));
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
         !is_allowed(&allows, h.rule, first, h.line)
@@ -4703,6 +4766,7 @@ fn test_hits(file: &File, t: &TestFn, ctx: &Ctx) -> Vec<Hit> {
     let diagnostic = ignored_with_reason(file, t.attr, t.fn_at) && prints(m, t.open, t.close);
     let v = View { file, t, asserts, delegates, checks, should_panic, diagnostic };
     let mut hits = all_unguarded(&v, ctx);
+    hits.extend(fixed_length::hits(&v));
     hits.extend(self_compare(&v));
     hits.extend(early_returns(&v));
     hits.extend(env_gates(&v, ctx));
@@ -5116,7 +5180,8 @@ fn all_unguarded(v: &View, ctx: &Ctx) -> Vec<Hit> {
             // Each `.all(…)` with the local its receiver starts from, the items it needs, and where
             // it is called. An `.all(…)` inside another one's predicate reads an item, not a local.
             let mut predicate_end = 0;
-            let alls: Vec<(Option<&str>, usize, usize)> = cond
+            // The rest of the chain after that local says whether it reads inside the items.
+            let alls: Vec<(Option<&str>, &str, usize, usize)> = cond
                 .match_indices(".all(")
                 .filter(|&(i, _)| {
                     let outer = i >= predicate_end;
@@ -5127,7 +5192,10 @@ fn all_unguarded(v: &View, ctx: &Ctx) -> Vec<Hit> {
                 })
                 .map(|(i, _)| {
                     let (receiver, need) = receiver_need(&cond[..i], &sizes);
-                    (chain_root(receiver), need, offsets.get(i).copied().unwrap_or(at))
+                    let root = chain_root(receiver);
+                    // The root is a part of `receiver`.
+                    let chain = root.map_or("", |root| &receiver[root.as_ptr() as usize - receiver.as_ptr() as usize + root.len()..]);
+                    (root, chain, need, offsets.get(i).copied().unwrap_or(at))
                 })
                 .collect();
             // A size check guards an `.all(…)` over the same local when it gives enough items. A check
@@ -5164,12 +5232,27 @@ fn all_unguarded(v: &View, ctx: &Ctx) -> Vec<Hit> {
                     root.is_none_or(|r| r == name) && least >= need && unchanged
                 })
             };
+            // The length of an array says nothing about the lists inside it, or about the items that a filter
+            // keeps ([`fixed_length`]). An assertion on an item (`xs[0]`, `xs.iter().any(…)`) does.
+            let only_array_length = |root: &str, chain: &str, call: usize| {
+                let mut reads = direct.iter().filter(|(name, ..)| name == root).peekable();
+                reads.peek().is_some()
+                    && !item_roots.iter().any(|(name, _)| name == root)
+                    && reads.all(|(name, to, read_at, count, _)| {
+                        let read = norm(&body[*read_at..*to]);
+                        let size = read.strip_prefix(name.as_str()).unwrap_or_default();
+                        count.is_some() || size.starts_with(".len()") || size.starts_with(".is_empty()")
+                    })
+                    && fixed_length::is_about_entries(&v.file.m, root, chain, v.t.open + call)
+            };
             let lits = a.args.first().map(|&(from, to)| literals_in(v.file.src, &v.file.m, from, to)).unwrap_or_default();
             *sizes.cond.borrow_mut() = (cond.as_ptr() as usize, cond.clone(), lits);
             let test_body = &v.file.m[v.t.open..a.at];
             let all = !checked
                 && !any_item
-                && !alls.iter().all(|&(root, need, call)| root.is_some() && guards(root, need, call, false))
+                && !alls.iter().all(|&(root, chain, need, call)| {
+                    root.is_some_and(|name| guards(root, need, call, false) && !only_array_length(name, chain, call))
+                })
                 && unguarded_all(&cond, test_body, &sizes);
             // An assertion about an item of a local (`xs.contains(&x)`) shows one when it always runs
             // and nothing between it and the relation at `call` may remove it.
@@ -18838,7 +18921,7 @@ mod tests {
     fn only_weak_checks_are_reported_once_per_test() {
         let bad = "#[test]\nfn t() {\n    assert!(parse(\"a\").is_ok());\n    assert!(!list().is_empty());\n}\n";
         assert_eq!(hits(bad), [(2, "only-weak")]);
-        let good = "#[test]\nfn t() {\n    assert!(parse(\"a\").is_ok());\n    assert_eq!(parse(\"a\").unwrap(), 1);\n}\n";
+        let good = "#[test]\nfn t() {\n    assert!(find(\"a\").is_some());\n    assert_eq!(find(\"a\").unwrap(), 1);\n}\n";
         assert_eq!(hits(good), []);
         let refusal = "#[test]\nfn t() {\n    assert!(parse(\"\").is_err());\n}\n";
         assert_eq!(hits(refusal), [], "is_err is not on the plan's list");
@@ -18854,7 +18937,7 @@ mod tests {
 
     #[test]
     fn functions_declared_in_a_test_count_only_when_called() {
-        let unused = "#[test]\nfn t() {\n    fn unused() {\n        assert_eq!(1, 1);\n    }\n    assert!(parse(\"x\").is_ok());\n}\n";
+        let unused = "#[test]\nfn t() {\n    fn unused() {\n        assert_eq!(1, 1);\n    }\n    assert!(parse(\"x\").is_some());\n}\n";
         assert_eq!(hits(unused), [(2, "only-weak")], "a declared function's assertion does not run");
         let array_return =
             unused.replace("fn unused() {\n        assert_eq!(1, 1);", "fn unused() -> [u8; 1] {\n        assert_eq!(1, 1);\n        [1]");
@@ -23176,7 +23259,7 @@ mod tests {
 
     #[test]
     fn checks_in_failure_messages_do_not_end_only_weak() {
-        let src = "#[test]\nfn t() {\n    assert!(parse(input).is_ok(), \"{:?}\", probe().unwrap_err());\n}\n";
+        let src = "#[test]\nfn t() {\n    assert!(parse(input).is_some(), \"{:?}\", probe().unwrap_err());\n}\n";
         assert_eq!(hits(src), [(2, "only-weak")]);
         assert_eq!(hits(&src.replace("    assert!", "    let _ = probe().unwrap_err();\n    assert!")), []);
     }
@@ -28543,7 +28626,7 @@ set_modified(r#"a"b"#, later);"##;
         let (src, ctx) = body_src();
         let message = src.replace("    keeping(body);", "    assert!(parse(input).is_ok(), \"{}\", keeping(body));");
         assert_eq!(hits_in("crates/x/src/tests.rs", &message, &ctx), [(8, "only-weak")], "the message runs only when the check fails");
-        let condition = src.replace("    keeping(body);", "    assert!(parse(input).is_ok(), \"{}\", 1);\n    keeping(body);");
+        let condition = src.replace("    keeping(body);", "    assert!(parse(input).is_some(), \"{}\", 1);\n    keeping(body);");
         assert_eq!(hits_in("crates/x/src/tests.rs", &condition, &ctx), [], "a call of its own");
     }
 

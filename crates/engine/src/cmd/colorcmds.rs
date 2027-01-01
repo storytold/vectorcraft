@@ -2262,7 +2262,10 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
         // objects and those inside hidden groups draw nothing. The first shown object gives the
         // opacity and blend modes the answer uses.
         let shown = |id: NodeId| st.doc.ancestry(id).unwrap_or_default().iter().all(|a| st.doc.node(*a).is_some_and(|x| x.visible));
+        // How each source draws its color, with the opacity of its stop or point, and the first of them without it: the
+        // answer applies the opacity of the color it measures.
         let mut drawn = vec![];
+        let mut first = None;
         let mut adjusted = vec![];
         let spots = effects::addons::duotone::swatch_kinds(&st.doc);
         // Characters selected with the Type tool are measured alone, each run in its own paint and swatch link.
@@ -2293,6 +2296,11 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
                 if measured.is_none() {
                     measured = colors.iter().flatten().next().cloned();
                 }
+                let picked = picked_opacities(n, &points);
+                if first.is_none() {
+                    first = Some(picked.first().map_or_else(|| d.clone(), |o| at(&d, *o)));
+                }
+                let opacities: Vec<f32> = if picked.is_empty() { colors.iter().flatten().map(|(_, opacity)| *opacity).collect() } else { picked };
                 adjusted.extend(colors.into_iter().map(|source| {
                     source.map(|((mut c, link), _)| {
                         let (mut name, mut tint) = link.map_or((None, 1.0), |(n, t)| (Some(n), t));
@@ -2302,16 +2310,15 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
                         c
                     })
                 }));
-                let picked = picked_opacities(n, &points);
-                if picked.is_empty() {
+                if opacities.is_empty() {
                     drawn.push(d);
                 } else {
-                    drawn.extend(picked.into_iter().map(|o| at(&d, o)));
+                    drawn.extend(opacities.into_iter().map(|o| at(&d, o)));
                 }
             }
         }
-        drawing = match drawn.first() {
-            Some(first) => first.clone(),
+        drawing = match first {
+            Some(first) => first,
             // With nothing selected the proxy shows the paint of new art, which draws it.
             None if st.selection.objects.is_empty() => new_art_drawn(s, stroke)?,
             None => source()?.unwrap_or_default(),
@@ -2319,10 +2326,11 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
         if adjusted.windows(2).any(|pair| pair[0] != pair[1]) {
             return Err("the selected objects' colors differ: give `color`".into());
         }
-        if !drawn.iter().all(|d| draws_alike(d, &drawing, given_opacity, below)) {
+        let alike = |given_opacity| drawn.first().is_none_or(|first| drawn.iter().all(|d| draws_alike(d, first, given_opacity, below)));
+        if !alike(given_opacity) {
             // With `opacity` given, the opacities are not compared and the background stands for the
             // art below.
-            if !given_opacity && drawn.iter().all(|d| draws_alike(d, &drawing, true, below)) {
+            if !given_opacity && alike(true) {
                 return Err("the selected objects' colors differ: give `opacity` or `color`".into());
             }
             return Err("the selected objects' colors differ: give `color`".into());
@@ -2528,7 +2536,7 @@ fn colorize_coverage(s: &Session, n: &Node) -> std::result::Result<f32, String> 
     let region = craft_geom::Rect::new(center.x - h, center.y - h, center.x + h, center.y + h);
     let opts = vectorcraft_render::RenderOptions { background: None, artboards: false, hidden, skip_templates: true, ..Default::default() };
     let failed = vectorcraft_render::decode_failures();
-    let img = vectorcraft_render::Renderer::new().render_region_with(&doc.without_template_sublayers(), region, BELOW_SCALE, &opts);
+    let img = vectorcraft_render::Renderer::for_pictures().render_region_with(&doc.without_template_sublayers(), region, BELOW_SCALE, &opts);
     super::rasterfx::refuse_without_inks(failed).map_err(|e| e.to_string())?;
     let px = img.pixels.as_chunks::<4>().0;
     if px.is_empty() {

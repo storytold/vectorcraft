@@ -39,6 +39,7 @@ pub mod addons;
 mod adjust;
 mod bake;
 mod brush_box;
+mod choices;
 mod clip;
 pub mod contour;
 pub mod dataurl;
@@ -120,6 +121,7 @@ pub use bake::{
     open_copied_clips, sized_clip_copies_pass_limit,
 };
 pub use brush_box::{BrushBox, brush_art_box};
+pub use choices::{ChoiceWords, choice_words};
 pub use clip::{
     ElementSeams, PieceAlpha, WarpSeams, blends_with_its_group, clip_has_effects, clip_members, clip_outline, clip_outline_for_output,
     clip_paint_effects, clip_paints, clip_paints_kept, clipped_warp_piece, clips_partly, expand_clipping, expanded_clip, geometric_clip_outline,
@@ -149,24 +151,31 @@ pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
 pub use live::{
     GROUP_PAINT_LEFT_OUT, bake_clip_appearance, clip_region_hooks, draws_item_solids, expand_knockout_blend_mounted, expand_live,
-    expand_live_counted, expand_live_deep, expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_deep_placed, expand_live_for_drawing,
-    expand_painted, expanded_clipping_live_group, expanded_live_group, expanded_live_group_bounded, expanded_live_group_charged,
-    expanded_live_group_charged_with, expanded_live_group_for_drawing, files_shown_unbaked, outline_object, paint_groups_charged,
-    paint_groups_charged_where, text_outliner,
+    expand_live_counted, expand_live_deep, expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_deep_placed,
+    expand_live_deep_to_check, expand_live_for_drawing, expand_painted, expanded_clipping_live_group, expanded_live_group,
+    expanded_live_group_bounded, expanded_live_group_charged, expanded_live_group_charged_with, expanded_live_group_for_drawing, files_shown_unbaked,
+    outline_object, paint_groups_charged, paint_groups_charged_where, text_outliner,
 };
 pub use marks::{
     CROP_MARKS, crop_marks_art, has_crop_marks, has_outer_crop_marks, is_marked_copy, remove_measured_groups, remove_measured_paint,
     without_carried_marks, without_outer_crop_marks,
 };
 pub use member_images::drawn_container;
+pub use offset::kept::OffsetRoom;
 pub use offset::offset_filled;
+/// Counts the Offset Path results this thread made because the store did not have them, including results it made
+/// again after the store removed them to make room.
+#[cfg(feature = "work-count")]
+pub fn offsets_made() -> usize {
+    offset::kept::OFFSETS_MADE.get()
+}
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use passes::{beside_pixels, draws_art_again, inner_glow_over_soft_paint, last_pass, paints_silhouette};
 pub use piece_boxes::PieceBoxes;
 pub use pixel::{ArtBounds, PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
 pub use placed::{
-    TileSlices, draw_mask_art, draw_rendered_mask_art, drop_stale_around, effect_reach, inline_art_moves, place_as_objects, place_from_file,
-    plain_transforms,
+    SymbolLook, TileSlices, draw_mask_art, draw_rendered_mask_art, drop_stale_around, effect_reach, inline_art_moves, place_as_objects,
+    place_from_file, place_symbol_effects, placed_symbol_effects, plain_transforms, symbol_looks,
 };
 pub use placed_image::PlacedImage;
 pub use placement::pinned_gradient_item;
@@ -239,7 +248,7 @@ pub use tile_work::{
 pub use touching::{TooManyEdges, WIDEST_CLOSED_GAP, close_gaps, close_shape_gaps, joining_precision};
 pub use trap::TRAP;
 pub use type_combine::{combined_type_outline, combined_type_pieces, has_letters};
-pub use type_overlap::glyphs_overlap;
+pub use type_overlap::{glyphs_overlap, run_fills_overlap, run_strokes_overlap, split_run_fills_overlap};
 pub use type_paths::{TypeOnOnePath, TypePaths, outlines_as_one_path, pieces_of_rows};
 pub use type_reach::{
     ProjectedBounds, blend_instance_reach, blend_type_reach, clipping_type, clipping_type_in, glyphs_box, has_bars, paints_beside_letters, past_box,
@@ -280,8 +289,9 @@ pub use geometry::{
 #[cfg(test)]
 pub(crate) use geometry::{MAX_EFFECT_LINES, apply_geometry_within};
 pub use params::{
-    any_plugin_paints_output, check_returned_effect, default_params, has_effect_shaped_by_paint, has_geometry, has_painted_plugin_effect,
-    has_plugin_effect, is_geometry, is_geometry_only, is_raster, merged_params, new_effect, plugin_revision, scale_effect, upgrade_params,
+    any_plugin_paints_output, check_returned_effect, default_params, drawn_params, has_effect_shaped_by_paint, has_geometry,
+    has_painted_plugin_effect, has_plugin_effect, is_geometry, is_geometry_only, is_optional_switch, is_raster, merged_params, new_effect,
+    plugin_revision, scale_effect, type_params, upgrade_params,
 };
 /// What a live-effect plug-in shows besides its geometry: lines the canvas draws above the artwork
 /// and nothing else does ([`apply_geometry_bez_showing`]).

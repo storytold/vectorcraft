@@ -411,7 +411,7 @@ fn changes_placed_appearance(leaf: &Node, scale: Option<f64>, moves_patterns: bo
             }
             let mut scaled = e.clone();
             crate::scale_effect(&mut scaled, factor);
-            scaled.params != e.params
+            !scaled.same_settings(e)
         })
     });
     scales_effects
@@ -1083,7 +1083,7 @@ fn type_stroke_differs(stage: &Node, text: &vectorcraft_doc::TextObject) -> bool
     if !object_stroke && !run_strokes {
         return false;
     }
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text);
+    let layout = vectorcraft_text::laid_out(text);
     layout.glyphs.iter().filter(|g| !g.off_path).chain(&layout.ruby).any(|g| {
         (object_stroke || text.runs.get(g.run).is_some_and(|r| r.style.has_stroke()))
             && g.outline.iter().filter(|el| matches!(el, kurbo::PathEl::MoveTo(_))).nth(1).is_some()
@@ -1522,6 +1522,17 @@ mod tests {
         let origin = image.geometric_bounds().unwrap().origin();
         assert_near(origin, (10.0, 10.0), "image origin");
         assert_near(placement_map(image) * origin, (213.0, -90.0), "image after all moves");
+    }
+
+    /// Scaling stores a radius of 0 given as a whole number as a float, which draws the same image. A
+    /// larger radius makes another one.
+    #[test]
+    fn a_scaled_radius_of_zero_does_not_change_the_placed_image() {
+        for (radius, changes) in [(json!(0), false), (json!(0.0), false), (json!(5), true)] {
+            let g = group(json!({}), vec![fx("stylize.feather", json!({"radius": radius}))], fill(), vec![]);
+            let leaf = &g.children().unwrap()[0];
+            assert_eq!(changes_placed_appearance(leaf, Some(2.0), false), changes, "radius {radius}");
+        }
     }
 
     /// A Transform effect of the group with Transform Objects off scales the strokes of its members, and

@@ -1155,15 +1155,20 @@ impl Node {
             NodeKind::Blend { children, spec } => {
                 let painted: Vec<Option<Rect>> = children.iter().map(|c| c.visual(symbols)).collect();
                 let measure = |n: &Node, visual: bool| if visual { n.visual(symbols) } else { n.geometric(symbols) };
-                let uneven = crate::blend::uneven_reach((children, spec), &painted, symbols, &measure);
+                let uneven = crate::blend::uneven_reach((children, spec), &painted, symbols, Affine::IDENTITY, &measure);
                 let b = painted.into_iter().fold(uneven, craft_geom::union_opt);
                 let steps = crate::live::blend_step_room(children, symbols);
                 let mut o = crate::live::max_outset_turned(children, symbols, spec.turns_steps()) + steps;
                 // A key that is a single point takes the strokes of the object it pairs with, so the
                 // steps next to it, and those placed on the spine, draw those strokes past it.
-                let b = children.windows(2).fold(b, |acc, w| match w {
+                let without_steps = crate::blend::pairs_without_steps(children, spec);
+                let b = children.windows(2).enumerate().fold(b, |acc, (i, w)| match w {
                     [x, y] => {
-                        o = o.max(crate::blend::point_pair_pad(x, y, symbols));
+                        let pad = crate::blend::point_pair_pad(x, y, symbols);
+                        if pad > 0.0 && without_steps(i) {
+                            return acc;
+                        }
+                        o = o.max(pad);
                         craft_geom::union_opt(acc, crate::blend::point_pair_reach(x, y, symbols))
                     }
                     _ => acc,
@@ -1367,11 +1372,11 @@ impl Node {
     }
 
     /// Transform blend keys and spine, keeping stored contour winding consistent with reflections.
-    /// The source keys go first: they hold the source keys of the blends inside the live keys, which
-    /// then take the transformed ones from `placed`.
+    /// The source keys and the stored keys of a placed copy go first: they hold the source keys of the
+    /// blends inside the live keys, which then take the transformed ones from `placed`.
     fn transform_blend(children: &mut [Arc<Node>], spec: &mut crate::BlendSpec, a: Affine, sc: &Scaling, placed: &mut TransformedMasks) {
         let in_sources = std::mem::replace(&mut placed.in_sources, true);
-        for c in &mut spec.plate_source_keys {
+        for c in spec.plate_source_keys.iter_mut().chain(&mut spec.stored_keys) {
             placed.transform(c, a, sc);
         }
         placed.in_sources = in_sources;
@@ -1856,6 +1861,13 @@ impl Node {
         clipping_path_in(self.children()?)
     }
 
+    /// [`Self::clipping_path_index`] when that clipping path only clips: it paints no fill or stroke
+    /// ([`Self::paints_as_clip`]), so the inline graphics of its type do not draw.
+    pub fn unpainted_clip_index(&self) -> Option<usize> {
+        let at = self.clipping_path_index()?;
+        (!self.children()?.get(at)?.paints_as_clip()).then_some(at)
+    }
+
     /// This clip group's or clipping layer's clipping path ([`Self::clipping_path_index`]).
     pub fn clipping_path(&self) -> Option<&Arc<Node>> {
         self.children()?.get(self.clipping_path_index()?)
@@ -1921,6 +1933,15 @@ impl Node {
         }
     }
 
+    /// Gives the object `look` in place of its whole appearance. The raster effects of the new look run around
+    /// each copy or all of them as its own effects say ([`crate::NodeExtras::copies_together`]).
+    pub fn replace_look(&mut self, look: impl Into<crate::Shared<Appearance>>) {
+        self.appearance = look.into();
+        if self.extras().copies_together {
+            self.extras_mut().copies_together = false;
+        }
+    }
+
     /// The separated clipping paint this group or layer excludes from its effect bounds.
     pub fn clip_paint_bounds(&self) -> Option<&crate::ClipPaintBounds> {
         if !matches!(self.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. }) {
@@ -1978,7 +1999,8 @@ impl Node {
 
     /// Whether blending inside this object reaches the art below it unless the object isolates
     /// it: a blend mode other than Normal on a child (or, in a leaf, on a fill or stroke that has
-    /// a paint), directly or through children that don't isolate their own blending. The art that
+    /// a paint), directly or through children that don't isolate their own blending, or on a fill or
+    /// stroke with which a group or layer paints the shapes of its members. The art that
     /// symbol instances, inline graphics, placed documents and brushed strokes show is left out
     /// ([`Self::shows_named_art`]): [`Self::blends_through_in`] counts it.
     pub fn blends_through(&self) -> bool {
@@ -1998,9 +2020,53 @@ impl Node {
             return true;
         }
         match self.children() {
-            Some(ch) if !matches!(self.kind, NodeKind::Compound { .. }) => Self::children_blend(ch, inner),
+            Some(ch) if !matches!(self.kind, NodeKind::Compound { .. }) => self.own_paint_blends() || Self::children_blend(ch, inner),
             _ => self.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none() && i.blend() != BlendMode::Normal),
         }
+    }
+
+    /// Whether this is a group or layer with a fill or stroke that draws in a blend mode other than Normal.
+    /// Other containers do not draw their own fills and strokes. One that holds no shape to paint does not count
+    /// ([`Self::painted_member_shapes`]).
+    fn own_paint_blends(&self) -> bool {
+        self.paints_member_shapes() && self.appearance.blends_on_members() && self.painted_member_shapes() > 0
+    }
+
+    /// The most shapes that a fill or stroke of this group or layer can paint, up to 2: 0 for one that holds only
+    /// symbol instances and images, 1 for a single path. Anything that can make more shapes counts as 2: an
+    /// effect, a clipping path, type, live objects and the fills and strokes of groups in it.
+    pub(crate) fn painted_member_shapes(&self) -> usize {
+        fn remade(n: &Node) -> bool {
+            let look = &n.appearance;
+            n.clips() || n.is_compound_shape() || !look.effects.is_empty() || look.items.iter().any(|i| !i.effects().is_empty())
+        }
+        fn shapes(n: &Node) -> usize {
+            match &n.kind {
+                _ if !n.visible => 0,
+                _ if remade(n) => 2,
+                NodeKind::Path { guide, .. } => usize::from(!guide),
+                NodeKind::Compound { .. } => 1,
+                NodeKind::SymbolInstance { .. } | NodeKind::Image(_) => 0,
+                NodeKind::Group { .. } | NodeKind::Layer { .. } if n.appearance.items.is_empty() => members(n),
+                _ => 2,
+            }
+        }
+        fn members(n: &Node) -> usize {
+            let mut found = 0;
+            for c in n.children().into_iter().flatten() {
+                found += shapes(c);
+                if found > 1 {
+                    return 2;
+                }
+            }
+            found
+        }
+        if remade(self) { 2 } else { members(self) }
+    }
+
+    /// Whether the fills and strokes of this object paint the shapes of its members: those of a group or layer do.
+    pub(crate) fn paints_member_shapes(&self) -> bool {
+        matches!(self.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
     }
 
     /// [`Self::blends_through`] of a group made of `children` (`inner` answers it for each child).
@@ -2146,7 +2212,8 @@ impl Node {
                             || ((!i.paint().is_none() || matches!(self.kind, NodeKind::SymbolInstance { .. })) && effects(i.effects())))
                 })
             // Characters' own fills and strokes, which draw with the object.
-            || matches!(&self.kind, NodeKind::Text(t) if t.runs.iter().any(|r| see_through(&r.style.fill) || (r.style.stroke_width > 0.0 && see_through(&r.style.stroke))))
+            || matches!(&self.kind, NodeKind::Text(t) if t.runs.iter().any(|r| (!r.style.fill.is_none() && (r.style.fill_opacity < 1.0 || see_through(&r.style.fill)))
+                || (r.style.has_stroke() && (r.style.stroke_opacity < 1.0 || see_through(&r.style.stroke)))))
     }
 }
 

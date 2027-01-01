@@ -6,7 +6,10 @@ use skrifa::raw::types::Tag;
 use skrifa::raw::{FontData, FontRead, TableProvider};
 
 use crate::embed::Embedding;
-use crate::test_fonts::{VARIABLE_FAMILY, variable_font};
+use crate::test_fonts::{
+    CONJUNCT_FAMILY, THAI_MARK_FAMILY, THAI_VARIABLE_FAMILY, VARIABLE_FAMILY, conjunct_font, source_sans_gid, thai_mark_font, thai_variable_font,
+    variable_font,
+};
 use crate::*;
 
 #[test]
@@ -364,4 +367,172 @@ impl skrifa::outline::OutlinePen for Commands {
         self.0 += 1;
     }
     fn close(&mut self) {}
+}
+
+/// Whether the font `data` has a `GPOS` table.
+fn has_gpos(data: &[u8]) -> bool {
+    skrifa::FontRef::new(data).unwrap().table_data(Tag::new(b"GPOS")).is_some()
+}
+
+/// Thai marks are placed by the face's GSUB and GPOS features, which subsets leave out: a face
+/// asked for a Thai mark it has goes whole, unless the file may not hold the whole face.
+#[test]
+fn a_face_embedded_for_thai_goes_whole_with_its_layout_features() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let font = thai_mark_font().unwrap();
+    assert_eq!(db.add_font(font.clone()), 1);
+    let face = db.face(THAI_MARK_FAMILY, "Regular").unwrap();
+    assert_eq!(face.embedding(), Embedding::Subset);
+    assert!(has_gpos(face.data()), "the fixture has mark positioning");
+    let e = face.embed(&['ก', '\u{0e49}']).unwrap();
+    assert!(!e.subset, "Thai is embedded whole");
+    assert!(has_gpos(&e.data), "mark positioning kept");
+    let refused = face.embed_subset(&['ก', '\u{0e49}']).unwrap();
+    assert!(refused.subset && !has_gpos(&refused.data), "a subset where the whole face may not be embedded");
+    // Latin letters, a consonant alone, the baht sign, and a mark the font doesn't have.
+    for chars in [&['H'][..], &['ก', '฿'], &['H', '\u{0e48}']] {
+        let e = face.embed(chars).unwrap();
+        assert!(e.subset && !has_gpos(&e.data), "{chars:?}");
+    }
+    // A font without layout features has none to keep.
+    let bare = FontDb::with_font_dirs(vec![]);
+    assert_eq!(bare.add_font(with_tables(&font, &[(b"GPOS", None)])), 1);
+    assert!(bare.face(THAI_MARK_FAMILY, "Regular").unwrap().embed(&['ก', '\u{0e49}']).unwrap().subset);
+    // The layout tables of Apple systems count as the others do.
+    let apple = FontDb::with_font_dirs(vec![]);
+    let morx = vec![0, 2, 0, 0, 0, 0, 0, 0];
+    assert_eq!(apple.add_font(with_tables(&font, &[(b"GPOS", None), (b"morx", Some(morx.clone()))])), 1);
+    let e = apple.face(THAI_MARK_FAMILY, "Regular").unwrap().embed(&['ก', '\u{0e49}']).unwrap();
+    assert!(!e.subset);
+    assert_eq!(table_of(&e.data, b"morx"), morx);
+}
+
+/// Marks placed by layout features, letters that decompose into parts with marks, and joining
+/// letters count. Shared marks count when their script extensions include Devanagari.
+#[test]
+fn characters_set_by_layout_features_are_told_from_those_drawn_as_they_are() {
+    // Thai mai tho and sara am, Lao mai tho, sara am and the sign below, the Khmer coeng, the Myanmar
+    // asat and medial ya, a Tibetan subjoined letter, the virama of each Indic script from Devanagari to
+    // Sinhala, the Devanagari vowel sign I, Devanagari stress sign udatta (U+0951), and Vedic tone
+    // karshana (U+1CD0).
+    // Devanagari, Bengali, Gurmukhi, Tibetan, and Tamil letters with canonical decompositions
+    // that contain marks also count, as do Mongolian and Phags-pa letters.
+    let set = "\u{e49}\u{e33}\u{ec9}\u{eb3}\u{ebc}\u{17d2}\u{103a}\u{103b}\u{f90}\
+               \u{94d}\u{9cd}\u{a4d}\u{acd}\u{b4d}\u{bcd}\u{c4d}\u{ccd}\u{d4d}\u{dca}\u{93f}\u{951}\u{1cd0}\
+               \u{958}\u{9dc}\u{a33}\u{f43}\u{b94}\u{1820}\u{a840}";
+    // Letters of Thai, Lao, Khmer, Myanmar, Tibetan and Devanagari, the baht sign, a Devanagari digit and
+    // danda, a Latin letter, a combining acute accent, a combining tilde whose extensions include
+    // Thai, a kana voiced mark, a Hebrew point, and an Arabic vowel mark.
+    let as_drawn = "\u{e01}\u{e81}\u{1780}\u{1000}\u{f40}\u{915}\u{e3f}\u{967}\u{964}a\u{301}\u{303}\u{3099}\u{5b0}\u{64e}";
+    for (chars, expected) in [(set, true), (as_drawn, false)] {
+        let wrong: Vec<char> = chars.chars().filter(|c| crate::embed::is_set_by_layout(*c) != expected).collect();
+        assert!(wrong.is_empty(), "{expected}: {}", wrong.iter().map(|c| c.escape_unicode().to_string()).collect::<String>());
+    }
+}
+
+/// The embedded font draws a Devanagari conjunct with the glyphs of its source. A subset draws each of
+/// the characters with a glyph of its own.
+#[test]
+fn a_whole_embedded_font_forms_the_same_conjunct_as_the_source() {
+    use vectorcraft_doc::{CharStyle, Composer};
+
+    const TEXT: &str = "क\u{94d}क\u{93f}";
+    let chars: Vec<_> = TEXT.chars().collect();
+    let draw = |db: &FontDb, face: &FontFace| {
+        let style = CharStyle { font_family: face.family.clone(), font_style: face.style.clone(), size: 20.0, ..CharStyle::default() };
+        let mut text = TextObject::point(Point::ZERO, TEXT, style);
+        text.para.composer = Composer::EveryLine;
+        layout(db, &text)
+            .glyphs
+            .iter()
+            .map(|glyph| {
+                assert_eq!(glyph.font_id, face.id(), "each glyph comes from the face under test");
+                glyph.gid
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let source_db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(source_db.add_font(conjunct_font().unwrap()), 1);
+    let source = source_db.face(CONJUNCT_FAMILY, "Regular").unwrap();
+    let source_ids = draw(&source_db, &source);
+    assert_eq!(source_ids, ['i', 'k', 'K'].map(|c| u32::from(source_sans_gid(c).unwrap())));
+
+    let whole = source.embed(&chars).unwrap();
+    assert!(!whole.subset);
+    let whole_db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(whole_db.add_font(whole.data), 1);
+    let whole_face = whole_db.face(CONJUNCT_FAMILY, "Regular").unwrap();
+    assert_eq!(draw(&whole_db, &whole_face), source_ids);
+
+    let subset = source.embed_subset(&chars).unwrap();
+    assert!(subset.subset);
+    let subset_db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(subset_db.add_font(subset.data), 1);
+    let subset_face = subset_db.loaded_faces().pop().expect("the newly loaded subset face");
+    let mut subset_ids = draw(&subset_db, &subset_face);
+    let font = subset_face.skrifa().unwrap();
+    let map = font.charmap();
+    // The subset has separate glyphs for both consonants, the halant, and the vowel sign.
+    let mut nominal_ids: Vec<_> = chars.iter().map(|&c| map.map(c).unwrap().to_u32()).collect();
+    nominal_ids.sort_unstable();
+    subset_ids.sort_unstable();
+    assert_eq!(subset_ids, nominal_ids);
+}
+
+/// A named instance that sets Thai marks is embedded as a static font that keeps the layout tables and
+/// the glyph ids they name, without the data for axes that the static font doesn't have.
+#[test]
+fn a_named_instance_embedded_for_thai_keeps_its_layout_features() {
+    let font = thai_variable_font(true).unwrap();
+    let db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(db.add_font(font.clone()), 3);
+    let bold = db.face(THAI_VARIABLE_FAMILY, "Bold").unwrap();
+    let e = bold.embed(&['ก', '\u{0e49}']).unwrap();
+    assert!(!e.subset);
+    let copy = skrifa::FontRef::new(&e.data).unwrap();
+    assert!(copy.fvar().is_err(), "a static font");
+    assert_eq!(table_of(&e.data, b"GPOS"), table_of(&font, b"GPOS"));
+    let source = skrifa::FontRef::new(&font).unwrap();
+    for c in ['ก', '\u{0e49}', 'l'] {
+        let gid = copy.charmap().map(c);
+        assert!(gid.is_some() && gid == source.charmap().map(c), "{c}: {gid:?}");
+    }
+    let mut gdef = table_of(&font, b"GDEF");
+    gdef[14..18].fill(0);
+    assert_eq!(table_of(&e.data, b"GDEF"), gdef);
+    assert!(bold.embed(&['l']).unwrap().subset, "still a subset without Thai marks");
+    // The default instance places its marks as the tables say, and so does a font whose layout
+    // tables don't change along its axes.
+    assert!(bold.marks_vary() && !db.face(THAI_VARIABLE_FAMILY, "Regular").unwrap().marks_vary());
+    let fixed = FontDb::with_font_dirs(vec![]);
+    assert_eq!(fixed.add_font(thai_variable_font(false).unwrap()), 3);
+    assert!(!fixed.face(THAI_VARIABLE_FAMILY, "Bold").unwrap().marks_vary());
+}
+
+/// The offset to a layout table's variation data is cleared where the table's version has one.
+#[test]
+fn static_layout_tables_have_no_variation_data() {
+    let table = |minor: u8| {
+        let mut t = vec![7; 20];
+        t[..4].copy_from_slice(&[0, 1, 0, minor]);
+        t
+    };
+    for (tag, minor, cleared) in [
+        (b"GPOS", 0, None),
+        (b"GPOS", 1, Some(10..14)),
+        (b"GSUB", 0, None),
+        (b"GSUB", 1, Some(10..14)),
+        (b"GDEF", 2, None),
+        (b"GDEF", 3, Some(14..18)),
+        (b"morx", 3, None),
+    ] {
+        let mut want = table(minor);
+        if let Some(at) = cleared {
+            want[at].fill(0);
+        }
+        assert_eq!(embed::static_layout_table(Tag::new(tag), &table(minor)), want, "{} 1.{minor}", String::from_utf8_lossy(tag));
+    }
+    // One cut before its header ends stays as it is.
+    assert_eq!(embed::static_layout_table(Tag::new(b"GPOS"), &[0, 1, 0, 1]), [0, 1, 0, 1]);
 }

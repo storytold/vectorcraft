@@ -129,6 +129,7 @@ pub mod edit_views {
     mod tests;
 }
 pub(crate) mod effect;
+mod offset_preview;
 pub(crate) mod effect_adjust {
     #[cfg(test)]
     pub(crate) use vectorcraft_ui_dialogs::effect_adjust::testing::*;
@@ -593,6 +594,8 @@ mod tests_plugin_import;
 mod tests_plugin_tool;
 #[cfg(test)]
 mod tests_raster_formats;
+#[cfg(test)]
+mod tests_tool_reset;
 
 #[cfg(test)]
 mod tests_custom_rows;

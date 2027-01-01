@@ -102,7 +102,7 @@ const DIRECT_WRITES: &[Direct<'_>] = &[
         &[("create_checked", 2), ("write_checked", 2)],
         "the callers check the path, and the open folder is checked again",
     ),
-    ("crates/engine/src/cmd/links.rs", &[("copy_or_remove", 1), ("unembed_to_folder", 1)], "removes files that the same call wrote"),
+    ("crates/engine/src/cmd/links.rs", &[("remove_copies", 1), ("unembed_to_folder", 1)], "removes files that the same call wrote"),
     ("crates/engine/src/cmd/swatchlib.rs", &[("copy_to_user", 1)], "removes the file that the same call wrote"),
     ("crates/ui-egui/src/dialogs/proof_setup.rs", &[("list_saved", 1)], "removes an empty folder that the dialog made"),
 ];
@@ -205,7 +205,7 @@ const DIRECT: &[Direct<'_>] = &[
     ),
     ("crates/text/src/fontdb/face.rs", &[("file_stamp", 1)], "a file of the font catalog"),
     ("crates/text/src/fontdb/installed.rs", &[("file_len", 1)], "a file of the font catalog"),
-    ("crates/text/src/fontdb/lookup.rs", &[("system_fallback_matching", 1)], "a file of the font catalog"),
+    ("crates/text/src/fontdb/lookup.rs", &[("search_installed", 1)], "a file of the font catalog"),
     ("crates/text/src/fontdb/scan.rs", &[("file_face_names_counted", 1)], "a file that the caller found in a font folder"),
     ("crates/text/src/fontdb/type1.rs", &[("installed_type1_fonts", 4), ("read_font", 2)], "the font folders, each compared with its real path"),
     ("crates/text/src/suitcase.rs", &[("fork_len", 1), ("is_suitcase", 1), ("read_fork_within", 1)], "a file that the caller found in a font folder"),

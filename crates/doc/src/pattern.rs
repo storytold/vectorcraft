@@ -1524,17 +1524,25 @@ pub fn move_pattern_tiles<'a>(items: impl Iterator<Item = &'a mut AppearanceItem
 /// kept for its print plates, of the paints a graph or a symbol instance keeps, and the one its
 /// generated art is drawn again with.
 fn placements_finite(n: &Node) -> bool {
+    let finite = |p: &Paint| !matches!(p, Paint::Pattern { xf, .. } if !xf.is_finite());
+    let rows_finite = n.appearance.items.iter().all(|it| match it {
+        AppearanceItem::Fill(f) => finite(&f.paint) && f.plate_source.as_deref().is_none_or(finite),
+        AppearanceItem::Stroke(s) => finite(&s.paint) && s.plate_source.as_deref().is_none_or(finite),
+    });
+    // Most objects keep paints only in the rows of their appearance.
+    if !rows_finite || (n.extras.0.is_none() && !matches!(n.kind, NodeKind::Text(_))) {
+        return rows_finite;
+    }
     let (runs, type_path) = match &n.kind {
         NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice())),
         _ => (&[][..], &[][..]),
     };
-    let plates = n.appearance.items.iter().chain(type_path).filter_map(|it| match it {
+    let plates = type_path.iter().filter_map(|it| match it {
         AppearanceItem::Fill(f) => f.plate_source.as_deref(),
         AppearanceItem::Stroke(s) => s.plate_source.as_deref(),
     });
     let characters = runs.iter().flat_map(|r| [r.style.fill_plate_source.as_deref(), r.style.stroke_plate_source.as_deref()]).flatten();
     let kept = swatches::graph_paints(n).chain(swatches::override_paints(n));
-    let finite = |p: &Paint| !matches!(p, Paint::Pattern { xf, .. } if !xf.is_finite());
     swatches::node_paints(n).chain(plates).chain(characters).chain(kept).all(finite)
         && n.extras().generated.as_deref().is_none_or(|g| g.pattern_transform.is_finite())
 }
@@ -4079,17 +4087,26 @@ impl RepeatSpec {
 
     /// The `instances` whose copies there is room for ([`crate::live::with_copy_room`]): the first
     /// that draws the source, or each source placed on its own, is no copy and always stays. A copy of
-    /// a source takes the anchors that `held` counts in it.
+    /// a source takes the anchors that `held` counts in it, in the one color of a copy that samples its
+    /// color: such a copy has no gradients.
     fn in_copy_room(&self, mut instances: Vec<RepeatInstance>, held: &dyn Fn(&Node) -> usize) -> Vec<RepeatInstance> {
         if !crate::live::copy_room_limited() {
             return instances;
         }
-        // Each source is counted for its first copy, once for all of them. A source that no copy
-        // draws isn't counted, as counting takes from the room that measuring art has.
+        // Each source is counted for its first copy, once for all of them, and once more in one color. A
+        // source that no copy draws isn't counted, as counting takes from the room that measuring art has.
         let repeated = self.repeated();
-        let counts = vec![std::cell::OnceCell::new(); repeated.len()];
-        let source_anchors = |index: usize| counts.get(index).zip(repeated.get(index)).map_or(0, |(count, n)| *count.get_or_init(|| held(n)));
+        let counts: Vec<std::cell::OnceCell<usize>> = vec![std::cell::OnceCell::new(); repeated.len()];
+        let colored = counts.clone();
+        let source_anchors = |index: usize, in_color: bool| {
+            let counts = if in_color { &colored } else { &counts };
+            let count = |n: &Arc<Node>| {
+                if in_color { in_one_color(std::slice::from_ref(n)).iter().fold(0, |all: usize, n| all.saturating_add(held(n))) } else { held(n) }
+            };
+            counts.get(index).zip(repeated.get(index)).map_or(0, |(counted, n)| *counted.get_or_init(|| count(n)))
+        };
         let anchors_of = |instance: &RepeatInstance| {
+            let source_anchors = |index| source_anchors(index, instance.color.is_some());
             let every = || (0..repeated.len()).fold(0, |all: usize, index| all.saturating_add(source_anchors(index)));
             instance.source.map_or_else(every, source_anchors)
         };
@@ -5338,6 +5355,11 @@ mod tests {
             AppearanceItem::Stroke(crate::StrokeLayer { plate_source: Some(Box::new(source)), ..crate::StrokeLayer::new(Paint::None, 1.0) })
         };
         assert!(plain(&|n| n.appearance.items.push(plate())).breaks_pattern_placement(&before));
+        let fill_plate = plain(&|n| {
+            let AppearanceItem::Fill(fill) = &mut n.appearance.items[0] else { panic!("the square has a fill") };
+            fill.plate_source = Some(Box::new(Paint::Pattern { pattern: "Dots".into(), xf: infinite }));
+        });
+        assert!(fill_plate.breaks_pattern_placement(&before));
         let type_path = plain(&|n| {
             let mut t = crate::TextObject::point(Point::ZERO, "A", crate::CharStyle::default());
             t.type_path_paint = Some(Box::new(Appearance { items: vec![plate()], ..Default::default() }));
@@ -5920,6 +5942,25 @@ mod tests {
             let (kept, made) = crate::live::with_copy_room(100, || repeat.in_copy_room(instances, &held));
             assert_eq!((kept.len(), made.copied, made.cut), (3, true, false), "source {source:?}");
             assert_eq!(asked.into_inner(), counted, "source {source:?}");
+        }
+    }
+
+    /// A copy that samples its color takes room for the anchors of its source alone. One that keeps the
+    /// source's gradient takes room for the stops too.
+    #[test]
+    fn a_copy_in_one_sampled_color_takes_no_room_for_gradient_stops() {
+        use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
+        let mut repeat = repeater(false);
+        let stops = (0..=100u8).map(|i| GradientStop::new(f32::from(i) / 100.0, Color::BLACK)).collect();
+        let fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        Arc::make_mut(&mut repeat.source[0]).appearance = Appearance::basic(fill, Paint::None, 0.0).into();
+        let held = |n: &Node| crate::live::drawn_anchors(n, &HashSet::new());
+        let placed = |color| RepeatInstance { transform: Affine::IDENTITY, center: None, color, ordinal: 0, source: None };
+        for (color, copies) in [(Some([10, 20, 30]), 3), (None, 1)] {
+            // The room is four times this: enough for two copies of 4 anchors, not for one with 99 stops more.
+            let instances = vec![placed(color), placed(color), placed(color)];
+            let (kept, made) = crate::live::with_copy_room(2, || repeat.in_copy_room(instances, &held));
+            assert_eq!((kept.len(), made.cut), (copies, copies == 1), "{color:?}");
         }
     }
 

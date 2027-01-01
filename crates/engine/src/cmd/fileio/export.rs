@@ -61,8 +61,25 @@ pub(super) fn export_reads(f: &Format, legacy: bool, key: &str) -> bool {
     }
 }
 
+/// Adds `name`, the file name an export without a path takes, to the encoder's parameters `q` when a
+/// plug-in writes `f`: an exporter is told the name of the file it writes.
+fn name_for_exporter(f: &Format, q: &mut Value, name: &str) {
+    if vectorcraft_plugins::export::by_format(f.id).is_some()
+        && let Some(o) = q.as_object_mut()
+    {
+        o.insert("_fileName".into(), json!(name));
+    }
+}
+
+/// Names an export reply, preserving the file stem already assigned by `source`.
+fn export_reply_name(st: &DocState, doc: &Document, ext: &str) -> String {
+    let stem = if doc.title == st.doc.title { st.title_file_stem() } else { doc.title.clone() };
+    default_name(&stem, ext)
+}
+
 pub(super) fn serialize(s: &mut Session, p: &Value) -> Result<Value> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let f = writable("document.serialize", Some(text_param(p, "format", "document.serialize")?.unwrap_or("vectorcraft")), None)?;
     let unused = unused_option_notes("document.serialize", f, p);
     let expanded = expand_export_presets(s, "document.serialize", f, p)?;
@@ -76,12 +93,14 @@ pub(super) fn serialize(s: &mut Session, p: &Value) -> Result<Value> {
     {
         o.insert("_displayDocTitle".into(), json!(display_doc_title));
     }
+    let name = export_reply_name(s.doc()?, doc, f.extensions[0]);
+    name_for_exporter(f, &mut q, &name);
     let mut enc = super::encode::encode_all_with_base(doc, f.id, &q, crate::cmd::links::LinkBase::of(s.doc()?))?;
     enc.add_setting_notes(unused);
     if f.raster {
         check_encoded_reply(&enc)?;
     }
-    let files = enc.named(doc, &default_name(doc, f.extensions[0]));
+    let files = enc.named(doc, &name);
     let (main, linked) = files.split_at(enc.files.len());
     // Text formats come back as text; an SVG in UTF-16 or ISO 8859-1 also as its bytes.
     let data = |bytes: &[u8]| match f.id {
@@ -123,6 +142,7 @@ pub(super) fn own_format(cmd: &str, p: &Value, default: &'static str, others: &[
 
 pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let path = text_param(p, "path", "document.export")?;
     if let Some(path) = path {
         super::check_not_lossy_overwrite(s.doc()?, path, p, "document.export")?;
@@ -148,13 +168,15 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         enc.add_setting_notes(unused);
         return Ok(json!({ "path": path, "bytes": bytes, "format": f.id, "warnings": enc.notes() }));
     }
+    let name = export_reply_name(s.doc()?, doc, f.extensions[0]);
+    name_for_exporter(f, &mut q, &name);
     let mut enc = super::encode::encode_all_with_base(doc, f.id, &q, crate::cmd::links::LinkBase::of(s.doc()?))?;
     enc.add_setting_notes(unused);
     if path.is_none() && f.raster {
         check_encoded_reply(&enc)?;
     }
     let lossy = lossy.as_ref().map(|source| (source, "document.export"));
-    write_encoded(path, &default_name(doc, f.extensions[0]), doc, &enc, json!({ "format": f.id, "warnings": enc.notes() }), lossy)
+    write_encoded(path, &name, doc, &enc, json!({ "format": f.id, "warnings": enc.notes() }), lossy)
 }
 
 /// Writes `doc` to `path` in the native format `f` ([`writes_native`]) as it is encoded, so the file
@@ -1107,8 +1129,9 @@ pub(super) fn loses_effect_in(doc: &Document, shown: &Document, held: HeldArt) -
 
     let count = uncut_strokes();
     let incomplete = |d: &Document, written| vectorcraft_render::without_rasterize_band_fallbacks(|| leaves_effect_incomplete(d, written));
-    // `shown` has only the art to check, so all of it is baked. The other art is baked as the file holds it.
-    let all = WrittenLayers { hidden: true, non_printing: true, hidden_objects: true, masks: held.masks, tiles: held.tiles };
+    // `shown` has only the art to check, so all of it is baked, but for the layers that do not print in the
+    // symbols of a file that leaves them out. The other art is baked as the file holds it.
+    let all = WrittenLayers { hidden: true, non_printing: held.non_printing, hidden_objects: true, masks: held.masks, tiles: held.tiles };
     let shows = incomplete(shown, all) || shows_incomplete_resource(doc, shown, held, all) || loses_effect_after_other_art(doc, shown, held);
     restore_uncut_strokes(count);
     shows
@@ -2407,6 +2430,7 @@ impl OutputCrops {
     /// ([`vectorcraft_render::placed_document::read_drawn_files`]).
     fn measure_reading<T>(&self, part: Document, measure: impl FnOnce(&Document) -> T) -> T {
         let _reads = self.full.use_prepared_placed_reads();
+        let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
         vectorcraft_render::placed_document::read_drawn_files(&part);
         drop(part);
         measure(&self.full)
@@ -2504,6 +2528,7 @@ pub fn for_format(cmd: &str, f: &Format, p: &Value, doc: &Document) -> Option<Do
 pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = EXPORT_SELECTION;
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let path = text_param(p, "path", C)?;
     if let Some(path) = path {
         super::check_not_lossy_overwrite(s.doc()?, path, p, C)?;
@@ -2588,6 +2613,8 @@ fn selected(s: &Session, p: &Value, path: Option<&str>) -> Result<Selected> {
     let links = LinkPaths::of(st);
     check_images_in(C, f.id, &d, links.base(), &p)?;
     let doc = for_format(C, f, &p, &d).unwrap_or(d);
+    let mut p = p;
+    name_for_exporter(f, &mut p, &export_reply_name(st, &doc, f.extensions[0]));
     Ok(Selected { f, params: p, doc, links, bounds, lobe_fallback, opened_clips, unused })
 }
 
@@ -2602,6 +2629,7 @@ impl Session {
         open: impl FnOnce() -> std::io::Result<W>,
     ) -> Result<(Value, Option<W>)> {
         let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+        let _layouts = vectorcraft_text::OutputLayouts::begin();
         let mut writer = None;
         let reply = self.execute_with(EXPORT_SELECTION, params, |s, spec, p| {
             if !returns_native(p)? {
@@ -2695,9 +2723,14 @@ pub(super) fn export_for_office(s: &mut Session, p: &Value) -> Result<Value> {
     let rich_black = switch_or(p, "richBlack", s.prefs.black_output == "rich", C)?;
     let opts = json!({ "ppi": ppi, "background": background, "artboard": artboard, "richBlack": rich_black });
     let (bytes, warnings) = encode_with_warnings_and_base(doc, "png", &opts, crate::cmd::links::LinkBase::of(s.doc()?))?;
-    // The pixel size, from the PNG header.
+    let (width, height) = png_dimensions(&bytes);
+    write_or_return(path, &bytes, json!({ "width": width, "height": height, "warnings": warnings }))
+}
+
+/// The pixel dimensions from the header of an encoded PNG.
+pub(crate) fn png_dimensions(bytes: &[u8]) -> (u32, u32) {
     let side = |at: usize| bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_be_bytes);
-    write_or_return(path, &bytes, json!({ "width": side(16), "height": side(20), "warnings": warnings }))
+    (side(16), side(20))
 }
 
 #[cfg(test)]

@@ -247,6 +247,8 @@ pub struct Renderer {
     letters_grids: FrameCache<frame::ArtInTypeGrid, (std::sync::Weak<Node>, (Affine, AntiAlias))>,
     /// Worker threads for the multithreaded rasterizer (0 = single-threaded).
     pub threads: u16,
+    /// Whether small frames are rasterized on the calling thread ([`Self::for_pictures`]).
+    for_pictures: bool,
     geom: PtrMap<usize, GeomEntry>,
     /// Objects with effects as Outline view draws and measures them, without those effects, by the
     /// address of the object (see [`Self::plain_in`]): the object, its copy and the frame stamp
@@ -335,6 +337,9 @@ pub struct Renderer {
     /// How many outlines of such art `strokes` has been given since they were last let go
     /// ([`Self::forget_made`]).
     made_strokes: usize,
+    /// Whether the art being drawn is that of a brush on a stroke that shows overprinting: the inline graphics
+    /// and color glyphs of its type then darken what is below them ([`Self::draw_type_picture`]).
+    brush_overprints: bool,
     /// Whether the art being drawn was made by a live object or an effect.
     in_made_art: bool,
     /// How much of that art the frame has drawn, counted for [`RenderOptions::made_art`].
@@ -754,10 +759,11 @@ mod view_items;
 pub use bounds::with_path_brush_hits;
 pub use bounds::{
     bounds_within_limit, brush_art_bounds_with, brush_art_meets_with, drawn_bounds, drawn_bounds_with, drawn_bounds_with_brush_art,
-    drawn_bounds_with_brush_art_each, drawn_bounds_without_guides_with, drawn_outline, drawn_outline_on_pixels, drawn_outline_with, drawn_outlines,
-    effect_bounds, effect_bounds_without_brush_art, effect_source_bounds, evaluated_within_limit, export_bounds, export_bounds_each,
-    export_bounds_without_brush_art_each, measured_within_limit, output_bounds, output_bounds_each, painted_bounds, painted_bounds_with,
-    painted_bounds_within_limit, painted_extent, painted_extent_with, rasterize_bounds, rasterize_bounds_with, rasterize_stage, rasterizes_in,
+    drawn_bounds_with_brush_art_apart, drawn_bounds_with_brush_art_each, drawn_bounds_without_guides_with, drawn_outline, drawn_outline_on_pixels,
+    drawn_outline_with, drawn_outlines, effect_bounds, effect_bounds_without_brush_art, effect_source_bounds, evaluated_within_limit, export_bounds,
+    export_bounds_each, export_bounds_without_brush_art_each, measured_within_limit, output_bounds, output_bounds_each, painted_bounds,
+    painted_bounds_with, painted_bounds_within_limit, painted_extent, painted_extent_with, rasterize_bounds, rasterize_bounds_with, rasterize_stage,
+    rasterizes_in,
 };
 pub use frame::FrameStats;
 use frame::{

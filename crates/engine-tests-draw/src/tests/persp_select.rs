@@ -1140,6 +1140,24 @@ fn arrow_keys_nudge_in_perspective_by_the_step_with_snap_to_grid() {
 }
 
 #[test]
+fn perspective_nudge_uses_the_workspace_increment() {
+    let (mut s, id) = persp_session();
+    s.prefs.keyboard_increment = 3.0;
+    s.keyboard_increment_override = Some(8.0);
+
+    let (mut expected, expected_id) = persp_session();
+    let g = grid(&expected);
+    let (plane, depth, bounds) = g.plane_bounds(&expected.doc().unwrap().doc, &[expected_id]).unwrap();
+    let from = g.homography_at(plane, depth).unwrap().apply(bounds.center()).unwrap();
+    expected
+        .execute("perspective.move", &json!({"ids": [expected_id.0], "from": [from.x, from.y], "to": [from.x + 8.0, from.y], "snap": false}))
+        .unwrap();
+
+    s.execute("perspective.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
+    assert_eq!(plane_pts(&s, id, plane, depth), plane_pts(&expected, expected_id, plane, depth));
+}
+
+#[test]
 fn arrow_keys_nudge_in_perspective() {
     let (mut s, id) = persp_session();
     let v = ViewInfo::default();

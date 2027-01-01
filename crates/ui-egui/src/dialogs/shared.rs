@@ -126,8 +126,7 @@ impl HostApp for VectorcraftApp {
     }
 
     fn show_answer(&mut self, cmd: &str, answer: &Value) {
-        let warnings = crate::panels::primary_warnings(answer);
-        if !warnings.is_empty() {
+        if let Some(warnings) = crate::panels::command_warnings(answer) {
             self.status_with_command_warnings(&warnings);
         }
         crate::plugin_runs::show_notice(self, cmd, answer);

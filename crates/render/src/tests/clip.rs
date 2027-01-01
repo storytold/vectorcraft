@@ -71,7 +71,39 @@ fn export_bounds_leave_out_clips_that_draw_nothing() {
     let layer = Arc::make_mut(layered.layers.iter_mut().find(|l| l.id == id).unwrap());
     layer.children_mut().unwrap().append(group.children_mut().unwrap());
     layer.set_clips(true);
+    let mut guided = layered.clone();
+    let mut template = Node::layer(guided.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(2));
+    let art = black_square(&mut guided, EMPTY_FRAME);
+    if let NodeKind::Layer { children, template, .. } = &mut template.kind {
+        children.push(Arc::new(art));
+        *template = true;
+    }
+    Arc::make_mut(guided.layers.iter_mut().find(|l| l.id == id).unwrap()).children_mut().unwrap().push(Arc::new(template));
+    // An instance of a symbol whose art is `art`.
+    let instance = |d: &mut Document, art: Node| {
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Empty".into(), dynamic: false, art: Arc::new(art) });
+        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Empty".into(), xf: Affine::IDENTITY })
+    };
     let cases = [
+        ("a clipping layer with a template sublayer", &square, guided),
+        (
+            "an instance of a clip group",
+            &square,
+            doc(&|d| {
+                let art = clip_of_hidden_art(d);
+                vec![black_square(d, shown), instance(d, art)]
+            }),
+        ),
+        (
+            "an instance of a group with a clip group in a group with a shadow",
+            &shadow,
+            doc(&|d| {
+                let clip = clip_of_hidden_art(d);
+                let art = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+                let empty = instance(d, art);
+                vec![shadowed(grouped(d, vec![empty]))]
+            }),
+        ),
         ("a clip group", &square, doc(&|d| vec![black_square(d, shown), clip_of_hidden_art(d)])),
         ("a clipping layer", &square, layered),
         (
@@ -154,8 +186,29 @@ fn export_bounds_keep_clips_that_draw_without_shown_art() {
     let transparent = with_effect(around(&mut d), "rasterize", serde_json::json!({"background": "transparent"}));
     let glowing = with_effect(around(&mut d), "stylize.innerGlow", serde_json::json!({"source": "center"}));
 
+    // Instances of a symbol that is the empty clip, and of one whose art is a hidden clip with art.
+    let mut shown_clip = empty.clone();
+    Arc::make_mut(&mut shown_clip.children_mut().unwrap()[1]).visible = true;
+    shown_clip.visible = false;
+    let mut instance_of = |name: &str, art: Node| {
+        d.symbols.push(vectorcraft_doc::Symbol { name: name.into(), dynamic: false, art: Arc::new(art) });
+        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY })
+    };
+    let empty_instance = instance_of("Empty", empty.clone());
+    let adjusted_instance = with_effect(empty_instance.clone(), "adjust.levels", none());
+    let mut hidden_empty = empty.clone();
+    hidden_empty.visible = false;
+    let hidden_empty = instance_of("Hidden empty", hidden_empty);
+    let hidden_root = instance_of("Hidden root", shown_clip);
+    let mut painted_instance = empty_instance.clone();
+    let fill = Some(Paint::solid(Color::BLACK));
+    painted_instance.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { path: vec![0], fill, ..Default::default() }];
+
     let symbols = d.symbol_boxes();
     for (what, n) in [
+        ("an instance that fills the frame", painted_instance),
+        ("a shadow on an instance", with_effect(empty_instance.clone(), "stylize.dropShadow", none())),
+        ("an instance of art whose root is hidden", hidden_root),
         ("a stroke on the frame", stroked),
         ("Crop Marks around the clip", with_effect(empty.clone(), "cropMarks", none())),
         ("a shadow on the clip", with_effect(empty.clone(), "stylize.dropShadow", none())),
@@ -172,10 +225,12 @@ fn export_bounds_keep_clips_that_draw_without_shown_art() {
         ("hidden Crop Marks", unmarked_member),
         ("a color adjustment of a member with hidden art", adjusted_member),
         ("a transparent background of a group around the clip", transparent),
+        ("a color adjustment of an instance", adjusted_instance),
+        ("an instance of a clip that is hidden itself", hidden_empty),
     ] {
         assert_eq!(crate::encode::drawn_bounds(&symbols, &n), None, "{what}");
     }
-    for n in [&empty, &plain] {
+    for n in [&empty, &plain, &empty_instance] {
         assert_eq!(crate::encode::drawn_bounds(&symbols, n), None);
         let bounds = crate::encode::drawn_layout_bounds(&symbols, n);
         assert!(bounds.is_some_and(|b| b.inflate(1e-6, 1e-6).contains_rect(EMPTY_FRAME)), "the frame of a placed file: {bounds:?}");
@@ -2940,9 +2995,44 @@ fn artboard_bounds_follow_smart_blur_coverage() {
     }
 }
 
-/// A symbol instance gives the layer painted bounds but contributes no clipping outline.
+/// Feather and Create Clipping Mask cut the evaluated art of a layer to all that it paints, so a symbol
+/// instance beside a path counts on the artboard where it shows, and only there.
 #[test]
-fn feather_reaches_past_a_layer_without_an_outline() {
+fn artboard_bounds_keep_a_symbol_instance_under_a_layers_feather_and_clipped_image() {
+    let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    for fx in [
+        effect("stylize.feather", serde_json::json!({"radius": 10})),
+        effect("rasterize", serde_json::json!({"background": "transparent", "clippingMask": true, "addAround": 20})),
+    ] {
+        let id = fx.id.clone();
+        // The members are the clipping path, a path at x 0 to 100 and one at x 500 to 600.
+        let mut d = clipping_layer_with("pathfinder.trap");
+        let xf = Affine::translate((500.0, 0.0));
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf });
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.set_clips(false);
+        let members = layer.children_mut().unwrap();
+        members[2] = Arc::new(instance);
+        let square = members[1].clone();
+        layer.appearance.effects.extend([effect("distort.transform", serde_json::json!({"moveV": 200})), fx]);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art: square });
+
+        let mut renderer = Renderer::new();
+        let image = renderer.render(&d, 640, 400, Affine::IDENTITY, &RenderOptions::default());
+        for (x, paints) in [(545_u32, true), (605, false)] {
+            assert_eq!(drawn_pixels(&image, x..x + 10, 245..255) > 0, paints, "{id}: pixels at x {x}");
+            let board = Rect::new(f64::from(x), 245.0, f64::from(x + 10), 255.0);
+            let bounds = renderer.art_bounds_on(&d, board);
+            assert_eq!(bounds.is_some(), paints, "{id}: bounds on the board at x {x}: {bounds:?}");
+            assert_eq!(crate::encode::art_bounds_on(&d, board), bounds, "{id}: both entry points measure the instance at x {x}");
+        }
+    }
+}
+
+/// The Feather of a layer that holds only a symbol instance stays within the instance's art, though a
+/// clipping path made of that layer has no region.
+#[test]
+fn feather_stays_within_a_symbol_instance() {
     let mut d = Document::new(100.0, 100.0);
     let piece = Rect::new(20.0, 20.0, 80.0, 80.0);
     let art = Node::path(d.alloc_id(), rect(piece), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
@@ -2954,7 +3044,7 @@ fn feather_reaches_past_a_layer_without_an_outline() {
     assert!(crate::effects::clip_outline(layer).is_none());
 
     let reach = crate::fx::reach_on_sides(&d.symbol_boxes(), &d.layers[0]);
-    assert_eq!(reach.of(&[piece], &crate::fx::SideBudget::default()), vec![piece.inflate(15.0, 15.0)]);
+    assert_eq!(reach.of(&[piece], &crate::fx::SideBudget::default()), vec![piece]);
 }
 
 /// A white Rasterize image and Crop Marks make a layer's Pathfinder result count as one box,

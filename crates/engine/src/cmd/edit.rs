@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RulerMode, Selection, SymbolBoxes, TransformedMasks, Unit};
+use vectorcraft_doc::{Document, IdMap, IdSet, Node, NodeId, NodeKind, RulerMode, Selection, SymbolBoxes, TransformedMasks, Unit};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 use vectorcraft_tools::meshedit::EditPoints;
 
@@ -93,7 +93,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Switch Units",
             [],
             Some("Cmd+Alt+Shift+U"),
-            "{} the document's units become the next of Points, Picas, Inches, Millimeters, Centimeters, Pixels, Feet & Inches, Meters, Yards and Feet (the order a right-click on a ruler lists them), Feet going back to Points; one undo step → {units}",
+            "{} the document's units become the next of Points, Picas, Inches, Millimeters, Centimeters, Pixels, Feet & Inches, Meters, Yards and Feet (the order a right-click on a ruler lists them), Feet going back to Points; one undo step. In the window, while the current workspace sets the General unit, this changes the workspace's unit until Reset and leaves the document's units as they were → {units}",
             has_doc,
             switch_units
         ),
@@ -1343,7 +1343,7 @@ pub(crate) fn selected_roots_for_pathfinder(s: &Session) -> Result<Vec<NodeId>> 
 /// The objects of `objects` that are in `doc`, in paint order as
 /// [`vectorcraft_doc::Selection::in_paint_order`] gives them, with their places in the tree. One
 /// walk finds the places for both the order and [`roots_placed`].
-fn placed_in_paint_order(doc: &Document, objects: &[NodeId]) -> (Vec<NodeId>, HashMap<NodeId, Vec<usize>>) {
+fn placed_in_paint_order(doc: &Document, objects: &[NodeId]) -> (Vec<NodeId>, IdMap<Vec<usize>>) {
     let paths = doc.index_paths(objects.iter().copied());
     let mut ids: Vec<NodeId> = objects.iter().copied().filter(|id| paths.contains_key(id)).collect();
     ids.sort_by(|a, b| paths.get(a).cmp(&paths.get(b)));
@@ -1406,7 +1406,7 @@ pub(crate) fn editable_roots(doc: &Document, ids: &[NodeId], cmd: &str) -> Resul
 /// The top-level objects among `ids`, which are in paint order with their places in `doc`'s tree in
 /// `paths` ([`placed_in_paint_order`]), as [`roots_in_paint_order`] gives them. A compound path's
 /// member listed stays itself when `keep_member` holds for the compound's id and the member's.
-fn roots_placed(doc: &Document, ids: Vec<NodeId>, paths: &HashMap<NodeId, Vec<usize>>, keep_member: impl Fn(NodeId, NodeId) -> bool) -> Vec<NodeId> {
+fn roots_placed(doc: &Document, ids: Vec<NodeId>, paths: &IdMap<Vec<usize>>, keep_member: impl Fn(NodeId, NodeId) -> bool) -> Vec<NodeId> {
     without_inner(doc, compounds_placed(doc, ids, paths, keep_member))
         .filter(|(_, path)| path.as_deref().and_then(|p| doc.node_at(p)).is_some_and(|n| !n.is_layer()))
         .map(|(id, _)| id)
@@ -1426,7 +1426,7 @@ pub(crate) fn outermost_in_paint_order(doc: &Document, ids: &[NodeId]) -> Vec<No
 fn compounds_placed(
     doc: &Document,
     ids: Vec<NodeId>,
-    paths: &HashMap<NodeId, Vec<usize>>,
+    paths: &IdMap<Vec<usize>>,
     keep_member: impl Fn(NodeId, NodeId) -> bool,
 ) -> Vec<(NodeId, Option<Vec<usize>>)> {
     // A compound-path member acts as its compound (compounds are one object).
@@ -1464,7 +1464,7 @@ pub(crate) fn outermost_once(doc: &Document, ids: Vec<NodeId>) -> Vec<NodeId> {
 
 /// The entries of `placed` (ids with their index paths) whose id has no ancestor among its ids.
 fn without_inner(doc: &Document, placed: Vec<(NodeId, Option<Vec<usize>>)>) -> impl Iterator<Item = (NodeId, Option<Vec<usize>>)> + '_ {
-    let listed: std::collections::HashSet<NodeId> = placed.iter().map(|(id, _)| *id).collect();
+    let listed: IdSet = placed.iter().map(|(id, _)| *id).collect();
     placed.into_iter().filter(move |(_, path)| {
         let anc = path.as_deref().and_then(|p| doc.ancestry_at(p)).unwrap_or_default();
         !anc[..anc.len().saturating_sub(1)].iter().any(|a| listed.contains(a))
