@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::hit::{HeldKeys, drawn_transforms, transform_each_key};
 use vectorcraft_doc::pattern::{MaskScope, characters_use_pattern, transform_character_patterns, transform_patterns_only_with};
-use vectorcraft_doc::{AngledGuides, RepeaterExtent, TransformedMasks};
+use vectorcraft_doc::{AngledGuides, IdMap, RepeaterExtent, TransformedMasks};
 
 /// An error unless the `origin` param is omitted, null, or `[x, y]` with two finite numbers. An
 /// omitted or null `origin` gives the transform's default point.
@@ -313,7 +313,9 @@ pub(crate) struct ExtentUse {
 }
 
 impl ExtentUse {
-    pub(crate) fn of(doc: &Document, paths: &HashMap<NodeId, Vec<usize>>, extent: RepeaterExtent) -> Self {
+    /// `extent` for the objects at `paths`, the Repeaters in them and in the linked masks of the compounds around them
+    /// included. An `extent` other than [`RepeaterExtent::Own`] stays as it is.
+    pub(crate) fn of(doc: &Document, paths: &IdMap<Vec<usize>>, extent: RepeaterExtent) -> Self {
         let RepeaterExtent::Own(unset) = extent else { return Self { extent, undecided: None, counts_by_default: false } };
         let (mut counts, mut undecided) = (false, false);
         let objects = paths.values().filter_map(|path| doc.node_at(path));
@@ -505,7 +507,7 @@ fn walk_extent_repeaters(mut pending: Vec<&Node>, extent: RepeaterExtent) -> imp
 /// fitting trial measures the art with these. A transform that scales (by its mean scale) takes
 /// [`scaling_options`], and one that [`can_resize_repeater_extent`] resizes the Repeaters in the objects at `paths` of
 /// `doc` as [`repeater_extent`] says.
-pub(super) fn trial_scaling(s: &Session, p: &Value, xf: Affine, doc: &Document, paths: &HashMap<NodeId, Vec<usize>>) -> Scaling {
+pub(super) fn trial_scaling(s: &Session, p: &Value, xf: Affine, doc: &Document, paths: &IdMap<Vec<usize>>) -> Scaling {
     let mut sc = if Scaling::factor(xf).is_some() { scaling_options(s, p) } else { Scaling::default() };
     if can_resize_repeater_extent(xf) {
         sc.repeater_extent = ExtentUse::of(doc, paths, repeater_extent(s, p)).extent;
@@ -540,7 +542,7 @@ pub(crate) fn transform_patterns_with_trial(s: &mut Session, p: &Value, doc: &Do
 }
 
 /// [`transform_patterns`] with `paths`, the places of the objects in the document's tree, found already.
-fn transform_patterns_at(s: &mut Session, p: &Value, paths: &HashMap<NodeId, Vec<usize>>) -> Result<bool> {
+fn transform_patterns_at(s: &mut Session, p: &Value, paths: &IdMap<Vec<usize>>) -> Result<bool> {
     let d = &s.doc()?.doc;
     let uses = paths.values().filter_map(|p| d.node_at(p)).any(uses_pattern_tiles);
     Ok(note_transform_patterns(s, p, uses))
@@ -571,7 +573,7 @@ pub(crate) fn with_pattern_tiles(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
 /// Whether Transform Patterns has something to move in the objects at `paths`: the tiles of a
 /// pattern, those in the art of their linked opacity masks included, or generated art, which keeps
 /// the transform for the tiles of the art it draws next.
-fn has_pattern_tiles_at(d: &Document, paths: &HashMap<NodeId, Vec<usize>>) -> bool {
+fn has_pattern_tiles_at(d: &Document, paths: &IdMap<Vec<usize>>) -> bool {
     paths.values().filter_map(|p| d.node_at(p)).any(vectorcraft_doc::pattern::keeps_pattern_transform)
 }
 

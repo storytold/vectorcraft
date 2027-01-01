@@ -607,15 +607,38 @@ fn node_lookups_copy_no_index_path() {
     let copies = path_copies();
     let found = ids[100..].iter().chain(&nested).filter(|id| d.node(**id).is_some_and(|n| n.id == **id)).count();
     assert_eq!(found, ids.len() - 100 + nested.len());
+    let beside: Vec<_> = ids[100..].iter().map(|id| d.parent_of(*id)).collect();
+    assert_eq!(beside, vec![Some(layer); ids.len() - 100]);
+    let nested_in: Vec<_> = nested.iter().map(|id| d.parent_of(*id)).collect();
     assert_eq!(path_copies() - copies, 0, "index paths copied");
+    let stepped: Vec<_> = nested.iter().map(|id| d.ancestry(*id).and_then(|up| up.iter().rev().nth(1).copied())).collect();
+    assert_eq!(nested_in, stepped);
+    assert_eq!((d.parent_of(layer), d.parent_of(ids[0])), (None, None), "a layer and a removed object");
     assert!(ids[..100].iter().all(|id| d.node(*id).is_none()), "removed objects are not found");
     agree(&d, &ids[..200], "after remove_many");
     agree(&d, &nested, "nested");
 }
 
+/// The lookup cache gives no parent for an object in more groups than it follows, and [`Document::parent_of`] finds it
+/// along the object's index path.
+#[test]
+fn the_parent_of_a_deeply_nested_object_is_found() {
+    let mut d = Document::new(100.0, 100.0);
+    let layer = d.layers[0].id;
+    let groups: Vec<_> = (0..40).map(|_| d.alloc_id()).collect();
+    let leaf = d.alloc_id();
+    let path = Node::path(leaf, shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art());
+    let nested = groups.iter().rev().fold(path, |inner, id| Node::group(*id, vec![Arc::new(inner)]));
+    d.insert(Some(layer), 0, nested).unwrap();
+    assert!(d.node(leaf).is_some());
+    let around: Vec<_> = groups.iter().copied().chain([leaf]).map(|id| d.parent_of(id)).collect();
+    let expected: Vec<_> = [layer].iter().chain(&groups).copied().map(Some).collect();
+    assert_eq!(around, expected);
+}
+
 /// Copies of one document that each add the same object, as the previews of a drag do from the document at the press,
 /// find that object where a walk finds it. The first copy walks the tree once for it and the later copies do not walk,
-/// and [`Document::node`] finds it without copying an index path.
+/// and [`Document::node`] and [`Document::parent_of`] find it without copying an index path.
 /// A copy that adds the object elsewhere, adds an object below it, groups it or deletes it, and the document they
 /// were copied from, still find what a walk finds. A copy that adds it twice finds one node with its id, and
 /// [`Document::nodes_in_order`] finds both.
@@ -628,19 +651,18 @@ fn copies_that_add_an_object_find_it_without_walking_again() {
     base.drop_lookup_cache();
     base.node(layer);
     let walks = tree_walks();
-    let mut node_copies = 0;
     for copy in 0..20 {
         let mut d = base.clone();
         d.insert(Some(layer), usize::MAX, new()).unwrap();
         let copies = path_copies();
         assert!(d.node(added).is_some_and(|n| n.id == added), "copy {copy}");
-        node_copies += path_copies() - copies;
+        assert_eq!(d.parent_of(added), Some(layer), "copy {copy}");
+        assert_eq!(path_copies() - copies, 0, "index paths copied by node or parent_of on copy {copy}");
         assert_eq!(d.index_path(added), Some(vec![0, ids.len()]), "copy {copy}");
         assert_eq!(d.index_paths([added, ids[5]]).get(&added), Some(&vec![0, ids.len()]), "copy {copy}");
         assert_eq!(d.ancestry(added), Some(vec![layer, added]), "copy {copy}");
     }
     assert_eq!(tree_walks() - walks, 1, "walks of the tree for 20 copies");
-    assert_eq!(node_copies, 0, "index paths copied by node for 20 copies");
 
     // A copy that adds the object twice: lookups give one node with its id, and nodes_in_order,
     // which reads only the table's paths, gives both.

@@ -14,7 +14,7 @@ use vectorcraft_doc::overprint::{image_row_draws, refuses_colorize};
 use vectorcraft_doc::pattern::{place_unlinked_masks, row_has_shape};
 use vectorcraft_doc::random_transform::settle_appearance;
 use vectorcraft_doc::separated::{InkPlate, MAX_NAME, Separated};
-use vectorcraft_doc::{LineJoin, StrokeLayer, TextRun, TextWrap, TransformedMasks};
+use vectorcraft_doc::{IdMap, LineJoin, StrokeLayer, TextRun, TextWrap, TransformedMasks};
 use vectorcraft_engine_art::clip_group;
 use vectorcraft_engine_art::type_layout::drawn_runs;
 use vectorcraft_render::draws_transparent_bitmap;
@@ -7432,7 +7432,7 @@ impl CoveredClips {
         &self,
         d: &Document,
         flat: impl Iterator<Item = &'a Flat>,
-        paths: &HashMap<NodeId, Vec<usize>>,
+        paths: &IdMap<Vec<usize>>,
         clips: &mut EnclosingClips,
     ) -> Result<Vec<NodeId>> {
         let flat: Vec<_> = flat.filter_map(|f| Some((f, paths.get(&f.place)?))).collect();
