@@ -197,16 +197,17 @@ pub(crate) fn saved(s: &mut Session, uid: u64, path: &str, item: Option<&EditedI
 }
 
 /// Document `uid` needs its copy `file` in `store` no more. The copy goes, unless the folder of the
-/// document's last save is not known to be flushed and no copy has been kept for that save yet. Then it is
-/// kept, in place of the one of an earlier save. A copy of changes that are given up after the save thus leaves
-/// the kept one as it is. No job writes newer work over a kept copy.
+/// document's last save is not known to be flushed, no copy has been kept for that save yet, and the document has
+/// no other copy, which is newer. Then it is kept, in place of the one of an earlier save. A copy of changes that
+/// are given up after the save thus leaves the kept one as it is. No job writes newer work over a kept copy.
 pub(super) fn retire(s: &mut Session, uid: u64, store: &Arc<dyn RecoveryStore>, file: &str) -> Result<(), String> {
     if let Some(slot) = slot_of(s, store.as_ref(), file) {
         slot.retired.store(true, Ordering::SeqCst);
     }
     let copy = Kept { store: store.clone(), file: file.to_string(), noted: false };
-    let needs_one = |save: &&mut UnflushedSave| save.uid == Some(uid) && save.needs_copy && !save.flushed();
-    let Some(save) = s.recovery.unflushed.iter_mut().find(needs_one) else {
+    let newest = !s.documents().iter().any(|st| st.uid == uid && st.recovery.as_ref().is_some_and(|other| other.file != file));
+    let needs_it = |save: &&mut UnflushedSave| newest && save.uid == Some(uid) && save.needs_copy && !save.flushed();
+    let Some(save) = s.recovery.unflushed.iter_mut().find(needs_it) else {
         return copy.remove(s);
     };
     save.needs_copy = false;
@@ -681,6 +682,27 @@ mod tests {
         folder.answer(true);
         heartbeat(&mut s);
         assert_eq!(copies(&recovery), Vec::<String>::new());
+    }
+
+    /// A save keeps the newest copy of its document. The older one is in an area that another app holds now, so it
+    /// goes only when that app lets go of the area.
+    #[test]
+    fn a_save_keeps_the_newest_copy_of_its_document() {
+        let (recovery, files) = (TempDir::new("kept-newest"), TempDir::new("kept-newest-files"));
+        let (mut s, _) = app_with_change(&recovery, &files, "doc.vectorcraft");
+        let older = copies(&recovery).remove(0);
+        let (area, _) = older.split_once('/').unwrap();
+        std::fs::remove_file(recovery.join(area).join(".lock")).unwrap();
+        let Ok(recovery::Lock::Held(other)) = FolderStore::new(&*recovery).lock(area) else { panic!("the other app locks the area") };
+        heartbeat(&mut s);
+        run(&mut s, "file.recovery.save", json!({}));
+        let newest = s.doc().unwrap().recovery.as_ref().unwrap().file.clone();
+        assert_ne!(newest, older);
+        let _folder = HeldFolder::new(&files).unwrap();
+        run(&mut s, "document.save", json!({}));
+        drop(other);
+        heartbeat(&mut s);
+        assert_eq!(copies(&recovery), [newest]);
     }
 
     /// Newer work does not get the name of a kept copy whose files are gone, and so stays when the folder has been

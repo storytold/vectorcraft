@@ -1673,11 +1673,11 @@ impl RecoveryJob {
             }
             // Best effort, as in `retire_own`.
             _ => {
-                // The older copy first: a save that needs one keeps the last.
-                drop_left(s, self.uid);
+                // The newer copy first: a save that needs one keeps that one.
                 if let Err(e) = kept::retire(s, self.uid, &self.store, &self.file) {
                     log::warn!("Could not clean up recovery copy {}: {e}", self.file);
                 }
+                drop_left(s, self.uid);
                 // An earlier copy of the document under the same name went with it. The document
                 // forgets it, so that Redo does not find its changes copied.
                 if current && let Some(st) = s.document_mut(self.uid).filter(|st| st.recovery.as_ref().is_some_and(|c| c.file == self.file)) {
