@@ -1,0 +1,820 @@
+//! `paint.editGradient` with `stop` on two gradients that differ: which of their stops go together with `matching`, and the
+//! stops that an edit adds, copies, removes and recolors in each.
+
+use serde_json::{Value, json};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{Document, Node, NodeKind, TextObject};
+
+use crate::*;
+
+/// Where the two gradients of a test are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Place {
+    /// The fills of two rectangles.
+    Fills,
+    /// The strokes of two rectangles.
+    Strokes,
+    /// Two runs of point type, all of its characters selected with the Type tool.
+    Characters,
+    /// Two runs of a selected type object.
+    WholeType,
+    /// Two frames of threaded text, all of it selected with the Type tool.
+    Story,
+    /// The type paths of two area type objects.
+    TypePaths,
+}
+
+const PLACES: [Place; 6] = [Place::Fills, Place::Strokes, Place::Characters, Place::WholeType, Place::Story, Place::TypePaths];
+
+/// The color and the place (%) of each stop of a gradient.
+type Ramp = Vec<(String, f64)>;
+
+fn ramp<const N: usize>(stops: [(&str, f64); N]) -> Ramp {
+    stops.map(|(hex, percent)| (hex.to_owned(), percent)).to_vec()
+}
+
+fn ramp_of(paint: &Paint) -> Ramp {
+    let Paint::Gradient(g) = paint else { panic!("not a gradient: {paint:?}") };
+    g.gradient.stops.iter().map(|stop| (stop.color.to_hex(), (f64::from(stop.offset) * 100.0).round())).collect()
+}
+
+fn grays() -> Ramp {
+    ramp([("#ffffff", 0.0), ("#808080", 40.0), ("#404040", 60.0), ("#000000", 100.0)])
+}
+
+/// [`grays`] after a move of the second stop past the third one.
+fn grays_with_a_passed_stop() -> Ramp {
+    ramp([("#ffffff", 0.0), ("#404040", 60.0), ("#808080", 70.0), ("#000000", 100.0)])
+}
+
+fn colors() -> Ramp {
+    ramp([("#ff0000", 0.0), ("#00ff00", 40.0), ("#0000ff", 90.0), ("#ffff00", 100.0)])
+}
+
+/// [`colors`] with the second stop where the tests move one to.
+fn colors_at_70() -> Ramp {
+    ramp([("#ff0000", 0.0), ("#00ff00", 70.0), ("#0000ff", 90.0), ("#ffff00", 100.0)])
+}
+
+/// A gradient with fewer stops than [`grays`].
+fn short() -> Ramp {
+    ramp([("#ff0000", 0.0), ("#ffff00", 100.0)])
+}
+
+fn run(s: &mut Session, id: &str, p: Value) -> Value {
+    s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+}
+
+fn text(node: &Node) -> &TextObject {
+    match &node.kind {
+        NodeKind::Text(text) => text,
+        other => panic!("not type: {other:?}"),
+    }
+}
+
+/// A document with two gradients at a [`Place`].
+struct Two {
+    s: Session,
+    place: Place,
+    /// The objects that hold the gradients, or the one that holds both.
+    ids: Vec<NodeId>,
+}
+
+impl Two {
+    /// The gradients `ramps`, both selected.
+    fn new(place: Place, ramps: [Ramp; 2]) -> Self {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+        let rectangle = |x: f64| ("shape.rectangle", json!({"x": x, "y": 20, "width": 100, "height": 50}));
+        let frame = |x: f64, text: &str| ("text.create", json!({"x": x, "y": 20, "area": {"width": 100, "height": 40}, "text": text}));
+        let objects = match place {
+            Place::Fills | Place::Strokes => vec![rectangle(20.0), rectangle(320.0)],
+            Place::Characters | Place::WholeType => vec![("text.create", json!({"x": 20, "y": 100, "text": "AABB"}))],
+            Place::Story => vec![frame(20.0, &"First frame ".repeat(20)), rectangle(320.0)],
+            Place::TypePaths => vec![frame(20.0, "Hi"), frame(320.0, "Hi")],
+        };
+        let ids: Vec<NodeId> = objects.into_iter().map(|(id, params)| NodeId(run(&mut s, id, params)["id"].as_u64().unwrap())).collect();
+        if place == Place::Story {
+            run(&mut s, "select.set", json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()}));
+            run(&mut s, "text.thread.create", json!({}));
+        }
+        let mut two = Self { s, place, ids };
+        for (i, stops) in ramps.iter().enumerate() {
+            two.select(Some(i));
+            let stops: Vec<Value> = stops.iter().map(|(color, percent)| json!({"color": color, "offset": percent / 100.0})).collect();
+            two.edit(json!({"kind": "linear", "stops": stops}));
+        }
+        two.select(None);
+        assert_eq!(two.ramps(), ramps, "{place:?} at the start");
+        two
+    }
+
+    /// [`grays`] and [`colors`] after a move of the second stop, which passes its neighbor in the first gradient alone: the
+    /// third stop of the first gradient goes with the second one of the other.
+    fn with_a_passed_stop(place: Place) -> Self {
+        let mut two = Self::new(place, [grays(), colors()]);
+        two.edit_stop(json!({"index": 1, "offset": 0.7, "matching": true}));
+        assert_eq!(two.ramps(), [grays_with_a_passed_stop(), colors_at_70()], "{place:?} after the move");
+        two
+    }
+
+    /// Select what holds gradient `one`, or what holds both.
+    fn select(&mut self, one: Option<usize>) {
+        let all: Vec<u64> = self.ids.iter().map(|id| id.0).collect();
+        let ids = one.and_then(|i| all.get(i)).filter(|_| all.len() > 1).map_or_else(|| all.clone(), |id| vec![*id]);
+        let s = &mut self.s;
+        s.select_tool("selection", ViewInfo::default()).unwrap();
+        run(s, if self.place == Place::TypePaths { "select.typePath" } else { "select.set" }, json!({"ids": ids}));
+        let (from, to) = match (self.place, one) {
+            (Place::Characters | Place::WholeType, Some(i)) => (2 * i, 2 * i + 2),
+            (Place::Characters, None) => (0, 4),
+            (Place::Story, None) => (0, 1),
+            _ => return,
+        };
+        s.select_tool("type", ViewInfo::default()).unwrap();
+        s.set_tool_option("textSelection", &json!({"editing": ids[0], "anchor": from, "caret": to}));
+        if self.place == Place::Story {
+            s.set_tool_option("selectAll", &json!({"story": ids, "editing": ids[0]}));
+        }
+    }
+
+    fn edit(&mut self, mut params: Value) {
+        params["stroke"] = json!(self.place == Place::Strokes);
+        run(&mut self.s, "paint.editGradient", params);
+    }
+
+    fn edit_stop(&mut self, stop: Value) {
+        self.edit(json!({"stop": stop}));
+    }
+
+    /// Put a solid color ahead of both gradients, on an object of its own or on the first character, and select it with them.
+    fn put_a_solid_color_first(&mut self) {
+        let solid = "#123456";
+        match self.place {
+            Place::Fills | Place::Strokes => {
+                let id = run(&mut self.s, "shape.rectangle", json!({"x": 620, "y": 20, "width": 100, "height": 50}))["id"].as_u64().unwrap();
+                for command in ["paint.setFill", "paint.setStroke"] {
+                    run(&mut self.s, command, json!({"ids": [id], "color": solid}));
+                }
+                self.ids.insert(0, NodeId(id));
+            }
+            Place::TypePaths => {
+                let area = json!({"width": 100, "height": 40});
+                let id = run(&mut self.s, "text.create", json!({"x": 620, "y": 20, "area": area, "text": "Hi"}))["id"].as_u64().unwrap();
+                run(&mut self.s, "paint.setFill", json!({"ids": [id], "typePaths": true, "color": solid}));
+                self.ids.insert(0, NodeId(id));
+            }
+            Place::Characters | Place::WholeType | Place::Story => {
+                run(&mut self.s, "text.setRangeStyle", json!({"id": self.ids[0].0, "start": 0, "end": 1, "fill": solid}));
+            }
+        }
+        self.select(None);
+    }
+
+    /// [`Self::with_a_passed_stop`] with a contour gradient ahead of the two, all selected. The Fill proxy shows that one,
+    /// and the Gradient tool's bar shows the next.
+    fn with_contour_first(place: Place) -> Self {
+        let mut two = Self::with_a_passed_stop(place);
+        let (command, params) = if place == Place::TypePaths {
+            ("text.create", json!({"x": 620, "y": 20, "area": {"width": 100, "height": 40}, "text": "Hi"}))
+        } else {
+            ("shape.rectangle", json!({"x": 620, "y": 20, "width": 100, "height": 50}))
+        };
+        let id = run(&mut two.s, command, params)["id"].as_u64().unwrap();
+        two.ids.insert(0, NodeId(id));
+        two.select(Some(0));
+        let stops: Vec<Value> = grays().iter().map(|(color, percent)| json!({"color": color, "offset": percent / 100.0})).collect();
+        two.edit(json!({"kind": "contour", "stops": stops}));
+        two.select(None);
+        two
+    }
+
+    /// The gradients with editable stops, in order.
+    fn ramps(&self) -> Vec<Ramp> {
+        let doc = &self.s.doc().unwrap().doc;
+        let has_stops = |paint: &Paint| matches!(paint, Paint::Gradient(g) if g.gradient.kind != vectorcraft_color::GradientKind::Freeform);
+        let paints = |id: &NodeId| -> Vec<Paint> {
+            let node = doc.node(*id).unwrap();
+            match self.place {
+                Place::Fills => vec![node.appearance.fill_paint()],
+                Place::Strokes => vec![node.appearance.stroke_paint()],
+                Place::Characters | Place::WholeType => text(node).runs.iter().map(|run| run.style.fill.clone()).collect(),
+                // The characters of a frame have one gradient.
+                Place::Story => text(node).runs.iter().map(|run| run.style.fill.clone()).find(has_stops).into_iter().collect(),
+                Place::TypePaths => vec![text(node).type_path_appearance().unwrap().fill_paint()],
+            }
+        };
+        self.ids.iter().flat_map(paints).filter(has_stops).map(|paint| ramp_of(&paint)).collect()
+    }
+
+    /// The indices of the stops of the color `hex` in each gradient.
+    fn stops_of(&self, hex: &str) -> Vec<Vec<usize>> {
+        let indices = |ramp: Ramp| -> Vec<usize> { ramp.iter().enumerate().filter(|(_, (color, _))| color == hex).map(|(i, _)| i).collect() };
+        self.ramps().into_iter().map(indices).collect()
+    }
+
+    /// How many steps there are to undo and to redo.
+    fn steps(&self) -> (usize, usize) {
+        let history = &self.s.doc().unwrap().history;
+        (history.undo.len(), history.redo.len())
+    }
+}
+
+/// A stop passes its neighbor in the first gradient alone: the stop that goes with it in the second one passes none, is at
+/// the new place already, or does not exist. A color for the moved stop or for its neighbor then goes to the stop of the
+/// second gradient that went with it before the move.
+#[test]
+fn stops_that_go_together_still_do_after_a_move_past_a_neighbor() {
+    let in_both = [
+        ramp([("#ffffff", 0.0), ("#00aa00", 60.0), ("#aa0000", 70.0), ("#000000", 100.0)]),
+        ramp([("#ff0000", 0.0), ("#aa0000", 70.0), ("#00aa00", 90.0), ("#ffff00", 100.0)]),
+    ];
+    let in_the_first =
+        [ramp([("#ffffff", 0.0), ("#aa0000", 10.0), ("#00aa00", 40.0), ("#000000", 100.0)]), ramp([("#ff0000", 0.0), ("#00aa00", 100.0)])];
+    // The second gradient, the stop to move and its new offset, the indices of that stop and its neighbor after the move,
+    // and the stops when the moved one is red and its neighbor is green.
+    let cases = [(colors(), 1, 0.7, [2, 1], &in_both), (colors_at_70(), 1, 0.7, [2, 1], &in_both), (short(), 2, 0.1, [1, 2], &in_the_first)];
+    for place in PLACES {
+        for (second, index, offset, [moved, neighbor], want) in &cases {
+            let what = format!("{place:?}, stop {index} to {offset} beside {second:?}");
+            let mut two = Two::new(place, [grays(), second.clone()]);
+            let (start, steps) = (two.ramps(), two.steps().0);
+            two.edit_stop(json!({"index": index, "offset": offset, "matching": true}));
+            let after = two.ramps();
+            assert_ne!(after, start, "{what}");
+            assert_eq!(two.steps().0, steps + 1, "{what}: one step for both");
+            run(&mut two.s, "edit.undo", json!({}));
+            assert_eq!(two.ramps(), start, "{what}: undone");
+            run(&mut two.s, "edit.redo", json!({}));
+            assert_eq!(two.ramps(), after, "{what}: redone");
+            two.select(Some(1));
+            two.select(None);
+            two.edit_stop(json!({"index": moved, "color": "#aa0000", "matching": true}));
+            two.edit_stop(json!({"index": neighbor, "color": "#00aa00", "matching": true}));
+            assert_eq!(two.ramps(), **want, "{what}");
+        }
+    }
+}
+
+/// The selection begins inside a run whose stop is at the new place already, so the move leaves that run's paint as it is.
+/// Later colors still go to the stops that were moved together, and not to the characters ahead of the selection.
+#[test]
+fn a_move_pairs_the_stops_of_a_run_that_is_selected_in_part() {
+    let mut two = Two::new(Place::Characters, [colors_at_70(), grays()]);
+    let id = two.ids[0].0;
+    two.s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 1, "caret": 4}));
+    two.edit_stop(json!({"index": 1, "offset": 0.7, "matching": true}));
+    assert_eq!(two.ramps(), [colors_at_70(), grays_with_a_passed_stop()], "the paint ahead of the selection and in it is one run");
+    two.edit_stop(json!({"index": 1, "color": "#aa0000", "matching": true}));
+    two.edit_stop(json!({"index": 2, "color": "#00aa00", "matching": true}));
+    assert_eq!(two.stops_of("#aa0000"), [vec![], vec![1], vec![2]], "the moved stops");
+    assert_eq!(two.stops_of("#00aa00"), [vec![], vec![2], vec![1]], "their neighbors");
+}
+
+/// Undo of a move also takes back which stops go together.
+#[test]
+fn an_undone_move_leaves_the_stops_together_as_they_were() {
+    let mut two = Two::with_a_passed_stop(Place::Fills);
+    run(&mut two.s, "edit.undo", json!({}));
+    two.edit_stop(json!({"index": 1, "color": "#aa0000", "matching": true}));
+    assert_eq!(two.stops_of("#aa0000"), [[1], [1]]);
+}
+
+/// A stop of one of the two gradients then moves together with one of a third gradient, which the index counts in. With the
+/// two selected again, their stops still go together as before.
+#[test]
+fn an_edit_with_another_gradient_leaves_the_stops_together_as_they_were() {
+    let mut two = Two::with_a_passed_stop(Place::Fills);
+    let other = run(&mut two.s, "shape.rectangle", json!({"x": 620, "y": 20, "width": 100, "height": 50}))["id"].as_u64().unwrap();
+    let stops = json!([0.0, 0.2, 0.4, 1.0].map(|offset| json!({"color": "#123456", "offset": offset})));
+    run(&mut two.s, "paint.setFill", json!({"ids": [other], "gradient": {"kind": "linear", "stops": stops}}));
+    run(&mut two.s, "select.set", json!({"ids": [other, two.ids[0].0]}));
+    two.edit_stop(json!({"index": 3, "offset": 0.95, "matching": true}));
+    assert_eq!(two.ramps()[0][3], ("#000000".to_owned(), 95.0), "the move changes the first of the two");
+    two.select(None);
+    two.edit_stop(json!({"index": 2, "color": "#aa0000", "matching": true}));
+    assert_eq!(two.stops_of("#aa0000"), [[2], [1]]);
+}
+
+/// Without `matching` an index counts in each gradient. With it, an index counts in the gradient of the first object in
+/// `ids`, else in the one that the proxy shows.
+#[test]
+fn an_index_counts_in_each_gradient_or_in_the_first_one() {
+    for (matching, order, want) in [(false, [0, 1], [[2], [2]]), (true, [0, 1], [[2], [1]]), (true, [1, 0], [[1], [2]])] {
+        for named in [false, true] {
+            let mut two = Two::with_a_passed_stop(Place::Fills);
+            let ids = json!(order.map(|i: usize| two.ids[i].0));
+            let mut params = json!({"stop": {"index": 2, "color": "#aa0000", "matching": matching}});
+            if named {
+                run(&mut two.s, "select.none", json!({}));
+                params["ids"] = ids;
+            } else {
+                run(&mut two.s, "select.set", json!({"ids": ids}));
+            }
+            two.edit(params);
+            assert_eq!(two.stops_of("#aa0000"), want, "matching: {matching}, objects {order:?}, in `ids`: {named}");
+        }
+    }
+}
+
+/// A solid color comes before the gradients. The index counts in the first gradient after it, also when `ids` gives the
+/// objects.
+#[test]
+fn an_index_counts_in_the_first_gradient_after_a_solid_color() {
+    for place in PLACES {
+        let mut two = Two::with_a_passed_stop(place);
+        two.put_a_solid_color_first();
+        two.edit_stop(json!({"index": 2, "color": "#aa0000", "matching": true}));
+        assert_eq!(two.stops_of("#aa0000"), [[2], [1]], "{place:?}");
+        if matches!(place, Place::Fills | Place::Strokes) {
+            let ids: Vec<u64> = two.ids.iter().map(|id| id.0).collect();
+            run(&mut two.s, "select.none", json!({}));
+            two.edit(json!({"ids": ids, "stop": {"index": 1, "color": "#00aa00", "matching": true}}));
+            assert_eq!(two.stops_of("#00aa00"), [[1], [2]], "{place:?} in `ids`");
+        }
+    }
+}
+
+/// The bar of the Gradient tool shows the first selected gradient that is neither a freeform nor a contour gradient. The
+/// index counts in that one, and not in the gradients selected before it.
+#[test]
+fn an_index_counts_on_the_bar_of_the_gradient_tool() {
+    let mut two = Two::with_a_passed_stop(Place::Fills);
+    let mut ids = vec![];
+    for kind in ["freeform", "contour"] {
+        let id = run(&mut two.s, "shape.rectangle", json!({"x": 620, "y": 20, "width": 100, "height": 50}))["id"].as_u64().unwrap();
+        let stops = json!([{"color": "#112233", "offset": 0}, {"color": "#445566", "offset": 1}]);
+        run(&mut two.s, "paint.setFill", json!({"ids": [id], "gradient": {"kind": kind, "stops": stops}}));
+        ids.push(id);
+    }
+    ids.extend(two.ids.iter().map(|id| id.0));
+    run(&mut two.s, "select.set", json!({"ids": ids}));
+    two.s.select_tool("gradient", ViewInfo::default()).unwrap();
+    two.edit_stop(json!({"index": 2, "color": "#aa0000", "matching": true, "skipFreeform": true}));
+    assert_eq!(two.stops_of("#aa0000"), [[2], [1]]);
+}
+
+/// Each action edits the stop of each gradient that goes with the given one, in one undo step for both. The stops that one
+/// edit adds or copies go together afterward.
+#[test]
+fn an_action_edits_the_stops_that_go_together_in_one_step() {
+    let cases = [
+        (
+            json!({"action": "add", "offset": 0.75}),
+            [
+                ramp([("#ffffff", 0.0), ("#404040", 60.0), ("#808080", 70.0), ("#6b6b6b", 75.0), ("#000000", 100.0)]),
+                ramp([("#ff0000", 0.0), ("#00ff00", 70.0), ("#00bf40", 75.0), ("#0000ff", 90.0), ("#ffff00", 100.0)]),
+            ],
+        ),
+        (
+            json!({"action": "copy", "index": 2, "offset": 0.8}),
+            [
+                ramp([("#ffffff", 0.0), ("#404040", 60.0), ("#808080", 70.0), ("#808080", 80.0), ("#000000", 100.0)]),
+                ramp([("#ff0000", 0.0), ("#00ff00", 70.0), ("#00ff00", 80.0), ("#0000ff", 90.0), ("#ffff00", 100.0)]),
+            ],
+        ),
+        (
+            json!({"action": "remove", "index": 2}),
+            [ramp([("#ffffff", 0.0), ("#404040", 60.0), ("#000000", 100.0)]), ramp([("#ff0000", 0.0), ("#0000ff", 90.0), ("#ffff00", 100.0)])],
+        ),
+        (
+            json!({"action": "swapColors", "index": 0, "with": 2}),
+            [
+                ramp([("#808080", 0.0), ("#404040", 60.0), ("#ffffff", 70.0), ("#000000", 100.0)]),
+                ramp([("#00ff00", 0.0), ("#ff0000", 70.0), ("#0000ff", 90.0), ("#ffff00", 100.0)]),
+            ],
+        ),
+        (
+            json!({"index": 2, "recolor": "invert"}),
+            [
+                ramp([("#ffffff", 0.0), ("#404040", 60.0), ("#7f7f7f", 70.0), ("#000000", 100.0)]),
+                ramp([("#ff0000", 0.0), ("#ff00ff", 70.0), ("#0000ff", 90.0), ("#ffff00", 100.0)]),
+            ],
+        ),
+        (
+            json!({"index": 2, "recolor": "complement"}),
+            [
+                ramp([("#ffffff", 0.0), ("#404040", 60.0), ("#808080", 70.0), ("#000000", 100.0)]),
+                ramp([("#ff0000", 0.0), ("#ff00ff", 70.0), ("#0000ff", 90.0), ("#ffff00", 100.0)]),
+            ],
+        ),
+    ];
+    for place in PLACES {
+        for (stop, want) in &cases {
+            let what = format!("{place:?}: {stop}");
+            let mut two = Two::with_a_passed_stop(place);
+            let (before, steps) = (two.ramps(), two.steps().0);
+            let mut matching = stop.clone();
+            matching["matching"] = json!(true);
+            two.edit_stop(matching);
+            assert_eq!(two.ramps(), *want, "{what}");
+            assert_eq!(two.steps().0, steps + 1, "{what}: one step for both");
+            run(&mut two.s, "edit.undo", json!({}));
+            assert_eq!(two.ramps(), before, "{what}: undone");
+            run(&mut two.s, "edit.redo", json!({}));
+            assert_eq!(two.ramps(), *want, "{what}: redone");
+            if matches!(stop["action"].as_str(), Some("add" | "copy")) {
+                two.select(None);
+                two.edit_stop(json!({"index": 3, "color": "#aa0000", "matching": true}));
+                assert_eq!(two.stops_of("#aa0000"), [[3], [2]], "{what}: a color for the new stops");
+            }
+        }
+    }
+}
+
+/// A gradient with two stops keeps both when another one loses a stop, and a later color for a stop that goes with neither
+/// of them leaves it alone.
+#[test]
+fn a_gradient_with_two_stops_keeps_them_when_another_loses_one() {
+    for place in PLACES {
+        let mut two = Two::new(place, [grays(), short()]);
+        let steps = two.steps().0;
+        two.edit_stop(json!({"action": "remove", "index": 1, "matching": true}));
+        assert_eq!(two.ramps(), [ramp([("#ffffff", 0.0), ("#404040", 60.0), ("#000000", 100.0)]), short()], "{place:?}");
+        assert_eq!(two.steps().0, steps + 1, "{place:?}: one step");
+        two.edit_stop(json!({"index": 1, "color": "#aa0000", "matching": true}));
+        two.edit_stop(json!({"index": 0, "color": "#00aa00", "matching": true}));
+        assert_eq!(two.stops_of("#aa0000"), [vec![1], vec![]], "{place:?}: no stop of the other gradient");
+        assert_eq!(two.stops_of("#00aa00"), [[0], [0]], "{place:?}: the first stops");
+    }
+}
+
+/// An unmatched end stop stays unmatched when the selection also includes art without editable stops.
+#[test]
+fn art_without_stops_keeps_an_unmatched_end_stop_unmatched() {
+    for place in PLACES {
+        for extra in ["none", "solid", "freeform"] {
+            if (extra == "solid" && place == Place::Story) || (extra == "freeform" && matches!(place, Place::Characters | Place::Story)) {
+                continue;
+            }
+            let three = ramp([("#ffffff", 0.0), ("#808080", 40.0), ("#000000", 100.0)]);
+            let mut two = Two::new(place, [three, short()]);
+            if extra == "solid" && place == Place::Characters {
+                two.put_a_solid_color_first();
+                // The removal selects just the two gradients. The recolor includes the solid character too.
+                two.s.set_tool_option("textSelection", &json!({"editing": two.ids[0].0, "anchor": 1, "caret": 4}));
+            }
+            two.edit_stop(json!({"index": 1, "action": "remove", "matching": true, "skipFreeform": true}));
+            assert_eq!(two.ramps(), [ramp([("#ffffff", 0.0), ("#000000", 100.0)]), short()], "{place:?}, {extra}: after removal");
+
+            if extra == "solid" && place != Place::Characters {
+                two.put_a_solid_color_first();
+            } else if extra == "freeform" {
+                let (command, params) = match place {
+                    Place::WholeType => ("text.create", json!({"x": 620, "y": 100, "text": "Hi"})),
+                    Place::TypePaths => ("text.create", json!({"x": 620, "y": 20, "area": {"width": 100, "height": 40}, "text": "Hi"})),
+                    _ => ("shape.rectangle", json!({"x": 620, "y": 20, "width": 100, "height": 50})),
+                };
+                let id = run(&mut two.s, command, params)["id"].as_u64().unwrap();
+                let index = two.ids.len();
+                two.ids.push(NodeId(id));
+                // Whole type is selected as an object, without a character range.
+                if place != Place::WholeType {
+                    two.select(Some(index));
+                }
+                two.edit(json!({"kind": "freeform"}));
+            }
+            two.select(None);
+            two.edit_stop(json!({"index": 1, "color": "#aa0000", "matching": true, "skipFreeform": true}));
+            assert_eq!(two.ramps(), [ramp([("#ffffff", 0.0), ("#aa0000", 100.0)]), short()], "{place:?}, {extra}: after recolor");
+        }
+    }
+}
+
+/// An edit that changes no stop keeps the document, the step to redo and the gradient for new art.
+#[test]
+fn an_edit_that_changes_no_stop_makes_no_undo_step() {
+    let even = || ramp([("#808080", 0.0), ("#808080", 100.0)]);
+    let mut two = Two::new(Place::Fills, [even(), even()]);
+    run(&mut two.s, "object.move", json!({"dx": 5, "dy": 0}));
+    run(&mut two.s, "edit.undo", json!({}));
+    let (before, steps, paint) = (two.s.doc().unwrap().doc.clone(), two.steps(), two.s.paint.clone());
+    assert_eq!(steps.1, 1, "the move is left to redo");
+    for stop in [
+        json!({"action": "remove", "index": 1}),
+        json!({"action": "remove", "index": 5}),
+        json!({"action": "copy", "index": 5, "offset": 0.5}),
+        json!({"action": "swapColors", "index": 0, "with": 1}),
+        json!({"action": "swapColors", "index": 0, "with": 5}),
+        json!({"index": 0, "recolor": "complement"}),
+        json!({"index": 5, "recolor": "invert"}),
+    ] {
+        for matching in [false, true] {
+            let mut stop = stop.clone();
+            stop["matching"] = json!(matching);
+            let what = stop.to_string();
+            two.edit_stop(stop);
+            assert_eq!(two.s.doc().unwrap().doc, before, "{what}");
+            assert_eq!(two.steps(), steps, "{what}");
+            assert_eq!(two.s.paint, paint, "{what}: the paint for new art");
+        }
+    }
+}
+
+/// An action refuses a field that is missing, has the wrong value or belongs to another action, and then changes neither the
+/// art nor the gradient for new art.
+#[test]
+fn an_action_refuses_the_fields_it_does_not_take() {
+    let mut two = Two::new(Place::Fills, [grays(), colors()]);
+    let (before, steps, paint) = (two.s.doc().unwrap().doc.clone(), two.steps(), two.s.paint.clone());
+    for (stop, error) in [
+        (json!({"action": null, "index": 0, "color": "#ff0000"}), "`stop.action` must be a string"),
+        (json!({"action": "Add", "offset": 0.5}), "`stop.action` must be edit|add|copy|remove|swapColors, got Add"),
+        (json!({"action": "add"}), "`action` add needs offset"),
+        (json!({"action": "add", "offset": "0.5"}), "`stop.offset` must be a finite number"),
+        (json!({"action": "add", "offset": 1.5}), "`stop.offset` must be between 0 and 1"),
+        (json!({"action": "add", "offset": 0.5, "index": 1}), "`stop.index` cannot be combined with `action` add"),
+        (json!({"action": "add", "offset": 0.5, "midpoint": 0.5}), "`stop.midpoint` cannot be combined with `action` add"),
+        (json!({"action": "add", "offset": 0.5, "opacity": 101}), "`stop.opacity` must be between 0 and 100"),
+        (json!({"action": "copy", "index": 0}), "`action` copy needs offset"),
+        (json!({"action": "copy", "offset": 0.5}), "`stop.index` must be a whole number"),
+        (json!({"action": "copy", "index": 0, "offset": 0.5, "color": "#ff0000"}), "`stop.color` cannot be combined with `action` copy"),
+        (json!({"action": "remove"}), "`stop.index` must be a whole number"),
+        (json!({"action": "remove", "index": -1}), "`stop.index` must be a whole number"),
+        (json!({"action": "remove", "index": 0.5}), "`stop.index` must be a whole number"),
+        (json!({"action": "remove", "index": 0, "offset": 0.5}), "`stop.offset` cannot be combined with `action` remove"),
+        (json!({"action": "swapColors", "index": 0}), "`stop.with` must be a whole number"),
+        (json!({"action": "swapColors", "index": 0, "with": "1"}), "`stop.with` must be a whole number"),
+        (json!({"action": "swapColors", "index": 1, "with": 1}), "`stop.with` must be another stop than `stop.index`"),
+        (json!({"index": 0, "with": 1, "color": "#ff0000"}), "`stop.with` cannot be combined with `action` edit"),
+        (json!({"index": 0, "recolor": null}), "`stop.recolor` must be invert|complement"),
+        (json!({"index": 0, "recolor": "darker"}), "`stop.recolor` must be invert|complement"),
+        (json!({"index": 0, "recolor": "invert", "color": "#ff0000"}), "`stop.recolor` cannot be combined with color"),
+        (json!({"index": 0, "color": "#ff0000", "matching": 1}), "`stop.matching` must be a bool"),
+        (json!({"index": 0, "color": "#ff0000", "skipFreeform": "yes"}), "`stop.skipFreeform` must be a bool"),
+    ] {
+        let got = two.s.execute("paint.editGradient", &json!({"stroke": false, "stop": stop})).unwrap_err().to_string();
+        assert!(got.contains(error), "{stop}: {got}");
+        assert_eq!(two.s.doc().unwrap().doc, before, "{stop}");
+        assert_eq!(two.steps(), steps, "{stop}");
+        assert_eq!(two.s.paint, paint, "{stop}: the paint for new art");
+    }
+}
+
+/// An action is refused for freeform art, whose points have a command of their own. With `skipFreeform` it leaves that art
+/// out and edits the rest.
+#[test]
+fn an_action_leaves_out_freeform_art_only_with_skip_freeform() {
+    for stop in [
+        json!({"action": "add", "offset": 0.5}),
+        json!({"action": "copy", "index": 0, "offset": 0.5}),
+        json!({"action": "remove", "index": 1}),
+        json!({"action": "swapColors", "index": 0, "with": 1}),
+        json!({"index": 0, "recolor": "invert"}),
+    ] {
+        let mut two = Two::new(Place::Fills, [grays(), colors()]);
+        two.select(Some(1));
+        two.edit(json!({"kind": "freeform"}));
+        two.select(None);
+        let before = two.s.doc().unwrap().doc.clone();
+        let error = two.s.execute("paint.editGradient", &json!({"stroke": false, "stop": stop})).unwrap_err().to_string();
+        assert!(error.contains("paint.freeform.setPoint"), "{stop}: {error}");
+        assert_eq!(two.s.doc().unwrap().doc, before, "{stop}");
+        let mut skipping = stop.clone();
+        skipping["skipFreeform"] = json!(true);
+        two.edit_stop(skipping);
+        let fill = |doc: &Document, i: usize| doc.node(two.ids[i]).unwrap().appearance.fill_paint();
+        let after = &two.s.doc().unwrap().doc;
+        assert_ne!(fill(after, 0), fill(&before, 0), "{stop}: the linear gradient");
+        assert_eq!(fill(after, 1), fill(&before, 1), "{stop}: the freeform gradient");
+    }
+}
+
+/// Each preview of an edit starts from the gradients that the first one found: however often it runs, the art and the
+/// gradient for new art show one edit. A cancel puts both back, and a commit makes one undo step.
+#[test]
+fn repeated_previews_of_an_action_edit_the_stops_once() {
+    let five = |hex: &str| ramp([("#ffffff", 0.0), ("#808080", 40.0), (hex, 50.0), ("#404040", 60.0), ("#000000", 100.0)]);
+    let cases = [
+        (json!({"action": "add", "offset": 0.5}), five("#606060")),
+        (json!({"action": "copy", "index": 0, "offset": 0.5}), five("#ffffff")),
+        (json!({"action": "remove", "index": 1}), ramp([("#ffffff", 0.0), ("#404040", 60.0), ("#000000", 100.0)])),
+        (json!({"action": "swapColors", "index": 0, "with": 1}), ramp([("#808080", 0.0), ("#ffffff", 40.0), ("#404040", 60.0), ("#000000", 100.0)])),
+        (json!({"index": 0, "recolor": "invert"}), ramp([("#000000", 0.0), ("#808080", 40.0), ("#404040", 60.0), ("#000000", 100.0)])),
+    ];
+    for selected in [true, false] {
+        for (stop, want) in &cases {
+            let what = format!("{stop}, art selected: {selected}");
+            let mut two = Two::new(Place::Fills, [grays(), grays()]);
+            if !selected {
+                run(&mut two.s, "select.none", json!({}));
+            }
+            let mut matching = stop.clone();
+            matching["matching"] = json!(true);
+            let params = json!({"stroke": false, "stop": matching});
+            let steps = two.steps().0;
+            let shown = |two: &Two| (two.ramps(), ramp_of(&two.s.paint.fill));
+            let start = (vec![grays(), grays()], grays());
+            let edited = (if selected { vec![want.clone(), want.clone()] } else { vec![grays(), grays()] }, want.clone());
+            assert_eq!(shown(&two), start, "{what}");
+            for commit in [false, true] {
+                two.s.begin_interaction("Gradient").unwrap();
+                for _ in 0..2 {
+                    two.s.preview("paint.editGradient", &params).unwrap();
+                    assert_eq!(shown(&two), edited, "{what}");
+                }
+                if commit {
+                    two.s.commit_interaction().unwrap();
+                    assert_eq!(shown(&two), edited, "{what}, committed");
+                } else {
+                    two.s.cancel_interaction().unwrap();
+                    assert_eq!(shown(&two), start, "{what}, canceled");
+                }
+            }
+            if selected {
+                assert_eq!(two.steps().0, steps + 1, "{what}: one step");
+            }
+        }
+    }
+}
+
+/// A color sampled for a stop goes to the stop of each selected gradient that goes with it.
+#[test]
+fn a_color_sampled_for_a_stop_goes_to_the_stops_that_go_together() {
+    for place in PLACES {
+        let mut two = Two::with_a_passed_stop(place);
+        run(&mut two.s, "paint.sampleColor", json!({"color": "#aa0000", "stop": 2, "stroke": place == Place::Strokes}));
+        assert_eq!(two.stops_of("#aa0000"), [[2], [1]], "{place:?}");
+    }
+}
+
+/// The two commands that recolor the third stop of a gradient and the stops that go with it.
+fn matched_color_commands() -> [(&'static str, Value); 2] {
+    [
+        ("paint.editGradient", json!({"stroke": false, "stop": {"index": 2, "matching": true, "color": "#aa0000"}})),
+        ("paint.sampleColor", json!({"stop": 2, "color": "#aa0000"})),
+    ]
+}
+
+/// A recorded step recolors the same stops with another tool active, which shows another one of the gradients. So does the
+/// gradient edit of type paths whose frames are then selected as objects.
+#[test]
+fn saved_stop_colors_keep_the_counted_gradient() {
+    for place in [Place::Fills, Place::TypePaths] {
+        for (command, params) in matched_color_commands() {
+            for (record, play, count_in, partner) in [("gradient", "selection", 1, 1_usize), ("selection", "gradient", 0, 2)] {
+                let case = format!("{place:?}, {command}, recorded with {record}");
+                let mut two = Two::with_contour_first(place);
+                let expected = [[2], [2], [partner]];
+                two.s.select_tool(record, ViewInfo::default()).unwrap();
+                let start = two.s.journal.len();
+                run(&mut two.s, command, params.clone());
+                assert_eq!(two.stops_of("#aa0000"), expected, "{case}");
+                let action = two.s.journal_for_action(start);
+                assert_eq!(action.len(), 1, "{case}");
+                let (id, saved) = &action[0];
+                assert_eq!(id, command);
+                assert_eq!(saved["countIn"], count_in, "{case}");
+                run(&mut two.s, "edit.undo", json!({}));
+                assert_eq!(two.stops_of("#aa0000"), [Vec::<usize>::new(), vec![], vec![]], "{case}: undo");
+                two.select(None);
+                two.s.select_tool(play, ViewInfo::default()).unwrap();
+                two.s.replay(id, saved).unwrap();
+                assert_eq!(two.stops_of("#aa0000"), expected, "{case}: replay");
+                if place == Place::TypePaths && command == "paint.editGradient" {
+                    run(&mut two.s, "edit.undo", json!({}));
+                    let ids: Vec<u64> = two.ids.iter().map(|id| id.0).collect();
+                    run(&mut two.s, "select.set", json!({"ids": ids}));
+                    two.s.replay(id, saved).unwrap();
+                    assert_eq!(two.stops_of("#aa0000"), expected, "{case}: replay with the frames selected as objects");
+                }
+            }
+        }
+    }
+}
+
+/// `countIn` names the gradient among those of `ids` too, and a place past the last gradient is the first one.
+#[test]
+fn a_given_counted_gradient_overrides_the_first_named_gradient() {
+    for (command, mut params) in matched_color_commands() {
+        for (count, partner) in [(1, 1_usize), (3, 2)] {
+            let mut two = Two::with_contour_first(Place::Fills);
+            let ids: Vec<u64> = two.ids.iter().map(|id| id.0).collect();
+            params["ids"] = json!(ids);
+            params["countIn"] = json!(count);
+            run(&mut two.s, command, params.clone());
+            assert_eq!(two.stops_of("#aa0000"), [[2], [2], [partner]], "{command}, countIn {count}");
+        }
+    }
+}
+
+/// A saved step without `countIn` counts in the first gradient that it changes, also when the bar shows another one.
+#[test]
+fn saved_stop_edits_without_a_count_use_the_first_gradient() {
+    for (command, params) in matched_color_commands() {
+        for count in [None, Some(Value::Null)] {
+            let mut two = Two::with_contour_first(Place::Fills);
+            two.s.select_tool("gradient", ViewInfo::default()).unwrap();
+            let mut params = params.clone();
+            if let Some(count) = count {
+                params["countIn"] = count;
+            }
+            two.s.replay(command, &params).unwrap();
+            assert_eq!(two.stops_of("#aa0000"), [[2], [2], [2]], "{command}, {params}");
+        }
+    }
+}
+
+/// A `countIn` that is no whole number, or that comes without a matched stop, is an error, and the document stays as it is.
+#[test]
+fn invalid_counted_gradients_are_refused() {
+    for (command, params) in matched_color_commands() {
+        let mut two = Two::with_a_passed_stop(Place::Fills);
+        let doc = two.s.doc().unwrap().doc.clone();
+        let steps = two.steps();
+        let mut absent = params.clone();
+        absent.as_object_mut().unwrap().remove("stop");
+        absent["countIn"] = json!(0);
+        let mut unmatched = params.clone();
+        unmatched["countIn"] = json!(0);
+        let key = if command == "paint.editGradient" {
+            unmatched["stop"]["matching"] = json!(false);
+            "countIn"
+        } else {
+            // A sampled stop always matches. An object specifying a nonmatching stop is invalid.
+            unmatched["stop"] = json!({"index": 2, "matching": false});
+            "stop"
+        };
+        let invalid_count = |value| {
+            let mut invalid = params.clone();
+            invalid["countIn"] = value;
+            (invalid, "countIn")
+        };
+        let cases = [
+            (absent, "countIn"),
+            (unmatched, key),
+            invalid_count(json!(-1)),
+            invalid_count(json!(0.5)),
+            invalid_count(json!("1")),
+            invalid_count(Value::Null),
+        ];
+        for (params, key) in cases {
+            let error = two.s.execute(command, &params).unwrap_err().to_string();
+            assert!(error.contains(key), "{command}, {params}: {error}");
+            assert_eq!(two.s.doc().unwrap().doc, doc, "{command}, {params}");
+            assert_eq!(two.steps(), steps, "{command}, {params}");
+        }
+    }
+}
+
+/// The stop of a sample is one of the gradient that `countIn` names, whichever gradient the proxy shows. A sample into a stop
+/// that this gradient does not have, or into art without gradients, is an error.
+#[test]
+fn a_sample_checks_the_stop_in_the_counted_ramp() {
+    let mut two = Two::new(Place::Fills, [short(), grays()]);
+    run(&mut two.s, "paint.sampleColor", json!({"color": "#aa0000", "stop": 2, "countIn": 1}));
+    assert_eq!(two.stops_of("#aa0000"), [vec![], vec![2]]);
+    for (stop, want) in [(2, "no stop 2 (the gradient has 2)"), (0, "no gradient with stops")] {
+        let doc = two.s.doc().unwrap().doc.clone();
+        let steps = two.steps();
+        let error = two.s.execute("paint.sampleColor", &json!({"color": "#aa0000", "stop": stop, "countIn": 0})).unwrap_err().to_string();
+        assert!(error.contains(want), "{error}");
+        assert_eq!(two.steps(), steps, "{want}");
+        assert_eq!(two.s.doc().unwrap().doc, doc, "{want}");
+        run(&mut two.s, "paint.setFill", json!({"color": "#123456"}));
+    }
+}
+
+/// A field's preview runs again when a command from outside it has changed the document. It still counts in the gradient that
+/// the bar showed at first, although the bar shows another one after that command.
+#[test]
+fn a_stop_preview_keeps_its_counted_gradient_after_an_outside_edit() {
+    let mut two = Two::with_contour_first(Place::Fills);
+    let contour = two.ids[0].0;
+    two.s.select_tool("gradient", ViewInfo::default()).unwrap();
+    two.s.begin_interaction("Gradient").unwrap();
+    let it = two.s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    it.dialog = true;
+    it.keep_on_switch = true;
+    it.field_preview = true;
+    let (command, params) = &matched_color_commands()[0];
+    two.s.preview(command, params).unwrap();
+    assert_eq!(two.stops_of("#aa0000"), [[2], [2], [1]]);
+    run(&mut two.s, "paint.editGradient", json!({"ids": [contour], "stroke": false, "kind": "linear"}));
+    assert_eq!(two.stops_of("#aa0000"), [[2], [2], [1]], "the preview after the command");
+    two.s.cancel_interaction().unwrap();
+    assert_eq!(two.stops_of("#aa0000"), [Vec::<usize>::new(), vec![], vec![]], "canceled");
+    run(&mut two.s, command, params.clone());
+    assert_eq!(two.stops_of("#aa0000"), [[2], [2], [2]], "a new edit counts in the gradient that the bar shows now");
+}
+
+/// A stop added between two spot swatches in a CMYK document has the color that the document shows there, which is the two
+/// inks printed over each other, and no swatch.
+#[test]
+fn a_stop_added_between_two_spot_inks_has_the_color_shown_there() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
+    run(&mut s, "swatch.new", json!({"name": "First", "color": Color::cmyk(1.0, 0.2, 0.0, 0.0), "spot": true}));
+    run(&mut s, "swatch.new", json!({"name": "Second", "color": Color::cmyk(1.0, 0.0, 0.5, 0.0), "spot": true}));
+    let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 100, "height": 50}))["id"].as_u64().unwrap());
+    let stops = json!([{"swatch": "First", "offset": 0, "opacity": 0.2}, {"swatch": "Second", "offset": 1, "opacity": 0.8}]);
+    run(&mut s, "paint.editGradient", json!({"stroke": false, "kind": "linear", "stops": stops}));
+    run(&mut s, "paint.editGradient", json!({"stroke": false, "stop": {"action": "add", "offset": 0.3}}));
+    let Paint::Gradient(g) = s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint() else { panic!("the fill must be a gradient") };
+    let [_, added, _] = g.gradient.stops.as_slice() else { panic!("the gradient must have three stops: {:?}", g.gradient.stops) };
+    let Color::Cmyk { c, m, y, k } = added.color else { panic!("the stop must have inks: {:?}", added.color) };
+    let got = [c, m, y, k, added.opacity];
+    let want: [f32; 5] = [1.0 - 0.3 * 0.7, 0.2 * 0.7, 0.5 * 0.3, 0.0, 0.2 + 0.6 * 0.3];
+    assert!(got.iter().zip(want).all(|(got, want)| (got - want).abs() < 0.005), "{got:?} against {want:?}");
+    assert_eq!(added.swatch, None);
+}

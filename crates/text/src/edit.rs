@@ -219,6 +219,13 @@ pub fn style_range(runs: &mut Vec<TextRun>, start: usize, end: usize, mut f: imp
     for r in &mut runs[i..j] {
         f(&mut r.style);
     }
+    // `normalize` keeps the style of the first run that it joins. Equal styles can have gradient stops with other tags, and
+    // those that `f` gave stay.
+    if let Some([.., before, first]) = runs.get_mut(..=i)
+        && before.style == first.style
+    {
+        before.style.clone_from(&first.style);
+    }
     normalize(runs);
 }
 
@@ -226,13 +233,18 @@ pub fn style_range(runs: &mut Vec<TextRun>, start: usize, end: usize, mut f: imp
 /// a run that holds a glyph choice leaves two runs [`normalize`] doesn't join, which is no change
 /// to the text.
 pub fn restyle_range(runs: &mut Vec<TextRun>, start: usize, end: usize, mut f: impl FnMut(&mut CharStyle)) {
-    let before = runs.clone();
-    let mut changed = false;
-    style_range(runs, start, end, |st| {
+    restyle_range_if(runs, start, end, |st| {
         let old = st.clone();
         f(st);
-        changed |= *st != old;
+        *st != old
     });
+}
+
+/// [`restyle_range`] with an `f` that answers whether it changed the style, also in a way that styles do not differ by.
+pub fn restyle_range_if(runs: &mut Vec<TextRun>, start: usize, end: usize, mut f: impl FnMut(&mut CharStyle) -> bool) {
+    let before = runs.clone();
+    let mut changed = false;
+    style_range(runs, start, end, |st| changed |= f(st));
     if !changed {
         *runs = before;
     }

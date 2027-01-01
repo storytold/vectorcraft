@@ -27,7 +27,7 @@ use super::{File, Hit, Rule, calls_at, contains, literals_in};
 const OPENERS: &[&str] = &["edit.preferences", "effect.dialog", "file.documentSetup", "plugin.dialog", "tool.options", "tool.settings"];
 
 /// The functions of the panels that return why a live edit is refused.
-const LIVE_EDITS: &[&str] = &["edit_stop", "try_edit_point", "try_live_run", "try_set_stops"];
+const LIVE_EDITS: &[&str] = &["edit_stop", "run_stop_edits", "try_edit_point", "try_live_run"];
 
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let reads = |name: &str| contains(&file.m, name.as_bytes());

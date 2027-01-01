@@ -1582,6 +1582,35 @@ fn duplicate_copies_the_stop_to_a_new_offset() {
     assert_eq!(duplicate_stop(&g.stops, 7, 0.5).0, g.stops);
 }
 
+/// A stop added into a segment whose midpoint is off center leaves both parts centered, and the other segments as they are.
+#[test]
+fn an_added_stop_centers_the_segment_it_splits() {
+    let mut stops = g3().stops;
+    stops[0].midpoint = 0.2;
+    stops[1].midpoint = 0.8;
+    let midpoints = |v: &[GradientStop]| v.iter().map(|s| s.midpoint).collect::<Vec<_>>();
+    let (v, i) = add_stop(&stops, GradientStop::new(0.25, Color::BLACK));
+    assert_eq!((i, midpoints(&v)), (1, vec![0.5, 0.5, 0.8, 0.5]));
+    let (v, i) = duplicate_stop(&stops, 1, 0.75);
+    assert_eq!((i, midpoints(&v)), (2, vec![0.2, 0.5, 0.8, 0.5]), "a copy keeps its own midpoint");
+    let (v, i) = add_stop(&stops, GradientStop::new(0.0, Color::BLACK));
+    assert_eq!((i, v[0].offset, v[1].color), (1, 0.0, Color::BLACK), "after the stop at its offset");
+}
+
+#[test]
+fn swapped_stops_exchange_all_that_makes_their_color() {
+    let mut stops = g3().stops;
+    stops[0] =
+        GradientStop { swatch: Some("Ink".into()), tint: 0.4, plates: Some([0.1, 0.2, 0.3, 0.4]), opacity: 0.6, midpoint: 0.3, ..stops[0].clone() };
+    let v = swap_stop_colors(&stops, 0, 2).unwrap();
+    let paint = |s: &GradientStop| (s.color, s.swatch.clone(), s.tint, s.plates);
+    let place = |s: &GradientStop| (s.offset, s.opacity, s.midpoint);
+    assert_eq!([paint(&v[0]), paint(&v[1]), paint(&v[2])], [paint(&stops[2]), paint(&stops[1]), paint(&stops[0])]);
+    assert_eq!(v.iter().map(place).collect::<Vec<_>>(), stops.iter().map(place).collect::<Vec<_>>());
+    assert_eq!(swap_stop_colors(&v, 2, 0).as_ref(), Some(&stops), "a second exchange undoes the first");
+    assert_eq!([swap_stop_colors(&stops, 1, 1), swap_stop_colors(&stops, 0, 3)], [None, None]);
+}
+
 #[test]
 fn midpoint_math() {
     let g = g3();

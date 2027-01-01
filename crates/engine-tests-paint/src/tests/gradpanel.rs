@@ -4,7 +4,7 @@
 
 use craft_geom::Point;
 use serde_json::json;
-use vectorcraft_color::{GradientGeom, Paint};
+use vectorcraft_color::{Color, GradientGeom, Paint};
 
 use crate::*;
 
@@ -86,16 +86,21 @@ fn sample_color_with_a_stop_and_ids_recolours_the_first_given_objects_gradient()
     s.execute("select.set", &json!({"ids": [selected.0]})).unwrap();
     s.execute("paint.sampleColor", &json!({"color": "#ff0000", "stop": 2, "ids": [a.0]})).unwrap();
     assert_eq!(stop_hexes(&s, compound, false), ["#ffffff", "#888888", "#ff0000"], "the compound path's three stops");
-    // A group: the stops of its first painted object, which every painted object of the group takes.
+    // A group: the stop of its first painted object, and the one that goes with it in each other gradient.
     let (c, d) = (rect(&mut s, 10.0, 400.0, 50.0, 50.0), rect(&mut s, 100.0, 400.0, 50.0, 50.0));
+    let solid = rect(&mut s, 200.0, 400.0, 50.0, 50.0);
+    let two = json!([{"offset": 0, "color": "#ffff00"}, {"offset": 1, "color": "#ff00ff"}]);
     s.execute("paint.setFill", &json!({"gradient": {"stops": three}, "ids": [c.0]})).unwrap();
-    s.execute("paint.setFill", &json!({"color": "#00ff00", "ids": [d.0]})).unwrap();
-    s.execute("select.set", &json!({"ids": [c.0, d.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"gradient": {"stops": two}, "ids": [d.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#00ff00", "ids": [solid.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [c.0, d.0, solid.0]})).unwrap();
     let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.set", &json!({"ids": [selected.0]})).unwrap();
     s.execute("paint.sampleColor", &json!({"color": "#0000ff", "stop": 0, "ids": [group.0]})).unwrap();
     assert_eq!(stop_hexes(&s, c, false), ["#0000ff", "#888888", "#000000"], "the group's first object");
-    assert_eq!(stop_hexes(&s, d, false), ["#0000ff", "#888888", "#000000"], "the group's other object");
+    assert_eq!(stop_hexes(&s, d, false), ["#0000ff", "#ff00ff"], "the other gradient keeps its other stop");
+    let fill = s.doc().unwrap().doc.node(solid).unwrap().appearance.fill_paint();
+    assert_eq!(fill.color(), Some(Color::from_hex("#00ff00").unwrap()), "the solid fill");
 }
 
 fn fill_geom(s: &Session, id: NodeId) -> Option<GradientGeom> {

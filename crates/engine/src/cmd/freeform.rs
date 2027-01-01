@@ -13,7 +13,7 @@ use vectorcraft_doc::appearance::stroke_paint_bounds;
 use vectorcraft_doc::{CharStyle, Document, Node, NodeId, NodeKind, TextObject};
 
 use super::appearance::{edit_items, index_param};
-use super::gradient::{StopOwner, item_paint_bounds, run_paint_mut};
+use super::gradient::{StopOwner, item_paint_bounds, recolor_of, run_paint_mut};
 use super::{
     CommandSpec, Result, Session, bad, cmd, color_value, has_doc, index, is_reading_saved_step, number_or, point_indices, point_param, switch_or,
 };
@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Freeform Point",
             [],
             None,
-            "{index? (default: the selected point), at?: [x,y] (document coordinates), color? (#rrggbbaa and #rgba are refused), colorMode?: rgb|cmyk|grayscale|websafe (convert each targeted point's own color; cannot accompany color), keepModel?: bool (as paint.setFill), opacity?: 0..1 (or 0..100), spread?: 0..1 (or 0..100 %), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} move or recolour a point of the freeform gradient; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
+            "{index? (default: the selected point), at?: [x,y] (document coordinates), color? (#rrggbbaa and #rgba are refused), colorMode?: rgb|cmyk|grayscale|websafe (convert each targeted point's own color; cannot accompany color), recolor?: invert|complement (each targeted point's own color; cannot accompany color or colorMode), keepModel?: bool (as paint.setFill), opacity?: 0..1 (or 0..100), spread?: 0..1 (or 0..100 %), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} move or recolour a point of the freeform gradient; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
             has_doc,
             set_point
         ),
@@ -391,7 +391,8 @@ fn edit_paint<R>(
 
 /// Run `f` on the freeform gradient behind the proxy of each target (the selection, or `ids`),
 /// as one undo step; returns what it returned for the first. An unplaced gradient gets the
-/// automatic points it shows first, and the stops follow the points' colours.
+/// automatic points it shows first, and the stops follow the points' colours. A point recolor
+/// skips targets without a freeform gradient.
 fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freeform, Space) -> std::result::Result<R, String>) -> Result<R> {
     // While the active tool paints with the chosen colors (the Live Paint Bucket's, the Shape
     // Builder's fill), the proxy shows them, and they have no freeform points (paint.freeform.get
@@ -429,20 +430,25 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
     if ids.is_empty() && !on_characters {
         return Err(bad(cmd, "select an object with a freeform gradient"));
     }
+    let recolors = cmd == "paint.freeform.setPoint" && p.get("recolor").is_some();
+    let skips = |paint: Option<&Paint>| recolors && !matches!(paint, Some(Paint::Gradient(g)) if g.gradient.kind == GradientKind::Freeform);
     let mut first = None;
-    let mut apply = |paint: &mut Paint, b: Rect, to_doc: Affine, record: bool| -> Result<()> {
+    let mut apply = |paint: &mut Paint, b: Rect, to_doc: Affine, record: bool| -> Result<bool> {
+        if skips(Some(paint)) {
+            return Ok(false);
+        }
         let result = edit_paint(paint, b, to_doc, cmd, &mut f)?;
         if record {
             first.get_or_insert(result);
         }
-        Ok(())
+        Ok(true)
     };
     if on_characters {
         super::gradient::edit_characters(s, stroke, false, |paint, b, xf, record| {
             if xf.determinant().abs() < 1e-12 {
                 return Err(bad(cmd, "the type object is flattened to nothing"));
             }
-            apply(paint, b, xf, record).map(|()| true)
+            apply(paint, b, xf, record)
         })?;
         let result = first.ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
         super::gradient::remember_character_paint(s, stroke);
@@ -456,13 +462,16 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
         }
         super::typepath::edit(s, &type_paths, "Gradient", |ap, id, bounds| {
             let Some(&index) = rows.get(&id) else { return Ok(()) };
+            if skips(ap.paint_at(index, !stroke)) {
+                return Ok(());
+            }
             let bounds =
                 if stroke { ap.stroke_at(index).map(|st| st.paint_bounds(bounds)) } else { Some(bounds) }.ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
             let paint = if stroke { ap.stroke_at_mut(index).map(|st| &mut st.paint) } else { ap.fill_at_mut(index).map(|f| &mut f.paint) };
-            apply(paint.ok_or_else(|| bad(cmd, NOT_FREEFORM))?, bounds, Affine::IDENTITY, true)
+            apply(paint.ok_or_else(|| bad(cmd, NOT_FREEFORM))?, bounds, Affine::IDENTITY, true).map(drop)
         })?;
         let result = first.ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
-        if let Some(paint) = super::typepath::first_paint(s, &type_paths, stroke, first_index) {
+        if let Some(paint) = super::typepath::first_paint(s, &type_paths, stroke, first_index).filter(|paint| !skips(Some(paint))) {
             s.remember_paint(&paint);
         }
         return Ok(result);
@@ -483,17 +492,20 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
             }
             return Ok(());
         }
+        if skips(n.appearance.paint_at(index, !stroke)) {
+            return Ok(());
+        }
         let b = item_paint_bounds(n, index, !stroke).ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
         let paint =
             if stroke { n.appearance.stroke_at_mut(index).map(|l| &mut l.paint) } else { n.appearance.fill_at_mut(index).map(|l| &mut l.paint) };
-        apply(paint.ok_or_else(|| bad(cmd, NOT_FREEFORM))?, b, Affine::IDENTITY, true)
+        apply(paint.ok_or_else(|| bad(cmd, NOT_FREEFORM))?, b, Affine::IDENTITY, true).map(drop)
     })?;
     let r = first.ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
     // The edited gradient is the last one used (`paint.lastGradient`).
     let shown = shown_at.and_then(|(id, item)| {
         s.doc().ok()?.doc.node(id).map(|n| super::paint::proxy_paint(n, stroke, item.resolve(&n.appearance, !stroke, cmd).ok().flatten()))
     });
-    if let Some(p) = shown {
+    if let Some(p) = shown.filter(|paint| !skips(Some(paint))) {
         s.remember_paint(&p);
     }
     Ok(r)
@@ -662,12 +674,19 @@ fn set_point(s: &mut Session, p: &Value) -> Result<Value> {
     if mode.is_some() && p.get("color").is_some() {
         return Err(bad(C, "`colorMode` cannot be combined with color"));
     }
+    let recolor = recolor_of(p, "recolor").map_err(|e| bad(C, e))?;
+    if recolor.is_some() && (p.get("color").is_some() || mode.is_some()) {
+        return Err(bad(C, "`recolor` cannot be combined with color or colorMode"));
+    }
     let fields = point_fields(s, p, C)?;
     let edited = edit(s, p, C, |f, sp| {
         let i = i.in_paint(f)?;
-        fields.write(&mut f.points[i], sp.to_paint);
+        let point = &mut f.points[i];
+        fields.write(point, sp.to_paint);
         if let Some(mode) = mode {
-            f.points[i].color = super::gradient::convert_color_mode(f.points[i].color, mode);
+            point.color = super::gradient::convert_color_mode(point.color, mode);
+        } else if let Some(recolor) = recolor {
+            point.color = recolor(&point.color);
         }
         Ok(i)
     })?;

@@ -1,0 +1,15 @@
+# Gradient stops: each selected gradient keeps its own stops
+
+With several gradients selected, an edit of a stop or a midpoint changes the matching stop of each gradient. The other stops, the colors and the placement of each gradient stay. This covers:
+
+- a color from the Color panel, the Color Wheel, the Color Picker, a swatch or the stop eyedropper, and Invert and Complement, which start from the color that each gradient's own stop has
+- Opacity, Location and Delete Stop in the Gradient panel, and the fields of the stop popover
+- a stop added, copied, moved or dragged off on the Gradient panel's slider or the Gradient tool's bar, and two stops of the slider that exchange their colors
+
+Before, adding, copying or deleting a stop gave every selected gradient the stops of the one shown. A color from the Color panel turned gradients that differ into that solid color. After a move past a neighbor in only some of the gradients, the next edit changed another stop in the others.
+
+A stop added with a click gets the color that each gradient shows at that place. A gradient with two stops keeps both when the others lose one. A stop that an edit moves past a neighbor in some of the gradients keeps its matching stops, for the session and through Undo and Redo. Stop edits leave freeform gradients as they are. Invert and Complement change the selected freeform point of each selected gradient, each from its own color. Undo takes back each edit in one step.
+
+`paint.editGradient {stop}` has `action` (`edit`, `add`, `copy`, `remove` or `swapColors`), `recolor` (`invert` or `complement`) and `matching`. Without `matching`, `index` still counts the stops of each gradient separately.
+
+`countIn` names the gradient in which the indices of a `matching` edit count. A recorded step keeps it, so that a replay changes the same stops with any tool active.

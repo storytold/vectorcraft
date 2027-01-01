@@ -1890,6 +1890,15 @@ pub(crate) fn asks_defaults_only(p: &Value) -> bool {
 /// journal entry notes `defaultsOnly: true`, so replaying it with another tool active changes the
 /// defaults only as well.
 pub(crate) fn tool_color_params(s: &mut Session, p: &Value, cmd: &str, stroke: bool) -> Result<Option<Value>> {
+    let params = read_tool_color_params(s, p, cmd, stroke)?;
+    if params.is_some() {
+        note_tool_color_params(s, p);
+    }
+    Ok(params)
+}
+
+/// The params that [`tool_color_params`] gives. It notes nothing.
+fn read_tool_color_params(s: &Session, p: &Value, cmd: &str, stroke: bool) -> Result<Option<Value>> {
     let only = switch_or(p, "defaultsOnly", false, cmd)?;
     if only && !names_no_target(p) {
         return Err(bad(cmd, "`defaultsOnly` cannot be combined with `ids`, `id` or `item`"));
@@ -1903,14 +1912,18 @@ pub(crate) fn tool_color_params(s: &mut Session, p: &Value, cmd: &str, stroke: b
     }
     super::appearance::aligned(p, cmd)?;
     super::appearance::targets_contents(p)?;
-    if !only {
-        s.note_journal("defaultsOnly", json!(true));
-    }
-    s.note_defaults_only();
     let mut v = p.as_object().cloned().unwrap_or_default();
     v.remove("defaultsOnly");
     v.insert("ids".into(), json!([]));
     Ok(Some(Value::Object(v)))
+}
+
+/// Notes that the command with the params `p` changes the defaults only, as [`tool_color_params`] does when it gives params.
+pub(super) fn note_tool_color_params(s: &mut Session, p: &Value) {
+    if !asks_defaults_only(p) {
+        s.note_journal("defaultsOnly", json!(true));
+    }
+    s.note_defaults_only();
 }
 
 /// The kind of gradient `p` of a gradient command (`cmd`) edits when the active tool can paint
@@ -1937,8 +1950,17 @@ pub(crate) fn tool_gradient_kind(s: &Session, p: &Value, cmd: &str) -> Result<bo
 /// [`tool_gradient_kind`] gives. The params name that kind as their `stroke` when `p` gives none,
 /// since the selection's Appearance row no longer picks it.
 pub(crate) fn tool_gradient_params(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Value>> {
+    let params = read_tool_gradient_params(s, p, cmd)?;
+    if params.is_some() {
+        note_tool_color_params(s, p);
+    }
+    Ok(params)
+}
+
+/// The params that [`tool_gradient_params`] gives. It notes nothing.
+pub(super) fn read_tool_gradient_params(s: &Session, p: &Value, cmd: &str) -> Result<Option<Value>> {
     let stroke = tool_gradient_kind(s, p, cmd)?;
-    Ok(tool_color_params(s, p, cmd, stroke)?.map(|mut v| {
+    Ok(read_tool_color_params(s, p, cmd, stroke)?.map(|mut v| {
         if p.get("stroke").is_none_or(Value::is_null) {
             v["stroke"] = json!(stroke);
         }

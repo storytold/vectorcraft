@@ -240,10 +240,9 @@ pub(crate) fn edit(s: &mut Session, ids: &[NodeId], label: &str, mut f: impl FnM
             let mut ap = t.type_path_paint.as_deref().cloned().unwrap_or_default();
             f(&mut ap, *id, bounds)?;
             let new = (!ap.items.is_empty() || !ap.effects.is_empty()).then(|| Box::new(ap));
-            if new != t.type_path_paint {
-                t.type_path_paint = new;
-                changed += 1;
-            }
+            changed += usize::from(new != t.type_path_paint);
+            // Equal rows can have other stop tags.
+            t.type_path_paint = new;
         }
         Ok(changed)
     })?;

@@ -225,15 +225,20 @@ fn point(v: &Value) -> Point {
     Point::new(v[0].as_f64().unwrap(), v[1].as_f64().unwrap())
 }
 
-/// Stop offsets in percent (rounded: offsets travel as f32).
-fn offsets(v: &Value) -> Vec<f64> {
-    v["stops"].as_array().unwrap().iter().map(|s| (s["offset"].as_f64().unwrap() * 100.0).round()).collect()
-}
-
 /// The stop that a `paint.editGradient` call edits alone, and the `field` it sets there.
 fn one_stop(v: &Value, field: &str) -> (Option<u64>, f64) {
     assert_eq!(v.get("stops"), None, "the other stops stay out of the call: {v}");
+    assert_eq!(v["stop"]["matching"], json!(true), "each gradient edits the stop that goes with this one: {v}");
     (v["stop"]["index"].as_u64(), v["stop"][field].as_f64().unwrap())
+}
+
+/// What a `paint.editGradient` call does besides changing a stop: the action, the stop and the offset in percent (rounded:
+/// offsets travel as f32).
+fn stop_action(v: &Value) -> (&str, Option<u64>, Option<f64>) {
+    assert_eq!(v.get("stops"), None, "the other stops stay out of the call: {v}");
+    let stop = &v["stop"];
+    assert_eq!(stop["matching"], json!(true), "each gradient edits the stop that goes with this one: {v}");
+    (stop["action"].as_str().unwrap(), stop["index"].as_u64(), stop["offset"].as_f64().map(|t| (t * 100.0).round()))
 }
 
 #[test]
@@ -388,43 +393,10 @@ fn a_bar_click_adds_a_stop_and_selects_it() {
     assert!(t.pointer(&cx, &ev(PointerKind::Down, Point::new(130.0, 150.0))).is_empty());
     let a = t.pointer(&cx, &ev(PointerKind::Up, Point::new(130.0, 150.0)));
     let (c, v) = exec(&a[0]);
-    assert_eq!((c, offsets(v)), ("paint.editGradient", vec![0.0, 30.0, 100.0]));
-    assert_eq!(v["keepModel"], json!(true), "the sampled color keeps its model");
+    assert_eq!((c, stop_action(v)), ("paint.editGradient", ("add", None, Some(30.0))));
+    assert_eq!(v["stop"].get("color"), None, "each gradient takes the color it has there");
+    assert_eq!(v["keepModel"], json!(true), "that color keeps its model");
     assert_eq!(a[1], GradientTool::select_stop(1));
-}
-
-#[test]
-fn a_bar_click_samples_two_overlapping_spot_inks() {
-    use vectorcraft_color::{Color, Swatch};
-    use vectorcraft_doc::ColorMode;
-
-    let a = Color::cmyk(1.0, 0.2, 0.0, 0.0);
-    let b = Color::cmyk(1.0, 0.0, 0.5, 0.0);
-    let (mut d, s) = graded(vec![
-        GradientStop { swatch: Some("A".into()), opacity: 0.2, ..GradientStop::new(0.0, a) },
-        GradientStop { swatch: Some("B".into()), opacity: 0.8, ..GradientStop::new(1.0, b) },
-    ]);
-    d.color_mode = ColorMode::Cmyk;
-    for (name, color) in [("A", a), ("B", b)] {
-        d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
-    }
-    let p = paint();
-    let cx = cx(&d, &s, &p);
-    let mut tool = GradientTool::default();
-    let pos = Point::new(130.0, 150.0);
-    tool.pointer(&cx, &ev(PointerKind::Down, pos));
-    let actions = tool.pointer(&cx, &ev(PointerKind::Up, pos));
-    let (cmd, params) = exec(&actions[0]);
-    let added = &params["stops"][1];
-
-    assert_eq!(cmd, "paint.editGradient");
-    // 70% of A under 30% of B: the cyan of both prints over each other.
-    for (ink, want) in [("c", 1.0 - 0.3 * 0.7), ("m", 0.2 * 0.7), ("y", 0.5 * 0.3), ("k", 0.0)] {
-        let got = added["color"][ink].as_f64().unwrap();
-        assert!((got - want).abs() < 0.005, "{ink}: {got} against {want}");
-    }
-    let opacity = added["opacity"].as_f64().unwrap();
-    assert!((opacity - (0.2 + 0.6 * 0.3)).abs() < 0.005, "{opacity}");
 }
 
 #[test]
@@ -448,7 +420,8 @@ fn stops_drag_along_the_bar_off_it_to_delete_and_alt_copies() {
     t.pointer(&cx, &ev(PointerKind::Up, Point::new(100.0, 260.0)));
     // Alt-drag leaves the original and drags a copy.
     t.pointer(&cx, &with(ALT, ev(PointerKind::Down, chip)));
-    assert_eq!(offsets(preview(&t.pointer(&cx, &with(ALT, ev(PointerKind::Drag, Point::new(150.0, chip.y)))))), vec![0.0, 50.0, 100.0]);
+    let v = preview(&t.pointer(&cx, &with(ALT, ev(PointerKind::Drag, Point::new(150.0, chip.y))))).clone();
+    assert_eq!(stop_action(&v), ("copy", Some(0), Some(50.0)));
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, Point::new(150.0, chip.y))), vec![Action::Commit, GradientTool::select_stop(1)]);
 
     // With three stops, dragging the middle one off the bar deletes it.
@@ -456,7 +429,8 @@ fn stops_drag_along_the_bar_off_it_to_delete_and_alt_copies() {
     let cx = crate::testutil::cx(&d, &s, &p);
     let chip = Annotator::of(&cx).unwrap().stop_point(&cx, 1).unwrap();
     t.pointer(&cx, &ev(PointerKind::Down, chip));
-    assert_eq!(offsets(preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(150.0, 200.0))))), vec![0.0, 100.0]);
+    let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(150.0, 200.0)))).clone();
+    assert_eq!(stop_action(&v), ("remove", Some(1), None));
     assert_eq!(t.cursor(&cx, Point::new(150.0, 200.0), Mods::default()), Cursor::RemoveStop);
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, Point::new(150.0, 200.0))), vec![Action::Commit, GradientTool::select_stop(1)]);
 }
@@ -495,7 +469,7 @@ fn delete_and_arrows_act_on_the_selected_stop() {
     let mut cx = crate::testutil::cx(&d, &s, &p);
     cx.gradient_stop = Some(1);
     let a = t.key(&cx, ToolKey::Backspace, Mods::default());
-    assert_eq!(offsets(exec(&a[0]).1), vec![0.0, 100.0]);
+    assert_eq!(stop_action(exec(&a[0]).1), ("remove", Some(1), None));
     assert_eq!(a[1], GradientTool::select_stop(1));
 }
 

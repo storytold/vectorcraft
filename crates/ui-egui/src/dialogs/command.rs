@@ -859,6 +859,7 @@ const STEP_REFERENCES: &[&str] = &[
     "caret",
     "child",
     "contour",
+    "countIn",
     "cutId",
     "doc",
     "effect",

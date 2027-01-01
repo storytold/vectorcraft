@@ -44,12 +44,11 @@ use std::collections::HashSet;
 
 use craft_geom::{Affine, Point, Shape, Vec2, constrain_angle_from};
 use serde_json::{Value, json};
-use vectorcraft_color::cms;
 use vectorcraft_color::gradient::{duplicate_stop, insert_stop, midpoint_from_pos, midpoint_pos, move_stop, remove_stop};
 use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientStop, Paint};
 use vectorcraft_doc::appearance::SharedStack;
 use vectorcraft_doc::hit::hit_test;
-use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind, Selection};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
 
 use super::freeform::{self, Annotator as FreeformAnnotator};
 use crate::direct::{shared_to_stored, to_stored};
@@ -606,16 +605,14 @@ impl GradientTool {
     fn geom_params(cx: &ToolContext, start: Point, end: Point) -> Value {
         json!({ "start": [start.x, start.y], "end": [end.x, end.y], "stroke": !cx.fill_active })
     }
-    /// The stops the tool sends carry the gradient's own colors or samples of it, so they keep
-    /// their models (`keepModel`), in a CMYK document too. The bar shows a vector gradient, so the
-    /// edit leaves selected freeform art and its points unchanged (`skipFreeform`).
-    fn stops_params(cx: &ToolContext, stops: &[GradientStop]) -> Value {
-        json!({ "stops": crate::params::stops_json(stops), "stroke": !cx.fill_active, "keepModel": true, "skipFreeform": true })
-    }
-    /// The params that set `field` (`offset` or `midpoint`) of stop `index` to `value`. Each selected gradient changes its
-    /// own stop with that index and keeps its other stops; freeform art stays, as with [`Self::stops_params`].
-    fn stop_params(cx: &ToolContext, index: usize, field: &str, value: f32) -> Value {
-        json!({ "stop": { "index": index, field: value, "skipFreeform": true }, "stroke": !cx.fill_active, "keepModel": true })
+    /// The `paint.editGradient` params of `stop`, an edit of one stop on the bar. Each selected gradient changes the stop
+    /// of its own that goes with that one (`matching`) and keeps its other stops. The colors keep their models
+    /// (`keepModel`), in a CMYK document too. The bar shows a vector gradient, so the edit leaves selected freeform art and
+    /// its points unchanged (`skipFreeform`).
+    fn stop_params(cx: &ToolContext, mut stop: Value) -> Value {
+        stop["matching"] = json!(true);
+        stop["skipFreeform"] = json!(true);
+        json!({ "stop": stop, "stroke": !cx.fill_active, "keepModel": true })
     }
     fn select_stop(i: usize) -> Action {
         Action::Exec("gradient.selectStop".into(), json!({ "index": i }))
@@ -750,22 +747,20 @@ impl GradientTool {
                 let (t, d) = from.project(p);
                 let t = t.clamp(0.0, 1.0) as f32;
                 let stops = &from.gradient.stops;
-                let removed = (!copy && d.abs() > cx.tol(OFF_BAR)).then(|| remove_stop(stops, *index)).flatten();
-                let (params, at) = match removed {
-                    Some(v) => (Self::stops_params(cx, &v), None),
-                    None if *copy => {
-                        let (v, i) = duplicate_stop(stops, *index, t);
-                        (Self::stops_params(cx, &v), Some(i))
-                    }
-                    None => (Self::stop_params(cx, *index, "offset", t), Some(move_stop(stops, *index, t).1)),
+                let (stop, at) = if *copy {
+                    (json!({ "action": "copy", "index": index, "offset": t }), Some(duplicate_stop(stops, *index, t).1))
+                } else if d.abs() > cx.tol(OFF_BAR) && remove_stop(stops, *index).is_some() {
+                    (json!({ "action": "remove", "index": index }), None)
+                } else {
+                    (json!({ "index": index, "offset": t }), Some(move_stop(stops, *index, t).1))
                 };
                 g.stop = Some(at);
-                ("paint.editGradient", params)
+                ("paint.editGradient", Self::stop_params(cx, stop))
             }
             Grab::Mid { index, from } => {
                 let stops = &from.gradient.stops;
                 let m = midpoint_from_pos(stops, *index, from.project(p).0.clamp(0.0, 1.0) as f32).unwrap_or(0.5);
-                ("paint.editGradient", Self::stop_params(cx, *index, "midpoint", m))
+                ("paint.editGradient", Self::stop_params(cx, json!({ "index": index, "midpoint": m })))
             }
         };
         out.push(Action::Preview(cmd.into(), params));
@@ -787,19 +782,12 @@ impl GradientTool {
             return out;
         }
         match g.grab {
-            // A click on the bar adds a stop there.
+            // A click on the bar adds a stop there, in the color that each gradient has at that place.
             Grab::Move { bar: Some(t), .. } => {
                 let Some(a) = Annotator::of(cx) else { return vec![] };
-                let sample_shown = || {
-                    let shown = vectorcraft_doc::inks::shown_gradient(cx.doc, &a.gradient)?;
-                    Some(insert_stop(&a.gradient, t, Some(&shown), cx.doc.color_mode == ColorMode::Cmyk))
-                };
-                let mixed = match super::eyedropper::doc_inks(cx.doc) {
-                    Some(cms) => cms::with_active(cms, sample_shown),
-                    None => sample_shown(),
-                };
-                let (stops, i) = mixed.unwrap_or_else(|| insert_stop(&a.gradient, t, None, false));
-                vec![Action::Exec("paint.editGradient".into(), Self::stops_params(cx, &stops)), Self::select_stop(i)]
+                let params = Self::stop_params(cx, json!({ "action": "add", "offset": t }));
+                let i = insert_stop(&a.gradient, t, None, false).1;
+                vec![Action::Exec("paint.editGradient".into(), params), Self::select_stop(i)]
             }
             // A click inside selected art applies the gradient from that point, snapped.
             Grab::Art => {
@@ -939,19 +927,19 @@ impl Tool for GradientTool {
         }
         let (Some(a), Some(i)) = (Annotator::of(cx), cx.gradient_stop) else { return vec![] };
         let stops = &a.gradient.stops;
-        let (params, sel) = match key {
+        let (stop, sel) = match key {
             // Never below two stops: Delete then does nothing.
             ToolKey::Delete | ToolKey::Backspace => match remove_stop(stops, i) {
-                Some(v) => (Self::stops_params(cx, &v), i.min(v.len() - 1)),
+                Some(v) => (json!({ "action": "remove", "index": i }), i.min(v.len() - 1)),
                 None => return vec![],
             },
             _ => {
                 let step = if mods.shift { NUDGE_BIG } else { NUDGE };
                 let offset = (stops[i].offset + if key == ToolKey::Left { -step } else { step }).clamp(0.0, 1.0);
-                (Self::stop_params(cx, i, "offset", offset), move_stop(stops, i, offset).1)
+                (json!({ "index": i, "offset": offset }), move_stop(stops, i, offset).1)
             }
         };
-        vec![Action::Exec("paint.editGradient".into(), params), Self::select_stop(sel)]
+        vec![Action::Exec("paint.editGradient".into(), Self::stop_params(cx, stop)), Self::select_stop(sel)]
     }
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {

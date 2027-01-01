@@ -2697,6 +2697,8 @@ needs one frame; recorded with several, it edits the frame at the same place in 
 A `paint.editGradient` step recorded with several editable type paths selected also keeps its fill or stroke and
 its frame row. It replays on the selected text frames, including when they are selected as objects. A legacy
 step recorded with one frame keeps its single-frame replay requirement.
+A recorded `stop` edit with `matching` that changes several gradients keeps the one in which its indices count, as
+`countIn`. A replay without `countIn` counts in the first gradient that the edit changes.
 The gradient placement and freeform edits leave out art of graph designs on replay as they do live. A step given
 `typePath: objectId` keeps that id, and still needs that type path selected.
 With `aligned: true` and an explicit `item`, fill, stroke, gradient,
@@ -4870,7 +4872,9 @@ least 10 px from the start), and Alt-dragging it changes the length and angle to
 on the art, the start of one a click applies, and the dragged start and end handles snap as drawn points do (the end
 handle without Alt only onto points on the bar's line); with Shift, the end of a drawn vector, the Alt-dragged end
 handle or the start handle keeps to 45° steps and snaps along them. The selected stop
-(`gradient.selectStop`) takes Delete and ←/→. Undo selects the stop, the Gradient panel's midpoint diamond
+(`gradient.selectStop`) takes Delete and ←/→. With several gradients selected, an edit of a stop or a midpoint changes
+the matching one of each gradient, which keeps its other stops and its colors ("Linked gradient stops" below). Undo
+selects the stop, the Gradient panel's midpoint diamond
 (`gradient.selectMidpoint`) and the freeform point (`paint.freeform.selectPoint`) that were selected on the
 document's art before the step it undoes, and Redo the ones that were selected before that Undo. Selections on another
 document's art, and on the paint defaults (the Live Paint Bucket's and the Shape Builder's included) unless the step
@@ -16683,7 +16687,9 @@ interaction. With a nonempty `ids` list, it reads the topmost fill or stroke of 
 `paint.editGradient` targets, regardless of the active tool. For type, this can be the first run's paint.
 The list must resolve to at least one paintable object. With `ids` omitted and `defaultsOnly` omitted or false,
 it reads the paint behind the proxy. In each case the source paint must be a gradient, and the error identifies
-the source if it isn't.
+the source if it isn't. With `countIn`, `stop` counts in the gradient that `countIn` names, as in
+`paint.editGradient`, and a stop that this gradient does not have is an error. A recorded sample that changes several
+gradients keeps `countIn`.
 Clicking an image samples its pixels. For a CMYK image (a four-component JPEG or a supported CMYK TIFF), it
 samples the ink amounts. In a CMYK TIFF of 16-bit samples, or of 32-bit or 64-bit unsigned integers, each ink value
 rounds to 8 bits for sampling. Sampling does not change the stored image. An RGB image's sRGB pixel is converted into
@@ -17152,18 +17158,50 @@ step paints without that `tint`.
 of each targeted gradient. Each object and text run keeps its other stops, placement, gradient kind and
 appearance rows. `stop` also accepts `swatch` with optional `tint` (%), `opacity`,
 `offset` (0 to 1), `midpoint` (0 to 1 of the interval to the next stop, clamped to 0.13 through 0.87),
-or `colorMode` (`rgb`, `cmyk`, `grayscale`, `websafe`). A mode converts each stop's own color, `cmyk` through the color settings as `edit.colors.toCMYK` does, and removes its
-color-swatch link. A color or swatch replaces that stop's color and link.
+`colorMode` (`rgb`, `cmyk`, `grayscale`, `websafe`) or `recolor` (`invert`, `complement`). A mode converts each stop's own color, `cmyk` through the color settings as `edit.colors.toCMYK` does, and removes its
+color-swatch link. `recolor` replaces each stop's own color with its inverse or its complement and removes the
+link too. A color or swatch replaces that stop's color and link.
 Changing `offset` can reorder stops and change their indices. The command returns object IDs.
 Callers should read the stops again before another indexed edit.
 The `opacity` field takes a fraction from `0` through `1` or a percentage above `1` through `100`.
 A value of `0.01` sets opacity to 1%, and `1` sets it to 100%.
-Replacing the color or swatch clears the stop's explicit process plates. Mode conversion also clears
-them if it changes the color or removes the swatch link. Other stop fields stay unchanged.
+Replacing the color or swatch clears the stop's explicit process plates, and so does `recolor`. Mode conversion also
+clears them if it changes the color or removes the swatch link. Other stop fields stay unchanged.
 The command clears the gradient's swatch link when a stop changes. This link is separate from
 the stop's color-swatch link.
+
+The `action` of `stop` sets what the edit does to each gradient. A field that the action does not use is an error.
+
+- `edit`, the default, changes the given fields of stop `index`.
+- `add` adds a stop at `offset`. It also takes `color` or `swatch` with `tint`, and `opacity`. For a color or an
+  opacity that is left out, each gradient uses the one that it shows at that place.
+- `copy` adds a copy of stop `index` at `offset`.
+- `remove` removes stop `index`. A gradient with two stops keeps both.
+- `swapColors` exchanges the colors, tints and color-swatch links of stops `index` and `with`. The two stops keep
+  their locations, opacities and midpoints.
+
+`add` and `copy` center the midpoint of the interval that the new stop splits.
+
+By default, `index` and `with` count the stops of each gradient separately. With `"matching": true` they count the
+stops of one gradient, which is never a freeform gradient on an object. `countIn`, given beside `stop`, names that
+gradient by its place, from 0, among the gradients that the edit changes, without solid paints and freeform gradients.
+A place past the last one names the first one. Without `countIn`, `ids`, `id`, `item` and `"target": "contents"`, it is
+the one that the bar of the Gradient tool or the Fill or Stroke proxy shows. In the other cases, and when no such
+gradient is shown, it is the first one that the edit changes. Each other gradient then edits the stop that goes with the
+counted one, and stays as it is when it has no such stop. At first, the stops with the same index go together. An edit
+with `matching` that moves, adds, copies or removes a stop can change the order of the stops in only some of the
+gradients. The stops that went together before such an edit still do afterward, and so do the stops that it adds. Undo
+and Redo restore these pairs, and files do not store them. When `stops` replaces all stops of a gradient, those with the
+same index go together again. The Color and Gradient panels, the stop popover, the Color Picker and the Gradient tool
+send `matching`:
+
+```json
+{"name":"run_command","arguments":{"command":"paint.editGradient","params":{"stop":{"action":"add","offset":0.4,"matching":true},"keepModel":true}}}
+```
+
 Solid paints and gradients without that stop are skipped. A midpoint without a following stop is skipped.
-`stop` cannot accompany other gradient edits, and `colorMode` cannot accompany `color`, `swatch` or `tint`.
+`stop` cannot accompany other gradient edits. `colorMode` cannot accompany `color`, `swatch` or `tint`, and `recolor`
+cannot accompany any of these four.
 The usual `stroke`, `item`, `aligned`, `id`, `ids`, `target` and `defaultsOnly` targeting applies.
 A stop edit that changes multiple objects creates one undo step. If a stop edit targets art and changes
 no paint, it leaves the drawing defaults and remembered paint unchanged. Use `defaultsOnly: true` or
@@ -17174,14 +17212,15 @@ freeform art. A freeform default recolors its points along the edited stops.
 Outside `stop`, `"skipFreeform": true` leaves out the art whose edited row holds a freeform gradient and
 the characters of type that hold one, and the edit changes the other targets as usual. The command still
 checks the params against the freeform gradients it leaves out, and returns only the objects it
-edits. The Gradient tool sends it with the stops of the vector gradient bar it shows when a stop is
-added, copied or deleted there, and sends it inside `stop` when a stop or a midpoint is moved, so
-neither recolors selected freeform points.
-With objects selected, a preview that gives a stop another `offset`, or that uses `reverse`, also edits the
-default for new art. Each such preview starts from the default the previews began with, as it does from the
-drawing, and canceling the interaction restores that default.
+edits. The Gradient tool sends it inside `stop` when a stop is added, copied, moved or deleted on the
+vector gradient bar it shows, or a midpoint is moved, so these edits do not recolor selected freeform points.
+With objects selected, a preview that uses `reverse`, or whose `stop` has an `offset`, a `recolor` or an `action`
+other than `edit`, also edits the default for new art. Each such preview starts from the default the previews began
+with, as it does from the drawing, and canceling the interaction restores that default.
 `paint.freeform.setPoint` also accepts `colorMode` with the same four values. It converts each targeted
 point's own color and preserves the other point fields. `colorMode` cannot accompany `color`.
+`recolor` (`invert`, `complement`) replaces each point's own color with its inverse or its complement.
+`recolor` cannot accompany `color` or `colorMode`.
 
 The mode-row commands `colorPanel.grayscaleSlider`, `colorPanel.rgbSliders`, `colorPanel.hsbSliders`,
 `colorPanel.cmykSliders` and `colorPanel.webColorSliders` accept `{"target": "gradientStop"}` to show
@@ -17194,9 +17233,8 @@ the open popover's selected stop or point in that mode. They edit nothing. `ui.c
 
 To convert the stops or points themselves, use the `colorMode` of `paint.editGradient`'s `stop` or of
 `paint.freeform.setPoint`.
-The popover closes and clears the selected stop if a Location edit moves stops to different indices or
-if the new index matches a stop in a ramp gradient that lacked the original stop. Pick a stop again to
-continue editing.
+A Location edit in the popover can move its stop past another stop in some of the selected gradients. The popover
+stays open and goes on editing the moved stop of each gradient. A gradient that had no such stop stays as it is.
 The same commands without that parameter show the active proxy's color in the Color panel.
 
 Applying a gradient swatch (`paint.setFill {swatch}`) records it as the gradient's `swatch` (the Swatches panel
