@@ -361,7 +361,7 @@ fn nukta(c: char) -> bool {
 }
 
 /// Viramas and the invisible stackers of Myanmar and Khmer.
-fn virama(c: char) -> bool {
+pub(crate) fn virama(c: char) -> bool {
     matches!(
         c,
         '\u{094D}'

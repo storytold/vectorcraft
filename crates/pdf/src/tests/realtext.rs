@@ -824,6 +824,42 @@ fn letters_of_a_font_that_is_not_installed_open_without_a_ligature_feature() {
     assert_eq!(featured(&back), [("office".to_string(), String::new())]);
 }
 
+/// Letters that the file draws one by one stay apart with a mark below them too, and a ligature that the file
+/// draws stays whole with its mark.
+#[test]
+fn letters_with_a_mark_below_them_open_as_the_file_draws_them() {
+    use super::actual_text::{custom_pdf, stream, to_unicode};
+    const SERIF: &str = "Source Serif 4";
+    type Case = (&'static str, &'static [(&'static str, &'static str)]);
+    let db = FontDb::global();
+    let face = db.face(SERIF, "Regular").unwrap();
+    let joined = vectorcraft_text::layout(db, &featured_type(SERIF, 0.0, &[("fi", "")]));
+    assert_eq!(joined.glyphs.len(), 1, "the font joins the letters");
+    // In the font of the file, "a" is the code of the ligature and "b" that of the mark.
+    let glyph = |code: char| match code {
+        'a' => joined.glyphs[0].gid,
+        'b' => face.glyph_for('\u{331}'),
+        _ => face.glyph_for(code),
+    };
+    let widths: Vec<String> = ('a'..='t').map(|code| (face.advance(glyph(code)) * 1000.0 / face.units_per_em()).to_string()).collect();
+    let font = format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /SourceSerif4-Regular /FirstChar 97 /LastChar 116 /Widths [{}] /ToUnicode 6 0 R >>",
+        widths.join(" ")
+    );
+    let map = to_unicode(&[("61", "00660069"), ("62", "0331"), ("66", "0066"), ("69", "0069"), ("74", "0074")]);
+    let map = [stream("", map.as_bytes())];
+    let cases: [Case; _] =
+        [("fibt", &[("fi\u{331}t", "-liga")]), ("abt", &[("fi\u{331}t", "")]), ("abtfib", &[("fi\u{331}", ""), ("tfi\u{331}", "-liga")])];
+    for (codes, want) in cases {
+        let back = import_as(&custom_pdf(&format!("({codes}) Tj"), font.as_bytes(), "", &map), TextAs::Text);
+        let found = featured(&back);
+        let found: Vec<(&str, &str)> = found.iter().map(|(text, features)| (text.as_str(), features.as_str())).collect();
+        assert_eq!(found, want, "{codes}");
+        let drawn: Vec<u32> = drawn_glyphs(&back).iter().map(|((_, gid), _)| *gid).collect();
+        assert_eq!(drawn, codes.chars().map(glyph).collect::<Vec<_>>(), "{codes}");
+    }
+}
+
 /// A discretionary ligature and the glyphs around it keep their positions when the ligature
 /// has its own tracking.
 #[test]

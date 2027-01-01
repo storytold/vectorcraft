@@ -4027,34 +4027,41 @@ impl LettersApart {
 
 /// The characters of each cluster of `laid` that shows several letters with fewer glyphs than the file
 /// draws them with. `chars` are the characters of the line, each with its byte offset, and the glyph that
-/// starts at each of them shows `glyphs` characters. A mark counts with its letter.
+/// starts at each of them shows `glyphs` characters. A mark counts with its letter, so only the glyphs of a
+/// cluster with a width of their own are counted. Clusters with a virama are left out: the features of their
+/// script join their letters, whether ligatures are on or off.
 fn joined_letters(chars: &[(usize, char)], glyphs: &[usize], laid: &TextLayout) -> Vec<std::ops::Range<usize>> {
     let at = |byte: usize| chars.partition_point(|(start, _)| *start < byte);
     let joined = |cluster: &[PositionedGlyph]| {
         let first = cluster.first()?;
         let letters = at(first.byte)..at(first.byte + first.len);
-        let drawn_by = chars.get(letters.clone())?.iter().zip(glyphs.get(letters.clone())?);
+        let text = chars.get(letters.clone())?;
+        if text.iter().any(|(_, c)| import_syllables::virama(*c)) {
+            return None;
+        }
+        let drawn_by = text.iter().zip(glyphs.get(letters.clone())?);
         let drawn = drawn_by.filter(|((_, c), shown)| **shown > 0 && !vectorcraft_text::is_mark(*c)).count();
-        (drawn > cluster.len()).then_some(letters)
+        let set = cluster.iter().filter(|glyph| glyph.width > 0.0).count().max(1);
+        (drawn > set).then_some(letters)
     };
     laid.glyphs.chunk_by(|a, b| a.byte == b.byte).filter_map(joined).collect()
 }
 
-/// Whether each character of a line is one of several letters that one glyph of the file shows, where the
-/// glyph that starts at each of `chars` shows `glyphs` characters. The glyph of an ActualText counts as one
-/// character's there, and the letters after it have none.
+/// Whether each character of a line is one of several letters that one glyph of the file shows, or a mark
+/// on one of them, where the glyph that starts at each of `chars` shows `glyphs` characters. The glyph of an
+/// ActualText counts as one character's there, and the letters after it have none.
 fn letters_in_ligatures(chars: &[(usize, char)], glyphs: &[usize]) -> Vec<bool> {
     let mut shared = vec![false; chars.len()];
-    // The character that the last glyph starts at.
+    // The character that the last glyph of a letter starts at.
     let mut start = None;
     for (i, (&(_, c), &shown)) in chars.iter().zip(glyphs).enumerate() {
-        if shown > 0 || c.is_whitespace() {
+        if vectorcraft_text::is_mark(c) {
+            // A mark is with its letter, also where it has a glyph of its own.
+            shared[i] = i > 0 && shared[i - 1];
+        } else if shown > 0 || c.is_whitespace() {
             start = (shown > 0).then_some(i);
-        } else if let Some(start) = start
-            && !vectorcraft_text::is_mark(c)
-        {
-            shared[start] = true;
-            shared[i] = true;
+        } else if let Some(start) = start {
+            shared[start..=i].fill(true);
         }
     }
     shared
@@ -4723,6 +4730,54 @@ mod tests {
         space_line(&mut line, &spacing);
         let runs: Vec<(&str, String)> = line.runs.iter().map(|run| (run.text.as_str(), run.style.features.join(" "))).collect();
         assert_eq!(runs, [("שלום עולם גדול ", String::new()), ("office", "-liga".into()), (" fit", String::new())]);
+    }
+
+    /// The layout of `text` in a font with ligatures, with the OpenType features `features`.
+    fn laid_out(text: &str, features: &str) -> TextLayout {
+        let features = features.split_whitespace().map(str::to_string).collect();
+        let style = CharStyle { font_family: "Source Serif 4".into(), features, ..CharStyle::default() };
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &TextObject::point(Point::ORIGIN, text, style))
+    }
+
+    /// A mark counts with its letter, whichever glyph of the file draws it: letters that the font joins are
+    /// found with a mark below them too, and the mark below a ligature of the file is in that ligature.
+    #[test]
+    fn a_mark_counts_with_its_letter_in_a_ligature() {
+        // The text, how many characters the glyph that starts at each character shows in the file, the features,
+        // the characters that the font joins, and those in a ligature of the file.
+        type Row = (&'static str, &'static [usize], &'static str, &'static str, &'static str);
+        let rows: [Row; _] = [
+            ("fit", &[1, 1, 1], "", "fi", ""),
+            ("fi\u{331}t", &[1, 1, 1, 1], "", "fi\u{331}", ""),
+            ("fi\u{331}t", &[1, 2, 0, 1], "", "fi\u{331}", ""),
+            ("fi\u{331}t", &[1, 1, 1, 1], "-liga", "", ""),
+            ("fi\u{331}t", &[2, 0, 1, 1], "", "", "fi\u{331}"),
+            ("fi\u{331}t", &[3, 0, 0, 1], "", "", "fi\u{331}"),
+            ("ti\u{331}", &[1, 1, 1], "", "", ""),
+        ];
+        for (text, glyphs, features, joined, in_ligature) in rows {
+            let chars: Vec<(usize, char)> = text.char_indices().collect();
+            let found = joined_letters(&chars, glyphs, &laid_out(text, features));
+            let found: String = found.into_iter().flat_map(|letters| chars[letters].iter().map(|(_, c)| *c)).collect();
+            let shared = letters_in_ligatures(&chars, glyphs);
+            let shared: String = chars.iter().zip(shared).filter(|(_, shared)| *shared).map(|((_, c), _)| *c).collect();
+            assert_eq!((found.as_str(), shared.as_str()), (joined, in_ligature), "{text:?} drawn as {glyphs:?} with {features:?}");
+        }
+    }
+
+    /// The font joins the letters around a virama with its ligatures off too, so they are not letters to set apart.
+    #[test]
+    fn letters_joined_by_a_virama_are_no_ligature() {
+        let mut laid = laid_out("fi", "");
+        assert_eq!(laid.glyphs.len(), 1, "one glyph for two letters");
+        // How many ligatures there are in `text` when that glyph shows all of it.
+        let mut joined = |text: &str, glyphs: &[usize]| {
+            laid.glyphs[0].len = text.len();
+            let chars: Vec<(usize, char)> = text.char_indices().collect();
+            joined_letters(&chars, glyphs, &laid).len()
+        };
+        assert_eq!(joined("कष", &[1, 1]), 1);
+        assert_eq!(joined("क\u{94d}ष", &[1, 1, 1]), 0);
     }
 
     /// A glyph of two bars that cross is outlined by the bars, by their merged outline and by that

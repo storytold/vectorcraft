@@ -81,7 +81,7 @@ fn open_mapped(content: &str, map: Option<&str>) -> ImportReport {
 }
 
 /// A `ToUnicode` map of one-byte codes with these `bfchar` entries.
-fn to_unicode(entries: &[(&str, &str)]) -> String {
+pub(super) fn to_unicode(entries: &[(&str, &str)]) -> String {
     let rows: String = entries.iter().map(|(code, text)| format!("<{code}> <{text}> ")).collect();
     let count = entries.len();
     format!(
