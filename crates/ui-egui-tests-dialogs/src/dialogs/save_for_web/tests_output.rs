@@ -87,6 +87,53 @@ fn a_refused_value_keeps_the_dialog_open() {
     assert_eq!((remembered(&app, "comments"), remembered(&app, "imagesFolder")), (json!(true), json!("ab")));
 }
 
+/// In a drawing whose working space is wider than sRGB, the swatch of the page's background shows the color that the page
+/// gets. OK keeps the text of a color that nobody edits. The page gets a picked color to the nearest of the 256 steps a
+/// channel that the setting's `#rrggbb` has.
+#[test]
+fn the_page_gets_the_background_color_that_its_swatch_shows() {
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    use vectorcraft_color::{Color, cms};
+
+    /// Opens Output Settings, presses the swatch, answers the color picker with `picked` or Cancel, and presses OK.
+    /// Returns the color that the picker opened with and the text that the setting then holds.
+    fn answer(app: &mut VectorcraftApp, window: &mut Window, picked: Option<&str>) -> (Value, String) {
+        window.press(app, "Output Settings…", Role::Button);
+        window.press(app, "Background", Role::Tab);
+        window.press(app, "Color:", Role::ColorWell);
+        let picker = open_dialogs(app).pop().expect("the swatch opens the color picker");
+        if let Some(hex) = picked {
+            answer_dialog(app, picker.id, &[("color", json!(hex))], true);
+        } else {
+            let ctx = app.ui_ctx().clone().unwrap();
+            assert!(host(app).with(|h| h.cancel_by_id(&ctx, picker.id)), "the picker takes Cancel");
+        }
+        settle(app);
+        confirm(app);
+        assert!(fields(app).is_none(), "OK closes Output Settings");
+        let kept = remembered(app, "backgroundColor");
+        (picker.fields.expect("the picker lists its values")["color"].clone(), kept.as_str().expect("the setting is text").to_owned())
+    }
+
+    if !crate::testing::in_own_process("dialogs::save_for_web::tests_output::the_page_gets_the_background_color_that_its_swatch_shows") {
+        return;
+    }
+    let dir = vectorcraft_testkit::TempDir::new("sfw-output-color");
+    let (mut app, _) = app(&dir, false);
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    app.run("webExport.settings", json!({"format": "png24", "outputSettings": {"backgroundColor": "#2a7b9d"}})).unwrap();
+    app.run("file.saveForWeb", json!({})).unwrap();
+    let mut window = Window::default();
+
+    let drawn = Color::from_hex("#2a7b9d").unwrap().to_hex();
+    assert_ne!(drawn, "#2a7b9d", "the stored numbers are not the numbers of the color on screen");
+    assert_eq!(answer(&mut app, &mut window, None), (json!(drawn), "#2a7b9d".to_owned()));
+    let (_, kept) = answer(&mut app, &mut window, Some("#336699"));
+    let [r, g, b, _] = Color::from_hex(&kept).expect("a color").to_rgba8(1.0);
+    let apart = r.abs_diff(0x33).max(g.abs_diff(0x66)).max(b.abs_diff(0x99));
+    assert!(apart <= 2, "{kept} shows as {r}, {g}, {b}");
+}
+
 /// The button, the Background tab and Browse…, clicked: the picked file fills the row.
 #[test]
 fn browse_fills_the_background_image() {

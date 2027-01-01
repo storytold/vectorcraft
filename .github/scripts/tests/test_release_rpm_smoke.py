@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -42,7 +43,7 @@ class SmokeLifecycleTests(unittest.TestCase):
         self.launch = self.start_patch(smoke.subprocess, "Popen", side_effect=launch)
         self.start_patch(smoke.subprocess, "check_output", return_value="vectorcraft-cli 0.25.0\n")
         self.connect = self.start_patch(smoke.socket, "create_connection", return_value=self.channel)
-        self.start_patch(smoke.time, "sleep")
+        self.clock = self.start_patch(smoke, "time", **{"monotonic.side_effect": time.monotonic})
 
     @staticmethod
     def inspection(request_id, titles, opening=()):
@@ -97,7 +98,7 @@ class SmokeLifecycleTests(unittest.TestCase):
 
     def test_startup_timeout_stops_child(self):
         self.connect.side_effect = OSError("not ready")
-        self.start_patch(smoke.time, "monotonic", side_effect=[0, 91])
+        self.clock.monotonic.side_effect = [0, 91]
         with self.assertRaisesRegex(RuntimeError, "did not become ready"):
             smoke.run_smoke(self.results)
         self.assert_cleaned_up()
@@ -129,7 +130,7 @@ class SmokeLifecycleTests(unittest.TestCase):
 
     def test_fixture_that_never_opens_is_a_failure(self):
         self.stream.readline.side_effect = [b'{"id":0,"ok":true}\n', self.inspection(1, ["Untitled-1"])]
-        self.start_patch(smoke.time, "monotonic", side_effect=[0, 0, 91])
+        self.clock.monotonic.side_effect = [0, 0, 91]
         with self.assertRaisesRegex(RuntimeError, "did not open the fixture"):
             smoke.run_smoke(self.results)
         self.assert_cleaned_up()

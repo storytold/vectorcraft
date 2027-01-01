@@ -121,16 +121,73 @@ fn ai_copy_warnings(s: &mut Session, mut p: Value) -> Vec<String> {
     r["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect()
 }
 
-/// A story threaded from artboard A to artboard B is type in the file of both and outlines in the
-/// file of each, which holds one of its frames: a warning says so once and names the artboards.
+/// The text of each area type object on `d`'s layers, and how far from the left edge of its frame it starts.
+fn area_type_on(d: &vectorcraft_doc::Document) -> Vec<(String, f64)> {
+    let mut out = vec![];
+    d.walk(|n| {
+        if let vectorcraft_doc::NodeKind::Text(t) = &n.kind
+            && let vectorcraft_doc::TextKind::Area { frame } = &t.kind
+        {
+            let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            let indent = lay.glyphs.first().map_or(0.0, |g| g.origin.x - frame.bounds().unwrap().x0);
+            out.push((t.plain_text(), indent.round()));
+        }
+    });
+    out
+}
+
+/// A story threaded from artboard A to two frames on artboard B is type in the file of each artboard, without a
+/// warning that the file of all of them doesn't have. The file holds the frames on its artboard with the text they
+/// show, starting where it starts in the document: the paragraph that goes on into a frame has no first-line
+/// indent there. The frames on B are threaded.
+#[test]
+fn artboard_files_hold_their_frames_of_a_story_as_type() {
+    let mut s = three_boards();
+    let story = "The quick brown fox jumps over the lazy dog. ".repeat(3);
+    let first = json!({"x": 10, "y": 50, "text": story, "size": 6, "area": {"width": 80, "height": 20}});
+    let mut last = s.execute("text.create", &first).unwrap()["id"].clone();
+    s.execute("text.setFormat", &json!({"ids": [last], "firstLineIndent": 20})).unwrap();
+    for rect in [[210, 45, 80, 20], [210, 70, 80, 25]] {
+        last = s.execute("text.thread.add", &json!({"from": last, "rect": rect})).unwrap()["id"].clone();
+    }
+    let all = area_type_on(&s.doc().unwrap().doc);
+    assert_eq!(all.iter().map(|(text, indent)| (text.is_empty(), *indent)).collect::<Vec<_>>(), [(false, 20.0), (false, 0.0), (false, 0.0)]);
+    let threads = |d: &vectorcraft_doc::Document| d.text_threads.iter().map(Vec::len).collect::<Vec<_>>();
+    let opened = |name: &str, file: &Value| {
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"name": name, "dataBase64": file["dataBase64"]})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        (area_type_on(d), threads(d))
+    };
+    let native = s.execute("file.saveCopy", &json!({"separateArtboards": true})).unwrap();
+    let ai = s.execute("file.saveCopy", &json!({"format": "ai", "separateArtboards": true})).unwrap();
+    assert_eq!(ai["warnings"], json!(ai_copy_warnings(&mut s, json!({}))));
+    for (i, frames, lengths) in [(1, &all[..1], vec![]), (2, &all[1..], vec![2])] {
+        assert_eq!(opened("Board.vectorcraft", &native["files"][i]), (frames.to_vec(), lengths.clone()), "file {i}");
+        assert_eq!(opened("Board.ai", &ai["files"][i]), (frames.to_vec(), lengths.clone()), "file {i}");
+        // The editing data for other apps holds a story in its first frame.
+        let data = vectorcraft_pdf::illustrator_data(&bytes_of(&ai["files"][i]["dataBase64"]), None).expect("editing data");
+        let (d, _) = vectorcraft_eps::ai_alone(&data).unwrap();
+        let held = area_type_on(&d);
+        assert_eq!((held.len(), threads(&d)), (frames.len(), lengths), "file {i}");
+        let text = |frames: &[(String, f64)]| frames.iter().map(|(text, _)| text.as_str()).collect::<String>();
+        assert_eq!((text(&held), held[0].1), (text(frames), frames[0].1), "file {i}");
+    }
+}
+
+/// Area type that wraps around an object between two artboards is type in the file of all the artboards and
+/// outlines in the files of the two, which don't hold that object: a warning says so once and names the artboards.
 #[test]
 fn a_loss_that_only_artboard_files_have_names_their_artboards() {
     let mut s = three_boards();
-    let story = "The quick brown fox jumps over the lazy dog.";
-    let first = json!({"x": 10, "y": 50, "text": story, "size": 8, "area": {"width": 80, "height": 20}});
-    let a = s.execute("text.create", &first).unwrap()["id"].as_u64().unwrap();
-    s.execute("text.thread.add", &json!({"from": a, "rect": [210, 50, 80, 40]})).unwrap();
+    for (x, width) in [(10, 140), (160, 130)] {
+        let text = "The quick brown fox jumps over the lazy dog.";
+        s.execute("text.create", &json!({"x": x, "y": 50, "text": text, "size": 8, "area": {"width": width, "height": 40}})).unwrap();
+    }
+    let between = s.execute("shape.rectangle", &json!({"x": 120, "y": 45, "width": 60, "height": 50})).unwrap()["id"].clone();
+    s.execute("object.textWrap.make", &json!({"ids": [between]})).unwrap();
     let whole = ai_copy_warnings(&mut s, json!({}));
+    assert!(!whole.iter().any(|w| w.contains("written as its outlines")), "{whole:?}");
     let mut added = |p: Value| {
         let mut warnings = ai_copy_warnings(&mut s, p);
         warnings.retain(|w| !whole.contains(w));

@@ -5,13 +5,12 @@
 //! the art without ids reads its roots ([`StoredArt::roots`]) and changes them
 //! ([`StoredArt::edit`]), as the font commands do for the type in it.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeKind};
 
-use crate::{Brush, BrushKind, DOC_KEY};
+use crate::{Brush, BrushKind, DOC_KEY, update_entry, update_entry_with_copy};
 
 /// A projection of the art in a document's stored brush library: the brushes whose art holds images
 /// or placed documents ([`StoredArt::read`]), or graphs too ([`StoredArt::read_with_graphs`]), those
@@ -32,6 +31,19 @@ struct Entry {
     brush: Brush,
     /// The brush's art ([`Brush::art`]), each root with the `owner` the Links panel names for it.
     art: Vec<(Arc<Node>, Value)>,
+    /// The brush's art with the ids that [`StoredArt::mount`] gave it, or `None` before.
+    numbered: Option<Vec<Arc<Node>>>,
+}
+
+impl Entry {
+    /// The brush with `art` in place of its own.
+    fn with_art(&self, art: Vec<Arc<Node>>) -> Brush {
+        let mut brush = self.brush.clone();
+        for (slot, art) in brush.art_mut().into_iter().zip(art) {
+            *slot = Arc::unwrap_or_clone(art);
+        }
+        brush
+    }
 }
 
 /// What names each root of [`Brush::art`] among the brush's art: a pattern brush's tile, in the
@@ -82,56 +94,6 @@ fn writes_type(stored: &Value) -> bool {
         Value::Object(fields) => fields.get("type").and_then(Value::as_str) == Some("text") || fields.values().any(writes_type),
         Value::Array(items) => items.iter().any(writes_type),
         _ => false,
-    }
-}
-
-/// `new` (a definition as written after an edit) with the parts of `raw` (its stored entry) that
-/// `base` (the definition as read from `raw` and written before the edit) does not hold. An object
-/// keeps the fields of `raw` that `base` leaves out, and drops the fields that `base` holds and
-/// `new` leaves out. An array takes the length of `new`, each element merged with the one it was in
-/// `raw`: the one with its `id`, as elements before it may have gone, else the one at the same index.
-/// An element whose `id` is new to the array has none. An object's automatic layer name under its
-/// earlier key is dropped when `base` holds it: a definition with both keys can't be read.
-pub fn merge_stored(raw: Value, base: &Value, new: Value) -> Value {
-    match (raw, new) {
-        (Value::Object(mut raw), Value::Object(new)) => {
-            if base.get("auto_layer_name").is_some() {
-                raw.remove("eps_page_layer");
-            }
-            let mut out = serde_json::Map::new();
-            for (k, v) in new {
-                let v = match raw.remove(&k) {
-                    Some(r) => merge_stored(r, base.get(k.as_str()).unwrap_or(&Value::Null), v),
-                    None => v,
-                };
-                out.insert(k, v);
-            }
-            out.extend(raw.into_iter().filter(|(k, _)| base.get(k.as_str()).is_none()));
-            Value::Object(out)
-        }
-        (Value::Array(mut raw), Value::Array(new)) => {
-            let id = |v: &Value| v.get("id").and_then(Value::as_u64);
-            // Where each id is in `base`, which holds the elements of `raw` in their order; `None` for
-            // an id that several have.
-            let mut places: HashMap<u64, Option<usize>> = HashMap::new();
-            for (i, v) in base.as_array().into_iter().flatten().enumerate() {
-                if let Some(id) = id(v) {
-                    places.entry(id).and_modify(|place| *place = None).or_insert(Some(i));
-                }
-            }
-            let merged = new.into_iter().enumerate().map(|(i, v)| {
-                let place = match id(&v).filter(|_| !places.is_empty()) {
-                    Some(id) => places.get(&id).map(|place| place.unwrap_or(i)),
-                    None => Some(i),
-                };
-                match place.and_then(|i| Some((i, raw.get_mut(i)?))) {
-                    Some((i, r)) => merge_stored(r.take(), base.get(i).unwrap_or(&Value::Null), v),
-                    None => v,
-                }
-            });
-            Value::Array(merged.collect())
-        }
-        (_, new) => new,
     }
 }
 
@@ -195,7 +157,7 @@ impl StoredArt {
                 })
                 .collect();
             if !art.is_empty() {
-                entries.push(Entry { slot, raw: raw.clone(), brush, art });
+                entries.push(Entry { slot, raw: raw.clone(), brush, art, numbered: None });
             }
         }
         Self { entries, read_entries: list.len() }
@@ -203,16 +165,15 @@ impl StoredArt {
 
     /// Gives the objects of the stored brushes' art that holds images or placed documents ids of
     /// their own in `doc`'s library, as [`Self::mount`] gives them, and writes the brushes whose
-    /// ids changed back. Their entries keep the fields that a brush does not read. Does nothing while
-    /// art is set on `doc` ([`Document::mounted_art`]).
+    /// ids changed back. Does nothing while art is set on `doc` ([`Document::mounted_art`]).
     pub fn persist_ids(doc: &mut Document) {
         if !doc.mounted_art.is_empty() {
             return;
         }
-        let art = Self::read(doc);
+        let mut art = Self::read(doc);
         if !art.is_empty() {
             art.mount(doc);
-            art.write_entries(doc, true);
+            art.write_entries(doc);
         }
     }
 
@@ -234,7 +195,7 @@ impl StoredArt {
 
     /// Calls `f` with each of the [`Self::roots`] to change, and writes the brushes whose art it changed into
     /// the library of `doc`, the document the art was read from: each into its entry, found as
-    /// [`Self::write_back`] finds it. The fields of that entry that a brush does not read stay, and so do the
+    /// [`Self::write_back`] finds it. The fields of that entry that the brush doesn't have stay, and so do the
     /// other entries, those that don't read as a brush included. An error of `f` leaves the library as it is.
     pub fn edit<E>(self, doc: &mut Document, mut f: impl FnMut(&str, usize, &mut Arc<Node>) -> Result<(), E>) -> Result<(), E> {
         let mut edited = vec![];
@@ -243,16 +204,20 @@ impl StoredArt {
             f(name, tile, &mut art)?;
             edited.push(art);
         }
-        self.write(doc, edited, false);
+        self.write(doc, edited);
         Ok(())
     }
 
     /// Sets the art on `doc` as [`Document::mounted_art`], each object with an id of its own
     /// ([`Document::number_mounted_art`]: an id another stored object has, or none, is replaced, and
     /// the id counter stands above them all).
-    pub fn mount(&self, doc: &mut Document) {
-        doc.mounted_art = self.entries.iter().flat_map(|e| e.art.iter().cloned()).collect();
+    pub fn mount(&mut self, doc: &mut Document) {
+        self.mount_as_stored(doc);
         doc.number_mounted_art();
+        let mut numbered = doc.mounted_art.iter().map(|(n, _)| Arc::clone(n));
+        for e in &mut self.entries {
+            e.numbered = Some(numbered.by_ref().take(e.art.len()).collect());
+        }
     }
 
     /// Sets the art on `doc` as [`Document::mounted_art`] with the ids it is stored with, the id
@@ -267,53 +232,43 @@ impl StoredArt {
     /// read or reads as the brush as it was apart from its name, else the first entry that reads as
     /// the brush as it was, else the first that does apart from its name. An entry found apart from
     /// its name keeps that name (the library was written again meanwhile, as placing a document's
-    /// brushes into it does, numbering a repeated name). An entry keeps the fields that a brush does
-    /// not read ([`merge_stored`]), those of an object in a group with the object's id, so an object
-    /// keeps them when it had an id of its own before it was mounted ([`Self::persist_ids`]). The other
-    /// entries are left as they are. Then the art of brushes added meanwhile gets ids of its own.
+    /// brushes into it does, numbering a repeated name). A changed entry keeps the fields that the
+    /// brush doesn't have ([`update_entry`]), and the other entries are left as they are. Then the
+    /// art of brushes added meanwhile gets ids of its own ([`Self::persist_ids`]).
     pub fn write_back(self, doc: &mut Document) {
         let read_entries = self.read_entries;
-        self.write_entries(doc, false);
+        self.write_entries(doc);
         if doc.unknown.get(DOC_KEY).and_then(Value::as_array).map(Vec::len) != Some(read_entries) {
             Self::persist_ids(doc);
         }
     }
 
-    /// [`Self::write_back`] without giving ids to the art of brushes added meanwhile. `only_ids` is as in
-    /// [`Self::write`].
-    fn write_entries(self, doc: &mut Document, only_ids: bool) {
+    /// [`Self::write_back`] without giving ids to the art of brushes added meanwhile.
+    fn write_entries(self, doc: &mut Document) {
         let mounted = std::mem::take(&mut doc.mounted_art).into_iter().map(|(n, _)| n).collect();
-        self.write(doc, mounted, only_ids);
+        self.write(doc, mounted);
     }
 
-    /// Merges `art`, the [`Self::roots`] in their order as they are now, into the library of `doc`, as
+    /// Writes `art`, the [`Self::roots`] in their order as they are now, into the library of `doc`, as
     /// [`Self::write_back`] says. A brush that is stored the same as before keeps its entry: the measured
-    /// bounds of type are not stored. With `only_ids`, nothing but the ids of the objects has changed, and
-    /// every object keeps the unread fields of the one at its place.
-    fn write(self, doc: &mut Document, art: Vec<Arc<Node>>, only_ids: bool) {
+    /// bounds of type are not stored.
+    fn write(self, doc: &mut Document, art: Vec<Arc<Node>>) {
         let mut art = art.into_iter();
         let mut changed = vec![];
-        for e in self.entries {
+        for mut e in self.entries {
             let now: Vec<Arc<Node>> = art.by_ref().take(e.art.len()).collect();
             if now.len() != e.art.len() || now.iter().zip(&e.art).all(|(a, (b, _))| Arc::ptr_eq(a, b)) {
                 continue;
             }
-            let mut brush = e.brush.clone();
-            for (slot, art) in brush.art_mut().into_iter().zip(now) {
-                *slot = Arc::unwrap_or_clone(art);
-            }
-            if let (Ok(base), Ok(new)) = (serde_json::to_value(&e.brush), serde_json::to_value(&brush))
-                && base != new
-            {
-                let base = if only_ids { new.clone() } else { base };
-                changed.push((e.slot, e.raw, e.brush, (base, new)));
-            }
+            let numbered = e.numbered.take().map_or_else(|| e.brush.clone(), |art| e.with_art(art));
+            let brush = e.with_art(now);
+            changed.push((e, numbered, brush));
         }
         if changed.is_empty() {
             return;
         }
         let Some(list) = doc.unknown.get_mut(DOC_KEY).and_then(Value::as_array_mut) else { return };
-        for (slot, raw, was, (base, mut new)) in changed {
+        for (Entry { slot, raw, brush: was, .. }, numbered, brush) in changed {
             // The entry's name when it reads as `was` apart from its name.
             let name_of = |entry: &Value| {
                 Brush::from_json(entry.clone()).ok().and_then(|mut b| {
@@ -326,10 +281,9 @@ impl StoredArt {
                 _ => list.iter().position(|e| name_of(e).as_ref() == Some(&was.name)).or_else(|| list.iter().position(|e| name_of(e).is_some())),
             };
             let Some(entry) = at.and_then(|i| list.get_mut(i)) else { continue };
-            if let Some(name) = name_of(entry) {
-                new["name"] = name.into();
-            }
-            *entry = merge_stored(entry.take(), &base, new);
+            // First the new ids alone, by which the objects in the entry are found again.
+            update_entry_with_copy(entry, &was, &numbered);
+            update_entry(entry, &numbered, &brush);
         }
     }
 }

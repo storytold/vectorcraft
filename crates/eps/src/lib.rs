@@ -59,8 +59,8 @@ pub use ai_editing::{
     private_data as ai_private_data,
 };
 pub use legacy_ai::{
-    HIDDEN, HiddenObjects, LIVE as LEGACY_AI_LIVE, LegacyAiOptions, LegacyAiOutput, can_copy_legacy_paths, export_legacy_ai, keep_hidden_members,
-    writes_image_mask,
+    HIDDEN, HiddenObjects, LIVE as LEGACY_AI_LIVE, LegacyAiOptions, LegacyAiOutput, can_copy_legacy_paths, export_legacy_ai, keep_hidden_in,
+    keep_hidden_members, writes_image_mask,
 };
 pub use ppd::{MAX_PPD_BYTES, Ppd, PpdPageSize, parse_ppd};
 pub use print::{DataFormat, DeviceInk, PrintFonts, PrintJob, PrintPage, print, print_preparing};
@@ -70,10 +70,10 @@ pub use vectorcraft_eps_read::{
     AiLayers, DOS_HEADER, DOS_MAGIC, EpsFile, Imported, LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding,
     PLACED_COPIES_LEFT_OUT, POSTSCRIPT_ERRORS, PageFonts, Raster, ReadError, STYLES_UNREAD, Sections, UNKNOWN_OPERATORS, UNKNOWN_PART, UNREAD_KINDS,
     ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
-    ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_named_artboard, ai_opened_artboard, ai_opened_artboard_decoded, dcs,
-    decode_ai_private, family_style, has_editable_eps_data, has_native, holds_sized_type, import_ai, import_file, import_names, import_trusting,
-    import_with, is_eps, is_graphic_style_tile_loss, is_loss, is_page_picture, layered_ai, layered_ai_from, layered_ai_with_mismatch,
-    metafile_preview, native, page, page_picture_key, page_widths_note, put_back_on_layers, recover_ai_page_sizes, sections, thumbnail,
+    ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_named_artboard, ai_opened_artboard, ai_opened_artboard_decoded,
+    ai_pdf_part_again, dcs, decode_ai_private, family_style, has_editable_eps_data, has_native, holds_sized_type, import_ai, import_file,
+    import_names, import_trusting, import_with, is_eps, is_graphic_style_tile_loss, is_loss, is_page_picture, layered_ai, layered_ai_from,
+    layered_ai_with_mismatch, metafile_preview, native, page, page_picture_key, page_widths_note, recover_ai_page_sizes, sections, thumbnail,
 };
 #[cfg(any(test, feature = "work-count"))]
 pub use vectorcraft_eps_read::{ai_decodes, blend_work, included_eps_reads, with_ai_decode_limits};

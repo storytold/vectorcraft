@@ -2875,6 +2875,26 @@ fn an_edit_that_keeps_the_selection_still_restores_it() {
     assert_eq!(app.session.doc().unwrap().selection.objects, vec![mine], "the user's selection comes back");
 }
 
+/// Selected type that was laid out again in new fonts is as the user left it. Anchors selected in an object that changed with
+/// it are not restored.
+#[test]
+fn type_laid_out_again_is_selected_again() {
+    for anchors in [false, true] {
+        let mut app = app(false);
+        let (mine, other) = two_rectangles(&mut app);
+        let text = crate::testing::add_stand_in_type(&mut app, 20.0, 200.0);
+        app.run("select.set", json!({"ids": [mine.0, text.0]})).unwrap();
+        let mut back = swapped_out(&mut app, other);
+        if anchors {
+            back.user.anchors.insert(text, [(0, 0)].into());
+        }
+        crate::testing::lay_type_out_again(&mut app);
+        reselect(&mut app, &back);
+        let expected = if anchors { vec![other] } else { vec![mine, text] };
+        assert_eq!(app.session.doc().unwrap().selection.objects, expected, "anchors selected: {anchors}");
+    }
+}
+
 #[test]
 fn a_restored_selection_leaves_out_guides_locked_since() {
     let mut app = app(false);
