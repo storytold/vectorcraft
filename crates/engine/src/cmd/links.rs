@@ -9709,19 +9709,20 @@ mod tests {
     #[test]
     fn the_previews_of_a_linked_image_are_made_in_the_settings_they_are_kept_for() {
         // A document without a CMYK profile shows inks through the working one.
-        let d = Document::new(300.0, 300.0);
-        let working = |cmyk: &str| Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap());
-        let in_use = || super::super::colormgmt::doc_cms(&d);
+        let mut d = Document::new(300.0, 300.0);
         // Each call reads another copy of the file, so no preview that is kept answers for it.
-        let made = |through: &Arc<cms::Cms>| previews_in_settings(&d, through, &inks_tiff().1).map(|blob| blob.proxy.expect("a preview"));
-        let (through, previews) = cms::with_active(working(cms::GENERIC_CMYK), || {
-            let through = in_use();
-            let previews = made(&through);
-            (through, previews)
-        });
-        let (again, others) = cms::with_active(working(cms::FOGRA51_CMYK), || (made(&through), made(&in_use())));
-        assert_eq!(again, previews, "the same settings show the inks in the same colors");
-        assert_ne!(others, previews, "the settings in use show them in other colors");
+        let made = |d: &Document, cmyk: &str| {
+            let settings = cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() };
+            let through = Arc::new(cms::Cms::new(&settings).unwrap());
+            previews_in_settings(d, &through, &inks_tiff().1).map(|blob| blob.proxy.expect("a preview"))
+        };
+        let [coated, own] = made(&d, cms::FOGRA51_CMYK);
+        let [device, same_own] = made(&d, cms::DEVICE_CMYK);
+        assert!(coated != device, "the two working profiles show the ink in different colors");
+        assert!(own == same_own, "the working profile does not change what the file's own profile shows");
+        d.color_profiles.cmyk = Some(cms::FOGRA51_CMYK.into());
+        let assigned = previews_through_both(&d, &inks_tiff().1).map(|blob| blob.proxy.expect("a preview"));
+        assert!(assigned == [coated, own], "a document with the profile shows the ink in the same colors");
     }
 
     /// A CMYK image linked through the document's profile and through its own gets its two previews
