@@ -371,6 +371,10 @@ fn what_paints_nothing_is_not_the_first_art_under_the_functions() {
         (format!("gsave {half} clip newpath 30 30 20 20 rectfill grestore"), SAMPLES),
         (format!("gsave 0 0 20 20 rectclip {half} fill grestore"), INVERTED),
         (format!("gsave 30 30 20 20 rectclip {half} fill grestore"), SAMPLES),
+        // A fill closes what is drawn after a `closepath`: only the closing side crosses the clip.
+        ("gsave 20 10 20 20 rectclip 0 0 moveto closepath 0 60 lineto 60 60 lineto fill grestore".into(), SAMPLES),
+        ("gsave 20 10 20 20 rectclip 0 0 moveto closepath 0 60 lineto 60 60 lineto closepath fill grestore".into(), SAMPLES),
+        ("gsave 30 0 20 20 rectclip 0 0 moveto closepath 0 60 lineto 60 60 lineto fill grestore".into(), INVERTED),
         ("gsave 0 30 20 20 rectclip 0 0 moveto 60 60 lineto stroke grestore".into(), INVERTED),
         ("gsave 30 30 20 20 rectclip 0 0 moveto 60 60 lineto stroke grestore".into(), SAMPLES),
         (format!("gsave {in_corner} {diamond} {} grestore 0 0 5 5 rectfill", gray_image(DATA)), SAMPLES),
