@@ -178,6 +178,12 @@ fn paint_bytes(path: &FhPath) -> u64 {
     PAINT_BYTES * (dashes + stops) as u64
 }
 
+/// Whether the link to a file at `path` keeps that path: a local one that can name a file on a current
+/// system. A classic Mac OS path gives way to the file name.
+fn keeps_path(path: &str) -> bool {
+    craft_docpath::is_local(path) && vectorcraft_doc::links::path_separators(path) != [':']
+}
+
 /// About the memory that the document takes for `item`, without the objects in it.
 fn node_bytes(item: &Item) -> u64 {
     let (path, objects) = match item {
@@ -190,7 +196,10 @@ fn node_bytes(item: &Item) -> u64 {
             return NODE_BYTES + runs + SEGMENT_BYTES * segments;
         }
         Item::Image(fh::Image { file: fh::ImageFile::Linked(file), .. }) => {
-            return NODE_BYTES + file.name.len() as u64 + file.path.as_ref().map_or(0, String::len) as u64;
+            // A link keeps its path, and with it the path from the drawing's folder or else the file name.
+            let path = file.path.as_deref().filter(|path| keeps_path(path)).unwrap_or(&file.name);
+            let relative = relative_stored_path(path).map_or(file.name.len(), |relative| relative.len());
+            return NODE_BYTES + (path.len() + relative) as u64;
         }
         _ => return NODE_BYTES,
     };
@@ -445,10 +454,8 @@ impl Builder {
                 self.placeholder.insert((Arc::new(bytes), hash)).clone()
             }
         };
-        // Keep only local paths that can name a file on a current system. Classic Mac OS paths fall back to the file name.
-        let kept = |path: &str| craft_docpath::is_local(path) && vectorcraft_doc::links::path_separators(path) != [':'];
         let (path, key) = match file.path.as_deref() {
-            Some(path) if !kept(path) => (file.name.as_str(), dropped_path_key(&hash, path)),
+            Some(path) if !keeps_path(path) => (file.name.as_str(), dropped_path_key(&hash, path)),
             // Placing the drawing replaces such a path on another system.
             Some(path) if on_windows_drive(path) && !cfg!(windows) => (path, dropped_path_key(&hash, path)),
             path => {
@@ -1379,6 +1386,20 @@ mod tests {
             let NodeKind::Image(image) = &node.kind else { panic!("{:?}", node.kind) };
             let link = image.link.as_ref().unwrap();
             assert_eq!((link.path.as_str(), link.relative.as_deref()), (path, Some("images/logo.tif")));
+        }
+    }
+
+    #[test]
+    fn a_linked_image_is_charged_for_both_of_its_stored_paths() {
+        let paths = [None, Some("/art/logo.tif"), Some(r"C:\art\logo.tif"), Some("images/logo.tif"), Some(r"images\logo.tif")];
+        let not_kept = [Some("Disk:art:logo.tif"), Some("https:art/logo.tif")];
+        for path in paths.into_iter().chain(not_kept) {
+            let image = linked("logo.tif", path);
+            let node = Builder::new(Document::new(100.0, 80.0)).image(&image).unwrap();
+            let NodeKind::Image(object) = &node.kind else { panic!("{:?}", node.kind) };
+            let link = object.link.as_ref().unwrap();
+            let stored = link.path.len() + link.relative.as_ref().unwrap().len();
+            assert_eq!(node_bytes(&Item::Image(image)), NODE_BYTES + stored as u64, "{path:?}");
         }
     }
 

@@ -306,7 +306,7 @@ fn loaded_art(
     {
         let links = super::super::links::resolve(&mut l.doc, base, false, false);
         l.clear_resolved_link_warnings();
-        links.anchor_missing(&mut l.doc, base);
+        super::super::links::anchor_missing_relative(&mut l.doc, base);
         l.warnings.extend(links.warnings);
     }
     vectorcraft_doc::cancel::check()?;

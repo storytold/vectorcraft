@@ -1699,6 +1699,7 @@ pub(super) fn output_linked_images_with_cache<'a>(
         _ => None,
     };
     decoded.key_hashes.clear();
+    decoded.key_places.clear();
     // The art of the stored brushes draws its images too.
     with_brush_art(d).visit_stored_where(
         |n, mask, symbol_root| art.includes(n, mask, symbol_root),
@@ -1709,6 +1710,7 @@ pub(super) fn output_linked_images_with_cache<'a>(
                 let key = (im.key.clone(), link.pixels.clone());
                 keys.insert(key.clone());
                 included.insert(n.id);
+                decoded.key_places.entry(key.clone()).or_default().insert(link_place(link));
                 let hash = link.hash.clone();
                 let recorded = decoded.key_hashes.entry(key).or_insert_with(|| hash.clone());
                 if *recorded != hash {
@@ -1740,7 +1742,6 @@ pub(super) fn output_linked_images_with_cache<'a>(
             }
             let links = tried.entry(key.clone()).or_default();
             let preview = d.images.get(&g.key).map(|b| &b.bytes);
-            let one_place = g.other_relatives.is_empty();
             // A link without a relative path is looked for only at places the others are looked for at too.
             let relatives = std::iter::once(g.link.relative.clone()).chain(g.other_relatives.into_iter().filter(Option::is_some));
             let mut seen = BTreeSet::new();
@@ -1755,7 +1756,7 @@ pub(super) fn output_linked_images_with_cache<'a>(
                     };
                     links.insert((g.link.path.clone(), relative.clone())).then(|| (LinkInfo { relative, ..g.link.clone() }, check))
                 })
-                .find_map(|(link, check)| output_image(&g.key, &link, (base, search), preview, (check, one_place), (&mut seen, decoded)));
+                .find_map(|(link, check)| output_image(&g.key, &link, (base, search), preview, check, (&mut seen, decoded)));
             if let Some(image) = image {
                 keys.remove(&key);
                 recovered.insert(key, image);
@@ -2045,7 +2046,8 @@ fn use_raster_sources(
             return (out, ClipTo::Keep);
         };
         let different_path = link.path != source.link.path || link.relative != source.link.relative;
-        let own_source = (!keeps_href && !resolve && different_path)
+        // All links of an image that was never read lead to the file that gave its pixels.
+        let own_source = (!keeps_href && !resolve && different_path && !source.unread)
             .then(|| {
                 let identity = (key.clone(), link.path.clone(), link.relative.clone(), link.hash.clone(), link.plate_names.clone());
                 readable
@@ -2056,7 +2058,7 @@ fn use_raster_sources(
                             link,
                             (base, OutputSearch::Primary),
                             preview,
-                            (OutputImageCheck::VerifyOriginal, true),
+                            OutputImageCheck::VerifyOriginal,
                             (&mut BTreeSet::new(), decoded),
                         )
                         .map(|original| original.link)
@@ -2067,11 +2069,6 @@ fn use_raster_sources(
         if let Some(own) = own_source {
             link.path.clone_from(&own.path);
             link.relative.clone_from(&own.relative);
-            // A link whose file was never read takes the details of the read that gave its pixels.
-            if source.unread && own.path == source.link.path {
-                link.hash.clone_from(&source.link.hash);
-                (link.size, link.modified) = (source.link.size, source.link.modified);
-            }
         } else if !keeps_href && (source.unread || different_path) {
             link.path.clone_from(&source.link.path);
             link.relative.clone_from(&source.link.relative);
@@ -2156,36 +2153,39 @@ fn readable_svg_href(link: &LinkInfo, base: LinkBase<'_>, reads: &mut OutputImag
     })
 }
 
-/// Read a linked raster for output. The file at the path of `link` is its original. For a link whose
-/// file has never been read, so is the one at its relative path when its path is not absolute on this
-/// system and all links that draw `key` have that relative path (`one_place`). Otherwise the file at its
-/// relative path is an alternate. An alternate file must draw the exact image the shared key
-/// represents, including any renamed spot plates, or have the bytes that every link drawing the key
-/// records.
+/// Whether the paths `a` and `b` name one file in one folder: names that differ in case can. In another
+/// folder, a file under a second name can have other plate files beside it.
+fn same_place(a: &str, b: &str) -> bool {
+    fn folder(path: &str) -> Option<&str> {
+        Path::new(path).parent()?.to_str()
+    }
+    a == b || (fileio::same_file(a, b) && folder(a).zip(folder(b)).is_some_and(|(a, b)| fileio::same_file(a, b)))
+}
+
+/// Read a linked raster for output. The file at the path of `link` is its original. When its file has
+/// never been read, the original is the file that all links drawing `key` lead to
+/// ([`OutputImageCache::all_lead_to`]). Any other file is an alternate: it must draw the exact image the
+/// shared key represents, including any renamed spot plates, or have the bytes that every link drawing
+/// the key records.
 fn output_image(
     key: &str,
     link: &LinkInfo,
     (base, search): (LinkBase, OutputSearch),
     proxy: Option<&Arc<Vec<u8>>>,
-    (check, one_place): (OutputImageCheck, bool),
+    check: OutputImageCheck,
     (seen, decoded): (&mut BTreeSet<String>, &mut OutputImageCache),
 ) -> Option<RecoveredImage> {
     let primary = follow_from(&link.path, base.doc, base.doc, fileio::document_path);
     let own = search != OutputSearch::Copies && check != OutputImageCheck::Alternate;
-    let trust_relative = own && one_place && Path::new(&link.path).is_relative();
-    let check_at = |path: &str| {
-        if own && primary.as_deref() == Some(path) {
-            check
-        } else if trust_relative && stored_places(link, base).any(|place| place == path) {
-            OutputImageCheck::VerifyOriginal
-        } else {
-            OutputImageCheck::Alternate
-        }
-    };
     let places = search.places(link, base).filter(|path| seen.insert(path.clone())).inspect(|path| watch_output_file(path));
     places.filter_map(found_at).find_map(|mut file| {
         file.relative = Some(base.relative.and_then(|from| relative_to_document(&file.path, from)));
-        let check = check_at(&file.path);
+        let original = if own && proxy.is_some_and(|preview| is_unread_key(key, link, preview)) {
+            decoded.all_lead_to(key, &link.pixels, base, &file.path)
+        } else {
+            own && primary.as_deref() == Some(file.path.as_str())
+        };
+        let check = if original { check } else { OutputImageCheck::Alternate };
         read_output_image(key, link, file, proxy, check, decoded)
     })
 }
@@ -2213,6 +2213,8 @@ pub(super) struct OutputImageCache {
     /// While an image is looked for, the hash shared by links with the same key and color rule; `None` when they record different ones or none. A file that doesn't reproduce the
     /// key stands for all of them only with that hash.
     key_hashes: BTreeMap<OutputImageKey, Option<String>>,
+    /// While an image is looked for, the stored paths of the links with the same key and color rule.
+    key_places: BTreeMap<OutputImageKey, BTreeSet<LinkPlace>>,
 }
 
 impl OutputImageCache {
@@ -2225,6 +2227,7 @@ impl OutputImageCache {
             svg_dcs_sources: BTreeMap::new(),
             svg_plate_checks: BTreeMap::new(),
             key_hashes: BTreeMap::new(),
+            key_places: BTreeMap::new(),
         }
     }
 
@@ -2242,6 +2245,23 @@ impl OutputImageCache {
             svg_plate_checks: std::mem::take(&mut self.svg_plate_checks),
             ..Self::new()
         };
+    }
+
+    /// Whether all links with this key and color rule lead to the file at `path`. A link leads to the first
+    /// file that can be read at the places that its path names or, when that is not absolute on this system,
+    /// its relative path.
+    fn all_lead_to(&mut self, key: &str, pixels: &LinkedPixels, base: LinkBase, path: &str) -> bool {
+        let Some(links) = self.key_places.get(&(key.to_owned(), pixels.clone())).cloned() else { return false };
+        links.into_iter().all(|(stored, relative)| {
+            let relative = relative.filter(|_| Path::new(&stored).is_relative());
+            let link = LinkInfo { relative, ..LinkInfo::new(stored) };
+            let mut files = stored_places(&link, base).inspect(|place| watch_output_file(place)).filter_map(found_at);
+            let first = files.find_map(|mut file| {
+                let there = same_place(&file.path, path);
+                (there || self.cached(&mut file).is_some()).then_some(there)
+            });
+            first == Some(true)
+        })
     }
 
     fn verify_svg_plates(&mut self, key: &str, link: &LinkInfo, path: &str, preview: Option<&Arc<Vec<u8>>>) -> bool {
@@ -4562,13 +4582,6 @@ impl Resolved {
         self.warn(notes);
     }
 
-    /// Anchors relative links in `d` when link resolution reports a missing or unreadable file.
-    pub(crate) fn anchor_missing(&self, d: &mut Document, base: LinkBase) {
-        if !self.missing.is_empty() {
-            anchor_missing_relative(d, base);
-        }
-    }
-
     /// Adds `rows`, those of one file, to the list that `listing` names.
     fn list(&mut self, listing: Listing, rows: Vec<Value>) {
         match listing {
@@ -5603,29 +5616,30 @@ fn set_found_paths(d: &mut Document, base: LinkBase) {
 /// Sets each non-absolute link in `d` to the location of its file or to the place its paths name
 /// from `base`. A followable rooted path takes precedence over the stored relative path when the
 /// file is absent. Unread previews receive keys for their new paths. A link loses its relative path
-/// when it gets a new path or its absolute path names the same place as its relative path.
+/// when it gets a new path, when there is a file at its absolute path, or when its absolute path names
+/// the same place as its relative path.
 pub(crate) fn anchor_missing_relative(d: &mut Document, base: LinkBase) {
     if base.doc.is_none() {
         return;
     }
     let follow = |path: &str| follow_from(path, base.relative, base.doc, fileio::document_path);
-    let relative_place = |l: &LinkInfo| l.relative.as_deref().and_then(follow);
+    let anchor = |l: &LinkInfo| {
+        if Path::new(&l.path).is_relative() {
+            return located_path(l, base).or_else(|| missing_anchor(l, base));
+        }
+        let relative = l.relative.as_deref()?;
+        let there = || follow(&l.path).is_some_and(|path| file_stamp(&path).is_some());
+        (follow(relative).as_deref() == Some(l.path.as_str()) || there()).then(|| l.path.clone())
+    };
     editing_brush_art(d, |d| {
         let mut anchored = BTreeMap::new();
         let mut look = |l: &LinkInfo| {
-            if Path::new(&l.path).is_relative() {
-                let place = link_place(l);
-                if !anchored.contains_key(&place)
-                    && let Some(path) = located_path(l, base).or_else(|| missing_anchor(l, base))
-                {
-                    anchored.insert(place, (path, None));
-                }
-            }
+            anchored.entry(link_place(l)).or_insert_with(|| anchor(l));
         };
         d.visit_images(|_, im| im.link.iter().for_each(&mut look));
         d.visit_placed(|_, p| look(&p.link));
-        set_link_paths(d, &anchored);
-        d.update_links_where(|l| relative_place(l).as_deref() == Some(l.path.as_str()), |l| l.relative = None);
+        let wanted: BTreeMap<_, _> = anchored.into_iter().filter_map(|(place, path)| Some((place, (path?, None)))).collect();
+        set_link_paths(d, &wanted);
     });
 }
 
@@ -8248,7 +8262,7 @@ mod tests {
     use vectorcraft_testkit::pdf::{PdfPage, pdf};
 
     use super::*;
-    use crate::tests::links::{Folder, RED, png, session, write};
+    use crate::tests::links::{BLUE, Folder, RED, png, session, write};
 
     /// SVG Tiny 1.2 has no opacity masks. An object with a raster effect in a Repeat that a symbol holds
     /// becomes an image, made through its mask, with and without an effect around the instance that makes the
@@ -8525,7 +8539,7 @@ mod tests {
         let base = LinkBase::file(Some(&doc));
         let resolved = resolve(&mut d, base, false, false);
         assert_eq!(resolved.missing.len(), 1);
-        resolved.anchor_missing(&mut d, base);
+        anchor_missing_relative(&mut d, base);
         let (anchored, key) = links_and_keys(&d).pop().unwrap();
         assert_eq!(anchored, LinkInfo::new(&photo));
 
@@ -8540,6 +8554,25 @@ mod tests {
         write(&photo, &good);
         let (out, warnings) = full_linked_images(&d, &d, base);
         assert!(!out.images[&key].is_proxy(), "{warnings:?}");
+    }
+
+    /// In another document, a link keeps its relative path only when its file is missing and its path and its
+    /// relative path name two places.
+    #[test]
+    fn placement_keeps_the_relative_path_only_of_a_missing_file() {
+        let dir = Folder::new("placed-relative");
+        let doc = dir.file("drawing/plan.vectorcraft");
+        let (photo, gone) = (dir.file("drawing/photo.png"), dir.file("drawing/gone.png"));
+        write(&photo, &png(4, 2, RED));
+        for (path, relative, kept) in [(&photo, "img/photo.png", false), (&gone, "gone.png", false), (&gone, "img/gone.png", true)] {
+            let link = LinkInfo { relative: Some(relative.into()), ..LinkInfo::new(path.as_str()) };
+            let placed = if kept { link.clone() } else { LinkInfo::new(path.as_str()) };
+            let mut d = previewed(&[(link, "key".to_string())], b"preview");
+
+            anchor_missing_relative(&mut d, LinkBase::file(Some(&doc)));
+
+            assert_eq!(links_and_keys(&d), [(placed, "key".to_string())], "{path} and {relative}");
+        }
     }
 
     /// A missing file is saved with its place in the folder of the file the document was read from: the one
@@ -9080,7 +9113,7 @@ mod tests {
     }
 
     /// An image whose file was never read outputs the file at its relative path when its stored path is
-    /// not absolute on this system and the images that share its key have the same relative path. The
+    /// not absolute on this system and the links of all images that share its key lead to that file. The
     /// relative file can be used even when the file at its stored path can't be read.
     #[test]
     fn output_takes_the_file_at_the_relative_path_of_a_link_never_read() {
@@ -9116,6 +9149,65 @@ mod tests {
         let (out, warnings) = full_linked_images(&d, &d, LinkBase::file(Some(&base)));
         assert!(out.images[&key].is_proxy(), "{warnings:?}");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    /// Two paths that differ in case give an image that was never read one key, while the two links can lead
+    /// to different files. A file is output for both links only when both lead to it.
+    #[test]
+    fn output_takes_a_file_for_links_that_share_a_key_only_when_all_lead_to_it() {
+        let preview = vectorcraft_doc::links::see_through_placeholder().unwrap();
+        let [key, other] = ["Disk:art:logo.png", "Disk:Art:Logo.png"].map(|stored| dropped_path_key(&hash_bytes(&preview), stored));
+        assert_eq!(key, other);
+        let photo = png(4, 2, RED);
+        // The relative path of each link, the file that is there and the name that the second link has for it.
+        // Whether the last two names, which differ in case, are those of one file depends on the file system.
+        for (relatives, file, named) in [
+            (["../one/logo.png", "../one/logo.png"], "one/logo.png", "one/logo.png"),
+            (["../one/logo.png", "../two/logo.png"], "one/logo.png", "two/logo.png"),
+            (["../one/logo.png", "../one/Logo.png"], "one/logo.png", "one/Logo.png"),
+            (["../one/logo.png", "../two/logo.png"], "jobs/logo.png", "jobs/Logo.png"),
+        ] {
+            let dir = Folder::new("output-shared-key");
+            write(&dir.file(file), &photo);
+            let shared = Path::new(&dir.file(named)).is_file();
+            let [lower, upper] = [("logo.png", relatives[0]), ("Logo.png", relatives[1])]
+                .map(|(path, relative)| LinkInfo { relative: Some(relative.into()), ..LinkInfo::new(path) });
+            let base = dir.file("jobs/art.vectorcraft");
+            for links in [[&lower, &upper], [&upper, &lower]] {
+                let d = previewed(&links.map(|link| (link.clone(), key.clone())), &preview);
+                let (out, warnings) = full_linked_images(&d, &d, LinkBase::file(Some(&base)));
+                let read: Vec<_> = links_and_keys(&out).into_iter().map(|(link, _)| link.hash).collect();
+                let hash = shared.then(|| hash_bytes(&photo));
+                assert_eq!((read, warnings.len()), (vec![hash; 2], usize::from(!shared)), "{file}: {links:?}");
+                assert_eq!(out.images[&key].is_proxy(), !shared, "{file}: {links:?}");
+            }
+        }
+    }
+
+    /// Of two links that share a key, the second leads to another file when it finds one that can be read at
+    /// its path, before its relative path, or when its file is the same one under a name in another folder.
+    #[test]
+    fn output_takes_the_first_file_that_each_link_with_the_same_key_finds() {
+        let preview = vectorcraft_doc::links::see_through_placeholder().unwrap();
+        let key = dropped_path_key(&hash_bytes(&preview), "Disk:art:logo.png");
+        let dir = Folder::new("output-shared-key-first");
+        let (base, photo) = (dir.file("jobs/art.vectorcraft"), dir.file("one/logo.png"));
+        write(&photo, &png(4, 2, RED));
+        std::fs::create_dir(dir.file("two")).unwrap();
+        std::fs::hard_link(&photo, dir.file("two/logo.png")).unwrap();
+        // Names that differ only in case are one name on some systems, so the second link has another name.
+        let output = |second: &str| {
+            let images = [("logo.png", "../one/logo.png"), ("mark.png", second)]
+                .map(|(path, relative)| (LinkInfo { relative: Some(relative.into()), ..LinkInfo::new(path) }, key.clone()));
+            let d = previewed(&images, &preview);
+            let (out, warnings) = full_linked_images(&d, &d, LinkBase::file(Some(&base)));
+            (!out.images[&key].is_proxy(), warnings.len())
+        };
+        assert_eq!([output("../one/logo.png"), output("../two/logo.png")], [(true, 0), (false, 1)]);
+        for (own, outputs) in [(b"not a PNG".to_vec(), (true, 0)), (png(4, 2, BLUE), (false, 1))] {
+            write(&dir.file("jobs/mark.png"), &own);
+            assert_eq!(output("../one/logo.png"), outputs);
+        }
     }
 
     /// Two placed drawings each link to a missing `logo.png` of their own, by its name or by a path that

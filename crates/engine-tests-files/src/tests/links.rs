@@ -1996,8 +1996,8 @@ fn a_placed_document_brings_its_links_with_the_files_pixels() {
 }
 
 /// A `.ai` file without its PDF part, a document saved from it in another folder and a PostScript `.ai`
-/// file are placed without Link while the image they link to is missing. It stays linked to the folder of
-/// the `.ai` file.
+/// file are placed without Link while the image they link to is missing, and again once it is there. It
+/// stays linked to the folder of the `.ai` file.
 #[test]
 fn a_placed_file_keeps_its_missing_image_linked_to_its_own_folder() {
     use vectorcraft_testkit::ai;
@@ -2012,14 +2012,20 @@ fn a_placed_file_keeps_its_missing_image_linked_to_its_own_folder() {
     std::fs::create_dir_all(dir.file("jobs")).unwrap();
     save(&mut s, &saved);
     let postscript = pattern_with_linked_placeholder(&dir, "drawings/tiles.ai", "art/photo.png", "");
-    for file in [&drawing, &saved, &postscript] {
-        let mut s = session();
-        s.execute("file.place", &json!({"path": file, "link": false})).unwrap();
-        let mut links = vec![];
-        s.doc().unwrap().doc.visit_images(|_, im| links.extend(im.link.clone()));
-        let [link] = &links[..] else { panic!("one image: {links:?}") };
-        assert_eq!(Path::new(&link.path), Path::new(&dir.file("drawings/art/photo.png")), "{file}");
-        assert_eq!(link.relative, None, "{file}: the other document would take it from its own folder");
+    let photo = dir.file("drawings/art/photo.png");
+    for there in [false, true] {
+        if there {
+            write(&photo, &png(600, 300, RED));
+        }
+        for file in [&drawing, &saved, &postscript] {
+            let mut s = session();
+            s.execute("file.place", &json!({"path": file, "link": false})).unwrap();
+            let mut links = vec![];
+            s.doc().unwrap().doc.visit_images(|_, im| links.extend(im.link.clone()));
+            let [link] = &links[..] else { panic!("one image: {links:?}") };
+            assert_eq!(Path::new(&link.path), Path::new(&photo), "{file}, there: {there}");
+            assert_eq!(link.relative, None, "{file}, there: {there}: the other document would take it from its own folder");
+        }
     }
 }
 

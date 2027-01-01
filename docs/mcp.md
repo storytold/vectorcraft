@@ -24022,9 +24022,10 @@ link of a missing file keeps its path when that is already a full one, or when n
 names a place on this system. A document made
 with New Document from State keeps the same places, so a document moved while its linked files were missing finds them
 once they are back in that folder. A file placed without a link keeps its linked files that are missing or cannot be read
-at their places in its own folder. A path that names no place on this system stays as it is. An export reads a linked
-file that was never read once it has turned up at the link's path. It can also read the file at the relative path when
-the link's path is not a full one on this system and all links that share the stored preview have the same relative path.
+at their places in its own folder. A link whose file is at its full path has only that path until the document is saved.
+A path that names no place on this system stays as it is. An export reads a linked file that was never read once it has
+turned up at the link's path. It can also read the file at the relative path when the link's path is not a full one on
+this system. When several links share the stored preview, all of them must lead to the file that is read.
 In the open document, a link
 is looked for at its path, then at its relative path from the folder of the file the document was opened from and from
 the document's own folder, then by name in the document's own folder and in that of the file it was opened from, then after the last one, two or three folders of its path
@@ -25027,7 +25028,9 @@ still leave out a file it lists (one that needs more memory than is free, or one
 the free memory isn't known, it looks for at most 256 references with a stored path, as the import does; the rest are listed with `checked: false` and `found: null`, which
 means the file was not looked for, not that it is missing. A referenced drawing's raster images link to the files its
 own image definitions name, a relative path found from that drawing's folder. The images of an opened drawing are found
-from its folder too, also those that were missing when the document was saved in another folder. A layer the host saved for a nested
+from its folder too, also those that were missing when the document was saved in another folder. In a document that an
+earlier version saved in another folder, the images that were missing then may not be found when they return: relink them,
+or open the drawing again and save it. A layer the host saved for a nested
 reference (`Plan|Rooms|Walls`) at the default lineweight draws at the `$LWDEFAULT` of the drawing that defines it
 (`rooms.dxf`). The DXF Import Options
 dialog lists the drawing's own references and the nested ones its preview did not find; a nested reference that was

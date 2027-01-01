@@ -1064,7 +1064,7 @@ fn read_vector(of: &VectorFile<'_>, dxf: vectorcraft_cad::ImportOptions, anchore
     let links = super::links::resolve(&mut l.doc, base, false, false);
     vectorcraft_doc::cancel::check()?;
     l.clear_resolved_link_warnings();
-    links.anchor_missing(&mut l.doc, base);
+    super::links::anchor_missing_relative(&mut l.doc, base);
     l.warnings.extend(links.warnings);
     if matches!(format.id, "dxf" | "dwg" | "freehand") {
         l.warnings.extend(fileio::dxfimport::missing_image_notes(&links.missing));
@@ -1504,7 +1504,7 @@ fn pdf_art(
     {
         let links = super::links::resolve(&mut doc, base, false, false);
         fileio::clear_resolved_preview_notices(&doc, &mut warnings);
-        links.anchor_missing(&mut doc, base);
+        super::links::anchor_missing_relative(&mut doc, base);
         warnings.extend(links.warnings);
     }
     // A nested read Cancel cut short leaves a link unresolved; such art isn't returned to be cached.
