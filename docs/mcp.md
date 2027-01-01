@@ -28682,8 +28682,8 @@ doesn't exist, a `port` other than `in` or `out`, and a side where no frame of a
 for `previous`) and `neighbor` the first (the last) frame of another story, and the second story's text flows on after
 the first's (one undo step, Thread Text). With `null` it breaks the link on that side, and the frames on each side
 form a story of their own (one undo step, Break Thread): no text moves across the break, and the frames after it flow
-their own text again from their first frame, which now starts a paragraph. It refuses point type and
-other art, a frame linked to itself, a link that would make a loop or go to a frame inside a story, and a story with a
+their own text again from their first frame, which now starts a paragraph and keeps the look described below. It refuses
+point type and other art, a frame linked to itself, a link that would make a loop or go to a frame inside a story, and a story with a
 hidden or locked frame, with nothing changed. A link that is already there, or a break where there is no link, changes
 nothing and records no undo step. The selection is kept. It returns `{changed, threads}`, `threads` listing the
 stories of the frames involved after the change, a story of one frame as `[id]`.
@@ -28701,11 +28701,37 @@ story in the fonts its file carries.
 
 In every thread, a paragraph that continues from one frame into the next has its first line, first-line indent and
 bullet or number in the frame where it starts. In the next frame its first line starts where its wrapped lines start,
-and it has no bullet or number. In a frame that is no longer threaded (after `text.thread.releaseSelection` or
-`text.thread.remove`), in a copy of a frame and in point type converted from one, the first paragraph has its first-line
-indent and bullet or number again. When every frame of a thread is copied or cut together, a paste command links the
-pasted frames to each other in the same order, one thread for each place they are pasted, and a continued paragraph
-stays continued. Frames copied without the rest of their thread paste unlinked, with the text they hold. The
+and it has no bullet or number.
+
+Type that leaves its thread with the text it holds keeps the indents, bullets and numbers that it shows in the thread.
+This is VectorCraft's own rule. It applies to the frames that `text.thread.remove` separates, the frames after a link
+that `text.thread.setNeighbor` breaks, a frame converted to point type or released from its path, and a frame that the
+`threads` of a `document.patch` take out of its thread. It also applies to the frames that stay threaded, or stay alone,
+after a frame before them became point type, outlines, an image or a symbol instance. These paragraph attributes change
+to keep that look:
+
+- A first paragraph that went on from a frame which no longer comes before it is taken out of its list. Its first-line
+  indent becomes 0, and its left indent becomes the place where its lines start, the indent of its list level included.
+  In a horizontal right-to-left list paragraph the left and right indents also change places, because they are mirrored
+  only in a list.
+- A numbered paragraph that would count from another number gets the number it shows as its own (`startNumber`), and the
+  numbered paragraphs after it count on from it. The paragraph keeps that number when its frame joins a thread again;
+  `text.setFormat {restartNumbering: false}` makes it count on from the paragraph before.
+
+When the frame before the one that left ends inside a paragraph and the frame after it goes on inside a paragraph with
+the same attributes, a start number apart, the two parts are one paragraph from then on. When the frame after it starts
+a paragraph or goes on inside one with other attributes, a paragraph break ends the last paragraph of the frame before,
+so its last line is aligned as the last line of a paragraph.
+
+In a copy of a frame, the first paragraph has its first-line indent and its bullet or number again, and the numbers
+count from 1; only the point type that `addon.type.releasePath` makes with `keepOriginal` has the look of its frame.
+The first paragraph also starts again, and numbers without a `startNumber` count from 1, in a thread that a patch
+makes of frames in another order or of several stories. After `text.thread.releaseSelection` the frames that stay
+hold the whole story, so its first paragraph starts in the first of them.
+
+When every frame of a thread is copied or cut together, a paste command links the pasted frames to each other in the
+same order, one thread for each place they are pasted, and a continued paragraph stays continued. Frames copied without
+the rest of their thread paste unlinked, with the text they hold. The
 `application/x-craft-objects-v1` clipboard format holds a thread that has a gradient fitted to its type as separate
 frames, so a paste that reads only that format leaves them unlinked.
 
@@ -29871,7 +29897,8 @@ marked `warichu` are stacked with their block instead of being set across the co
 characters are set in their bidi order, so right-to-left text reads from the right. The Insert Aki before the block's
 first character and after its last is space before and after the block. The text is split between the lines where
 their lengths come nearest an even share, after a space or a CJK character when there are enough such places, and
-between any two characters otherwise; a block has no more lines than characters. The Line Breaking Options
+between any two characters otherwise, next to a word joiner (U+2060 or U+FEFF) only when the other places are too few; a
+block has no more lines than characters. The Line Breaking Options
 `warichuCharsBefore` and `warichuCharsAfter` (whole numbers from 1 to 10, default 1) set the fewest characters a line
 of the block holds before a break to its next line and after one (a ligature counts as every character it draws); a
 line between two breaks holds at least the larger of the two, places after a space or a CJK character are kept when
@@ -30164,7 +30191,9 @@ indents are measured from the right edge, and the right indent from the left edg
 the right, and the lines it wraps to start at the right where the first line's text starts after the marker. A
 right-to-left paragraph without a list keeps its left and first-line indents at the left, and vertical type keeps its
 indents as they are. In threaded type, a list paragraph that continues into the next frame starts that frame where its
-wrapped lines start, without the bullet or number, and the paragraph after it takes the next number.
+wrapped lines start, without the bullet or number, and the paragraph after it takes the next number. A list given to one
+frame of a thread, without a range, does not change the paragraph that the next frame starts
+([Paragraph attributes per paragraph](#paragraph-attributes-per-paragraph)).
 
 The layout draws the marker (the bullet, or the number and its period) before the first line of each list paragraph
 that has text, in the font, size, scales and color of the paragraph's first character, without that character's
@@ -30211,11 +30240,13 @@ shallower level goes on with that level's count. Letters run from A to Z, then A
 001 keep every digit past 99 and 999; letters and roman numerals past 3999 are written in Arabic digits. In a
 right-to-left paragraph the number reads left to right with its period at its left. Each threaded frame saves the count
 that its earlier frames carry into it at level 1 (`listCount`, only when it is not 0) and at the levels past it
-(`listLevelCounts`, level 2 first, only when one of them is not 0). Type that is in no thread counts from 1:
-after Remove Threading or Release Selection, in a frame converted to point type, and in every copy of a frame (pasted,
-duplicated, copied in the Layers panel, or taken out of a symbol or a placed file). A symbol, a pattern or an opacity
-mask made of a thread keeps the numbers in its art, also while `symbol.edit`, `object.pattern.edit` or
-`transparency.editOpacityMask` has that art on its editing layer and after edits there.
+(`listLevelCounts`, level 2 first, only when one of them is not 0). Type that is in no thread counts from 1, as every
+copy of a frame does (pasted, duplicated, copied in the Layers panel, or taken out of a symbol or a placed file). Type
+that leaves its thread with the text it holds, such as a frame converted to point type or the frames that Remove
+Threading separates, keeps its numbers: a paragraph that would count from another number gets its number as
+`startNumber` gives one ([Threading text from the in and out ports](#threading-text-from-the-in-and-out-ports)). A
+symbol, a pattern or an opacity mask made of a thread keeps the numbers in its art, also while `symbol.edit`,
+`object.pattern.edit` or `transparency.editOpacityMask` has that art on its editing layer and after edits there.
 
 `text.setFormat {startNumber: 1..999999999}` gives a numbered paragraph a number of its own, and
 `text.setFormat {restartNumbering: true}` gives it 1. Both are VectorCraft's own. The number goes to the first numbered
@@ -31406,7 +31437,10 @@ paragraph style. `text.setStyle {justify}`, `text.setFormat {leftIndent, rightIn
 spaceBefore, spaceAfter, hyphenate, mojikumi, burasagari, direction, leadingModel}`, `text.tabs.set` / `text.tabs.clear` and `paraStyle.apply` take optional
 `start` / `end` byte offsets of the plain text (as `text.setRangeStyle` does): they change the paragraphs the range
 touches (a caret, `start == end`, touches its paragraph). Without a range they change every paragraph of the
-targeted objects, as before. With a range, the character attributes of `text.setStyle` and `text.setFormat` style
+targeted objects. In a frame of threaded text that ends with a paragraph break while a later frame of its thread holds
+text, the empty paragraph after that break is the one that the later frame's text is in, so without a range it changes
+only when the later frame is targeted as well (VectorCraft's own rule, which `appearance.copyFrom` follows too). With a
+range, the character attributes of `text.setStyle` and `text.setFormat` style
 that range of characters. When every paragraph that `text.tabs.set` or `text.tabs.clear` targets already has those
 stops, the command changes nothing and records no undo step. `text.tabs.set` rejects a supplied `align`, `leader`, or
 `alignOn` value that is not a string, an empty `alignOn` value or one of more than one character, a leader of more than
@@ -36177,7 +36211,8 @@ VectorCraft addition and changes no parity score.
   on (`type.dynamicText`) becomes point type with it off, at the sizes it was drawn at: each size, leading and
   baseline shift is multiplied by the fit factor. Without `keepOriginal` the type object itself becomes the point
   type, keeping its id, so a frame of threaded text leaves its thread with the text it holds, as
-  `type.convertToPointType` does for area type.
+  `type.convertToPointType` does for area type. With or without `keepOriginal` the point type made from such a frame
+  keeps the indents, bullets and numbers that the frame shows in its thread.
 - It acts on the type on a path among `ids` (or `id`, else the selection), groups included; other objects are left
   alone. With none among them nothing changes and no undo step is made. Otherwise the whole run is one undo step and
   the released objects are selected.

@@ -2,9 +2,9 @@
 //! and no glyph for the mark.
 
 use vectorcraft_doc::color::{Color, Paint};
-use vectorcraft_doc::{CharStyle, TextRun};
+use vectorcraft_doc::{CharStyle, Justify, TextRun};
 
-use super::{point, style};
+use super::{area, point, style};
 use crate::test_fonts::remapped_source_sans;
 use crate::*;
 
@@ -112,6 +112,20 @@ fn hidden_characters_stay_in_a_font_without_them() {
     assert_eq!(drawn.iter().filter(|g| g.1 == face.glyph_for('e')).count(), 4);
     assert!(drawn.iter().all(|g| g.0 == face.id()), "{drawn:?}");
     assert_eq!(undrawn_chars(Some(&face), text, &in_test_font()), Vec::<char>::new());
+}
+
+/// A word joiner keeps its line together in a font that has no glyph for it and none for a space,
+/// which would stand in for it.
+#[test]
+fn a_word_joiner_keeps_a_line_together_in_a_font_without_a_space() {
+    let (db, _) = db_with(&[('a', 'a'), ('-', '-')]);
+    let lines = |text: &str| {
+        let mut t = area(text, in_test_font(), Rect::new(0.0, 0.0, 38.0, 200.0), Justify::Left);
+        t.para.composer = Composer::SingleLine;
+        layout(&db, &t).lines.iter().map(|l| text[l.start..l.end].to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(lines("a-a-a"), ["a-a-", "a"]);
+    assert_eq!(lines("a-a-\u{2060}a"), ["a-", "a-\u{2060}a"]);
 }
 
 #[test]

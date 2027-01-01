@@ -220,6 +220,123 @@ fn a_restyled_empty_last_list_paragraph_keeps_the_counts() {
     assert_eq!(tb.first_para_continues, !ta.plain_text().ends_with('\n'));
 }
 
+/// A frame one line high that holds `a` and a paragraph break, threaded into a frame that holds `def`.
+fn ended_before_text() -> (Session, u64, u64) {
+    let (mut s, ids) = tail_thread("a\n", 20.0, 1);
+    s.execute("text.editRange", &json!({"id": ids[1], "start": 0, "end": 0, "insert": "def"})).unwrap();
+    assert_eq!([text(&s, ids[0]), text(&s, ids[1])], ["a\n", "def"]);
+    (s, ids[0], ids[1])
+}
+
+/// Given to a frame whose text ends with a paragraph break, with no range, a paragraph command changes the
+/// frame's own paragraphs, and the paragraph that the next frame starts keeps its attributes. It takes
+/// the same ones when its frame is given as well.
+#[test]
+fn a_frame_that_ends_with_a_paragraph_break_is_formatted_without_the_next_frames_paragraph() {
+    let paragraphs = |s: &Session, id: u64| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => t.paragraph_styles(),
+        _ => panic!("not text"),
+    };
+    for (command, params) in [
+        ("text.setFormat", json!({"leftIndent": 30})),
+        ("text.tabs.set", json!({"stops": [{"position": 50}]})),
+        ("text.setStyle", json!({"justify": "center"})),
+        ("paraStyle.apply", json!({"name": "Spaced"})),
+    ] {
+        let (mut s, a, b) = ended_before_text();
+        s.execute("paraStyle.new", &json!({"name": "Spaced", "attrs": {"space_after": 6.0}})).unwrap();
+        let plain = paragraphs(&s, b);
+        s.execute("select.set", &json!({"ids": [a]})).unwrap();
+        s.execute(command, &params).unwrap();
+        let own = paragraphs(&s, a);
+        assert_ne!(own[0], plain[0], "{command}: the frame's paragraph changes");
+        assert_eq!((&own[1..], &paragraphs(&s, b)), (&plain[..], &plain), "{command}: the next frame's paragraph stays");
+
+        s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+        s.execute(command, &params).unwrap();
+        assert_eq!(paragraphs(&s, b)[0], own[0], "{command}: both frames");
+    }
+}
+
+/// A list given to a frame whose text ends with a paragraph break numbers the frame's own paragraphs. Given
+/// to the next frame as well, it counts on there.
+#[test]
+fn a_list_on_a_frame_that_ends_with_a_paragraph_break_leaves_the_next_frame_without_numbers() {
+    let (mut s, a, b) = ended_before_text();
+    s.execute("text.setFormat", &json!({"ids": [a], "list": "number"})).unwrap();
+    assert_eq!([marker_texts(&s, a), marker_texts(&s, b)], [vec!["1."], vec![]]);
+    s.execute("text.setFormat", &json!({"ids": [a, b], "list": "number"})).unwrap();
+    assert_eq!([marker_texts(&s, a), marker_texts(&s, b)], [["1."], ["2."]]);
+}
+
+/// The text goes on after a frame that is too low for a line: its paragraph keeps its attributes there too.
+#[test]
+fn a_frame_with_no_room_for_a_line_does_not_hide_the_paragraph_after_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 300})).unwrap();
+    let a = new_id(s.execute("text.create", &json!({"x": 10, "y": 10, "text": "a\n", "area": {"width": 150, "height": 20}})).unwrap());
+    let [b, c] = [(200, 5), (400, 60)]
+        .map(|(x, height)| new_id(s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 150, "height": height})).unwrap()));
+    s.execute("select.set", &json!({"ids": [a, b, c]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("text.editRange", &json!({"id": c, "start": 0, "end": 0, "insert": "def"})).unwrap();
+    assert_eq!([a, b, c].map(|id| text(&s, id)), ["a\n", "", "def"]);
+    s.execute("text.setFormat", &json!({"ids": [a], "leftIndent": 30})).unwrap();
+    assert_eq!([a, b, c].map(|id| left_indents(&s, id)), [vec![30.0, 0.0], vec![0.0], vec![0.0]]);
+}
+
+/// Tab stops that the frame's own paragraphs have already are no change, and record no undo step, when the
+/// next frame's paragraph has none.
+#[test]
+fn the_same_tab_stops_again_record_no_undo_step_before_the_next_frames_paragraph() {
+    let (mut s, a, _) = ended_before_text();
+    let params = json!({"ids": [a], "stops": [{"position": 50}]});
+    s.execute("text.tabs.set", &params).unwrap();
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute("text.tabs.set", &params).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+}
+
+/// Attributes copied from another type object onto a frame whose text ends with a paragraph break leave the
+/// next frame's paragraph as it is, unless that frame is given as well.
+#[test]
+fn attributes_copied_onto_a_frame_leave_the_next_frames_paragraph() {
+    let (mut s, a, b) = ended_before_text();
+    let source = new_id(s.execute("text.create", &json!({"x": 10, "y": 250, "text": "source"})).unwrap());
+    s.execute("text.setFormat", &json!({"ids": [source], "leftIndent": 30})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": source, "ids": [a]})).unwrap();
+    assert_eq!((left_indents(&s, a), left_indents(&s, b)), (vec![30.0, 0.0], vec![0.0]));
+    s.execute("appearance.copyFrom", &json!({"source": source, "ids": [a, b]})).unwrap();
+    assert_eq!((left_indents(&s, a), left_indents(&s, b)), (vec![30.0, 30.0], vec![30.0]));
+}
+
+/// Type on a path that goes on with a list paragraph of the frame before it keeps its numbers when it is
+/// released from its path, which takes it out of its thread.
+#[test]
+fn type_released_from_its_path_keeps_the_numbers_it_has_in_its_thread() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 300})).unwrap();
+    let story = "word word word word word\nTwo";
+    let a = new_id(s.execute("text.create", &json!({"x": 10, "y": 10, "text": story, "area": {"width": 150, "height": 20}})).unwrap());
+    let on_path = type_on_a_line(&mut s);
+    s.execute("text.thread.add", &json!({"from": a, "to": on_path})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [a, on_path], "list": "number"})).unwrap();
+    assert_eq!([text(&s, a), text(&s, on_path)], ["word word word word ", "word\nTwo"]);
+    assert_eq!(marker_texts(&s, on_path), ["2."]);
+    s.execute("addon.type.releasePath", &json!({"ids": [on_path], "mode": "text"})).unwrap();
+    assert!(threads(&s).is_empty());
+    assert_eq!(text(&s, on_path), "word\nTwo");
+    assert_eq!(marker_texts(&s, on_path), ["2."]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(threads(&s), [[a, on_path]]);
+    // With Keep Original the type on the path stays in its thread, and the point type above it looks the same.
+    let released = s.execute("addon.type.releasePath", &json!({"ids": [on_path], "mode": "text", "keepOriginal": true})).unwrap();
+    let point = released["texts"][0].as_u64().unwrap();
+    assert_eq!(threads(&s), [[a, on_path]]);
+    assert_eq!([on_path, point].map(|id| text(&s, id)), ["word\nTwo"; 2]);
+    assert_eq!([on_path, point].map(|id| marker_texts(&s, id)), [["2."]; 2]);
+}
+
 #[test]
 fn thread_flows_reflows_on_edit_and_survives_delete() {
     let (mut s, a, b) = setup();
@@ -468,9 +585,9 @@ fn type_that_expand_appearance_keeps_takes_its_frames_place() {
 }
 
 /// One count runs through a thread: the second frame's numbered paragraphs go on from the
-/// first frame's, also after an edit, a save and a reopen. A pasted or duplicated copy of a
-/// frame, a frame converted to point type, the frames of a thread that Remove Threading breaks
-/// and the frame a Release Selection leaves alone count from 1.
+/// first frame's, also after an edit, a save and a reopen. A frame converted to point type and the
+/// frames of a thread that Remove Threading breaks keep their numbers. A pasted or duplicated copy
+/// of a frame and the frame a Release Selection leaves alone count from 1.
 #[test]
 fn numbered_list_paragraphs_count_on_through_a_thread() {
     let mut s = Session::new();
@@ -481,17 +598,13 @@ fn numbered_list_paragraphs_count_on_through_a_thread() {
     s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
     s.execute("text.thread.create", &json!({})).unwrap();
     s.execute("text.setFormat", &json!({"ids": [a, b], "list": "number"})).unwrap();
-    let numbers = |s: &Session, id: u64| {
-        let Some(NodeKind::Text(t)) = s.doc().unwrap().doc.node(NodeId(id)).map(|n| &n.kind) else { panic!("text") };
-        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).markers.iter().map(|m| m.text.clone()).collect::<Vec<_>>()
-    };
     let all = |from: usize| (from..=10).map(|n| format!("{n}.")).collect::<Vec<_>>();
-    let first = numbers(&s, a);
+    let first = marker_texts(&s, a);
     assert!((2..10).contains(&first.len()), "both frames hold items: {first:?}");
-    assert_eq!([first.clone(), numbers(&s, b)].concat(), all(1));
+    assert_eq!([first.clone(), marker_texts(&s, b)].concat(), all(1));
     // Typing a paragraph into the first frame numbers it and moves the rest on.
     s.execute("text.editRange", &json!({"id": a, "start": 0, "end": 0, "insert": "Item 0\n"})).unwrap();
-    assert_eq!([numbers(&s, a), numbers(&s, b)].concat(), [vec!["1.".to_string()], all(2), vec!["11.".to_string()]].concat());
+    assert_eq!([marker_texts(&s, a), marker_texts(&s, b)].concat(), [vec!["1.".to_string()], all(2), vec!["11.".to_string()]].concat());
     s.execute("edit.undo", &json!({})).unwrap();
     let reopened = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
     let Some(NodeKind::Text(back)) = reopened.node(NodeId(b)).map(|n| &n.kind) else { panic!("text") };
@@ -503,38 +616,38 @@ fn numbered_list_paragraphs_count_on_through_a_thread() {
     s.execute("edit.paste", &json!({})).unwrap();
     let copy = s.doc().unwrap().selection.objects.first().copied().unwrap();
     assert_ne!(copy, NodeId(b));
-    assert_eq!(numbers(&s, copy.0).first().map(String::as_str), Some("1."));
+    assert_eq!(marker_texts(&s, copy.0).first().map(String::as_str), Some("1."));
     s.execute("select.set", &json!({"ids": [b]})).unwrap();
     let duplicate = s.execute("edit.duplicate", &json!({"dx": 10})).unwrap()["ids"][0].as_u64().unwrap();
-    assert_eq!(numbers(&s, duplicate).first().map(String::as_str), Some("1."), "a duplicate");
+    assert_eq!(marker_texts(&s, duplicate).first().map(String::as_str), Some("1."), "a duplicate");
     let layer = s.doc().unwrap().doc.layers[0].id.0;
     let moved = s.execute("layer.move", &json!({"ids": [b], "target": layer, "copy": true})).unwrap()["ids"][0].as_u64().unwrap();
-    assert_eq!(numbers(&s, moved).first().map(String::as_str), Some("1."), "a copy dragged in the Layers panel");
-    assert_eq!(numbers(&s, b), all(first.len() + 1), "the frame itself");
-    // Convert To Point Type takes the second frame out of the thread with its text.
+    assert_eq!(marker_texts(&s, moved).first().map(String::as_str), Some("1."), "a copy dragged in the Layers panel");
+    assert_eq!(marker_texts(&s, b), all(first.len() + 1), "the frame itself");
+    // Convert To Point Type takes the second frame out of the thread with its text and its numbers.
     s.execute("type.convertToPointType", &json!({"ids": [b]})).unwrap();
     assert!(threads(&s).is_empty());
-    assert_eq!(numbers(&s, b).first().map(String::as_str), Some("1."), "the frame converted to point type");
+    assert_eq!(marker_texts(&s, b), all(first.len() + 1), "the frame converted to point type");
     s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(numbers(&s, b), all(first.len() + 1), "undo");
-    // Remove Threading: each frame is a story of its own.
+    assert_eq!(marker_texts(&s, b), all(first.len() + 1), "undo");
+    // Remove Threading: each frame is a story of its own, with the numbers it showed.
     s.execute("select.set", &json!({"ids": [a]})).unwrap();
     s.execute("text.thread.remove", &json!({})).unwrap();
     assert!(threads(&s).is_empty());
-    assert_eq!(numbers(&s, b).first().map(String::as_str), Some("1."));
+    assert_eq!([marker_texts(&s, a), marker_texts(&s, b)], [first.clone(), all(first.len() + 1)], "Remove Threading");
     s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(numbers(&s, b), all(first.len() + 1), "undo");
+    assert_eq!(marker_texts(&s, b), all(first.len() + 1), "undo");
     // Release Selection of the first frame: the second one holds the whole story, from 1.
     s.execute("select.set", &json!({"ids": [a]})).unwrap();
     s.execute("text.thread.releaseSelection", &json!({})).unwrap();
     assert!(threads(&s).is_empty());
-    assert_eq!(numbers(&s, b), all(1), "the frame left holds the story");
+    assert_eq!(marker_texts(&s, b), all(1), "the frame left holds the story");
 }
 
-/// A frame converted to point type counts from 1, and still does after an edit elsewhere; the
-/// frames left in the thread keep counting on.
+/// A frame converted to point type has no count of a thread and keeps the numbers it showed, also
+/// after an edit elsewhere; the frames left in the thread keep counting on, with their numbers.
 #[test]
-fn a_frame_converted_to_point_type_counts_from_1_after_an_unrelated_edit() {
+fn a_frame_converted_to_point_type_keeps_its_numbers_after_an_unrelated_edit() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 700, "height": 300})).unwrap();
     let items = (1..=15).map(|i| format!("Item {i}")).collect::<Vec<_>>().join("\n");
@@ -545,8 +658,11 @@ fn a_frame_converted_to_point_type_counts_from_1_after_an_unrelated_edit() {
     s.execute("text.thread.create", &json!({})).unwrap();
     s.execute("text.setFormat", &json!({"ids": [a, b, c], "list": "number"})).unwrap();
     assert!(counts_of(&s, b).0 > 0 && counts_of(&s, c).0 > counts_of(&s, b).0, "{:?} {:?}", counts_of(&s, b), counts_of(&s, c));
+    let shown = [a, b, c].map(|id| marker_texts(&s, id));
+    assert_eq!(shown.concat(), (1..=15).map(|n| format!("{n}.")).collect::<Vec<_>>(), "setup: one count through the thread");
     s.execute("type.convertToPointType", &json!({"ids": [b]})).unwrap();
     assert_eq!(threads(&s), [vec![a, c]]);
+    assert_eq!([a, b, c].map(|id| marker_texts(&s, id)), shown, "converted to point type");
     assert_eq!(counts_of(&s, b), (0, vec![]), "the frame converted to point type");
     let c_counts = counts_of(&s, c);
     assert!(c_counts.0 > 0, "the last frame counts on from the first");
@@ -555,6 +671,7 @@ fn a_frame_converted_to_point_type_counts_from_1_after_an_unrelated_edit() {
     s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
     assert_eq!(counts_of(&s, b), (0, vec![]), "after an unrelated edit");
     assert_eq!(counts_of(&s, c), c_counts, "the thread's last frame after an unrelated edit");
+    assert_eq!([a, b, c].map(|id| marker_texts(&s, id)), shown, "after an unrelated edit");
 }
 
 /// New Symbol and Redefine Symbol with `keepArt: true` on a frame of threaded text leave the
