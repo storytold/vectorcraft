@@ -12771,7 +12771,8 @@ fn measuring_the_reach_of_many_strokes_makes_no_more_than_the_limit() {
 }
 
 /// The strokes looked at for an incomplete effect share a limit on what the effects in their brush art make,
-/// apart from that of the strokes written. The copies of one that no longer fits are the last made.
+/// apart from that of the strokes written. The copies of one that no longer fits are the last made, and the
+/// strokes past the limit count without a look at where they show.
 #[test]
 fn looking_for_incomplete_effects_in_many_strokes_makes_no_more_than_the_limit() {
     const COPIES: usize = 50;
@@ -12783,16 +12784,20 @@ fn looking_for_incomplete_effects_in_many_strokes_makes_no_more_than_the_limit()
     };
     let before = made::LIMIT.replace(80);
     let baker = BrushArtBaker::default();
-    let lost = art_left_out();
+    let (lost, counted, mut asked) = (art_left_out(), crate::incomplete_brush_art(), 0);
     crate::distort::COPIES_MADE.set(0);
     for x in 0..20 {
-        baker.note_incomplete(&d, &stroke(20.0 * f64::from(x)), || true);
+        baker.note_incomplete(&d, &stroke(20.0 * f64::from(x)), || {
+            asked += 1;
+            false
+        });
     }
     let made = crate::distort::COPIES_MADE.get();
-    let lost = art_left_out() - lost;
+    let (lost, counted) = (art_left_out() - lost, crate::incomplete_brush_art() - counted);
     let baked = baker.bake(&d, vec![stroke(0.0)])[0].count();
     made::LIMIT.set(before);
     assert!((COPIES..=2 * COPIES).contains(&made), "only the first stroke fits in the limit: {made} copies");
+    assert_eq!((counted, asked), (19, 0), "strokes past the limit, and how many were asked where they show");
     assert!(baked > COPIES, "looking takes nothing from what is written: {baked}");
     assert_eq!(lost, 0, "looking leaves nothing out");
 }

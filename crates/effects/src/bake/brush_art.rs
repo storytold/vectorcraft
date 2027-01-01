@@ -128,15 +128,14 @@ impl BrushArtBaker {
         measuring(|| self.baked(doc, pieces, Takes::Nothing))
     }
 
-    /// [`Self::measure`] for [`Self::reach`] and [`Self::reach_past_paths`]: the strokes they measure share
-    /// limits of their own, as large as those of the written ones, so that measuring many strokes makes no more
-    /// than writing them. `None` when what the effects in `pieces` make doesn't fit in what the strokes measured
-    /// before leave.
-    fn measure_for_reach(&self, doc: &Document, pieces: Vec<Node>) -> Option<Vec<Node>> {
+    /// [`Self::measure`] for strokes that share the limits that `takes` names. Those are as large as the limits of
+    /// the written strokes, so measuring many strokes makes no more than writing them. `None` when what the effects
+    /// in `pieces` make doesn't fit in what the strokes measured before leave.
+    fn measure_sharing(&self, doc: &Document, pieces: Vec<Node>, takes: Takes) -> Option<Vec<Node>> {
         measuring(|| {
             let losses = || (raster_staging_losses(), blend_steps_left_out());
             let before = losses();
-            let pieces = self.baked(doc, pieces, Takes::Reach);
+            let pieces = self.baked(doc, pieces, takes);
             (losses() == before).then_some(pieces)
         })
     }
@@ -145,10 +144,12 @@ impl BrushArtBaker {
     /// for a caller that takes the art apart and doesn't [`Self::bake`] it. It counts only when `shows` says
     /// that the output shows the stroke. The strokes looked at share limits of their own, as large as those of
     /// the written ones: looking at many strokes makes no more than writing them, and takes nothing from what is
-    /// written.
+    /// written. A stroke that doesn't fit in what the strokes before it leave counts without `shows`, which can
+    /// make its art again.
     pub fn note_incomplete(&self, doc: &Document, art: &Node, shows: impl FnOnce() -> bool) {
-        let look = || drop(measuring(|| self.baked(doc, vec![art.clone()], Takes::Notes)));
-        if may_need_baking(art) && crate::geometry::probe_incomplete_effects(look) && shows() {
+        let mut fits = true;
+        let look = || fits = self.measure_sharing(doc, vec![art.clone()], Takes::Notes).is_some();
+        if may_need_baking(art) && crate::geometry::probe_incomplete_effects(look) && (!fits || shows()) {
             crate::geometry::note_incomplete_brush_art();
         }
     }
@@ -173,7 +174,7 @@ impl BrushArtBaker {
         let mut unmeasured = false;
         let mut brush = |path: &BezPath, stroke: &StrokeLayer, left: &mut usize| {
             box_along_with(symbols, brushes, (path, stroke), left, |pieces| {
-                self.measure_for_reach(symbols.document(), pieces).unwrap_or_else(|| {
+                self.measure_sharing(symbols.document(), pieces, Takes::Reach).unwrap_or_else(|| {
                     unmeasured = true;
                     vec![]
                 })
@@ -217,7 +218,7 @@ impl BrushArtBaker {
         let mut brush = |path: &BezPath, stroke: &StrokeLayer, left: &mut usize| {
             let mut made = 0;
             let art = box_along_with(symbols, brushes, (path, stroke), left, |pieces| {
-                let pieces = self.measure_for_reach(symbols.document(), pieces);
+                let pieces = self.measure_sharing(symbols.document(), pieces, Takes::Reach);
                 unmeasured |= pieces.is_none();
                 let pieces = pieces.unwrap_or_default();
                 made = pieces.iter().map(vectorcraft_brush::piece_size).fold(0, usize::saturating_add);
