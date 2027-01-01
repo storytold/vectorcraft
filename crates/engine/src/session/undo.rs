@@ -153,6 +153,12 @@ impl Session {
         self.explicit_undo_group.as_ref()?.owner.as_deref()
     }
 
+    /// Whether a scope ([`Session::begin_undo_scope`]) is open in the undo group that `edit.undoGroup.begin` began, such as
+    /// that of a value the user drags. Once the group ends, canceling the scope takes nothing back.
+    pub fn undo_group_holds_scope(&self) -> bool {
+        self.docs.iter().filter_map(|st| st.undo_group.as_ref()).any(|group| group.explicit && !group.joined_scopes.is_empty())
+    }
+
     /// The documents with an undo group open ([`DocState::uid`]), each with the document it holds.
     pub(super) fn undo_group_docs(&self) -> Vec<(u64, *const Document)> {
         self.docs.iter().filter(|st| st.undo_group.is_some()).map(|st| (st.uid, Arc::as_ptr(&st.doc))).collect()

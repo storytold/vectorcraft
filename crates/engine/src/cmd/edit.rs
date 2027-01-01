@@ -187,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Begin Undo Group",
             [],
             None,
-            "{label?: string, owner?: string (a name the caller makes up for this group)} until edit.undoGroup.end, the edits made in the document active at the begin, and in each document opened or created before then (also when no document is open; the edits of a command that opens a document and edits it stay that command's undo step), are one undo step in that document, named `label` (else after its first edit); in a document that was open before the begin and is switched to (document.activate), each edit stays its own undo step: for automation, such as MCP command_batch with `atomic` (#1163). With `owner`, an edit.undoGroup.end that names another owner leaves the group open, and the begin opens none while a group is open or while a step is being made in the active document (such as a number that the user drags), so that the edits belong to that group or step → {began} with `owner`. A begin without an owner joins an open group, which keeps its owner. The desktop and web apps end a group with an owner when a control request begins one for another owner, and once they were idle for 60 seconds (while a request runs or waits for its answer, or a script or a plug-in runs, the group stays open and later edits join it); the desktop app also ends it when a request kept it busy until more than 60 seconds after it arrived. A preview, or a step of a command.batch that runs as a preview, cannot begin one",
+            "{label?: string, owner?: string (a name the caller makes up for this group)} until edit.undoGroup.end, the edits made in the document active at the begin, and in each document opened or created before then (also when no document is open; the edits of a command that opens a document and edits it stay that command's undo step), are one undo step in that document, named `label` (else after its first edit); in a document that was open before the begin and is switched to (document.activate), each edit stays its own undo step: for automation, such as MCP command_batch with `atomic` (#1163). With `owner`, an edit.undoGroup.end that names another owner leaves the group open, and the begin opens none while a group is open or while a step is being made in the active document that the edits would join (such as a number that the user drags in the Transform panel, but not typing, a drag with a tool or a dialog's preview), so that the edits belong to that group or step → {began} with `owner`. A begin without an owner joins an open group, which keeps its owner. The desktop and web apps end a group with an owner when a control request begins one for another owner after 10 seconds without a request, and once they were idle for 60 seconds (while a request runs or waits for its answer, a script or a plug-in runs, or the user drags a value in a step of the group, the group stays open and later edits join it); the desktop app also ends it when a request kept it busy until more than 60 seconds after it arrived. A preview, or a step of a command.batch that runs as a preview, cannot begin one",
             always,
             undo_group_begin
         ),
@@ -742,6 +742,15 @@ fn dialog_preview_open(s: &Session) -> bool {
     s.active().and_then(|d| d.interaction.as_ref()).is_some_and(|it| it.dialog_preview)
 }
 
+/// Whether something makes a step in the active document that the next edits belong to: an open undo group, or the live
+/// preview of a panel, such as that of a number field. Typing is none, and neither is the interaction that a batch runs
+/// its steps in. An interaction that is set aside while the command runs ([`Session::outside_interaction`]) is none
+/// either, because edits are made outside it.
+fn step_in_progress(s: &Session) -> bool {
+    let Some(st) = s.active() else { return false };
+    st.undo_group.is_some() || (s.batch_stash.is_none() && st.interaction.as_ref().is_some_and(|it| it.label != "Typing"))
+}
+
 fn undo_group_begin(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "edit.undoGroup.begin";
     if s.previewing {
@@ -753,7 +762,7 @@ fn undo_group_begin(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(C, "`label` must be a non-empty name of at most 200 characters")),
     };
     let owner = undo_group_owner(p, C)?;
-    if owner.is_some() && (s.explicit_undo_group.is_some() || s.active().is_some_and(|st| st.undo_group.is_some())) {
+    if owner.is_some() && (s.explicit_undo_group.is_some() || step_in_progress(s)) {
         return Ok(json!({ "began": false }));
     }
     let reply = if owner.is_some() { json!({ "began": true }) } else { Value::Null };

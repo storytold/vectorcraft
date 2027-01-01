@@ -314,7 +314,9 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
     let mut p = p.clone();
     let mut set_aside = None;
     if let Some(o) = p.as_object_mut() {
+        // The engine's command takes neither.
         o.remove("showImportOptions");
+        o.remove("paths");
         set_aside = o.remove(SET_ASIDE);
     }
     // A file placed with an importer plug-in `importer` names goes to that importer, without the

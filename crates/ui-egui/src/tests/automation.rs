@@ -274,6 +274,7 @@ fn a_file_of_the_wrong_type_is_refused_and_opens_no_picker() {
         (execute("file.place", json!({"paths": [s(base.join("in/a.svg")), 5]})), "paths must be strings"),
         (execute("file.place", json!({"path": s(base.join("in/a.svg")), "paths": [5]})), "paths must be strings"),
         (execute("file.place", json!({"path": s(base.join("in/a.txt")), "name": 5})), "`name` must be a string"),
+        (execute("file.place", json!({"pth": s(base.join("in/a.svg"))})), "unknown parameter `pth`"),
         (("app.open", json!({"path": list})), text),
         (("app.save", json!({"path": list})), text),
         (("ui.render", json!({"path": list})), text),
@@ -294,6 +295,10 @@ fn a_file_of_the_wrong_type_is_refused_and_opens_no_picker() {
     }
     assert_eq!(app.session.documents().len(), 1);
     assert!(app.session.active().unwrap().is_dirty(), "nothing is saved over the document's own file");
+    // A null list beside a path is one left out.
+    let (method, params) = execute("file.place", json!({"path": s(base.join("in/a.svg")), "paths": null}));
+    let r = request(&mut app, &tx, method, params);
+    assert_eq!((&r["ok"], &r["result"]["format"]), (&json!(true), &json!("svg")), "{r}");
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -2781,25 +2786,62 @@ fn an_undo_group_with_an_owner_ends_a_minute_after_the_last_request() {
     }
 }
 
-/// A control request that begins an undo group for another owner ends the group that an earlier owner left open. A begin
-/// that is refused, and one for the owner of the open group, leave it open.
+/// A control request that begins an undo group for another owner ends the group that an earlier owner left open once no
+/// request ran for ten seconds. Until then the earlier owner's batch may still run, and its group stays open. A begin that
+/// is refused, and one for the owner of the open group, leave it open too.
 #[test]
-fn a_begin_for_another_owner_ends_the_undo_group_before_it() {
+fn a_begin_for_another_owner_ends_the_undo_group_that_was_left_open() {
     let (mut app, tx) = controlled();
     let before = undo_steps(&app);
-    for (owner, x) in [("a", 10), ("b", 40)] {
-        let r = execute(&mut app, &tx, "edit.undoGroup.begin", json!({"owner": owner}));
-        assert_eq!(r["result"], json!({"began": true}), "{owner}: {r}");
-        execute(&mut app, &tx, "shape.rectangle", square(x));
+    for (now, begin, began, owner) in [
+        (0.0, json!({"owner": "a"}), json!(true), "a"),
+        (9.0, json!({"owner": "b"}), json!(false), "a"),
+        (19.0, json!({"owner": "b", "label": ""}), Value::Null, "a"),
+        (29.0, json!({"owner": "a"}), json!(false), "a"),
+        (39.0, json!({"owner": "b"}), json!(true), "b"),
+    ] {
+        app.now_override = Some(now);
+        let r = execute(&mut app, &tx, "edit.undoGroup.begin", begin);
+        assert_eq!((&r["result"]["began"], app.session.undo_group_owner()), (&began, Some(owner)), "{now}: {r}");
+        let r = execute(&mut app, &tx, "shape.rectangle", square(10));
+        assert_eq!(r["ok"], true, "{now}: {r}");
     }
-    let r = execute(&mut app, &tx, "edit.undoGroup.begin", json!({"owner": "c", "label": ""}));
-    assert_eq!((&r["ok"], app.session.undo_group_owner()), (&json!(false), Some("b")), "{r}");
-    let r = execute(&mut app, &tx, "edit.undoGroup.begin", json!({"owner": "b"}));
-    assert_eq!(r["result"], json!({"began": false}), "{r}");
-    execute(&mut app, &tx, "shape.rectangle", square(70));
     let r = execute(&mut app, &tx, "edit.undoGroup.end", json!({"owner": "b"}));
     assert_eq!(r["result"], json!({"ended": true}), "{r}");
-    assert_eq!(undo_steps(&app), before + 2, "the squares of each owner are an undo step");
+    assert_eq!(undo_steps(&app), before + 2, "the squares of each group are an undo step");
+}
+
+/// While the user drags a value in the undo group of a control client, neither a minute without a request nor a request that
+/// ran past its deadline ends the group, so a cancel of the drag still takes its edits back. The group ends a minute later.
+#[test]
+fn an_undo_group_stays_open_while_a_value_is_dragged_in_it() {
+    for late in [false, true] {
+        let (mut app, _tx) = controlled();
+        let ctx = app.ui_ctx().clone().expect("the app's window");
+        app.now_override = Some(0.0);
+        app.run("edit.undoGroup.begin", json!({"owner": "client"})).unwrap();
+        app.run_control(&ctx);
+        let nodes = |app: &VectorcraftApp| app.session.doc().unwrap().doc.node_count();
+        let before = nodes(&app);
+        // What a drag in a panel opens.
+        let scope = app.session.begin_undo_scope().unwrap();
+        app.run("shape.rectangle", square(10)).unwrap();
+        assert_eq!(nodes(&app), before + 1, "late: {late}");
+        app.now_override = Some(60.0);
+        if late {
+            let (req, _reply) = ControlRequest::new("engine.execute", json!({}));
+            let req = req.with_deadline();
+            let deadline = req.deadline.expect("the request has a deadline");
+            app.settle_control(req, Reply::Done(json!({"ok": true})), None, 0.0, deadline);
+        }
+        app.run_control(&ctx);
+        assert_eq!(app.session.undo_group_owner(), Some("client"), "late: {late}");
+        app.session.end_undo_scope(scope, true);
+        assert_eq!(nodes(&app), before, "late: {late}: the canceled drag leaves no square");
+        app.now_override = Some(120.0);
+        app.run_control(&ctx);
+        assert_eq!(app.session.undo_group_owner(), None, "late: {late}");
+    }
 }
 
 /// A request that runs past its deadline ends the undo group with an owner, because its client got an error in place of the

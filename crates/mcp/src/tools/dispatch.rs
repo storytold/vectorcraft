@@ -1,4 +1,4 @@
-use super::batch_group::{BatchGroup, ended_undo_group};
+use super::batch_group::BatchGroup;
 use super::definitions::{INSPECT_KEYS, SAVE_FILE_OPTIONS, tool_definitions};
 use super::handlers::{
     Args, absolute_path, add_text, answer_dialog, apply_paint, draw_path, draw_shape, exec, image_result, max_side, need_ui, opt_path, req_str,
@@ -383,7 +383,7 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
                 }
                 _ => {
                     let result = b.call("engine.execute", json!({"command":id,"params":params}))?;
-                    step_ended_group |= ended_undo_group(Some(id), &params, &result);
+                    step_ended_group |= group.as_ref().is_some_and(|group| group.ended_by(Some(id), &params, &result));
                     Ok(result)
                 }
             }

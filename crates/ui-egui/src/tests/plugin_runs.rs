@@ -197,6 +197,33 @@ fn finish_held_filter(app: &mut VectorcraftApp, jobs: &ManualJobs) -> Vec<String
     st.selection.objects.iter().filter_map(|id| st.doc.node(*id)?.name.clone()).collect()
 }
 
+/// A filter that computes in the background, without holding the documents, keeps the undo group of a control client open.
+/// The group ends a minute after the filter.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_undo_group_stays_open_while_a_filter_runs_in_the_background() {
+    if !crate::testing::in_own_process("tests::plugin_runs::an_undo_group_stays_open_while_a_filter_runs_in_the_background") {
+        return;
+    }
+    let (mut app, jobs) = filter_waiting_for_fonts();
+    let ctx = crate::testing::ui_context();
+    app.run("edit.undoGroup.begin", json!({"owner": "client"})).unwrap();
+    assert!(!plugin_runs::holds_documents(&app), "the filter computes apart from the documents");
+    for now in [0.0, 100.0] {
+        app.now_override = Some(now);
+        app.run_control(&ctx);
+        assert_eq!(app.session.undo_group_owner(), Some("client"), "{now}: the filter runs");
+    }
+    jobs.run_all();
+    plugin_runs::poll(&mut app);
+    assert!(!plugin_runs::any_pending(&app), "the filter ended: {}", app.ui.status);
+    for (now, owner) in [(159.0, Some("client")), (160.0, None)] {
+        app.now_override = Some(now);
+        app.run_control(&ctx);
+        assert_eq!(app.session.undo_group_owner(), owner, "{now}");
+    }
+}
+
 /// A filter started while the installed fonts are still being read waits for them when its document has
 /// type. The plug-in is then given the type laid out in them, and its output applies. On a document
 /// without type it starts at once, and its output applies after the fonts were read too.
