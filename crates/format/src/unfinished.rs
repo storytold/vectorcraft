@@ -457,7 +457,7 @@ mod tests {
             copies.sort();
             copies
         };
-        let draft = "draft~abcdefghijklmnop";
+        let draft = "draft;abcdefghijklmnop";
         let now = temp_stem(&dir.join(draft)).unwrap();
         assert_ne!(now, draft);
         let copies = [leave(1, draft), leave(2, &now)];
@@ -497,7 +497,7 @@ mod tests {
         assert_eq!(found, if one_letter { vec![copy] } else { vec![] });
     }
 
-    /// Two names can differ only in how their accents are stored, and some file systems take them for one file. Each
+    /// Two names can differ only in how their characters are stored, and some file systems take them for one file. Each
     /// finds the copies of both there, and only its own copy elsewhere. A file that has the name of a stem finds none.
     #[test]
     fn copies_of_a_long_name_are_found_however_its_accents_are_stored() {
@@ -511,6 +511,8 @@ mod tests {
             // One letter as three characters, and as two different ones. All of them have the same capitals.
             [format!("{long}\u{390}"), format!("{long}\u{3b9}\u{308}\u{301}")],
             [format!("{long}\u{390}"), format!("{long}\u{1fd3}")],
+            // A K and the Kelvin sign, in a name that is ASCII apart from the sign.
+            [format!("{long}K"), format!("{long}\u{212a}")],
             // Syllables that are too long only when they are taken apart.
             ["\u{d55c}".repeat(25), "\u{1112}\u{1161}\u{11ab}".repeat(25)],
         ];
@@ -525,7 +527,7 @@ mod tests {
                 copies
             };
             let stems = names.each_ref().map(|name| temp_stem(&dir.join(name)).unwrap());
-            assert_ne!(stems[0], stems[1], "a file system that minds how accents are stored tells them apart");
+            assert_ne!(stems[0], stems[1], "a file system that minds how characters are stored tells them apart");
             let composed = stems.each_ref().map(|stem| stem.nfc().collect::<String>());
             assert_eq!(composed[0], composed[1], "another one takes them for one name");
             let own = names.each_ref().map(|name| {

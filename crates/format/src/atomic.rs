@@ -1668,6 +1668,10 @@ pub(crate) const GENERIC_STEM: &str = "vectorcraft";
 /// An e with a dot below, as two characters and as one.
 const DOTTED: [&str; 2] = ["e\u{323}", "\u{1eb9}"];
 
+/// What stands between the start of a name and its [`name_letters`]: a semicolon, or the Greek question mark, which
+/// is another way to store one.
+const SEPARATOR: [char; 2] = [';', '\u{37e}'];
+
 /// The part of [`temp_path`]'s name that says which file it is for: the file's name, or the start of one
 /// that is too long with [`name_letters`]. `None` for a path without a file name.
 ///
@@ -1686,14 +1690,21 @@ pub(crate) fn temp_stem(target: &Path) -> Option<String> {
     Some(if alone { name.into_owned() } else { stem_with_letters(exact) })
 }
 
-/// The start of the name `exact`, in lower case with each accent in its letter, and the [`name_letters`] of it.
+/// The start of the name `exact`, in lower case with each accent in its letter, a [`SEPARATOR`] and the
+/// [`name_letters`].
+///
+/// A name can have characters beyond ASCII and none when it is folded, such as a Kelvin sign for a K. The separator of
+/// such a name is the Greek question mark, and that of every other name is the semicolon. So the stems of a name with
+/// the K and the same one with the sign differ only in how a character is stored too.
 fn stem_with_letters(exact: &std::ffi::OsStr) -> String {
-    let folded = fold(&exact.to_string_lossy());
+    let name = exact.to_string_lossy();
+    let folded = fold(&name);
     let letters = name_letters(exact, &folded);
     let composed: String = folded.nfc().collect();
     // More than sixteen letters leave less room for the start.
     let start = composed.floor_char_boundary(MAX_STEM_NAME + 16 - letters.len());
-    format!("{}~{letters}", &composed[..start])
+    let separator = SEPARATOR[usize::from(folded.is_ascii() && !name.is_ascii())];
+    format!("{}{separator}{letters}", &composed[..start])
 }
 
 /// The stems that the files of a save of `target` can have: the one with letters, and the name alone when it is
@@ -1703,7 +1714,7 @@ fn stem_with_letters(exact: &std::ffi::OsStr) -> String {
 pub(crate) fn stems_of(target: &Path) -> Vec<String> {
     let Some(exact) = target.file_name() else { return Vec::new() };
     let (name, folded) = (exact.to_string_lossy(), fold(&exact.to_string_lossy()));
-    let of_another = || name.rsplit_once('~').is_some_and(|(start, _)| fold(&stem_with_letters(start.as_ref())) == folded);
+    let of_another = || name.rsplit_once(SEPARATOR).is_some_and(|(start, _)| fold(&stem_with_letters(start.as_ref())) == folded);
     let alone = name.len().min(folded.len()) <= MAX_STEM_NAME && !of_another();
     [stem_with_letters(exact)].into_iter().chain(alone.then(|| name.to_string())).collect()
 }
@@ -1725,10 +1736,10 @@ fn capital(c: char) -> char {
     }
 }
 
-/// Whether `composed`, a name in lower case with each accent in its letter, ends in a `~` and letters as
+/// Whether `composed`, a name in lower case with each accent in its letter, ends in a semicolon and letters as
 /// [`name_letters`] gives them.
 fn ends_in_letters(composed: &str) -> bool {
-    let letters = composed.rsplit_once('~').map(|(_, letters)| letters.trim_start_matches(DOTTED[1]));
+    let letters = composed.rsplit_once(SEPARATOR[0]).map(|(_, letters)| letters.trim_start_matches(DOTTED[1]));
     letters.is_some_and(|letters| letters.len() == 16 && letters.bytes().all(|byte| byte.is_ascii_alphabetic()))
 }
 
@@ -1740,8 +1751,8 @@ fn ends_in_letters(composed: &str) -> bool {
 ///
 /// A name that has characters beyond ASCII when it is folded has sixteen [`DOTTED`] letters before them. One bit of a
 /// hash of the characters that the name is stored as says for each whether it is one character or two. So the letters
-/// of two names that differ only in how accents are stored differ only in that too. In any other name, a character
-/// that stands for an ASCII one counts as that one, such as the Kelvin sign for a K.
+/// of two names that differ only in how accents are stored differ only in that too. The letters of any other name do
+/// not depend on how it is stored.
 fn name_letters(exact: &std::ffi::OsStr, folded: &str) -> String {
     // FNV-1a.
     let hash = |bytes: &[u8]| bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
@@ -1883,10 +1894,10 @@ mod tests {
         // The stem is this name's own, and every version finds the copies of a save by it. With the largest
         // numbers and the longest extension after it, the name still fits. So does the one of a name with accents.
         let stem = temp_stem(&path).unwrap();
-        assert_eq!(stem, format!("{}~LKkPaDiEaAjFJDGF", "a".repeat(180)));
+        assert_eq!(stem, format!("{};LKkPaDiEaAjFJDGF", "a".repeat(180)));
         let accents = temp_stem(Path::new(&"\u{e9}".repeat(127))).unwrap();
         let dotted = "1001110101110101".replace('0', DOTTED[0]).replace('1', DOTTED[1]);
-        assert_eq!(accents, format!("{}~{dotted}PlkGPbgbKpNJGaGP", "\u{e9}".repeat(66)));
+        assert_eq!(accents, format!("{};{dotted}PlkGPbgbKpNJGaGP", "\u{e9}".repeat(66)));
         for stem in [stem, accents] {
             let longest = format!(".{stem}.{}-{}w{}.{UNFINISHED_MARK}", u32::MAX, u64::MAX, host_hash());
             assert_eq!(longest.len(), 250, "{stem}");
@@ -1900,7 +1911,7 @@ mod tests {
     fn a_name_that_is_too_long_in_one_spelling_looks_for_the_stem_of_the_other() {
         let [short, long] = ["K", "\u{212a}"].map(|sign| PathBuf::from(format!("{}{sign}.svg", "a".repeat(175))));
         let [alone, lettered] = [&short, &long].map(|path| temp_stem(path).unwrap());
-        assert_eq!([alone.len(), lettered.len()], [180, 197]);
+        assert_eq!([alone.len(), lettered.len()], [180, 198]);
         for (path, other) in [(&short, &lettered), (&long, &alone)] {
             let stems = stems_of(path);
             assert!(stems.iter().any(|stem| stem.nfc().eq(other.nfc())), "{other} is not one of {stems:?}");
